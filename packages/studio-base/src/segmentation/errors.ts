@@ -9,6 +9,8 @@ import i18next from "i18next";
 
 import { segmentation as en } from "@foxglove/studio-base/i18n/en/segmentation";
 
+import { registerSegmentationTranslations } from "./translations";
+
 /**
  * Errors the editor shows carry a code, not copy. The code is a key of the `segmentation` i18n
  * namespace (`error…` for failures, `unreadable…` for observations the editor cannot show,
@@ -35,6 +37,7 @@ export function englishSegmentationText(
   params: SegmentationTextParams = {},
 ): string {
   if (i18next.isInitialized) {
+    registerSegmentationTranslations();
     return i18next.getFixedT("en", "segmentation")(code, params);
   }
   // Before i18n is initialized (module load, workers) the resource is filled in here.
@@ -46,6 +49,7 @@ export function segmentationText(
   code: SegmentationTextCode,
   params: SegmentationTextParams = {},
 ): string {
+  registerSegmentationTranslations();
   if (i18next.isInitialized && i18next.exists(`segmentation:${code}`)) {
     return i18next.t(`segmentation:${code}`, params);
   }

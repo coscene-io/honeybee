@@ -7,6 +7,8 @@
 
 import { t } from "i18next";
 
+import { registerSegmentationTranslations } from "./translations";
+
 function segmentsOf(topic: string): string[] {
   return topic.split("/").filter((part) => part.length > 0);
 }
@@ -101,6 +103,12 @@ export function distinctTopicLabels(topics: Iterable<string>): Map<string, strin
   }
 }
 
+function genericImageLabel(): string {
+  // Called outside React, possibly before a host registered the feature's copy.
+  registerSegmentationTranslations();
+  return t("segmentation:image");
+}
+
 /**
  * The short name of `topic` among the cameras in `shownWith`, which should include `topic`.
  * Falls back to a generic image name when there is no topic.
@@ -110,7 +118,7 @@ export function segmentationCameraLabel(
   shownWith: Iterable<string | undefined> = [],
 ): string {
   if (topic == undefined) {
-    return t("segmentation:image");
+    return genericImageLabel();
   }
   const group = new Set<string>([topic]);
   for (const other of shownWith) {
@@ -118,5 +126,5 @@ export function segmentationCameraLabel(
       group.add(other);
     }
   }
-  return distinctTopicLabels(group).get(topic) ?? t("segmentation:image");
+  return distinctTopicLabels(group).get(topic) ?? genericImageLabel();
 }

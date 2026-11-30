@@ -361,3 +361,49 @@ describe("Spatial annotation shortcuts column", () => {
     expect(screen.getByText("Alt + 点击")).toBeTruthy();
   });
 });
+
+describe("the editor's copy", () => {
+  const LANGUAGES = ["en", "zh"] as const;
+  const loaded = () =>
+    LANGUAGES.filter((language) => i18n.hasResourceBundle(language, "segmentation"));
+
+  it("is added only once the flag is on, in every language it ships", async () => {
+    // Earlier tests in this file created hosts; start from what initI18n alone provides
+    // (translations.test.ts checks that the startup resources do not carry it).
+    for (const language of LANGUAGES) {
+      i18n.removeResourceBundle(language, "segmentation");
+    }
+
+    flag("off");
+    const view = renderExtension(<KeyboardShortcutsDialog />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(seenHost).toBeUndefined();
+    expect(loaded()).toEqual([]);
+
+    flag("on");
+    view.rerender(tree(<KeyboardShortcutsDialog />));
+    const host = await registered();
+    expect(loaded()).toEqual(["en", "zh"]);
+    expect(i18n.getFixedT("en", "segmentation")("editSpatialAnnotation")).toBe(
+      "Edit spatial annotation",
+    );
+    expect(i18n.getFixedT("zh", "segmentation")("editSpatialAnnotation")).toBe("编辑空间标注");
+
+    // Rendered copy follows the active language.
+    shortcutsOpen = true;
+    view.unmount();
+    renderExtension(<KeyboardShortcutsDialog />);
+    const shown = await registered();
+    act(() => {
+      shown.session.setState({ open: true });
+    });
+    expect(screen.getByText("Spatial annotation")).toBeTruthy();
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(screen.getByText("空间标注")).toBeTruthy();
+    expect(host).not.toBe(shown);
+  });
+});

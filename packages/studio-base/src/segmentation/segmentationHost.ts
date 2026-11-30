@@ -14,9 +14,12 @@ import { createSegmentationRegistry, createSegmentationSession } from "./runtime
 import { createSegmentationChrome } from "./segmentationChrome";
 import type { SegmentationHost } from "./segmentationHostContext";
 import { createSourceFrameLoaders } from "./sourceFrames";
+import { registerSegmentationTranslations } from "./translations";
 
 /** A new, empty host: its own session and runtime registry, shared by nothing else. */
 export function createSegmentationHost(): SegmentationHost {
+  // Before anything of the feature renders: its copy is not in the startup resources.
+  registerSegmentationTranslations();
   const session = createSegmentationSession();
   const registry = createSegmentationRegistry(session);
   const maskOverlay = createSegmentationMaskOverlay();
