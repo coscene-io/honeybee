@@ -5,16 +5,18 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
-import { reloadWithSearch } from "@foxglove/studio-base/util/reloadWithSearch";
 
+import { reloadWithSearch } from "./reloadWithSearch";
 import {
   decideSegmentationProfile,
   ensureSegmentationProfile,
+  loadManifestProfiles,
+  profileSearchParams,
   rememberProfileSwitch,
   takeProfileSwitchNotice,
 } from "./segmentationProfile";
 
-jest.mock("@foxglove/studio-base/util/reloadWithSearch", () => ({ reloadWithSearch: jest.fn() }));
+jest.mock("./reloadWithSearch", () => ({ reloadWithSearch: jest.fn() }));
 
 const profile = (id: string, h: number) => ({ id, modality: "video", params: { h } });
 const record = [profile("480p15", 480), profile("720p15", 720), profile("1080p15", 1080)];
@@ -161,5 +163,72 @@ describe("ensureSegmentationProfile", () => {
     expect(takeProfileSwitchNotice()).toEqual({ height: 480, exact: false });
     window.sessionStorage.setItem("studio.segmentation.profileSwitchNotice", "{nope");
     expect(takeProfileSwitchNotice()).toBeUndefined();
+  });
+});
+
+describe("profileSearchParams", () => {
+  it("sets another profile and keeps the rest of the query", () => {
+    expect(profileSearchParams("?ds=a", "720p", "480p").toString()).toBe("ds=a&ds.profile=720p");
+  });
+
+  it.each(["480p", ""])("drops ds.profile for the default (%j)", (profile) => {
+    expect(profileSearchParams("?ds=a&ds.profile=720p", profile, "480p").toString()).toBe("ds=a");
+  });
+});
+
+describe("loadManifestProfiles", () => {
+  const original = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = original;
+  });
+  const answer = (response: unknown) => {
+    globalThis.fetch = jest.fn(async () => response) as unknown as typeof fetch;
+  };
+  const manifest = (profiles: unknown) => {
+    answer({ ok: true, json: async () => ({ profiles }) });
+  };
+  const hd = { id: "720p15", modality: "video", label: "720p", params: { h: 720, fps: 15 } };
+
+  it("returns the manifest's profiles, or none when it lists none", async () => {
+    manifest([hd]);
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toEqual([hd]);
+    answer({ ok: true, json: async () => ({}) });
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toEqual([]);
+  });
+
+  // The quality picker in the app bar (main's ShardProfileSelector) reads such manifests too; one
+  // odd profile must not hide the others, here either.
+  it.each([
+    [
+      "params: null",
+      '{"id":"raw","modality":"video","params":null}',
+      { id: "raw", modality: "video" },
+    ],
+    [
+      "fps as a string",
+      '{"id":"raw","params":{"h":1080,"fps":"30"}}',
+      { id: "raw", params: { h: 1080 } },
+    ],
+    ["label: null", '{"id":"raw","label":null}', { id: "raw" }],
+    ["codec: null", '{"id":"raw","params":{"codec":null}}', { id: "raw", params: {} }],
+  ])("keeps the other profiles next to one with %s", async (_name, odd, read) => {
+    manifest([hd, JSON.parse(odd)]);
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toEqual([hd, read]);
+  });
+
+  it("skips entries without a string id", async () => {
+    manifest([...(JSON.parse('[null, {"id": 720}, "720p"]') as unknown[]), hd]);
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toEqual([hd]);
+  });
+
+  it("is undefined when the manifest cannot be read", async () => {
+    answer({ ok: false });
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toBeUndefined();
+    answer({ ok: true, json: async () => ({ profiles: {} }) });
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toBeUndefined();
+    globalThis.fetch = jest.fn(async () => {
+      throw new Error("offline");
+    });
+    await expect(loadManifestProfiles("https://m/a.json")).resolves.toBeUndefined();
   });
 });

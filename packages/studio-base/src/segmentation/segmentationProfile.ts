@@ -7,9 +7,7 @@
 
 import {
   isDefaultVideoProfile,
-  loadManifestProfiles,
   profileHeight,
-  profileSearchParams,
   profileToOption,
   RAW_PROFILE,
   saveShardProfilePreference,
@@ -18,12 +16,13 @@ import type {
   ManifestProfile,
   ShardProfileOption,
 } from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/profilePreference";
-import { reloadWithSearch } from "@foxglove/studio-base/util/reloadWithSearch";
 import {
   MANIFEST_URL_PARAM,
   SHARD_MODE_MANIFEST,
   SHARD_MODE_PARAM,
 } from "@foxglove/studio-base/util/shardManifestUrlParams";
+
+import { reloadWithSearch } from "./reloadWithSearch";
 
 /**
  * Annotation is fixed to one transcode quality. Every transcode profile of a camera is the same
@@ -42,6 +41,88 @@ export type SegmentationProfileDecision =
       /** False when the record has no 720p profile and this is the closest one. */
       exact: boolean;
     };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value != undefined && !Array.isArray(value);
+}
+
+/**
+ * A manifest profile, or undefined for an entry without a string id. Fields of an unexpected type
+ * are left out rather than failing the profile, as lenient as the player's own manifest parser
+ * (`params: null` is a profile without parameters).
+ */
+function manifestProfile(value: unknown): ManifestProfile | undefined {
+  if (!isRecord(value) || typeof value.id !== "string") {
+    return undefined;
+  }
+  const profile: ManifestProfile = { id: value.id };
+  if (typeof value.modality === "string") {
+    profile.modality = value.modality;
+  }
+  if (typeof value.label === "string") {
+    profile.label = value.label;
+  }
+  if (isRecord(value.params)) {
+    const { h, height, fps, codec } = value.params;
+    profile.params = {};
+    if (typeof h === "number") {
+      profile.params.h = h;
+    }
+    if (typeof height === "number") {
+      profile.params.height = height;
+    }
+    if (typeof fps === "number") {
+      profile.params.fps = fps;
+    }
+    if (typeof codec === "string") {
+      profile.params.codec = codec;
+    }
+  }
+  return profile;
+}
+
+/**
+ * The profiles a shard manifest offers; undefined when it cannot be read. A malformed entry is
+ * skipped and never hides the others.
+ */
+export async function loadManifestProfiles(
+  manifestUrl: string,
+  signal?: AbortSignal,
+): Promise<ManifestProfile[] | undefined> {
+  try {
+    const response = await (signal ? fetch(manifestUrl, { signal }) : fetch(manifestUrl));
+    if (!response.ok) {
+      return undefined;
+    }
+    const manifest: unknown = await response.json();
+    if (!isRecord(manifest)) {
+      return undefined;
+    }
+    if (manifest.profiles == undefined) {
+      return [];
+    }
+    return Array.isArray(manifest.profiles)
+      ? manifest.profiles.flatMap((entry: unknown) => manifestProfile(entry) ?? [])
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The page query that selects a profile: the default profile has no `ds.profile`. */
+export function profileSearchParams(
+  search: string,
+  profile: string,
+  defaultProfile: string,
+): URLSearchParams {
+  const next = new URLSearchParams(search);
+  if (profile !== "" && profile !== defaultProfile) {
+    next.set("ds.profile", profile);
+  } else {
+    next.delete("ds.profile");
+  }
+  return next;
+}
 
 function isVideoProfile(profile: ManifestProfile): boolean {
   return (

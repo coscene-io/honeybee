@@ -12,8 +12,8 @@ import { createRef } from "react";
 
 import { fromNanoSec } from "@foxglove/rostime";
 import type { Progress, SubscribeMessageRange } from "@foxglove/studio-base/players/types";
-import { reloadWithSearch } from "@foxglove/studio-base/util/reloadWithSearch";
 
+import { reloadWithSearch } from "../reloadWithSearch";
 import { SegmentationImageEntry } from "./SegmentationImageEntry";
 import { enterSegmentation, recordEntryActions } from "../testing/entryActions";
 import {
@@ -30,7 +30,7 @@ import { allowSlowRunner } from "../testing/slowRunner";
 
 allowSlowRunner();
 
-jest.mock("@foxglove/studio-base/util/reloadWithSearch", () => ({ reloadWithSearch: jest.fn() }));
+jest.mock("../reloadWithSearch", () => ({ reloadWithSearch: jest.fn() }));
 
 installSegmentationTestHost();
 

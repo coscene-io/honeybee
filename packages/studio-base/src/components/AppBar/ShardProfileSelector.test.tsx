@@ -92,6 +92,36 @@ describe("<ShardProfileSelector />", () => {
     expect(screen.queryByText("Raw Data")).toBeNull();
   });
 
+  // A profile with an unexpected field, even one the list hides such as raw, must not empty it.
+  it.each([
+    '{"id":"raw","modality":"video","label":"Raw","params":null}',
+    '{"id":"raw","modality":"video","label":"Raw","params":{"h":1080,"fps":"30"}}',
+    '{"id":"raw","modality":"video","label":null}',
+    '{"id":"raw","modality":"video","label":"Raw","params":{"codec":null}}',
+  ])("keeps the other profiles next to %s", async (odd) => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        profiles: [
+          { id: "360p", modality: "video", label: "360p", params: { h: 360 } },
+          { id: "720p", modality: "video", label: "720p", params: { h: 720 } },
+          JSON.parse(odd),
+        ],
+      }),
+    });
+
+    renderSelector({
+      sourceId: "coscene-share-manifest",
+      parameters: { shardMode: "manifest", manifestUrl },
+    });
+
+    const select = await screen.findByRole("combobox");
+    fireEvent.mouseDown(select);
+
+    expect(await screen.findByRole("option", { name: "360p" })).not.toBeNull();
+    expect(screen.getByRole("option", { name: "720p" })).not.toBeNull();
+  });
+
   it("keeps raw available for data-platform shard manifest playback", async () => {
     renderSelector({
       sourceId: "coscene-data-platform",
