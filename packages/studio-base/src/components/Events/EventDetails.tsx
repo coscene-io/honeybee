@@ -124,7 +124,7 @@ export function EventDetails({
           <Stack spacing={1}>
             <Typography variant="h4">{t("viewMoment")}</Typography>
             {fields
-              .filter(({ value }) => value !== "")
+              .filter(({ value }) => value)
               .map(({ label, value, metadata }, index) => (
                 <Stack key={index}>
                   <Typography variant="caption" className={classes.layout1}>

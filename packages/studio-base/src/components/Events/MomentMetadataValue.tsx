@@ -10,7 +10,8 @@ import { useWorkspaceSlotValues } from "@foxglove/studio-base/context/WorkspaceS
 
 /**
  * A moment metadata value. A feature may render values it owns (see WorkspaceSlots
- * `momentValueRenderers`); anything else is plain text with the list filter highlighted.
+ * `momentValueRenderers`). Anything else renders as before: with a `highlight` (the moment list,
+ * whose filter may be empty) through HighlightedText, without one (moment details) as plain text.
  */
 export function MomentMetadataValue({
   value,
@@ -26,5 +27,9 @@ export function MomentMetadataValue({
       return <>{node}</>;
     }
   }
-  return <HighlightedText text={value} highlight={highlight} />;
+  return highlight == undefined ? (
+    <>{value}</>
+  ) : (
+    <HighlightedText text={value} highlight={highlight} />
+  );
 }
