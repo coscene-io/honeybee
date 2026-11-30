@@ -25,6 +25,7 @@ document (RLE counts)            Worker                      GPU (each Image pan
 - **Stable IDs.** For the same topic and log time, `overlaySource` reuses the previous geometry ID when the width, height, ordered instance IDs, and counts all match. If the previous geometry drops out of the bounded history, a later rebuild can issue a new ID.
 - **Building and caching.** A Worker builds the planes through Comlink. The segmentation host owns the shared CPU cache and releases it on disposal. The cache targets 96 MiB and pins the frame each panel displays. Pinned entries can push `cachedBytes` above the target. Panels with masks nearby share 75% of the budget for prefetch. Each panel calculates how many frames fit using the largest plane size in its upcoming window.
 - **Display controls.** Each Image panel applies its own mask opacity and peek-original state. Panels share geometry and the CPU cache.
+- **Loading.** The layer (`maskOverlay/SegmentationMaskLayer.ts`) and the image projection (`nativeImageTransform.ts`) reach the Image panel through its `SegmentationPanelBridge` (`panelBridge.ts`). ImageMode imports only types from the feature, so with the rollout flag off the 3D and Image panels download none of the mask code. `scenarios/importBoundary.test.ts` keeps shared code to the flag gates and type imports.
 
 ## Degraded cases
 

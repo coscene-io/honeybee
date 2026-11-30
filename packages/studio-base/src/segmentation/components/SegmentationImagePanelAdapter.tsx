@@ -11,8 +11,9 @@ import { makeStyles } from "tss-react/mui";
 
 import { usePanelContext } from "@foxglove/studio-base/components/PanelContext";
 
-import { createSegmentationPanelBridge, type SegmentationPanelBridge } from "../imageSource";
+import type { SegmentationPanelBridge } from "../imageSource";
 import { createMaskOverlayControls } from "../maskOverlay/overlaySource";
+import { createSegmentationPanelBridge } from "../panelBridge";
 import { registerSegmentationCanvas } from "../segmentationChrome";
 import { useSegmentationHost } from "../segmentationHostContext";
 import {

@@ -23,12 +23,12 @@ import DialogsProvider from "@foxglove/studio-base/providers/DialogsProvider";
 import { makeWorkspaceContextInitialState } from "@foxglove/studio-base/providers/WorkspaceContextProvider";
 import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockAppConfiguration";
 
-import {
-  createSegmentationPanelBridge,
-  type SegmentationImageMetadata,
-  type SegmentationPanelBridge,
-  type SegmentationRendererSources,
+import type {
+  SegmentationImageMetadata,
+  SegmentationPanelBridge,
+  SegmentationRendererSources,
 } from "../imageSource";
+import { createSegmentationPanelBridge } from "../panelBridge";
 import { createSegmentationHost } from "../segmentationHost";
 import { SegmentationHostContext, type SegmentationHost } from "../segmentationHostContext";
 

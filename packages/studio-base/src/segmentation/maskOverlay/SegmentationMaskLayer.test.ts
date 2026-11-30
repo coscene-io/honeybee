@@ -7,18 +7,18 @@
 
 import * as THREE from "three";
 
+import type { ImageRenderable } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
+
+import { SegmentationMaskLayer } from "./SegmentationMaskLayer";
+import { MaskPlaneCache } from "./maskPlaneCache";
+import { planeBytes } from "./maskPlanes";
 import {
   createSegmentationMaskOverlay,
   type SegmentationMaskGeometry,
   type SegmentationMaskOverlaySource,
   type SegmentationPanelBridge,
-} from "@foxglove/studio-base/segmentation/imageSource";
-import { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlaneCache";
-import { planeBytes } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlanes";
-import maskFixture from "@foxglove/studio-base/segmentation/testing/fixtures/masks.json";
-
-import { SegmentationMaskLayer } from "./SegmentationMaskLayer";
-import type { ImageRenderable } from "../Images/ImageRenderable";
+} from "../imageSource";
+import maskFixture from "../testing/fixtures/masks.json";
 
 let mockCache: MaskPlaneCache;
 let bridge: Pick<SegmentationPanelBridge, "maskOverlay" | "maskPlanes">;

@@ -8,10 +8,10 @@
 
 import {
   createSegmentationMaskOverlay,
-  createSegmentationPanelBridge,
   segmentationSourceKey,
   type SegmentationRendererSources,
 } from "./imageSource";
+import { createSegmentationPanelBridge } from "./panelBridge";
 
 describe("segmentationSourceKey", () => {
   it("uses stable URL parameters across reload, while isolating changed sources and file identities", () => {

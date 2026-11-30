@@ -31,7 +31,7 @@ import {
   DEFAULT_SCENE_EXTENSION_CONFIG,
   SceneExtensionConfig,
 } from "@foxglove/studio-base/panels/ThreeDeeRender/SceneExtensionConfig";
-import { type SegmentationPanelBridge } from "@foxglove/studio-base/segmentation/imageSource";
+import type { SegmentationPanelBridge } from "@foxglove/studio-base/segmentation/imageSource";
 import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
 

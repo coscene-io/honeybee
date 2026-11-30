@@ -27,11 +27,9 @@ import {
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
 import { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
 import { createPlaybackInteractionStateStore } from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
-import {
-  createSegmentationMaskOverlay,
-  createSegmentationPanelBridge,
-} from "@foxglove/studio-base/segmentation/imageSource";
+import { createSegmentationMaskOverlay } from "@foxglove/studio-base/segmentation/imageSource";
 import { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlaneCache";
+import { createSegmentationPanelBridge } from "@foxglove/studio-base/segmentation/panelBridge";
 
 import { ImageMode } from "./ImageMode";
 import {
@@ -40,16 +38,8 @@ import {
   WAITING_FOR_IMAGE_EMPTY_HUD_ITEM,
   WAITING_FOR_IMAGE_NOTICE_HUD_ITEM,
 } from "./MessageHandler";
-import { SegmentationMaskLayer } from "./SegmentationMaskLayer";
 import { ConfigWithDefaults } from "./types";
 import { AnyImage, CompressedVideo } from "../Images/ImageTypes";
-
-jest.mock("./SegmentationMaskLayer", () => ({
-  SegmentationMaskLayer: jest.fn().mockImplementation(() => ({
-    update: jest.fn(),
-    dispose: jest.fn(),
-  })),
-}));
 
 function timeFromNanoseconds(timestamp: bigint): Time {
   return {
@@ -600,14 +590,17 @@ describe("ImageMode compressed video seek replay", () => {
   });
 
   it("builds no mask layer without a bridge, or until the bridge has a mask source", () => {
-    const layer = jest.mocked(SegmentationMaskLayer);
-    layer.mockClear();
     const renderer = makeRenderer();
     const imageMode = new TestImageMode(renderer);
-    const bridge = createSegmentationPanelBridge({
-      maskOverlay: createSegmentationMaskOverlay(),
-      maskPlanes: { get: () => ({}) as never, dispose: () => {} },
-    });
+    const layer = jest.fn(() => ({ update: jest.fn(), dispose: jest.fn() }));
+    // The bridge supplies the layer: the Image panel's own code does not import it.
+    const bridge = {
+      ...createSegmentationPanelBridge({
+        maskOverlay: createSegmentationMaskOverlay(),
+        maskPlanes: { get: () => ({}) as never, dispose: () => {} },
+      }),
+      createMaskLayer: layer,
+    };
     // A source with no bridge to carry it: this panel is not connected to the editor.
     bridge.maskOverlay.set({ frame: () => undefined, upcoming: () => [] });
     imageMode.startFrame(0n, "", "");

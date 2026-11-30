@@ -8,18 +8,15 @@
 import * as THREE from "three";
 
 import Logger from "@foxglove/log";
+import type { ImageRenderable } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
+
 import type {
+  SegmentationMaskLayerHandle,
   SegmentationMaskStyle,
   SegmentationPanelBridge,
-} from "@foxglove/studio-base/segmentation/imageSource";
-import type { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlaneCache";
-import {
-  MAX_MASK_SLOTS,
-  planeBytes,
-  type MaskPlanes,
-} from "@foxglove/studio-base/segmentation/maskOverlay/maskPlanes";
-
-import type { ImageRenderable } from "../Images/ImageRenderable";
+} from "../imageSource";
+import type { MaskPlaneCache } from "./maskPlaneCache";
+import { MAX_MASK_SLOTS, planeBytes, type MaskPlanes } from "./maskPlanes";
 
 const log = Logger.getLogger(__filename);
 /** Each distinct mask error is logged once per page. */
@@ -176,7 +173,7 @@ function planeTexture(planes: MaskPlanes, index: number): THREE.DataTexture {
  * the image commits, and shows masks only for exactly that topic + log time; when the planes for
  * that frame are not built yet it draws nothing rather than a neighbouring frame.
  */
-export class SegmentationMaskLayer {
+export class SegmentationMaskLayer implements SegmentationMaskLayerHandle {
   readonly #cache: MaskPlaneCache;
   readonly #material: THREE.ShaderMaterial;
   #mesh: THREE.Mesh | undefined;

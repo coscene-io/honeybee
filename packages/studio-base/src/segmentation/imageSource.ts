@@ -9,10 +9,11 @@ import type { StoreApi } from "zustand/vanilla";
 
 import { toNanoSec, type Time } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
+import type { ImageRenderable } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
 import type { PlayerURLState } from "@foxglove/studio-base/players/types";
 
 import type { SharedMaskPlanes } from "./maskOverlay/sharedMaskPlanes";
-import type { NativeImageView } from "./nativeImageTransform";
+import type { NativeImageView, cachedNativeImageView } from "./nativeImageTransform";
 
 /** Frame identity and projection of a displayed image. */
 export type SegmentationImageMetadata = Readonly<{
@@ -182,11 +183,31 @@ export function createSegmentationMaskOverlay(): SegmentationMaskOverlay {
   return overlay;
 }
 
+/** The GPU layer that draws one Image panel's masks over its image. */
+export type SegmentationMaskLayerHandle = {
+  /** Call after the image renderable committed this frame's image. */
+  update: (renderable: ImageRenderable | undefined) => void;
+  dispose: () => void;
+};
+
+export type SegmentationMaskLayerOptions = {
+  /** Read lazily: test renderers have no GL context. */
+  maxTextureSize: () => number;
+  /** Masks or style changed: redraw. */
+  onChange: () => void;
+  /** Subscribes to GL context restoration, after which textures are uploaded again. */
+  subscribeContextRestored?: (listener: () => void) => () => void;
+};
+
 /**
  * What one Image panel's renderer and the segmentation editor exchange. The renderer lives in its
  * own React root (a panel extension), so context cannot reach it: the panel's adapter creates this
- * object and hands it to the renderer explicitly. The overlay and plane cache are the host's, shared
- * by all panels; the sources are this panel's own.
+ * object (`createSegmentationPanelBridge`) and hands it to the renderer explicitly. The overlay and
+ * plane cache are the host's, shared by all panels; the sources are this panel's own.
+ *
+ * The renderer imports only this module's types. Code it runs for the editor (the mask layer, the
+ * image projection) comes through the bridge, so it is downloaded with the editor, not with the
+ * 3D and Image panels.
  */
 export type SegmentationPanelBridge = {
   /** Masks to draw, from the host. */
@@ -195,6 +216,10 @@ export type SegmentationPanelBridge = {
   maskOverlayControls?: MaskOverlayControls;
   /** The CPU mask-plane cache shared by every panel of the host. */
   maskPlanes: SharedMaskPlanes;
+  /** Renderer side: builds this panel's mask layer once the host has masks to show. */
+  createMaskLayer: (options: SegmentationMaskLayerOptions) => SegmentationMaskLayerHandle;
+  /** Renderer side: how the displayed image maps to the canvas (`cachedNativeImageView`). */
+  nativeImageView: typeof cachedNativeImageView;
   /** Renderer side: offer this panel's image and camera; the returned function withdraws them. */
   publish: (sources: SegmentationRendererSources) => () => void;
   /** Editor side: what the renderer currently offers. */
@@ -204,34 +229,3 @@ export type SegmentationPanelBridge = {
   /** Renderer side: a frame was drawn. */
   notifyFrame: () => void;
 };
-
-export function createSegmentationPanelBridge(
-  shared: Pick<SegmentationPanelBridge, "maskOverlay" | "maskOverlayControls" | "maskPlanes">,
-): SegmentationPanelBridge {
-  let current: SegmentationRendererSources | undefined;
-  const frameListeners = new Set<() => void>();
-  return {
-    ...shared,
-    publish(sources) {
-      current = sources;
-      return () => {
-        if (current === sources) {
-          current = undefined;
-        }
-      };
-    },
-    sources: () => current,
-    subscribeFrames(listener) {
-      frameListeners.add(listener);
-      return () => {
-        frameListeners.delete(listener);
-      };
-    },
-    notifyFrame() {
-      // A listener may subscribe again while it runs; it then waits for the next frame.
-      for (const listener of [...frameListeners]) {
-        listener();
-      }
-    },
-  };
-}

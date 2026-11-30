@@ -16,9 +16,9 @@ import { pauseFrameForPromises } from "@foxglove/studio-base/components/MessageP
 import type { BuiltinPanelExtensionContext } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import {
   createSegmentationMaskOverlay,
-  createSegmentationPanelBridge,
   type SegmentationPanelBridge,
 } from "@foxglove/studio-base/segmentation/imageSource";
+import { createSegmentationPanelBridge } from "@foxglove/studio-base/segmentation/panelBridge";
 
 import type { RendererConfig } from "./IRenderer";
 import { Renderer } from "./Renderer";

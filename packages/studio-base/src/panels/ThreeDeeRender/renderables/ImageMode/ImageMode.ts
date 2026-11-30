@@ -88,12 +88,13 @@ import {
   REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES,
   type RemoteVideoFrameReference,
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
-import {
-  type SegmentationImage,
-  type SegmentationImageMetadata,
-  type SegmentationPanelBridge,
+// Types only: what the editor runs in this panel comes through the bridge, from its own chunk.
+import type {
+  SegmentationImage,
+  SegmentationImageMetadata,
+  SegmentationMaskLayerHandle,
+  SegmentationPanelBridge,
 } from "@foxglove/studio-base/segmentation/imageSource";
-import { cachedNativeImageView } from "@foxglove/studio-base/segmentation/nativeImageTransform";
 import { AppEvent } from "@foxglove/studio-base/services/IAnalytics";
 import { downloadFiles } from "@foxglove/studio-base/util/download";
 
@@ -121,7 +122,6 @@ import { topicIsConvertibleToSchema } from "../../topicIsConvertibleToSchema";
 import { ICameraHandler } from "../ICameraHandler";
 import { getTopicMatchPrefix, sortPrefixMatchesToFront } from "../Images/topicPrefixMatching";
 import { colorModeSettingsFields } from "../colorMode";
-import { SegmentationMaskLayer } from "./SegmentationMaskLayer";
 
 const log = Logger.getLogger(__filename);
 
@@ -140,7 +140,7 @@ export class ImageMode
 
   readonly #annotations: ImageAnnotations;
   /** Built on the first frame a mask source is installed; Image panels without one never pay for it. */
-  #segmentationMasks: SegmentationMaskLayer | undefined;
+  #segmentationMasks: SegmentationMaskLayerHandle | undefined;
   #segmentationBridge: SegmentationPanelBridge | undefined;
   #unsubscribeMaskOverlay: (() => void) | undefined;
 
@@ -387,21 +387,20 @@ export class ImageMode
       this.#segmentationMasks == undefined &&
       bridge.maskOverlay.get() != undefined
     ) {
-      this.#segmentationMasks = new SegmentationMaskLayer(
-        bridge,
+      this.#segmentationMasks = bridge.createMaskLayer({
         // Read lazily: test renderers have no GL context.
-        () => this.renderer.gl.capabilities.maxTextureSize,
-        () => {
+        maxTextureSize: () => this.renderer.gl.capabilities.maxTextureSize,
+        onChange: () => {
           this.renderer.queueAnimationFrame();
         },
-        (listener) => {
+        subscribeContextRestored: (listener) => {
           const canvas = this.renderer.gl.domElement;
           canvas.addEventListener("webglcontextrestored", listener);
           return () => {
             canvas.removeEventListener("webglcontextrestored", listener);
           };
         },
-      );
+      });
     }
     this.#segmentationMasks?.update(this.imageRenderable);
   }
@@ -1401,16 +1400,18 @@ export class ImageMode
     }
     const { width, height } = getDecodedImageDimensions(image);
     const mesh = renderable.userData.mesh;
-    const view = mesh
-      ? cachedNativeImageView(
-          mesh,
-          this.#camera,
-          this.renderer.input.canvasSize.width,
-          this.renderer.input.canvasSize.height,
-          width,
-          height,
-        )
-      : undefined;
+    // Only a connected editor reads the projection; it supplies the code that computes it.
+    const view =
+      mesh && this.#segmentationBridge
+        ? this.#segmentationBridge.nativeImageView(
+            mesh,
+            this.#camera,
+            this.renderer.input.canvasSize.width,
+            this.renderer.input.canvasSize.height,
+            width,
+            height,
+          )
+        : undefined;
     this.#segmentationBlockedImage = undefined;
     const message = displayed.image;
     return {
