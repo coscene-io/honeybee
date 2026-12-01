@@ -14,6 +14,12 @@ import { useStore } from "zustand";
 
 import { AppBarIconButton } from "@foxglove/studio-base/components/AppBar/AppBarIconButton";
 
+import {
+  canRedoSegmentationEdit,
+  canUndoSegmentationEdit,
+  redoSegmentationEdit,
+  undoSegmentationEdit,
+} from "../editHistory";
 import { endSegmentationSession, openWorkflowPanel, type SegmentationRuntime } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 import { SubmissionControls } from "./WorkflowControls";
@@ -59,7 +65,8 @@ function ActionButtons({
       sourceReady && state.currentFrameId != undefined && state.isFrameReady(state.currentFrameId),
   );
   const loading = useStore(store, (state) => state.loading);
-  const canRedo = useStore(store, (state) => state.canRedo);
+  const canUndo = useStore(store, canUndoSegmentationEdit);
+  const canRedo = useStore(store, canRedoSegmentationEdit);
   const staged = useStore(store, (state) => state.stagedOperations.length);
   const host = useSegmentationHost();
   const [submitAnchor, setSubmitAnchor] = useState<HTMLElement>();
@@ -73,9 +80,9 @@ function ActionButtons({
       <AppBarIconButton
         title={t("undoAnnotation")}
         aria-label={t("undoAnnotation")}
-        disabled={busy || !dirty}
+        disabled={busy || !canUndo}
         onClick={() => {
-          store.getState().undo();
+          undoSegmentationEdit(store, host.session);
         }}
       >
         <ArrowUndo20Regular />
@@ -85,7 +92,7 @@ function ActionButtons({
         aria-label={t("redoAnnotation")}
         disabled={busy || !canRedo}
         onClick={() => {
-          store.getState().redo();
+          redoSegmentationEdit(store);
         }}
       >
         <ArrowRedo20Regular />

@@ -27,6 +27,13 @@ import type { StoreApi } from "zustand";
 
 import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
 
+import {
+  canRedoSegmentationEdit,
+  canUndoSegmentationEdit,
+  redoSegmentationEdit,
+  undoSegmentationEdit,
+} from "../editHistory";
+import { useSegmentationHost } from "../segmentationHostContext";
 import type { SegmentationStore, SubmissionBatch } from "../types";
 import { OperationList, OperationScope } from "./OperationScope";
 
@@ -110,7 +117,9 @@ export function SubmissionControls({
   const { t } = useTranslation("segmentation");
   const document = useStore(store, (state) => state.document);
   const stagedOperations = useStore(store, (state) => state.stagedOperations);
-  const canRedo = useStore(store, (state) => state.canRedo);
+  const canUndo = useStore(store, canUndoSegmentationEdit);
+  const canRedo = useStore(store, canRedoSegmentationEdit);
+  const host = useSegmentationHost();
   const [message, setMessage] = useState("");
   const confirm = useConfirm();
   const [showStaged, setShowStaged] = useState(false);
@@ -214,9 +223,9 @@ export function SubmissionControls({
           <>
             <Button
               size="small"
-              disabled={disabled || !dirty}
+              disabled={disabled || !canUndo}
               onClick={() => {
-                store.getState().undo();
+                undoSegmentationEdit(store, host.session);
               }}
             >
               {t("undo")}
@@ -225,7 +234,7 @@ export function SubmissionControls({
               size="small"
               disabled={disabled || !canRedo}
               onClick={() => {
-                store.getState().redo();
+                redoSegmentationEdit(store);
               }}
             >
               {t("redo")}

@@ -291,7 +291,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   pointerUnmapped: "无法将落点映射到当前帧，请适应画布后重试。",
   polygon: "多边形",
   polygonHelp:
-    "依次点击添加顶点，至少 3 点后按 Enter 完成；按 Esc 取消，不会添加任何东西；按 Q 改为快速标注。",
+    "依次点击添加顶点，Backspace 或 Ctrl/⌘+Z 撤销上一个顶点，至少 3 点后按 Enter 完成；按 Esc 取消，不会添加任何东西；按 Q 改为快速标注。",
   polygonLabel: "多边形 {{positionNumber}}",
   polygonMinVertices: "多边形必须保留至少 3 个顶点。",
   polygonRasterized: "多边形已栅格化并入该实例的 mask；如需编辑顶点，请先把 mask 转为多边形。",
@@ -319,7 +319,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   queueEmpty: "提交后进入队列，编辑可以继续。",
   quickClickFirst: "先在目标上点一下（左键正点，右键或 Shift+左键负点）。",
   quickHelp:
-    "快速标注：左键点目标（正点），右键或 Shift+左键排除（负点）；Backspace 撤销上一个点，Enter 保存 mask，Esc 取消；按 P 改为画多边形。",
+    "快速标注：左键点目标（正点），右键或 Shift+左键排除（负点）；Backspace 或 Ctrl/⌘+Z 撤销上一个点，Enter 保存 mask，Esc 取消；按 P 改为画多边形。",
   quickSam: "快速标注",
   quickSelectsNothing: "这些点没有选中任何区域，保留上一次的结果。",
   range: "范围",

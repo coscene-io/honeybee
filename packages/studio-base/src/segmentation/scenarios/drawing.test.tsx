@@ -42,7 +42,7 @@ describe("drawing", () => {
     expect(store.getState().stagedOperations).toHaveLength(0);
     expect(canvas().style.cursor).toBe("crosshair");
     expect(screen.getByRole("alert").textContent).toContain(
-      "Click to add vertices. Enter finishes with at least 3 points; Esc cancels",
+      "Click to add vertices. Backspace or Ctrl/⌘+Z removes the last vertex, Enter finishes with at least 3 points; Esc cancels",
     );
     expect(screen.getByRole("button", { name: "Close" })).toBeDefined();
     resize(100, 100);

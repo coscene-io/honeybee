@@ -307,7 +307,7 @@ export const segmentation = {
   pointerUnmapped: "The pointer cannot be mapped to this frame. Use Fit and try again.",
   polygon: "Polygon",
   polygonHelp:
-    "Click to add vertices. Enter finishes with at least 3 points; Esc cancels and adds nothing. Q switches to quick annotation.",
+    "Click to add vertices. Backspace or Ctrl/⌘+Z removes the last vertex, Enter finishes with at least 3 points; Esc cancels and adds nothing. Q switches to quick annotation.",
   polygonLabel: "Polygon {{positionNumber}}",
   polygonMinVertices: "A polygon must keep at least 3 vertices.",
   polygonRasterized:
@@ -340,7 +340,7 @@ export const segmentation = {
   quickClickFirst:
     "Click the target first (left click adds a positive point, right click or Shift+left click a negative one).",
   quickHelp:
-    "Quick annotation: click the object (positive point); right-click or Shift+click to exclude (negative point). Backspace removes the last point, Enter saves the mask, Esc cancels. P switches to polygon drawing.",
+    "Quick annotation: click the object (positive point); right-click or Shift+click to exclude (negative point). Backspace or Ctrl/⌘+Z removes the last point, Enter saves the mask, Esc cancels. P switches to polygon drawing.",
   quickSam: "Quick (SAM)",
   quickSelectsNothing: "These points select nothing; the previous mask is kept.",
   range: "Range",

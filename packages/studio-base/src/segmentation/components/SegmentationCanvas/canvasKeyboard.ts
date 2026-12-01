@@ -13,6 +13,7 @@ import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
 import { removeVertices, nudge } from "./vertexEditing";
 import { fit, fitSelection, panelView, zoomAt } from "./viewControls";
+import { redoSegmentationEdit, undoSegmentationEdit } from "../../editHistory";
 import { isSegmentationCanvasTarget } from "../../segmentationInput";
 
 type KeyEvent = ReactKeyboardEvent<HTMLElement>;
@@ -63,35 +64,62 @@ const spaceKey: KeyHandler = (c, event) => {
   return true;
 };
 
+/**
+ * Removes the newest point of the draft this canvas holds: a quick-annotation point (the mask is
+ * asked for again, or cleared with the last point) or a polygon vertex. False when it holds none.
+ */
+export function removeLastDraftPoint(c: CanvasContext): boolean {
+  if (c.d.drawing == undefined) {
+    return false;
+  }
+  const remaining = c.d.quickMode ? c.ui.quickPoints.length : c.ui.draft.length;
+  if (remaining === 0) {
+    return false;
+  }
+  if (c.d.quickMode) {
+    requestQuickMask(c, c.ui.quickPoints.slice(0, -1));
+  } else {
+    c.ui.setDraft(c.ui.draft.slice(0, -1));
+  }
+  if (remaining === 1) {
+    // An empty draft can start again on any camera.
+    c.host.session.setState({ strokeFrameId: undefined });
+  }
+  return true;
+}
+
+/**
+ * History keys go through `editHistory`, like the app-bar buttons: while drawing they act on the
+ * draft (wherever its canvas is), never on the staged edits of other cameras.
+ */
+function historyKey(c: CanvasContext, event: KeyEvent, step: "undo" | "redo"): boolean {
+  consume(event);
+  // A canvas locked only because another camera holds the draft still forwards to that draft.
+  if (c.d.locked && !c.d.draftElsewhere) {
+    return true;
+  }
+  run(c, () => {
+    if (step === "redo") {
+      redoSegmentationEdit(c.store);
+    } else {
+      undoSegmentationEdit(c.store, c.host.session);
+    }
+  });
+  return true;
+}
+
 const undoKey: KeyHandler = (c, event) => {
   if (!isModified(event) || event.key.toLowerCase() !== "z") {
     return false;
   }
-  consume(event);
-  const live = c.store.getState();
-  if (!c.d.locked && (event.shiftKey ? live.canRedo : c.state.stagedOperations.length > 0)) {
-    run(c, () => {
-      if (event.shiftKey) {
-        live.redo();
-      } else {
-        live.undo();
-      }
-    });
-  }
-  return true;
+  return historyKey(c, event, event.shiftKey ? "redo" : "undo");
 };
 
 const redoKey: KeyHandler = (c, event) => {
   if (!isModified(event) || event.key.toLowerCase() !== "y") {
     return false;
   }
-  consume(event);
-  if (!c.d.locked && c.store.getState().canRedo) {
-    run(c, () => {
-      c.store.getState().redo();
-    });
-  }
-  return true;
+  return historyKey(c, event, "redo");
 };
 
 /** Other modified keys belong to the app. */
@@ -223,10 +251,10 @@ const deleteKey: KeyHandler = (c, event) => {
     return false;
   }
   consume(event);
-  const { drawing, quickMode, selectedEditable } = c.d;
-  if (drawing && quickMode) {
-    requestQuickMask(c, c.ui.quickPoints.slice(0, -1));
-  } else if (!drawing && c.state.editing && !c.ui.panTool && !c.ui.peekOriginal) {
+  const { drawing, selectedEditable } = c.d;
+  if (drawing != undefined) {
+    removeLastDraftPoint(c);
+  } else if (c.state.editing && !c.ui.panTool && !c.ui.peekOriginal) {
     if (selectedEditable.length > 0) {
       removeVertices(c, selectedEditable, c.ui.preview);
     }

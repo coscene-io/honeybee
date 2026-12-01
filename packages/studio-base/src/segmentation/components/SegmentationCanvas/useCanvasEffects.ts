@@ -10,7 +10,9 @@ import { useEffect, useLayoutEffect } from "react";
 import { useStableCallback } from "@foxglove/studio-base/hooks/useStableCallback";
 
 import { cancelGesture, commitPolygonPreview, resetTemporaryInput } from "./canvasActions";
+import { removeLastDraftPoint } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
+import type { DraftHistory } from "../../editHistory";
 
 /** Callbacks with a stable identity, for effects that must not re-run when state changes. */
 function useGestureCallbacks(c: CanvasContext) {
@@ -82,6 +84,22 @@ function useDrawingEffects(c: CanvasContext): void {
     setStroke(undefined);
     setBrushCursor(undefined);
   }, [brushActive, frameId, focusedInstanceId, setStroke, setBrushCursor]);
+  // Undo from anywhere (app bar, tree, another canvas) reaches the draft through the session.
+  const holdsDraft =
+    drawing != undefined && (d.quickMode ? ui.quickPoints.length > 0 : ui.draft.length > 0);
+  const undoDraftPoint = useStableCallback(() => removeLastDraftPoint(c));
+  useEffect(() => {
+    if (!holdsDraft) {
+      return undefined;
+    }
+    const draft: DraftHistory = { undo: undoDraftPoint };
+    host.session.setState({ draftHistory: draft });
+    return () => {
+      if (host.session.getState().draftHistory === draft) {
+        host.session.setState({ draftHistory: undefined });
+      }
+    };
+  }, [holdsDraft, host, undoDraftPoint]);
   useEffect(() => {
     if (
       store.getState().drawing == undefined &&

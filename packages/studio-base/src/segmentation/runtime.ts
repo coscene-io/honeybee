@@ -8,6 +8,7 @@
 import { createStore } from "zustand/vanilla";
 import type { StoreApi } from "zustand/vanilla";
 
+import type { DraftHistory } from "./editHistory";
 import { SegmentationError } from "./errors";
 import type { SegmentationViewControls } from "./imageSource";
 import type { LiveSegmentationService } from "./liveService";
@@ -270,6 +271,8 @@ export type SegmentationSessionState = {
   surfaces: Record<string, SegmentationSurface>;
   /** Frame that received the first vertex. Unset while the stroke can still start on any canvas. */
   strokeFrameId?: string;
+  /** The points of the drawing in progress, set by the canvas that holds them (see editHistory). */
+  draftHistory?: DraftHistory;
   presentation?: { id: number; signal: AbortSignal };
   /** The side workflow panel of the in-panel workbench, driven from the panel header menu. */
   workflow: { open: boolean; target?: string; nonce: number };

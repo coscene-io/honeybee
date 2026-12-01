@@ -477,7 +477,11 @@ describe("segmentation editor", () => {
       within(within(notices).getAllByRole("alert")[0]!).getByRole("button", { name: "Close" }),
     );
     expect(screen.queryByText("Add at least 3 vertices before pressing Enter.")).toBeNull();
-    expect(screen.getByText(/Click to add vertices. Enter finishes/)).toBeDefined();
+    expect(
+      screen.getByText(
+        /Click to add vertices. Backspace or Ctrl\/⌘\+Z removes the last vertex, Enter finishes/,
+      ),
+    ).toBeDefined();
   });
 
   it.each([
