@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import type { ChartScales, UpdateAction } from "./ChartRenderer";
 import type { OffscreenCanvasRenderer } from "./OffscreenCanvasRenderer";
 import { PlotCoordinator } from "./PlotCoordinator";
 import type {
@@ -413,6 +414,144 @@ describe("PlotCoordinator", () => {
 
     expect(update).toHaveBeenLastCalledWith(
       expect.objectContaining({ xBounds: { min: 10, max: 90 } }),
+    );
+    coordinator.destroy();
+  });
+
+  it("applies box-zoom bounds, emits timeseriesBounds only when X changes, and converts pixels", async () => {
+    const baseScales: ChartScales = {
+      x: { min: 0, max: 100, left: 50, right: 550, top: 360, bottom: 400 },
+      y: { min: -10, max: 10, left: 0, right: 50, top: 20, bottom: 360 },
+      chartArea: { left: 50, right: 550, top: 20, bottom: 360 },
+    };
+    const update = jest.fn(async (action: UpdateAction): Promise<ChartScales> => ({
+      ...baseScales,
+      x: {
+        ...baseScales.x,
+        min: action.xBounds?.min ?? baseScales.x.min,
+        max: action.xBounds?.max ?? baseScales.x.max,
+      },
+      y: {
+        ...baseScales.y,
+        min: action.yBounds?.min ?? baseScales.y.min,
+        max: action.yBounds?.max ?? baseScales.y.max,
+      },
+    }));
+    const renderer = {
+      update,
+      updateDatasets: jest.fn(async () => undefined),
+    } as unknown as OffscreenCanvasRenderer;
+    const coordinator = new PlotCoordinator(
+      renderer,
+      makeBuilder(jest.fn(async () => emptyViewportResult())),
+    );
+    const timeseriesBounds = jest.fn();
+    const viewportChange = jest.fn();
+    const scalesChanged = jest.fn();
+    coordinator.on("timeseriesBounds", timeseriesBounds);
+    coordinator.on("viewportChange", viewportChange);
+    coordinator.on("scalesChanged", scalesChanged);
+
+    coordinator.setInteractionBounds({ x: { min: 20, max: 40 }, y: { min: -2, max: 4 } });
+    await waitForCondition(() => update.mock.calls.length === 1);
+
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        xBounds: { min: 20, max: 40 },
+        yBounds: { min: -2, max: 4 },
+      }),
+    );
+    expect(timeseriesBounds).toHaveBeenCalledTimes(1);
+    expect(timeseriesBounds).toHaveBeenLastCalledWith({ min: 20, max: 40 });
+    expect(viewportChange).toHaveBeenLastCalledWith(true);
+    expect(scalesChanged).toHaveBeenCalled();
+
+    // Pixel <-> value conversions reflect the updated scales.
+    expect(coordinator.getValueAtPixel({ x: 300, y: 190 })).toEqual({ x: 30, y: 1 });
+    expect(coordinator.getPixelForValue({ x: 30, y: 1 })).toEqual({ x: 300, y: 190 });
+
+    // Reset restores clean viewport state.
+    coordinator.resetBounds();
+    await waitForCondition(() => update.mock.calls.length === 2);
+    expect(viewportChange).toHaveBeenLastCalledWith(false);
+
+    // Y-only box zoom updates Y bounds and enables reset without emitting timeseriesBounds.
+    timeseriesBounds.mockClear();
+    coordinator.setInteractionBounds({ y: { min: 1, max: 5 } });
+    await waitForCondition(() => update.mock.calls.length === 3);
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        yBounds: { min: 1, max: 5 },
+      }),
+    );
+    expect(timeseriesBounds).not.toHaveBeenCalled();
+    expect(viewportChange).toHaveBeenLastCalledWith(true);
+    coordinator.destroy();
+  });
+
+  it("does not emit timeseriesBounds or lock X bounds on a Y-only wheel zoom", async () => {
+    let currentY = { min: -10, max: 10 };
+    const makeScales = (): ChartScales => ({
+      x: { min: 0, max: 100, left: 50, right: 550, top: 360, bottom: 400 },
+      y: { min: currentY.min, max: currentY.max, left: 0, right: 50, top: 20, bottom: 360 },
+      chartArea: { left: 50, right: 550, top: 20, bottom: 360 },
+    });
+    const update = jest.fn(async (action: UpdateAction): Promise<ChartScales> => {
+      if (
+        action.interactionEvents?.some((ev) => ev.type === "wheel" && ev.zoomMode === "y") === true
+      ) {
+        currentY = { min: -5, max: 5 };
+      }
+      return makeScales();
+    });
+    const renderer = {
+      update,
+      updateDatasets: jest.fn(async () => makeScales()),
+    } as unknown as OffscreenCanvasRenderer;
+    const coordinator = new PlotCoordinator(
+      renderer,
+      makeBuilder(jest.fn(async () => emptyViewportResult())),
+    );
+    const timeseriesBounds = jest.fn();
+    const viewportChange = jest.fn();
+    coordinator.on("timeseriesBounds", timeseriesBounds);
+    coordinator.on("viewportChange", viewportChange);
+
+    // Seed initial scales.
+    coordinator.handleRangeDataUpdated({ min: 0, max: 100 });
+    await waitForCondition(() => coordinator.getLatestScales() != undefined);
+    timeseriesBounds.mockClear();
+
+    coordinator.addInteractionEvent({
+      type: "wheel",
+      zoomMode: "y",
+      cancelable: false,
+      deltaX: 0,
+      deltaY: -100,
+      clientX: 25,
+      clientY: 190,
+      boundingClientRect: {
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 400,
+        width: 600,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      },
+    });
+    await waitForCondition(
+      () => currentY.max === 5 && viewportChange.mock.calls.at(-1)?.[0] === true,
+    );
+
+    expect(timeseriesBounds).not.toHaveBeenCalled();
+
+    // Global X bounds from a synced sibling plot still apply while keeping the Y zoom.
+    coordinator.setGlobalBounds({ min: 10, max: 60 });
+    await waitForCondition(() =>
+      update.mock.calls.some(([action]) => action.xBounds?.min === 10 && action.xBounds.max === 60),
     );
     coordinator.destroy();
   });

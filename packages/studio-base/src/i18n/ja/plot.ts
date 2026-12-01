@@ -41,7 +41,11 @@ export const plot: Partial<TypeOptions["resources"]["plot"]> = {
   value: "値",
   xAxis: "X軸",
   yAxis: "Y軸",
-  resetView: undefined,
+  resetView: "ビューをリセット",
+  zoomTool: "ボックスズーム",
+  cancelZoomTool: "ボックスズームをキャンセル",
+  showLegend: "凡例を表示",
+  hideLegend: "凡例を非表示",
   fullHistoryXAxisHelp:
     "データソースが範囲クエリに対応している場合は履歴全体を読み込みます。ライブソースでは上限付きのスライド式現在ウィンドウを使用します。",
   enableAllSeries: "すべて有効にする",

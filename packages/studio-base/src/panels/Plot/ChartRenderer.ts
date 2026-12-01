@@ -13,7 +13,7 @@ import { Zoom as ZoomPlugin } from "@foxglove/chartjs-plugin-zoom";
 import { unwrap } from "@foxglove/den/monads";
 import { Immutable } from "@foxglove/studio";
 import type { ScatterPoint } from "@foxglove/studio-base/components/Chart/types";
-import { Bounds, Bounds1D } from "@foxglove/studio-base/types/Bounds";
+import { Bounds1D } from "@foxglove/studio-base/types/Bounds";
 import { maybeCast } from "@foxglove/studio-base/util/maybeCast";
 
 import { PackedDatasetData, unpackPackedDatasetData } from "./PackedDataset";
@@ -23,11 +23,28 @@ import { OriginalValue } from "./datum";
 // that cannot be loaded in a Worker context
 const fontMonospace = "'IBM Plex Mono'";
 
+export type ZoomMode = "x" | "y" | "xy";
+
 export type Scale = {
   min: number;
   max: number;
   left: number;
   right: number;
+  top: number;
+  bottom: number;
+};
+
+export type ChartArea = {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+};
+
+export type ChartScales = {
+  x: Scale;
+  y: Scale;
+  chartArea: ChartArea;
 };
 
 type BaseInteractionEvent = {
@@ -43,7 +60,11 @@ type MouseBase = BaseInteractionEvent & {
   clientY: number;
 };
 
-type WheelInteractionEvent = { type: "wheel" } & BaseInteractionEvent & MouseBase;
+type WheelInteractionEvent = {
+  type: "wheel";
+  zoomMode?: ZoomMode;
+} & BaseInteractionEvent &
+  MouseBase;
 type PanStartInteractionEvent = { type: "panstart" } & BaseInteractionEvent & {
     center: { x: number; y: number };
   };
@@ -78,7 +99,7 @@ export type UpdateAction = {
   showYAxisLabels?: boolean;
   xBounds?: Partial<Bounds1D>;
   yBounds?: Partial<Bounds1D>;
-  zoomMode?: "x" | "y" | "xy";
+  zoomMode?: ZoomMode;
   referenceLines?: { color: string; value: number }[];
   interactionEvents?: InteractionEvent[];
 };
@@ -124,6 +145,11 @@ type PanStartEvent = PanEvent & {
 
 type ZoomableChart = Chart & {
   $zoom: {
+    _options?: {
+      zoom?: {
+        mode?: ZoomMode;
+      };
+    };
     panStartHandler(event: PanStartEvent): void;
     panHandler(event: PanEvent): void;
     panEndHandler(): void;
@@ -134,6 +160,7 @@ export class ChartRenderer {
   #chartInstance: ChartType;
   #fakeNodeEvents = new EventEmitter();
   #fakeDocumentEvents = new EventEmitter();
+  #zoomMode: ZoomMode = "x";
 
   public constructor(args: {
     canvas: OffscreenCanvas;
@@ -248,7 +275,7 @@ export class ChartRenderer {
     this.#chartInstance = chartInstance;
   }
 
-  public update(action: Immutable<UpdateAction>): Bounds | undefined {
+  public update(action: Immutable<UpdateAction>): ChartScales | undefined {
     if (action.size) {
       this.#chartInstance.canvas.width = action.size.width;
       this.#chartInstance.canvas.height = action.size.height;
@@ -303,14 +330,15 @@ export class ChartRenderer {
       }
     }
 
+    if (action.zoomMode) {
+      this.#zoomMode = action.zoomMode;
+      this.#setPluginZoomMode(action.zoomMode);
+    }
+
     if (action.interactionEvents) {
       for (const event of action.interactionEvents) {
         this.#applyInteractionEvent(event);
       }
-    }
-
-    if (action.zoomMode) {
-      unwrap(this.#chartInstance.options.plugins?.zoom?.zoom).mode = action.zoomMode;
     }
 
     if (action.referenceLines) {
@@ -339,24 +367,7 @@ export class ChartRenderer {
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
 
-    // fill our rpc scales - we only support x and y scales for now
-    const xScale = this.#chartInstance.scales.x;
-    const yScale = this.#chartInstance.scales.y;
-
-    if (!xScale || !yScale) {
-      return undefined;
-    }
-
-    return {
-      x: {
-        min: xScale.min,
-        max: xScale.max,
-      },
-      y: {
-        min: yScale.min,
-        max: yScale.max,
-      },
-    };
+    return this.#getScales();
   }
 
   public getElementsAtPixel(pixel: { x: number; y: number }): HoverElement[] {
@@ -406,7 +417,7 @@ export class ChartRenderer {
     return out;
   }
 
-  public updateDatasets(datasets: Dataset[]): Scale | undefined {
+  public updateDatasets(datasets: Dataset[]): ChartScales | undefined {
     this.#chartInstance.data.datasets = datasets.map((dataset) => {
       if (!dataset.packedData) {
         return dataset;
@@ -424,36 +435,79 @@ export class ChartRenderer {
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
-    return this.#getXScale();
+    return this.#getScales();
   }
 
-  #getXScale(): Scale | undefined {
+  #setPluginZoomMode(mode: ZoomMode): void {
+    unwrap(this.#chartInstance.options.plugins?.zoom?.zoom).mode = mode;
+    // eslint-disable-next-line no-underscore-dangle
+    const pluginZoomOptions = maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom._options?.zoom;
+    if (pluginZoomOptions) {
+      pluginZoomOptions.mode = mode;
+    }
+  }
+
+  #getScales(): ChartScales | undefined {
     const xScale = this.#chartInstance.scales.x;
-    if (!xScale) {
+    const yScale = this.#chartInstance.scales.y;
+    if (!xScale || !yScale) {
       return undefined;
     }
 
+    const chartArea = this.#chartInstance.chartArea;
     return {
-      min: xScale.min,
-      max: xScale.max,
-      left: xScale.left,
-      right: xScale.right,
+      x: {
+        min: xScale.min,
+        max: xScale.max,
+        left: xScale.left,
+        right: xScale.right,
+        top: xScale.top,
+        bottom: xScale.bottom,
+      },
+      y: {
+        min: yScale.min,
+        max: yScale.max,
+        left: yScale.left,
+        right: yScale.right,
+        top: yScale.top,
+        bottom: yScale.bottom,
+      },
+      chartArea: {
+        left: chartArea.left,
+        right: chartArea.right,
+        top: chartArea.top,
+        bottom: chartArea.bottom,
+      },
     };
   }
 
   #applyInteractionEvent(event: Immutable<InteractionEvent>): void {
     const { type, boundingClientRect, ...rest } = event;
     switch (type) {
-      case "wheel":
-        this.#fakeNodeEvents.emit("wheel", {
-          ...rest,
-          target: {
-            getBoundingClientRect() {
-              return boundingClientRect;
+      case "wheel": {
+        const { zoomMode, ...wheelRest } = rest as Omit<
+          WheelInteractionEvent,
+          "type" | "boundingClientRect"
+        >;
+        if (zoomMode != undefined) {
+          this.#setPluginZoomMode(zoomMode);
+        }
+        try {
+          this.#fakeNodeEvents.emit("wheel", {
+            ...wheelRest,
+            target: {
+              getBoundingClientRect() {
+                return boundingClientRect;
+              },
             },
-          },
-        });
+          });
+        } finally {
+          if (zoomMode != undefined) {
+            this.#setPluginZoomMode(this.#zoomMode);
+          }
+        }
         break;
+      }
       case "panstart":
         maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom.panStartHandler({
           center: event.center,

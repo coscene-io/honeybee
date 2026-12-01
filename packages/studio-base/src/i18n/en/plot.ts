@@ -41,6 +41,10 @@ export const plot = {
   xAxis: "X Axis",
   yAxis: "Y Axis",
   resetView: "Reset view",
+  zoomTool: "Box zoom",
+  cancelZoomTool: "Cancel box zoom",
+  showLegend: "Show legend",
+  hideLegend: "Hide legend",
   fullHistoryXAxisHelp:
     "Loads full history when the data source supports range queries. Live sources use a bounded sliding current window.",
   enableAllSeries: "Enable all",

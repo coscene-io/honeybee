@@ -38,6 +38,8 @@ it("keeps the zoom fork's worker wheel and pan bridge compatible with Chart.js 4
       xBounds: { min: 0, max: 100 },
       yBounds: { min: 0, max: 1 },
     })!;
+    expect(initial.chartArea.right).toBeGreaterThan(initial.chartArea.left);
+    expect(initial.chartArea.bottom).toBeGreaterThan(initial.chartArea.top);
     const base = {
       boundingClientRect: new DOMRect(0, 0, 600, 400),
       deltaX: 0,
@@ -49,6 +51,27 @@ it("keeps the zoom fork's worker wheel and pan bridge compatible with Chart.js 4
       interactionEvents: [{ ...base, type: "wheel", clientX: 300, clientY: 200, deltaY: -100 }],
     })!;
     expect(zoomed.x.max - zoomed.x.min).toBeLessThan(initial.x.max - initial.x.min);
+    expect(zoomed.y.max - zoomed.y.min).toBeCloseTo(initial.y.max - initial.y.min);
+
+    const zoomedYOnly = renderer.update({
+      type: "update",
+      interactionEvents: [
+        { ...base, type: "wheel", clientX: 300, clientY: 200, deltaY: -100, zoomMode: "y" },
+      ],
+    })!;
+    expect(zoomedYOnly.x.min).toBeCloseTo(zoomed.x.min);
+    expect(zoomedYOnly.x.max).toBeCloseTo(zoomed.x.max);
+    expect(zoomedYOnly.y.max - zoomedYOnly.y.min).toBeLessThan(zoomed.y.max - zoomed.y.min);
+
+    const zoomedXY = renderer.update({
+      type: "update",
+      interactionEvents: [
+        { ...base, type: "wheel", clientX: 300, clientY: 200, deltaY: -100, zoomMode: "xy" },
+      ],
+    })!;
+    expect(zoomedXY.x.max - zoomedXY.x.min).toBeLessThan(zoomedYOnly.x.max - zoomedYOnly.x.min);
+    expect(zoomedXY.y.max - zoomedXY.y.min).toBeLessThan(zoomedYOnly.y.max - zoomedYOnly.y.min);
+
     const panned = renderer.update({
       type: "update",
       interactionEvents: [
@@ -57,8 +80,8 @@ it("keeps the zoom fork's worker wheel and pan bridge compatible with Chart.js 4
         { ...base, type: "panend" },
       ],
     })!;
-    expect(panned.x.min).not.toBe(zoomed.x.min);
-    expect(panned.x.max - panned.x.min).toBeCloseTo(zoomed.x.max - zoomed.x.min);
+    expect(panned.x.min).not.toBe(zoomedXY.x.min);
+    expect(panned.x.max - panned.x.min).toBeCloseTo(zoomedXY.x.max - zoomedXY.x.min);
   } finally {
     Chart.getChart(canvas)?.destroy();
     globalThis.OffscreenCanvas = originalOffscreenCanvas;

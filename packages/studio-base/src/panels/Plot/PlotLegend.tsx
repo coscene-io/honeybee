@@ -5,17 +5,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import {
-  ChevronDown16Regular,
-  ChevronUp16Regular,
-  ChevronLeft16Regular,
-  ChevronRight16Regular,
-  TextBulletListLtr20Filled,
-  ArrowMinimize20Filled,
-} from "@fluentui/react-icons";
-import { IconButton } from "@mui/material";
 import * as _ from "lodash-es";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import tinycolor from "tinycolor2";
 import { makeStyles } from "tss-react/mui";
 
@@ -42,7 +33,7 @@ type Props = Immutable<{
   hoveredValuesBySeriesIndex?: string[];
 }>;
 
-const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloating">()(
+const useStyles = makeStyles<void, "grid">()(
   ({ palette, shadows, shape, spacing }, _params, classes) => ({
     root: {
       display: "flex",
@@ -58,8 +49,7 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
       width: "100%",
       overflow: "hidden",
       zIndex: 1000,
-      gap: spacing(0.75),
-      padding: spacing(1.5, 3.75, 4, 4.5),
+      padding: spacing(1, 3.75, 4, 4.5),
 
       [`.${classes.grid}`]: {
         pointerEvents: "auto",
@@ -82,13 +72,6 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
       alignItems: "flex-start",
       maxWidth: "80%",
 
-      [`.${classes.toggleButton}`]: {
-        padding: spacing(0.25),
-        height: "100%",
-        borderRadius: 0,
-        borderTop: "none",
-        borderBottom: "none",
-      },
       [`.${classes.grid}`]: {
         overflow: "auto",
         height: "100%",
@@ -98,13 +81,6 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
     rootTop: {
       flexDirection: "column",
       maxHeight: "80%",
-
-      [`.${classes.toggleButton}`]: {
-        padding: spacing(0.25),
-        borderRadius: 0,
-        borderRight: "none",
-        borderLeft: "none",
-      },
     },
     grid: {
       alignItems: "center",
@@ -124,29 +100,12 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
         borderColor: palette.action.selected,
       },
     },
-    toggleButton: {},
-    toggleButtonFloating: {
-      backdropFilter: "blur(3px)",
-      pointerEvents: "auto",
-      backgroundImage: `linear-gradient(${[
-        "0deg",
-        tinycolor(palette.background.default).setAlpha(0.2).toHex8String(),
-        tinycolor(palette.background.default).setAlpha(0.2).toHex8String(),
-      ].join(" ,")})`,
-      backgroundColor: tinycolor(palette.background.paper).setAlpha(0.8).toHex8String(),
-      boxShadow: shadows[3],
-
-      "&:hover": {
-        backgroundColor: palette.background.paper,
-        backgroundImage: `linear-gradient(0deg, ${palette.action.hover}, ${palette.action.hover})`,
-      },
-    },
   }),
 );
 
 const emptyPaths: string[] = [];
 
-function PlotLegendComponent(props: Props): React.JSX.Element {
+function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
   const {
     coordinator,
     legendDisplay,
@@ -161,21 +120,6 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
   const { classes, cx } = useStyles();
 
   const dragStart = useRef({ x: 0, y: 0, sidebarDimension: 0 });
-
-  const toggleLegend = useCallback(() => {
-    saveConfig({ showLegend: !showLegend });
-  }, [showLegend, saveConfig]);
-
-  const legendIcon = useMemo(() => {
-    switch (legendDisplay) {
-      case "floating":
-        return showLegend ? <ArrowMinimize20Filled /> : <TextBulletListLtr20Filled />;
-      case "left":
-        return showLegend ? <ChevronLeft16Regular /> : <ChevronRight16Regular />;
-      case "top":
-        return showLegend ? <ChevronUp16Regular /> : <ChevronDown16Regular />;
-    }
-  }, [showLegend, legendDisplay]);
 
   const handlePointerMove = useCallback(
     (event: React.PointerEvent) => {
@@ -251,6 +195,10 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
   const valuesBySeriesIndex = hoveredValuesBySeriesIndex ?? currentValuesBySeriesIndex;
   const valueSource = hoveredValuesBySeriesIndex ? "hover" : "current";
 
+  if (!showLegend) {
+    return ReactNull;
+  }
+
   return (
     <div
       className={cx(classes.root, {
@@ -259,39 +207,29 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
         [classes.rootTop]: legendDisplay === "top",
       })}
     >
-      <IconButton
-        onClick={toggleLegend}
-        className={cx(classes.toggleButton, {
-          [classes.toggleButtonFloating]: legendDisplay === "floating",
-        })}
+      <div
+        className={classes.grid}
+        style={{
+          height: legendDisplay === "top" ? Math.round(sidebarDimension) : undefined,
+          width: legendDisplay === "left" ? Math.round(sidebarDimension) : undefined,
+        }}
       >
-        {legendIcon}
-      </IconButton>
-      {showLegend && (
-        <div
-          className={classes.grid}
-          style={{
-            height: legendDisplay === "top" ? Math.round(sidebarDimension) : undefined,
-            width: legendDisplay === "left" ? Math.round(sidebarDimension) : undefined,
-          }}
-        >
-          {(paths.length === 0 ? [DEFAULT_PATH] : paths).map((path, index) => (
-            <PlotLegendRow
-              hasMismatchedDataLength={pathsWithMismatchedDataLengths.includes(path.value)}
-              index={index}
-              key={index}
-              onClickPath={() => {
-                onClickPath(index);
-              }}
-              path={path}
-              paths={paths}
-              savePaths={savePaths}
-              value={valuesBySeriesIndex?.[index]}
-              valueSource={valueSource}
-            />
-          ))}
-        </div>
-      )}
+        {(paths.length === 0 ? [DEFAULT_PATH] : paths).map((path, index) => (
+          <PlotLegendRow
+            hasMismatchedDataLength={pathsWithMismatchedDataLengths.includes(path.value)}
+            index={index}
+            key={index}
+            onClickPath={() => {
+              onClickPath(index);
+            }}
+            path={path}
+            paths={paths}
+            savePaths={savePaths}
+            value={valuesBySeriesIndex?.[index]}
+            valueSource={valueSource}
+          />
+        ))}
+      </div>
       {legendDisplay !== "floating" && (
         <div
           className={classes.dragHandle}
