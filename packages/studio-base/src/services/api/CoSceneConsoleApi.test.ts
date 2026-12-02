@@ -325,6 +325,23 @@ describe("CoSceneConsoleApi", () => {
     );
   });
 
+  it.each([
+    ["Asia/Shanghai", "https://viz.volc.coscene.cn"],
+    ["Etc/GMT-8", "https://viz.volc.coscene.cn"],
+    ["Asia/Singapore", "https://viz-volc.intl.coscene.cn"],
+    ["Etc/GMT+8", "https://viz-volc.intl.coscene.cn"],
+  ])("routes Volcano getStreams for %s to %s", (timeZone, expectedHost) => {
+    const options = Intl.DateTimeFormat().resolvedOptions();
+    jest.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({
+      ...options,
+      timeZone,
+    });
+    const api = new CoSceneConsoleApi("https://viz.volc.coscene.cn", "https://bff.example.com", "");
+    const path = "/v1/data/getStreams";
+
+    expect(api.getRequectConfig(path).fullUrl).toBe(`${expectedHost}${path}`);
+  });
+
   it("keeps getStreams headers and adds Record-Name", async () => {
     const api = await createApi(completeBaseInfo);
     fetchMock.mockResolvedValue(new Response("stream", { status: 200 }));
