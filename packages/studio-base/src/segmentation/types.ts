@@ -230,6 +230,11 @@ export type SegmentationStore = {
   selection: SegmentationNodeRef[];
   editing: boolean;
   drawing: DrawingSession | undefined;
+  /**
+   * Counts `startDrawing` calls. A retarget to another camera keeps the drawing (and its first
+   * click); a new start drops any draft, so canvases reset on this rather than on `drawing`.
+   */
+  drawingGeneration: number;
   /** The tool a new drawing session uses; remembered across sessions. */
   creationTool: CreationTool;
   /** Explicit local reset boundary for component-owned editor transients, independent of media. */

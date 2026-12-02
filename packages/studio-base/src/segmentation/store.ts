@@ -583,6 +583,7 @@ export function createSegmentationStore(
       drawing: undefined,
       creationTool: initialCreationTool(options.creationToolSetting),
       interactionResetVersion: 0,
+      drawingGeneration: 0,
       stagedOperations: [],
       canRedo: false,
       submissionQueue: [],
@@ -865,6 +866,7 @@ export function createSegmentationStore(
         }
         set({
           drawing: { instanceId, frameId: frameId() },
+          drawingGeneration: get().drawingGeneration + 1,
           editing: true,
           focus: { type: "instance", id: instanceId },
           ...(get().viewMode === "original" ? { viewMode: "all" as const } : {}),

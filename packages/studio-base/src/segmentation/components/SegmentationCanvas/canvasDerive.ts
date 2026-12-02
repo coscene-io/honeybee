@@ -42,6 +42,11 @@ export type CanvasDerived = {
   navigationLocked: boolean;
   locked: boolean;
   drawing: CanvasState["drawing"];
+  /**
+   * Identifies the drawing across a retarget: the first click on another camera moves the drawing
+   * there and must keep its point, while a new start resets the draft.
+   */
+  drawingKey: string | undefined;
   tool: CanvasState["creationTool"];
   quickMode: boolean;
   focusedInstanceId: string | undefined;
@@ -191,6 +196,7 @@ export function deriveCanvas(input: CanvasDeriveInput): CanvasDerived {
     navigationLocked,
     locked,
     drawing,
+    drawingKey: drawing ? `${drawing.instanceId}#${state.drawingGeneration}` : undefined,
     tool,
     // Quick annotation (SAM2 clicks) and vertex drawing are the two ways to create geometry.
     quickMode: drawing != undefined && tool === "quick",

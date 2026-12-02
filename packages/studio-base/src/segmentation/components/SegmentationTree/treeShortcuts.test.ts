@@ -56,12 +56,14 @@ describe("forwarding canvas shortcuts from the tree", () => {
       { key: "z", ctrlKey: true },
       { key: "Escape" },
       { key: "?" },
+      { key: "p" },
+      { key: "Q" },
     ]) {
       const { event, preventDefault } = reactEvent(document.body, init);
       forwardCanvasShortcut(event);
       expect(preventDefault).toHaveBeenCalled();
     }
-    expect(received.map((event) => event.key)).toEqual(["f", "z", "Escape", "?"]);
+    expect(received.map((event) => event.key)).toEqual(["f", "z", "Escape", "?", "p", "Q"]);
   });
 
   it("keeps keys that mean something else in the tree", () => {
@@ -69,6 +71,7 @@ describe("forwarding canvas shortcuts from the tree", () => {
       { key: "Enter" },
       { key: "ArrowLeft" },
       { key: "f", ctrlKey: true },
+      { key: "p", metaKey: true },
       { key: "z", ctrlKey: true, altKey: true },
       { key: "f", defaultPrevented: true },
     ]) {
