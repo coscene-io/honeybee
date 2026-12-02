@@ -7,7 +7,14 @@
 
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import { cancelGesture, enterEditMode, finishDrawing, run, switchTool } from "./canvasActions";
+import {
+  cancelGesture,
+  enterEditMode,
+  finishDrawing,
+  run,
+  setBrushRadiusByUser,
+  switchTool,
+} from "./canvasActions";
 import { brushAfterKey, panKeyDelta, toScreen } from "./canvasMath";
 import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
@@ -140,7 +147,11 @@ const brushKey: KeyHandler = (c, event) => {
     return false;
   }
   consume(event);
-  c.ui.setBrush((current) => brushAfterKey(current, event.key));
+  if (event.key === "[" || event.key === "]") {
+    setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, event.key).radius);
+  } else {
+    c.ui.setBrush((current) => brushAfterKey(current, event.key));
+  }
   return true;
 };
 

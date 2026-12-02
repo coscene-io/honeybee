@@ -29,6 +29,9 @@ export enum AppSetting {
   // Segmentation: the creation tool a new drawing starts with ("polygon" | "quick").
   SEGMENTATION_CREATION_TOOL = "segmentation.creationTool",
   SEGMENTATION_DRAWING_HELP = "segmentation.drawingHelp",
+  // The brush/eraser radius the user last chose, in screen (CSS) pixels; each canvas converts it
+  // to source pixels at its zoom when it first shows the brush.
+  SEGMENTATION_BRUSH_SCREEN_RADIUS = "segmentation.brushScreenRadius",
 
   // Miscellaneous
   HIDE_SIGN_IN_PROMPT = "hideSignInPrompt",

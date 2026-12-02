@@ -66,19 +66,23 @@ function AffectedSummary({
   const { t } = useTranslation("segmentation");
   const { compact, instances } = affected;
   const names = (ids: string[], items: readonly { id: string; name: string }[]) =>
-    ids.map((id) => items.find((item) => item.id === id)?.name ?? id).join("、");
+    ids
+      .map((id) => items.find((item) => item.id === id)?.name ?? id)
+      .join(t("affectedNameSeparator"));
+  const item = (label: string, value: string | number) =>
+    t("affectedItem", { label, value, interpolation: { escapeValue: false } });
   return (
     <>
       {dialog.type !== "rename" && document && (
         <Typography variant="body2" data-testid="affected-summary">
           {[
             compact.classes.length > 0 &&
-              `${t("classes")}：${names(compact.classes, document.classes)}`,
-            instances.length > 0 && `${t("instances")}：${names(instances, document.instances)}`,
-            compact.polygons.length > 0 && `${t("polygonsFrame")}：${compact.polygons.length}`,
+              item(t("classes"), names(compact.classes, document.classes)),
+            instances.length > 0 && item(t("instances"), names(instances, document.instances)),
+            compact.polygons.length > 0 && item(t("polygonsFrame"), compact.polygons.length),
           ]
             .filter(Boolean)
-            .join("；")}
+            .join(t("affectedClauseSeparator"))}
         </Typography>
       )}
       {dialog.type !== "rename" && (
@@ -170,8 +174,8 @@ function TargetSelect({
   );
 }
 
-function DialogFields(props: FieldsProps): React.JSX.Element {
-  const { dialog, document, focus, dragged, name, scope, onName, onScope } = props;
+function DialogFields(props: FieldsProps & { onSubmit: () => void }): React.JSX.Element {
+  const { dialog, document, focus, dragged, name, scope, onName, onScope, onSubmit } = props;
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   return (
@@ -185,6 +189,13 @@ function DialogFields(props: FieldsProps): React.JSX.Element {
           slotProps={{ htmlInput: { maxLength: 100 } }}
           onChange={(event) => {
             onName(event.target.value);
+          }}
+          onKeyDown={(event) => {
+            // Enter confirms, as in the new-class row; not while an IME is composing.
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              onSubmit();
+            }
           }}
           className={classes.dialogField}
         />
@@ -251,6 +262,10 @@ export const TreeDialogView = memo(function TreeDialogView(
         (id) => dialog?.type !== "merge" || id !== target,
       )
     : [];
+  const confirmDisabled =
+    locked ||
+    ((dialog?.type === "merge" || dialog?.type === "move") && !target) ||
+    (dialog?.type === "rename" && !name.trim());
   return (
     <Dialog open={dialog != undefined} onClose={onClose} fullWidth maxWidth="xs">
       <DialogTitle>{t(dialogTitleKey(dialog))}</DialogTitle>
@@ -259,18 +274,18 @@ export const TreeDialogView = memo(function TreeDialogView(
         {dialog && (
           <AffectedSummary dialog={dialog} document={document} affected={{ compact, instances }} />
         )}
-        <DialogFields {...props} />
+        <DialogFields
+          {...props}
+          onSubmit={() => {
+            if (!confirmDisabled) {
+              onConfirm();
+            }
+          }}
+        />
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose}>{t("cancel")}</Button>
-        <Button
-          disabled={
-            locked ||
-            ((dialog?.type === "merge" || dialog?.type === "move") && !target) ||
-            (dialog?.type === "rename" && !name.trim())
-          }
-          onClick={onConfirm}
-        >
+        <Button disabled={confirmDisabled} onClick={onConfirm}>
           {dialog?.type === "delete" || dialog?.type === "delete-class"
             ? t("delete")
             : t("confirm")}

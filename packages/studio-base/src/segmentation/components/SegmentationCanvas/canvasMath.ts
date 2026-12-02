@@ -98,6 +98,69 @@ export function nudgeOffset(
   };
 }
 
+/** Brush radius bounds in source pixels, for the slider, [ ] and the initial size. */
+export const BRUSH_RADIUS_MIN = 1;
+export const BRUSH_RADIUS_MAX = 200;
+
+/** A brush radius in source pixels: whole and within BRUSH_RADIUS_MIN-BRUSH_RADIUS_MAX. */
+export function clampBrushRadius(radius: number): number {
+  return Math.max(BRUSH_RADIUS_MIN, Math.min(BRUSH_RADIUS_MAX, Math.round(radius)));
+}
+
+/** The first brush is about 2% of the canvas's short side on screen, kept within 6-40 CSS px. */
+const BRUSH_SCREEN_SHARE = 0.02;
+const BRUSH_SCREEN_MIN = 6;
+const BRUSH_SCREEN_MAX = 40;
+
+/** The screen radius (CSS px) of the first brush on a canvas of this size. */
+export function defaultBrushScreenRadius(view: { width: number; height: number }): number {
+  const short = Math.min(view.width, view.height);
+  const target = Number.isFinite(short) && short > 0 ? short * BRUSH_SCREEN_SHARE : 0;
+  return Math.max(BRUSH_SCREEN_MIN, Math.min(BRUSH_SCREEN_MAX, target));
+}
+
+/**
+ * Source pixels per CSS pixel under the Image panel's native view. The view's matrix maps the
+ * view's image pixels to CSS pixels; the source (which the brush is measured in) may be decoded at
+ * another size than the view's image. Undefined when the view is degenerate.
+ */
+export function sourcePixelsPerScreenPixel(
+  view: { imageWidth: number; matrix: readonly number[] },
+  sourceWidth: number,
+): number | undefined {
+  const scale = Math.hypot(view.matrix[0] ?? 0, view.matrix[1] ?? 0);
+  const ratio = sourceWidth / (view.imageWidth * scale);
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : undefined;
+}
+
+/**
+ * The brush radius in source pixels a canvas starts with: the remembered screen radius, or the
+ * default for the canvas size, converted at the current zoom. Undefined when the view gives no
+ * usable scale.
+ */
+export function initialBrushRadius({
+  view,
+  sourceWidth,
+  rememberedScreenRadius,
+}: {
+  view: { width: number; height: number; imageWidth: number; matrix: readonly number[] };
+  sourceWidth: number;
+  /** The screen radius (CSS px) the user last chose, if any. */
+  rememberedScreenRadius: number | undefined;
+}): number | undefined {
+  const ratio = sourcePixelsPerScreenPixel(view, sourceWidth);
+  if (ratio == undefined) {
+    return undefined;
+  }
+  const screen =
+    rememberedScreenRadius != undefined &&
+    Number.isFinite(rememberedScreenRadius) &&
+    rememberedScreenRadius > 0
+      ? rememberedScreenRadius
+      : defaultBrushScreenRadius(view);
+  return clampBrushRadius(screen * ratio);
+}
+
 /** Brush key bindings: B paints, E erases, [ and ] shrink and grow the radius (1-200 px). */
 export function brushAfterKey(current: Brush, rawKey: string): Brush {
   const key = rawKey.toLowerCase();
@@ -109,7 +172,11 @@ export function brushAfterKey(current: Brush, rawKey: string): Brush {
   }
   return {
     ...current,
-    radius: Math.max(1, Math.min(200, Math.round(current.radius * (key === "]" ? 1.25 : 0.8)))),
+    // At least one pixel per press, so ] grows a 1 px brush (1 × 1.25 rounds back to 1).
+    radius:
+      key === "]"
+        ? clampBrushRadius(Math.max(current.radius + 1, current.radius * 1.25))
+        : clampBrushRadius(Math.min(current.radius - 1, current.radius * 0.8)),
   };
 }
 

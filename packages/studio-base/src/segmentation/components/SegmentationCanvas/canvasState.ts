@@ -26,6 +26,7 @@ function pickCanvasState(s: SegmentationStore) {
     currentFrameId: s.currentFrameId,
     document: s.document,
     drawing: s.drawing,
+    drawingGeneration: s.drawingGeneration,
     editing: s.editing,
     focus: s.focus,
     interactionResetVersion: s.interactionResetVersion,

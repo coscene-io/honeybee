@@ -5,11 +5,16 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { useEffect, useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 
 import { useStableCallback } from "@foxglove/studio-base/hooks/useStableCallback";
 
-import { cancelGesture, commitPolygonPreview, resetTemporaryInput } from "./canvasActions";
+import {
+  cancelGesture,
+  commitPolygonPreview,
+  resetTemporaryInput,
+  sizeBrushForSource,
+} from "./canvasActions";
 import { removeLastDraftPoint } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
 import type { DraftHistory } from "../../editHistory";
@@ -68,9 +73,10 @@ function useViewEffects(c: CanvasContext): void {
 /** Drops quick-mask requests and brush strokes that no longer apply. */
 function useDrawingEffects(c: CanvasContext): void {
   const { ui, d, store, host } = c;
-  const { drawing, frameId, tool, brushActive, focusedInstanceId } = d;
+  const { drawing, drawingKey, frameId, tool, brushActive, focusedInstanceId } = d;
   const { setQuickPoints, setQuickResult, setQuickBusy, quickRequest, setStroke, setBrushCursor } =
     ui;
+  // Keyed on the drawing's identity, not the object: a retarget must keep the click that made it.
   useEffect(() => {
     quickRequest.current?.abort();
     setQuickPoints([]);
@@ -79,7 +85,7 @@ function useDrawingEffects(c: CanvasContext): void {
     return () => {
       quickRequest.current?.abort();
     };
-  }, [drawing, frameId, tool, quickRequest, setQuickPoints, setQuickResult, setQuickBusy]);
+  }, [drawingKey, frameId, tool, quickRequest, setQuickPoints, setQuickResult, setQuickBusy]);
   useEffect(() => {
     setStroke(undefined);
     setBrushCursor(undefined);
@@ -100,14 +106,19 @@ function useDrawingEffects(c: CanvasContext): void {
       }
     };
   }, [holdsDraft, host, undoDraftPoint]);
+  // Ending the drawing, or starting a new one (which drops every draft), releases the camera that
+  // held the old draft; otherwise the other cameras stay locked with nothing drawn.
+  const lastDrawingKey = useRef(drawingKey);
   useEffect(() => {
+    const restarted = lastDrawingKey.current != undefined && lastDrawingKey.current !== drawingKey;
+    lastDrawingKey.current = drawingKey;
     if (
-      store.getState().drawing == undefined &&
+      (store.getState().drawing == undefined || restarted) &&
       host.session.getState().strokeFrameId != undefined
     ) {
       host.session.setState({ strokeFrameId: undefined });
     }
-  }, [drawing, store, host]);
+  }, [drawingKey, store, host]);
 }
 
 /** Resets held keys, selection and drafts when the edit scope or the frame changes. */
@@ -127,7 +138,7 @@ function useScopeEffects(c: CanvasContext, reset: () => void): void {
     state.viewMode,
     d.locked,
     d.navigationLocked,
-    d.drawing,
+    d.drawingKey,
     ui.panTool,
     setSelectedVertices,
     setContextMenu,
@@ -140,7 +151,7 @@ function useScopeEffects(c: CanvasContext, reset: () => void): void {
     setHover(undefined);
     setError(undefined);
   }, [
-    d.drawing,
+    d.drawingKey,
     d.frameId,
     state.interactionResetVersion,
     store,
@@ -244,11 +255,31 @@ function useWheelForwarding(c: CanvasContext): void {
   });
 }
 
+/**
+ * Sizes the brush when it first shows for a camera. Deliberately not keyed on the native view:
+ * zooming must not change the radius under a stroke.
+ */
+function useBrushSizing(c: CanvasContext): void {
+  const { brushActive } = c.d;
+  const hasView = c.d.nativeView != undefined;
+  const source = c.d.frame?.videoId;
+  const size = useStableCallback(() => {
+    sizeBrushForSource(c);
+  });
+  // Layout effect: the cursor never shows one frame at the previous size.
+  useLayoutEffect(() => {
+    if (brushActive && hasView) {
+      size();
+    }
+  }, [brushActive, hasView, source, size]);
+}
+
 /** Every effect of the canvas, in the order the effects must run. */
 export function useCanvasEffects(c: CanvasContext): void {
   const callbacks = useGestureCallbacks(c);
   useViewEffects(c);
   useDrawingEffects(c);
+  useBrushSizing(c);
   useScopeEffects(c, callbacks.reset);
   useViewResetEffect(c, callbacks);
   useTemporaryInputListeners(c, callbacks);
