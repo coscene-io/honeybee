@@ -10,6 +10,7 @@ import LanguageDetector from "i18next-browser-languagedetector";
 import { initReactI18next } from "react-i18next";
 
 import * as en from "./en";
+import type { segmentation } from "./en/segmentation";
 import * as ja from "./ja";
 import * as zh from "./zh";
 import { getAppConfig } from "../util/appConfig";
@@ -25,6 +26,14 @@ export const translations: {
 };
 
 export type Language = keyof typeof translations;
+
+/**
+ * Namespaces that a flag-gated feature adds when its code loads (`i18n.addResourceBundle`), so they
+ * are not in the startup resources above. Listed here only so their keys are type-checked.
+ */
+export type OnDemandTranslations = {
+  segmentation: typeof segmentation;
+};
 
 export const defaultNS = "general";
 
