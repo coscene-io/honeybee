@@ -8,6 +8,7 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { StoreApi } from "zustand";
 
+import { clampBrushRadius, initialBrushRadius, sourcePixelsPerScreenPixel } from "./canvasMath";
 import type { CanvasContext, CanvasUi } from "./canvasUi";
 import { hasPolygonArea, screenToNormalized } from "../../editorGeometry";
 import type { EditorPoint } from "../../editorGeometry";
@@ -144,6 +145,47 @@ export function sourceSize(c: CanvasContext): { width: number; height: number } 
   const { document } = c.d;
   const video = document?.videos.find((item) => item.id === c.d.frame?.videoId);
   return { width: video?.width ?? c.ui.size.width, height: video?.height ?? c.ui.size.height };
+}
+
+/** What the brush radius is sized for: the shown frame's camera. */
+function brushSourceKey(c: CanvasContext): string {
+  return c.d.frame?.videoId ?? "";
+}
+
+/**
+ * Sizes the brush the first time it shows for this canvas's camera: the remembered screen radius,
+ * or about 2% of the canvas, converted at the current zoom. Once sized it is left alone, so zooming
+ * mid-stroke never changes the radius; only the user ([ ], the slider) or another camera does.
+ */
+export function sizeBrushForSource(c: CanvasContext): void {
+  const { nativeView, brushActive } = c.d;
+  const key = brushSourceKey(c);
+  if (!brushActive || !nativeView || c.ui.brushSizedFor.current === key) {
+    return;
+  }
+  const radius = initialBrushRadius({
+    view: nativeView,
+    sourceWidth: sourceSize(c).width,
+    rememberedScreenRadius: c.ui.rememberedBrushScreenRadius,
+  });
+  if (radius == undefined) {
+    return;
+  }
+  c.ui.brushSizedFor.current = key;
+  c.ui.setBrush((current) => (current.radius === radius ? current : { ...current, radius }));
+}
+
+/** The user set the radius ([ ], the slider): it wins on this camera and is remembered on screen. */
+export function setBrushRadiusByUser(c: CanvasContext, requested: number): void {
+  const radius = clampBrushRadius(requested);
+  c.ui.brushSizedFor.current = brushSourceKey(c);
+  c.ui.setBrush((current) => ({ ...current, radius }));
+  const ratio = c.d.nativeView
+    ? sourcePixelsPerScreenPixel(c.d.nativeView, sourceSize(c).width)
+    : undefined;
+  if (ratio != undefined) {
+    c.ui.rememberBrushScreenRadius(radius / ratio);
+  }
 }
 
 /** Applies a finished brush or eraser stroke to the focused instance's mask. */

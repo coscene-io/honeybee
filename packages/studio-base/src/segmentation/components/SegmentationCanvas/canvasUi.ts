@@ -41,6 +41,20 @@ function useDrawingHelp(): [boolean, (value: "shown" | "hidden") => void] {
   return [stored ?? true, set];
 }
 
+/**
+ * The brush radius the user last chose, in screen (CSS) pixels. Stored on screen, not in source
+ * pixels, so a choice made on a 1280×720 camera does not come out twice as large on a 640×360 one.
+ */
+function useRememberedBrushScreenRadius(): [number | undefined, (radius: number) => void] {
+  const [stored, setStored] = useAppConfigurationValue<number>(
+    AppSetting.SEGMENTATION_BRUSH_SCREEN_RADIUS,
+  );
+  const set = (radius: number) => {
+    void setStored(Math.round(radius * 10) / 10);
+  };
+  return [typeof stored === "number" ? stored : undefined, set];
+}
+
 /** Zoom, pan and the other view-only state of the canvas. */
 function useViewState(viewportRef: SegmentationCanvasProps["viewportRef"]) {
   const content = useRef<SVGGElement>(ReactNull);
@@ -128,7 +142,11 @@ function useEditState() {
   const [error, setError] = useState<string>();
   /** A representation change the last command made (e.g. polygons rasterized into a mask). */
   const [notice, setNotice] = useState<string>();
+  // The radius is replaced by `initialBrushRadius` when the brush first shows for a source.
   const [brush, setBrush] = useState<Brush>({ mode: "paint", radius: 12 });
+  /** The source (video id) the radius was last sized for, by the canvas or by the user. */
+  const brushSizedFor = useRef<string | undefined>(undefined);
+  const [rememberedBrushScreenRadius, rememberBrushScreenRadius] = useRememberedBrushScreenRadius();
   const [conversion, setConversion] = useState<
     { instanceId: string; frameId: string; loss: MaskConversionLoss } | undefined
   >();
@@ -154,6 +172,9 @@ function useEditState() {
     setNotice,
     brush,
     setBrush,
+    brushSizedFor,
+    rememberedBrushScreenRadius,
+    rememberBrushScreenRadius,
     conversion,
     setConversion,
   };

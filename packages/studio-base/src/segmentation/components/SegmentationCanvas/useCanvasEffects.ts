@@ -9,7 +9,12 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 
 import { useStableCallback } from "@foxglove/studio-base/hooks/useStableCallback";
 
-import { cancelGesture, commitPolygonPreview, resetTemporaryInput } from "./canvasActions";
+import {
+  cancelGesture,
+  commitPolygonPreview,
+  resetTemporaryInput,
+  sizeBrushForSource,
+} from "./canvasActions";
 import { removeLastDraftPoint } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
 import type { DraftHistory } from "../../editHistory";
@@ -250,11 +255,31 @@ function useWheelForwarding(c: CanvasContext): void {
   });
 }
 
+/**
+ * Sizes the brush when it first shows for a camera. Deliberately not keyed on the native view:
+ * zooming must not change the radius under a stroke.
+ */
+function useBrushSizing(c: CanvasContext): void {
+  const { brushActive } = c.d;
+  const hasView = c.d.nativeView != undefined;
+  const source = c.d.frame?.videoId;
+  const size = useStableCallback(() => {
+    sizeBrushForSource(c);
+  });
+  // Layout effect: the cursor never shows one frame at the previous size.
+  useLayoutEffect(() => {
+    if (brushActive && hasView) {
+      size();
+    }
+  }, [brushActive, hasView, source, size]);
+}
+
 /** Every effect of the canvas, in the order the effects must run. */
 export function useCanvasEffects(c: CanvasContext): void {
   const callbacks = useGestureCallbacks(c);
   useViewEffects(c);
   useDrawingEffects(c);
+  useBrushSizing(c);
   useScopeEffects(c, callbacks.reset);
   useViewResetEffect(c, callbacks);
   useTemporaryInputListeners(c, callbacks);

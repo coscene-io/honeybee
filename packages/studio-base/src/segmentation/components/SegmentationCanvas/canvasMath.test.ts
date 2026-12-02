@@ -7,6 +7,9 @@
 
 import {
   brushAfterKey,
+  defaultBrushScreenRadius,
+  initialBrushRadius,
+  sourcePixelsPerScreenPixel,
   clampDelta,
   cursorFor,
   dragTargets,
@@ -108,6 +111,113 @@ describe("brush keys", () => {
     expect(brushAfterKey(brush, "[").radius).toBe(10);
     expect(brushAfterKey({ ...brush, radius: 1 }, "[").radius).toBe(1);
     expect(brushAfterKey({ ...brush, radius: 200 }, "]").radius).toBe(200);
+  });
+
+  it("moves at least one pixel per press, so ] grows a 1 px brush", () => {
+    expect(brushAfterKey({ ...brush, radius: 1 }, "]").radius).toBe(2);
+    expect(brushAfterKey({ ...brush, radius: 2 }, "[").radius).toBe(1);
+  });
+});
+
+describe("initial brush size", () => {
+  /** A native view showing an image of `image` pixels, fitted into a `canvas` of CSS px at `zoom`. */
+  const view = (
+    canvas: [number, number],
+    image: [number, number],
+    zoom: number,
+  ): { width: number; height: number; imageWidth: number; matrix: number[] } => ({
+    width: canvas[0],
+    height: canvas[1],
+    imageWidth: image[0],
+    matrix: [zoom, 0, 0, zoom, 0, 0],
+  });
+
+  it("targets 2% of the canvas's short side on screen, within 6-40 CSS px", () => {
+    expect(defaultBrushScreenRadius({ width: 960, height: 540 })).toBeCloseTo(10.8);
+    expect(defaultBrushScreenRadius({ width: 540, height: 960 })).toBeCloseTo(10.8);
+    expect(defaultBrushScreenRadius({ width: 400, height: 200 })).toBe(6);
+    expect(defaultBrushScreenRadius({ width: 4000, height: 3000 })).toBe(40);
+    expect(defaultBrushScreenRadius({ width: 0, height: 0 })).toBe(6);
+  });
+
+  it("converts the screen radius to source pixels with the native view's scale", () => {
+    // 1280×720 and 640×360 fitted into the same 960×540 canvas look the same size on screen.
+    const large = initialBrushRadius({
+      view: view([960, 540], [1280, 720], 0.75),
+      sourceWidth: 1280,
+      rememberedScreenRadius: undefined,
+    });
+    const small = initialBrushRadius({
+      view: view([960, 540], [640, 360], 1.5),
+      sourceWidth: 640,
+      rememberedScreenRadius: undefined,
+    });
+    expect(large).toBe(14); // 10.8 CSS px × 1280 / 960
+    expect(small).toBe(7); // 10.8 CSS px × 640 / 960
+    expect((large! * 960) / 1280).toBeCloseTo((small! * 960) / 640, 0);
+  });
+
+  it("is smaller in source pixels when zoomed in and larger when zoomed out", () => {
+    const at = (zoom: number) =>
+      initialBrushRadius({
+        view: view([960, 540], [960, 540], zoom),
+        sourceWidth: 960,
+        rememberedScreenRadius: undefined,
+      });
+    expect(at(1)).toBe(11);
+    expect(at(4)).toBe(3);
+    expect(at(0.25)).toBe(43);
+  });
+
+  it("measures in source pixels when the view's image is decoded at another size", () => {
+    // A 1280-wide source decoded at 640 for display: one view pixel is two source pixels.
+    expect(sourcePixelsPerScreenPixel(view([640, 360], [640, 360], 1), 1280)).toBe(2);
+    expect(
+      initialBrushRadius({
+        view: view([640, 360], [640, 360], 1),
+        sourceWidth: 1280,
+        rememberedScreenRadius: undefined,
+      }),
+    ).toBe(14); // 6 CSS px floor (2% of 360 = 7.2) × 2
+  });
+
+  it("prefers the remembered screen radius, still converted at the current zoom", () => {
+    const at = (zoom: number, remembered: number | undefined) =>
+      initialBrushRadius({
+        view: view([960, 540], [960, 540], zoom),
+        sourceWidth: 960,
+        rememberedScreenRadius: remembered,
+      });
+    expect(at(1, 25)).toBe(25);
+    expect(at(2, 25)).toBe(13);
+    // The remembered value is the user's choice: not held to the 6-40 default range.
+    expect(at(1, 80)).toBe(80);
+    expect(at(1, 0)).toBe(11);
+    expect(at(1, Number.NaN)).toBe(11);
+  });
+
+  it("clamps to 1-200 source pixels and gives up on a degenerate view", () => {
+    expect(
+      initialBrushRadius({
+        view: view([960, 540], [960, 540], 100),
+        sourceWidth: 960,
+        rememberedScreenRadius: undefined,
+      }),
+    ).toBe(1);
+    expect(
+      initialBrushRadius({
+        view: view([4000, 3000], [960, 540], 0.01),
+        sourceWidth: 960,
+        rememberedScreenRadius: undefined,
+      }),
+    ).toBe(200);
+    expect(
+      initialBrushRadius({
+        view: view([960, 540], [960, 540], 0),
+        sourceWidth: 960,
+        rememberedScreenRadius: undefined,
+      }),
+    ).toBeUndefined();
   });
 });
 

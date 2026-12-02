@@ -25,6 +25,7 @@ import {
   openPolygonConversion,
   resetTemporaryInput,
   run,
+  setBrushRadiusByUser,
   switchTool,
 } from "./canvasActions";
 import { handleKeyDown, handleKeyUp } from "./canvasKeyboard";
@@ -187,7 +188,7 @@ function noticeActions(c: CanvasContext): NoticeActions {
       focusViewport(c);
     },
     setBrushRadius: (radius) => {
-      ui.setBrush((current) => ({ ...current, radius }));
+      setBrushRadiusByUser(c, radius);
     },
     convertToPolygons: () => {
       if (c.d.focusedInstanceId != undefined) {
