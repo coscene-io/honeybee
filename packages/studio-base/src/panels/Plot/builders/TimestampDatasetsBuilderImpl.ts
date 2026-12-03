@@ -27,6 +27,7 @@ import {
   CsvDataCursor,
   CsvDataset,
   CsvDatum,
+  LatchedSeriesValue,
   normalizeCsvChunkSize,
   SeriesConfigKey,
   SeriesItem,
@@ -988,6 +989,26 @@ export class TimestampDatasetsBuilderImpl {
     return Comlink.transfer(result, getDatasetTransferables(datasets));
   }
 
+  /**
+   * Look up the latest sample at or before `x` (seconds since start) for each enabled series.
+   */
+  public getLatchedValuesAtX(x: number): LatchedSeriesValue[] {
+    if (!Number.isFinite(x)) {
+      return [];
+    }
+    const results: LatchedSeriesValue[] = [];
+    for (const series of this.#seriesByKey.values()) {
+      if (!series.config.enabled) {
+        continue;
+      }
+      const latched = getLatestSeriesValueAtOrBeforeX(series, x);
+      if (latched != undefined) {
+        results.push(latched);
+      }
+    }
+    return results;
+  }
+
   #buildViewportDatasets(viewport: Immutable<Viewport>): Dataset[] {
     const plans: WindowPlan[] = [];
     for (const series of this.#seriesByKey.values()) {
@@ -1825,6 +1846,53 @@ function applyTimeSeriesFunction(
 function getSeriesValue(series: Series, index: number): OriginalValue {
   const storeIndex = getStoreIndex(series, index);
   return storeIndex.store.getValue(storeIndex.index);
+}
+
+function getLatestSeriesValueAtOrBeforeX(
+  series: Series,
+  x: number,
+): LatchedSeriesValue | undefined {
+  const fullIndex = series.full.upperBound(x) - 1;
+  const currentIndex = series.current.upperBound(x) - 1;
+
+  let combinedIndex: number | undefined;
+  let sampleX = -Infinity;
+
+  if (fullIndex >= 0) {
+    combinedIndex = fullIndex;
+    sampleX = series.full.getX(fullIndex);
+  }
+  if (currentIndex >= 0) {
+    const currentX = series.current.getX(currentIndex);
+    if (combinedIndex == undefined || currentX >= sampleX) {
+      combinedIndex = series.full.length + currentIndex;
+      sampleX = currentX;
+    }
+  }
+
+  if (combinedIndex == undefined || !Number.isFinite(sampleX)) {
+    return undefined;
+  }
+
+  const y = getSeriesY(series, combinedIndex);
+  if (hasTimeSeriesFunction(series)) {
+    if (combinedIndex === 0 || !Number.isFinite(y)) {
+      return undefined;
+    }
+    return {
+      configIndex: series.config.configIndex,
+      x: sampleX,
+      y,
+      value: y,
+    };
+  }
+
+  return {
+    configIndex: series.config.configIndex,
+    x: sampleX,
+    y,
+    value: getSeriesValue(series, combinedIndex),
+  };
 }
 
 function lowerBoundSeries(series: Series, x: number): number {

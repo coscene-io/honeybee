@@ -24,6 +24,13 @@ export type CsvDatum = {
   value: OriginalValue;
 };
 
+export type LatchedSeriesValue = {
+  configIndex: number;
+  x: number;
+  y: number;
+  value: OriginalValue;
+};
+
 type Size = { width: number; height: number };
 
 /**
@@ -192,6 +199,12 @@ interface IDatasetsBuilder {
 
   /** Visit bounded CSV chunks in series order without materializing the complete export. */
   forEachCsvDataChunk(callback: CsvDataChunkCallback, maxDatums?: number): Promise<boolean>;
+
+  /**
+   * Look up the latest sample at or before the given x coordinate (seconds since start)
+   * for each enabled series. Supported by timestamp dataset builders for latched hover tooltips.
+   */
+  getLatchedValuesAtX?(x: number): Promise<readonly LatchedSeriesValue[]>;
 
   /**
    * Optional explicit destroy hook for releasing resources (e.g., workers) immediately

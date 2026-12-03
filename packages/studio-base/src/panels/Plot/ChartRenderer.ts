@@ -13,7 +13,7 @@ import { Zoom as ZoomPlugin } from "@foxglove/chartjs-plugin-zoom";
 import { unwrap } from "@foxglove/den/monads";
 import { Immutable } from "@foxglove/studio";
 import type { ScatterPoint } from "@foxglove/studio-base/components/Chart/types";
-import { Bounds, Bounds1D } from "@foxglove/studio-base/types/Bounds";
+import { Bounds1D } from "@foxglove/studio-base/types/Bounds";
 import { maybeCast } from "@foxglove/studio-base/util/maybeCast";
 
 import { PackedDatasetData, unpackPackedDatasetData } from "./PackedDataset";
@@ -23,11 +23,28 @@ import { OriginalValue } from "./datum";
 // that cannot be loaded in a Worker context
 const fontMonospace = "'IBM Plex Mono'";
 
+export type ZoomMode = "x" | "y" | "xy";
+
 export type Scale = {
   min: number;
   max: number;
   left: number;
   right: number;
+  top: number;
+  bottom: number;
+};
+
+export type ChartArea = {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+};
+
+export type ChartScales = {
+  x: Scale;
+  y: Scale;
+  chartArea: ChartArea;
 };
 
 type BaseInteractionEvent = {
@@ -43,7 +60,11 @@ type MouseBase = BaseInteractionEvent & {
   clientY: number;
 };
 
-type WheelInteractionEvent = { type: "wheel" } & BaseInteractionEvent & MouseBase;
+type WheelInteractionEvent = {
+  type: "wheel";
+  zoomMode?: ZoomMode;
+} & BaseInteractionEvent &
+  MouseBase;
 type PanStartInteractionEvent = { type: "panstart" } & BaseInteractionEvent & {
     center: { x: number; y: number };
   };
@@ -67,6 +88,8 @@ type ChartType = Chart<"scatter", Datum[]>;
 export type HoverElement = {
   data: Datum;
   configIndex: number;
+  /** Euclidean pixel distance from the queried cursor coordinate to this element. */
+  distancePx?: number;
 };
 
 export type Size = { width: number; height: number };
@@ -78,10 +101,65 @@ export type UpdateAction = {
   showYAxisLabels?: boolean;
   xBounds?: Partial<Bounds1D>;
   yBounds?: Partial<Bounds1D>;
-  zoomMode?: "x" | "y" | "xy";
+  zoomMode?: ZoomMode;
   referenceLines?: { color: string; value: number }[];
   interactionEvents?: InteractionEvent[];
+  /** Series config index to highlight on canvas, or `{ configIndex: undefined }` to clear. */
+  highlightedSeries?: { configIndex: number | undefined };
 };
+
+type DatasetBaseStyle = {
+  borderWidth: ChartDataset<"scatter", Datum[]>["borderWidth"];
+  pointRadius: ChartDataset<"scatter", Datum[]>["pointRadius"];
+  borderColor: ChartDataset<"scatter", Datum[]>["borderColor"];
+  pointBackgroundColor: ChartDataset<"scatter", Datum[]>["pointBackgroundColor"];
+  pointBorderColor: ChartDataset<"scatter", Datum[]>["pointBorderColor"];
+  order: ChartDataset<"scatter", Datum[]>["order"];
+};
+
+const DIMMED_SERIES_ALPHA = 0.25;
+const HIGHLIGHT_BORDER_WIDTH_BOOST = 1.5;
+const HIGHLIGHT_POINT_RADIUS_BOOST = 1.5;
+
+function dimColor(color: unknown, alphaFactor: number): unknown {
+  if (typeof color !== "string") {
+    return color;
+  }
+  const trimmed = color.trim();
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      const r = parseInt(hex[0]! + hex[0]!, 16);
+      const g = parseInt(hex[1]! + hex[1]!, 16);
+      const b = parseInt(hex[2]! + hex[2]!, 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return `rgba(${r}, ${g}, ${b}, ${alphaFactor})`;
+      }
+    } else if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b) && !Number.isNaN(a)) {
+        return `rgba(${r}, ${g}, ${b}, ${+(a * alphaFactor).toFixed(3)})`;
+      }
+    }
+    return color;
+  }
+
+  const rgbMatch =
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(trimmed);
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1]);
+    const g = Number(rgbMatch[2]);
+    const b = Number(rgbMatch[3]);
+    const a = rgbMatch[4] != undefined ? Number(rgbMatch[4]) : 1;
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+      return `rgba(${r}, ${g}, ${b}, ${+(a * alphaFactor).toFixed(3)})`;
+    }
+  }
+  return color;
+}
 
 const fixedNumberFormat = new Intl.NumberFormat(undefined, {
   minimumFractionDigits: 2,
@@ -124,6 +202,11 @@ type PanStartEvent = PanEvent & {
 
 type ZoomableChart = Chart & {
   $zoom: {
+    _options?: {
+      zoom?: {
+        mode?: ZoomMode;
+      };
+    };
     panStartHandler(event: PanStartEvent): void;
     panHandler(event: PanEvent): void;
     panEndHandler(): void;
@@ -134,6 +217,9 @@ export class ChartRenderer {
   #chartInstance: ChartType;
   #fakeNodeEvents = new EventEmitter();
   #fakeDocumentEvents = new EventEmitter();
+  #zoomMode: ZoomMode = "x";
+  #highlightedConfigIndex: number | undefined;
+  #datasetBaseStyles: DatasetBaseStyle[] = [];
 
   public constructor(args: {
     canvas: OffscreenCanvas;
@@ -248,7 +334,7 @@ export class ChartRenderer {
     this.#chartInstance = chartInstance;
   }
 
-  public update(action: Immutable<UpdateAction>): Bounds | undefined {
+  public update(action: Immutable<UpdateAction>): ChartScales | undefined {
     if (action.size) {
       this.#chartInstance.canvas.width = action.size.width;
       this.#chartInstance.canvas.height = action.size.height;
@@ -303,14 +389,15 @@ export class ChartRenderer {
       }
     }
 
+    if (action.zoomMode) {
+      this.#zoomMode = action.zoomMode;
+      this.#setPluginZoomMode(action.zoomMode);
+    }
+
     if (action.interactionEvents) {
       for (const event of action.interactionEvents) {
         this.#applyInteractionEvent(event);
       }
-    }
-
-    if (action.zoomMode) {
-      unwrap(this.#chartInstance.options.plugins?.zoom?.zoom).mode = action.zoomMode;
     }
 
     if (action.referenceLines) {
@@ -335,28 +422,16 @@ export class ChartRenderer {
       annotation.annotations = newAnnotations;
     }
 
+    if (action.highlightedSeries != undefined) {
+      this.#highlightedConfigIndex = action.highlightedSeries.configIndex;
+      this.#applyHighlightStyles();
+    }
+
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
 
-    // fill our rpc scales - we only support x and y scales for now
-    const xScale = this.#chartInstance.scales.x;
-    const yScale = this.#chartInstance.scales.y;
-
-    if (!xScale || !yScale) {
-      return undefined;
-    }
-
-    return {
-      x: {
-        min: xScale.min,
-        max: xScale.max,
-      },
-      y: {
-        min: yScale.min,
-        max: yScale.max,
-      },
-    };
+    return this.#getScales();
   }
 
   public getElementsAtPixel(pixel: { x: number; y: number }): HoverElement[] {
@@ -397,19 +472,22 @@ export class ChartRenderer {
         continue;
       }
 
+      const dx = pixel.x - element.element.x;
+      const dy = pixel.y - element.element.y;
       out.push({
         data,
         configIndex: element.datasetIndex,
+        distancePx: Math.hypot(dx, dy),
       });
     }
 
     return out;
   }
 
-  public updateDatasets(datasets: Dataset[]): Scale | undefined {
-    this.#chartInstance.data.datasets = datasets.map((dataset) => {
+  public updateDatasets(datasets: Dataset[]): ChartScales | undefined {
+    const unpackedDatasets = datasets.map((dataset) => {
       if (!dataset.packedData) {
-        return dataset;
+        return { ...dataset };
       }
       const { packedData, ...chartDataset } = dataset;
       return {
@@ -418,42 +496,156 @@ export class ChartRenderer {
       };
     });
 
+    this.#datasetBaseStyles = unpackedDatasets.map((dataset) => ({
+      borderWidth: dataset.borderWidth,
+      pointRadius: dataset.pointRadius,
+      borderColor: dataset.borderColor,
+      pointBackgroundColor: dataset.pointBackgroundColor,
+      pointBorderColor: dataset.pointBorderColor,
+      order: dataset.order,
+    }));
+
+    this.#chartInstance.data.datasets = unpackedDatasets;
+    this.#applyHighlightStyles();
+
     // While the chartjs API doesn't indicate update should be called after resize, in practice
     // we've found that performing a resize after an update sometimes results in a blank chart.
     //
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
-    return this.#getXScale();
+    return this.#getScales();
   }
 
-  #getXScale(): Scale | undefined {
+  #applyHighlightStyles(): void {
+    const datasets = this.#chartInstance.data.datasets;
+    const highlighted = this.#highlightedConfigIndex;
+    const hasValidHighlight =
+      highlighted != undefined &&
+      highlighted >= 0 &&
+      highlighted < datasets.length &&
+      (datasets[highlighted]?.data.length ?? 0) > 0;
+
+    for (let idx = 0; idx < datasets.length; idx++) {
+      const dataset = datasets[idx];
+      const base = this.#datasetBaseStyles[idx];
+      if (!dataset || !base) {
+        continue;
+      }
+
+      if (!hasValidHighlight) {
+        dataset.borderWidth = base.borderWidth;
+        dataset.pointRadius = base.pointRadius;
+        dataset.borderColor = base.borderColor;
+        dataset.pointBackgroundColor = base.pointBackgroundColor;
+        dataset.pointBorderColor = base.pointBorderColor;
+        dataset.order = base.order;
+        continue;
+      }
+
+      if (idx === highlighted) {
+        dataset.borderWidth =
+          typeof base.borderWidth === "number"
+            ? base.borderWidth + HIGHLIGHT_BORDER_WIDTH_BOOST
+            : base.borderWidth;
+        dataset.pointRadius =
+          typeof base.pointRadius === "number" && base.pointRadius > 0
+            ? base.pointRadius + HIGHLIGHT_POINT_RADIUS_BOOST
+            : base.pointRadius;
+        dataset.borderColor = base.borderColor;
+        dataset.pointBackgroundColor = base.pointBackgroundColor;
+        dataset.pointBorderColor = base.pointBorderColor;
+        dataset.order = -1;
+      } else {
+        dataset.borderWidth = base.borderWidth;
+        dataset.pointRadius = base.pointRadius;
+        dataset.borderColor = dimColor(
+          base.borderColor,
+          DIMMED_SERIES_ALPHA,
+        ) as DatasetBaseStyle["borderColor"];
+        dataset.pointBackgroundColor = dimColor(
+          base.pointBackgroundColor,
+          DIMMED_SERIES_ALPHA,
+        ) as DatasetBaseStyle["pointBackgroundColor"];
+        dataset.pointBorderColor = dimColor(
+          base.pointBorderColor,
+          DIMMED_SERIES_ALPHA,
+        ) as DatasetBaseStyle["pointBorderColor"];
+        dataset.order = base.order ?? 0;
+      }
+    }
+  }
+
+  #setPluginZoomMode(mode: ZoomMode): void {
+    unwrap(this.#chartInstance.options.plugins?.zoom?.zoom).mode = mode;
+    // eslint-disable-next-line no-underscore-dangle
+    const pluginZoomOptions = maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom._options?.zoom;
+    if (pluginZoomOptions) {
+      pluginZoomOptions.mode = mode;
+    }
+  }
+
+  #getScales(): ChartScales | undefined {
     const xScale = this.#chartInstance.scales.x;
-    if (!xScale) {
+    const yScale = this.#chartInstance.scales.y;
+    if (!xScale || !yScale) {
       return undefined;
     }
 
+    const chartArea = this.#chartInstance.chartArea;
     return {
-      min: xScale.min,
-      max: xScale.max,
-      left: xScale.left,
-      right: xScale.right,
+      x: {
+        min: xScale.min,
+        max: xScale.max,
+        left: xScale.left,
+        right: xScale.right,
+        top: xScale.top,
+        bottom: xScale.bottom,
+      },
+      y: {
+        min: yScale.min,
+        max: yScale.max,
+        left: yScale.left,
+        right: yScale.right,
+        top: yScale.top,
+        bottom: yScale.bottom,
+      },
+      chartArea: {
+        left: chartArea.left,
+        right: chartArea.right,
+        top: chartArea.top,
+        bottom: chartArea.bottom,
+      },
     };
   }
 
   #applyInteractionEvent(event: Immutable<InteractionEvent>): void {
     const { type, boundingClientRect, ...rest } = event;
     switch (type) {
-      case "wheel":
-        this.#fakeNodeEvents.emit("wheel", {
-          ...rest,
-          target: {
-            getBoundingClientRect() {
-              return boundingClientRect;
+      case "wheel": {
+        const { zoomMode, ...wheelRest } = rest as Omit<
+          WheelInteractionEvent,
+          "type" | "boundingClientRect"
+        >;
+        if (zoomMode != undefined) {
+          this.#setPluginZoomMode(zoomMode);
+        }
+        try {
+          this.#fakeNodeEvents.emit("wheel", {
+            ...wheelRest,
+            target: {
+              getBoundingClientRect() {
+                return boundingClientRect;
+              },
             },
-          },
-        });
+          });
+        } finally {
+          if (zoomMode != undefined) {
+            this.#setPluginZoomMode(this.#zoomMode);
+          }
+        }
         break;
+      }
       case "panstart":
         maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom.panStartHandler({
           center: event.center,

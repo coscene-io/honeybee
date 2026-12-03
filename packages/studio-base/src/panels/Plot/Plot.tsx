@@ -5,7 +5,16 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Button, Tooltip, Fade, Typography, buttonClasses, useTheme } from "@mui/material";
+import {
+  ArrowReset20Regular,
+  Ruler20Filled,
+  Ruler20Regular,
+  TextBulletListLtr20Filled,
+  TextBulletListLtr20Regular,
+  ZoomIn20Filled,
+  ZoomIn20Regular,
+} from "@fluentui/react-icons";
+import { alpha, Fade, Tooltip, Typography, useTheme } from "@mui/material";
 import Hammer from "hammerjs";
 import * as _ from "lodash-es";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -36,10 +45,12 @@ import {
 import PanelToolbar, {
   PANEL_TOOLBAR_MIN_HEIGHT,
 } from "@foxglove/studio-base/components/PanelToolbar";
+import ToolbarIconButton from "@foxglove/studio-base/components/PanelToolbar/ToolbarIconButton";
 import Stack from "@foxglove/studio-base/components/Stack";
 import TimeBasedChartTooltipContent, {
   TimeBasedChartTooltipData,
 } from "@foxglove/studio-base/components/TimeBasedChart/TimeBasedChartTooltipContent";
+import { useSelectedPanels } from "@foxglove/studio-base/context/CurrentLayoutContext";
 import {
   TimelineInteractionStateStore,
   useClearHoverValue,
@@ -54,9 +65,11 @@ import { SaveConfig } from "@foxglove/studio-base/types/panels";
 import { PANEL_TITLE_CONFIG_KEY } from "@foxglove/studio-base/util/layout";
 import { getLineColor } from "@foxglove/studio-base/util/plotColors";
 
+import type { ZoomMode } from "./ChartRenderer";
 import { OffscreenCanvasRenderer } from "./OffscreenCanvasRenderer";
 import { PlotCoordinator } from "./PlotCoordinator";
 import { PlotLegend } from "./PlotLegend";
+import { PlotMeasurementOverlay } from "./PlotMeasurementOverlay";
 import { CurrentCustomDatasetsBuilder } from "./builders/CurrentCustomDatasetsBuilder";
 import { CustomDatasetsBuilder } from "./builders/CustomDatasetsBuilder";
 import { IDatasetsBuilder } from "./builders/IDatasetsBuilder";
@@ -65,37 +78,67 @@ import { TimestampDatasetsBuilder } from "./builders/TimestampDatasetsBuilder";
 import { normalizePlotXAxisVal, PlotConfig } from "./config";
 import { downloadCSV, guardCsvDataChunkSource } from "./csv";
 import {
+  AxisRegion,
+  ChartPoint,
+  clampPointToChartArea,
+  computeBoxZoomBounds,
+  computeBoxZoomRect,
+  getAxisRegionAtPoint,
+  resolveBoxZoomMode,
+  resolveWheelZoomDelta,
+  resolveWheelZoomMode,
+} from "./plotInteraction";
+import {
+  formatLatchedAge,
+  formatMeasurementNumber,
+  MeasurementPoint,
+  nextMeasurementPoints,
+} from "./plotMeasurement";
+import {
   planPlotSubscriptions,
   PlotRangeSubscriptionManager,
   PlotTopicSubscriptionPlan,
 } from "./rangeSubscriptions";
 import { DEFAULT_PATH, usePlotPanelSettings } from "./settings";
 
+const HOVER_HIGHLIGHT_MAX_DISTANCE_PX = 32;
+const MEASURE_SNAP_MAX_DISTANCE_PX = 36;
+
 export const defaultSidebarDimension = 240;
+
+let activeHoveredPlotPanelId: string | undefined;
+
+type BoxZoomDragState = {
+  pointerId: number;
+  start: ChartPoint;
+  current: ChartPoint;
+  mode: ZoomMode;
+};
 
 const useStyles = makeStyles()((theme) => ({
   tooltip: {
     maxWidth: "none",
   },
 
-  resetZoomButton: {
-    pointerEvents: "none",
-    position: "absolute",
-    display: "flex",
-    justifyContent: "flex-end",
-    paddingInline: theme.spacing(1),
-    right: 0,
-    left: 0,
-    bottom: 0,
-    width: "100%",
-    paddingBottom: theme.spacing(4),
+  toolbarButtonActive: {
+    color: theme.palette.primary.main,
+    backgroundColor: alpha(theme.palette.primary.main, 0.14),
 
-    [`.${buttonClasses.root}`]: {
-      pointerEvents: "auto",
+    "&:hover": {
+      backgroundColor: alpha(theme.palette.primary.main, 0.22),
     },
   },
 
   canvasDiv: { width: "100%", height: "100%", overflow: "hidden", cursor: "crosshair" },
+
+  boxZoomRect: {
+    position: "absolute",
+    pointerEvents: "none",
+    boxSizing: "border-box",
+    border: `1px solid ${theme.palette.primary.main}`,
+    backgroundColor: alpha(theme.palette.primary.main, 0.16),
+    zIndex: 10,
+  },
 
   verticalBarWrapper: {
     width: "100%",
@@ -160,8 +203,43 @@ export function Plot(props: Props): React.JSX.Element {
   const theme = useTheme();
   const { t } = useTranslation(["plot", "general"]);
 
-  const { setMessagePathDropConfig } = usePanelContext();
+  const { id: panelId, setMessagePathDropConfig } = usePanelContext();
+  const { getSelectedPanelIds } = useSelectedPanels();
   const draggingRef = useRef(false);
+  const suppressNextClickRef = useRef(false);
+  const legacyZoomModeRef = useRef<ZoomMode>("x");
+  const [hoveredAxisRegion, setHoveredAxisRegion] = useState<AxisRegion>("chart");
+  const [isBoxZoomActive, setIsBoxZoomActive] = useState(false);
+  const isBoxZoomActiveRef = useRef(false);
+  isBoxZoomActiveRef.current = isBoxZoomActive;
+  const [isMeasureMode, setIsMeasureMode] = useState(false);
+  const isMeasureModeRef = useRef(false);
+  isMeasureModeRef.current = isMeasureMode;
+  const [measurementPoints, setMeasurementPoints] = useState<MeasurementPoint[]>([]);
+  const measurementPointsRef = useRef<MeasurementPoint[]>([]);
+  measurementPointsRef.current = measurementPoints;
+  const [hoveredChartSeriesIndex, setHoveredChartSeriesIndex] = useState<number | undefined>(
+    undefined,
+  );
+  const [hoveredLegendSeriesIndex, setHoveredLegendSeriesIndex] = useState<number | undefined>(
+    undefined,
+  );
+  const [boxZoomDrag, setBoxZoomDrag] = useState<BoxZoomDragState | undefined>(undefined);
+  const boxZoomDragRef = useRef<BoxZoomDragState | undefined>(undefined);
+  boxZoomDragRef.current = boxZoomDrag;
+  const panRecognizerRef = useRef<PanRecognizer | undefined>(undefined);
+
+  useEffect(() => {
+    setMeasurementPoints([]);
+  }, [playerId, xAxisMode]);
+
+  useEffect(() => {
+    return () => {
+      if (activeHoveredPlotPanelId === panelId) {
+        activeHoveredPlotPanelId = undefined;
+      }
+    };
+  }, [panelId]);
 
   useEffect(() => {
     setMessagePathDropConfig({
@@ -225,20 +303,95 @@ export function Plot(props: Props): React.JSX.Element {
   const setHoverValue = useSetHoverValue();
   const clearHoverValue = useClearHoverValue();
 
-  const onClickPath = useCallback((index: number) => {
-    setFocusedPath(["paths", String(index)]);
-  }, []);
+  const onClickPath = useCallback(
+    (index: number, field?: "color") => {
+      saveConfig((prevConfig) => {
+        const target = prevConfig.paths[index];
+        if (target?.expansionState !== "collapsed") {
+          return prevConfig;
+        }
+        const nextPaths = prevConfig.paths.slice();
+        nextPaths[index] = { ...target, expansionState: "expanded" };
+        return { ...prevConfig, paths: nextPaths };
+      });
+      setFocusedPath(
+        field != undefined ? ["paths", String(index), field] : ["paths", String(index)],
+      );
+    },
+    [saveConfig],
+  );
 
   const getMessagePipelineState = useMessagePipelineGetter();
   const onClick = useCallback(
     (event: React.MouseEvent<HTMLElement>): void => {
-      // If we started a drag we should not register a seek
-      if (draggingRef.current) {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+
+      // If we started a drag or box zoom is active, we should not register a click action
+      if (draggingRef.current || isBoxZoomActiveRef.current) {
+        return;
+      }
+
+      if (!coordinator) {
+        return;
+      }
+
+      const rect = event.currentTarget.getBoundingClientRect();
+      const canvasX = event.clientX - rect.left;
+      const canvasY = event.clientY - rect.top;
+
+      if (isMeasureModeRef.current) {
+        const scales = coordinator.getLatestScales();
+        if (!scales) {
+          return;
+        }
+        const { chartArea } = scales;
+        if (
+          canvasX < chartArea.left ||
+          canvasX > chartArea.right ||
+          canvasY < chartArea.top ||
+          canvasY > chartArea.bottom
+        ) {
+          return;
+        }
+
+        const activeCoordinator = coordinator;
+        void (async () => {
+          const elements = await renderer?.getElementsAtPixel({ x: canvasX, y: canvasY });
+          if (!isMounted() || coordinatorRef.current !== activeCoordinator) {
+            return;
+          }
+
+          const closest = elements?.[0];
+          let snapped: MeasurementPoint | undefined;
+          if (
+            closest != undefined &&
+            (closest.distancePx == undefined || closest.distancePx <= MEASURE_SNAP_MAX_DISTANCE_PX)
+          ) {
+            snapped = {
+              x: closest.data.x,
+              y: closest.data.y,
+              value: closest.data.value ?? closest.data.y,
+              configIndex: closest.configIndex,
+            };
+          } else {
+            const fallback = activeCoordinator.getValueAtPixel({ x: canvasX, y: canvasY });
+            if (fallback) {
+              snapped = { x: fallback.x, y: fallback.y };
+            }
+          }
+
+          if (snapped) {
+            setMeasurementPoints((prev) => nextMeasurementPoints(prev, snapped));
+          }
+        })();
         return;
       }
 
       // Only timestamp plots support click-to-seek
-      if (xAxisMode !== "timestamp" || !coordinator) {
+      if (xAxisMode !== "timestamp") {
         return;
       }
 
@@ -251,16 +404,13 @@ export function Plot(props: Props): React.JSX.Element {
         return;
       }
 
-      const rect = event.currentTarget.getBoundingClientRect();
-      const mouseX = event.clientX - rect.left;
-
-      const seekSeconds = coordinator.getXValueAtPixel(mouseX);
+      const seekSeconds = coordinator.getXValueAtPixel(canvasX);
       // Avoid normalizing a negative time if the clicked point had x < 0.
       if (seekSeconds >= 0) {
         seekPlayback(addTimes(start, fromSec(seekSeconds)));
       }
     },
-    [coordinator, getMessagePipelineState, xAxisMode],
+    [coordinator, getMessagePipelineState, isMounted, renderer, xAxisMode],
   );
 
   const getPanelContextMenuItems = useCallback(() => {
@@ -454,34 +604,80 @@ export function Plot(props: Props): React.JSX.Element {
     };
   }, [canvasDiv, datasetsBuilder, renderer]);
 
+  const defaultWheelZoomMode: ZoomMode =
+    xAxisMode === "custom" || xAxisMode === "currentCustom" ? "xy" : "x";
+
   const onWheel = useCallback(
     (event: React.WheelEvent<HTMLElement>) => {
       if (!coordinator) {
         return;
       }
 
+      const effectiveDeltaY = resolveWheelZoomDelta({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        shiftKey: event.shiftKey,
+      });
+      if (effectiveDeltaY == undefined) {
+        return;
+      }
+
       const boundingRect = event.currentTarget.getBoundingClientRect();
+      const zoomMode = resolveWheelZoomMode({
+        point: {
+          x: event.clientX - boundingRect.left,
+          y: event.clientY - boundingRect.top,
+        },
+        scales: coordinator.getLatestScales(),
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        legacyZoomMode: legacyZoomModeRef.current,
+        defaultMode: defaultWheelZoomMode,
+      });
+
       coordinator.addInteractionEvent({
         type: "wheel",
         cancelable: false,
-        deltaY: event.deltaY,
+        deltaY: effectiveDeltaY,
         deltaX: event.deltaX,
         clientX: event.clientX,
         clientY: event.clientY,
         boundingClientRect: boundingRect.toJSON(),
+        zoomMode,
       });
     },
-    [coordinator],
+    [coordinator, defaultWheelZoomMode],
   );
 
   const mousePresentRef = useRef(false);
 
   const buildTooltip = useMemo(() => {
     return debouncePromise(async (args: ElementAtPixelArgs) => {
-      const elements = await renderer?.getElementsAtPixel({
-        x: args.canvasX,
-        y: args.canvasY,
-      });
+      const scales = coordinator?.getLatestScales();
+      const inChartArea =
+        scales != undefined &&
+        args.canvasX >= scales.chartArea.left &&
+        args.canvasX <= scales.chartArea.right &&
+        args.canvasY >= scales.chartArea.top &&
+        args.canvasY <= scales.chartArea.bottom;
+      const hoverX =
+        xAxisMode === "timestamp" && coordinator
+          ? coordinator.getXValueAtPixel(args.canvasX)
+          : undefined;
+      const shouldQueryLatched =
+        xAxisMode === "timestamp" &&
+        inChartArea &&
+        coordinator != undefined &&
+        hoverX != undefined &&
+        Number.isFinite(hoverX);
+
+      const [elements, latchedValues] = await Promise.all([
+        renderer?.getElementsAtPixel({
+          x: args.canvasX,
+          y: args.canvasY,
+        }),
+        shouldQueryLatched ? coordinator.getLatchedValuesAtX(hoverX) : Promise.resolve([]),
+      ]);
 
       if (!isMounted()) {
         return;
@@ -489,38 +685,75 @@ export function Plot(props: Props): React.JSX.Element {
 
       // Looking up a tooltip is an async operation so the mouse might leave the component while
       // that is happening and we need to avoid showing a tooltip.
-      if (!elements || elements.length === 0 || !mousePresentRef.current) {
+      if (!mousePresentRef.current) {
+        setHoveredChartSeriesIndex(undefined);
+        setActiveTooltip(undefined);
+        return;
+      }
+
+      const directElements = elements ?? [];
+      const closestElement = directElements[0];
+      if (
+        closestElement != undefined &&
+        (closestElement.distancePx == undefined ||
+          closestElement.distancePx <= HOVER_HIGHLIGHT_MAX_DISTANCE_PX)
+      ) {
+        setHoveredChartSeriesIndex(closestElement.configIndex);
+      } else {
+        setHoveredChartSeriesIndex(undefined);
+      }
+
+      if (directElements.length === 0 && latchedValues.length === 0) {
         setActiveTooltip(undefined);
         return;
       }
 
       // Format the hovered playback timestamp using the global display mode
       let playbackTimeString: string | undefined = undefined;
-      if (xAxisMode === "timestamp" && coordinator) {
+      if (xAxisMode === "timestamp" && hoverX != undefined) {
         const {
           playerState: { activeData: { startTime: start } = {} },
         } = getMessagePipelineState();
 
-        if (start) {
-          const seconds = coordinator.getXValueAtPixel(args.canvasX);
-          if (seconds >= 0) {
-            const absoluteTime = addTimes(start, fromSec(seconds));
-            playbackTimeString = formatTime(absoluteTime);
-          }
+        if (start && hoverX >= 0) {
+          const absoluteTime = addTimes(start, fromSec(hoverX));
+          playbackTimeString = formatTime(absoluteTime);
         }
       }
 
       const tooltipItems: TimeBasedChartTooltipData[] = [];
+      const hitConfigIndices = new Set<number>();
 
-      for (const element of elements) {
+      for (const element of directElements) {
         const value = element.data.value ?? element.data.y;
         const tooltipValue = typeof value === "object" && isTime(value) ? toSec(value) : value;
+        hitConfigIndices.add(element.configIndex);
 
         tooltipItems.push({
           configIndex: element.configIndex,
           value: tooltipValue,
           timeLabel: playbackTimeString,
         });
+      }
+
+      if (hoverX != undefined && Number.isFinite(hoverX)) {
+        for (const latched of latchedValues) {
+          if (hitConfigIndices.has(latched.configIndex)) {
+            continue;
+          }
+          const tooltipValue =
+            typeof latched.value === "object" && isTime(latched.value)
+              ? toSec(latched.value)
+              : latched.value;
+          const ageSeconds = Math.max(0, hoverX - latched.x);
+          tooltipItems.push({
+            configIndex: latched.configIndex,
+            value: tooltipValue,
+            timeLabel: playbackTimeString,
+            latched: true,
+            latchedAgeLabel: t("latchedAgo", { age: formatLatchedAge(ageSeconds) }),
+          });
+        }
       }
 
       if (tooltipItems.length === 0) {
@@ -534,7 +767,7 @@ export function Plot(props: Props): React.JSX.Element {
         data: tooltipItems,
       });
     });
-  }, [renderer, isMounted, xAxisMode, coordinator, getMessagePipelineState, formatTime]);
+  }, [renderer, isMounted, xAxisMode, coordinator, getMessagePipelineState, formatTime, t]);
 
   // Extract the bounding client rect from currentTarget before calling the debounced function
   // because react re-uses the SyntheticEvent objects.
@@ -542,20 +775,31 @@ export function Plot(props: Props): React.JSX.Element {
     (event: React.MouseEvent<HTMLElement>) => {
       mousePresentRef.current = true;
       const boundingRect = event.currentTarget.getBoundingClientRect();
+      const canvasX = event.clientX - boundingRect.left;
+      const canvasY = event.clientY - boundingRect.top;
+
+      if (boxZoomDragRef.current != undefined) {
+        return;
+      }
+
+      const nextRegion = getAxisRegionAtPoint(
+        { x: canvasX, y: canvasY },
+        coordinator?.getLatestScales(),
+      );
+      setHoveredAxisRegion((prev) => (prev === nextRegion ? prev : nextRegion));
+
       buildTooltip({
         clientX: event.clientX,
         clientY: event.clientY,
-        canvasX: event.clientX - boundingRect.left,
-        canvasY: event.clientY - boundingRect.top,
+        canvasX,
+        canvasY,
       });
 
       if (!coordinator) {
         return;
       }
 
-      const rect = event.currentTarget.getBoundingClientRect();
-      const mouseX = event.clientX - rect.left;
-      const seconds = coordinator.getXValueAtPixel(mouseX);
+      const seconds = coordinator.getXValueAtPixel(canvasX);
 
       setHoverValue({
         componentId: subscriberId,
@@ -568,9 +812,192 @@ export function Plot(props: Props): React.JSX.Element {
 
   const onMouseOut = useCallback(() => {
     mousePresentRef.current = false;
+    setHoveredAxisRegion("chart");
+    setHoveredChartSeriesIndex(undefined);
     setActiveTooltip(undefined);
     clearHoverValue(subscriberId);
   }, [clearHoverValue, subscriberId]);
+
+  const cancelBoxZoomDrag = useCallback((options?: { suppressTrailingClick?: boolean }) => {
+    if (boxZoomDragRef.current == undefined) {
+      return;
+    }
+    boxZoomDragRef.current = undefined;
+    setBoxZoomDrag(undefined);
+    draggingRef.current = false;
+    if (options?.suppressTrailingClick === true) {
+      suppressNextClickRef.current = true;
+    }
+  }, []);
+
+  const exitBoxZoomMode = useCallback(
+    (options?: { suppressTrailingClick?: boolean }) => {
+      cancelBoxZoomDrag(options);
+      setIsBoxZoomActive(false);
+    },
+    [cancelBoxZoomDrag],
+  );
+
+  const toggleBoxZoom = useCallback(() => {
+    setIsBoxZoomActive((prev) => {
+      if (prev) {
+        cancelBoxZoomDrag();
+        return false;
+      }
+      setIsMeasureMode(false);
+      return true;
+    });
+  }, [cancelBoxZoomDrag]);
+
+  const clearMeasurement = useCallback(() => {
+    setMeasurementPoints([]);
+    setIsMeasureMode(false);
+  }, []);
+
+  const toggleMeasureMode = useCallback(() => {
+    setIsMeasureMode((prev) => {
+      if (prev) {
+        return false;
+      }
+      exitBoxZoomMode();
+      return true;
+    });
+  }, [exitBoxZoomMode]);
+
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      cancelBoxZoomDrag();
+      legacyZoomModeRef.current = "x";
+    };
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [cancelBoxZoomDrag]);
+
+  useEffect(() => {
+    cancelBoxZoomDrag();
+    setHoveredChartSeriesIndex(undefined);
+  }, [cancelBoxZoomDrag, coordinator]);
+
+  const onPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      suppressNextClickRef.current = false;
+      if (!isBoxZoomActiveRef.current || event.button !== 0 || !coordinator) {
+        return;
+      }
+      const scales = coordinator.getLatestScales();
+      if (!scales) {
+        return;
+      }
+
+      const boundingRect = event.currentTarget.getBoundingClientRect();
+      const start = clampPointToChartArea(
+        {
+          x: event.clientX - boundingRect.left,
+          y: event.clientY - boundingRect.top,
+        },
+        scales.chartArea,
+      );
+      event.currentTarget.setPointerCapture(event.pointerId);
+      draggingRef.current = true;
+      setHoveredChartSeriesIndex(undefined);
+      setActiveTooltip(undefined);
+      clearHoverValue(subscriberId);
+      setBoxZoomDrag({
+        pointerId: event.pointerId,
+        start,
+        current: start,
+        mode: resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey }),
+      });
+    },
+    [clearHoverValue, coordinator, subscriberId],
+  );
+
+  const onPointerMove = useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      const drag = boxZoomDragRef.current;
+      if (drag?.pointerId !== event.pointerId || !coordinator) {
+        return;
+      }
+      const scales = coordinator.getLatestScales();
+      if (!scales) {
+        return;
+      }
+
+      const boundingRect = event.currentTarget.getBoundingClientRect();
+      const current = clampPointToChartArea(
+        {
+          x: event.clientX - boundingRect.left,
+          y: event.clientY - boundingRect.top,
+        },
+        scales.chartArea,
+      );
+      const mode = resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey });
+      setBoxZoomDrag((prev) =>
+        prev?.pointerId === event.pointerId ? { ...prev, current, mode } : prev,
+      );
+    },
+    [coordinator],
+  );
+
+  const onPointerUp = useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      const drag = boxZoomDragRef.current;
+      if (drag?.pointerId !== event.pointerId) {
+        return;
+      }
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+
+      const scales = coordinator?.getLatestScales();
+      boxZoomDragRef.current = undefined;
+      setBoxZoomDrag(undefined);
+
+      if (scales && coordinator) {
+        const boundingRect = event.currentTarget.getBoundingClientRect();
+        const end = clampPointToChartArea(
+          {
+            x: event.clientX - boundingRect.left,
+            y: event.clientY - boundingRect.top,
+          },
+          scales.chartArea,
+        );
+        const mode = resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey });
+        const bounds = computeBoxZoomBounds({
+          start: drag.start,
+          end,
+          scales,
+          mode,
+        });
+        if (bounds) {
+          coordinator.setInteractionBounds(bounds);
+          setIsBoxZoomActive(false);
+        }
+      }
+
+      // Delay clearing draggingRef so the trailing click event does not trigger click-to-seek.
+      setTimeout(() => {
+        draggingRef.current = false;
+      }, 0);
+    },
+    [coordinator],
+  );
+
+  const onPointerCancel = useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      const drag = boxZoomDragRef.current;
+      if (drag?.pointerId !== event.pointerId) {
+        return;
+      }
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      cancelBoxZoomDrag();
+    },
+    [cancelBoxZoomDrag],
+  );
 
   const { colorsByDatasetIndex, labelsByDatasetIndex } = useMemo(() => {
     const labels: Record<string, string> = {};
@@ -588,6 +1015,12 @@ export function Plot(props: Props): React.JSX.Element {
     };
   }, [config.paths]);
 
+  const highlightedSeriesIndex = hoveredLegendSeriesIndex ?? hoveredChartSeriesIndex;
+
+  useEffect(() => {
+    coordinator?.setHighlightedSeriesIndex(highlightedSeriesIndex);
+  }, [coordinator, highlightedSeriesIndex]);
+
   const numSeries = config.paths.length;
   const tooltipContent = useMemo(() => {
     return activeTooltip ? (
@@ -596,9 +1029,16 @@ export function Plot(props: Props): React.JSX.Element {
         multiDataset={numSeries > 1}
         colorsByConfigIndex={colorsByDatasetIndex}
         labelsByConfigIndex={labelsByDatasetIndex}
+        highlightedConfigIndex={highlightedSeriesIndex}
       />
     ) : undefined;
-  }, [activeTooltip, colorsByDatasetIndex, labelsByDatasetIndex, numSeries]);
+  }, [
+    activeTooltip,
+    colorsByDatasetIndex,
+    highlightedSeriesIndex,
+    labelsByDatasetIndex,
+    numSeries,
+  ]);
 
   // panning
   useEffect(() => {
@@ -608,9 +1048,14 @@ export function Plot(props: Props): React.JSX.Element {
 
     const hammerManager = new Hammer.Manager(canvasDiv);
     const threshold = 10;
-    hammerManager.add(new Hammer.Pan({ threshold }));
+    const panRecognizer = new Hammer.Pan({ threshold, enable: !isBoxZoomActiveRef.current });
+    hammerManager.add(panRecognizer);
+    panRecognizerRef.current = panRecognizer;
 
     hammerManager.on("panstart", (event) => {
+      if (isBoxZoomActiveRef.current) {
+        return;
+      }
       draggingRef.current = true;
       const boundingRect = event.target.getBoundingClientRect();
       coordinator.addInteractionEvent({
@@ -627,6 +1072,9 @@ export function Plot(props: Props): React.JSX.Element {
     });
 
     hammerManager.on("panmove", (event) => {
+      if (isBoxZoomActiveRef.current) {
+        return;
+      }
       const boundingRect = event.target.getBoundingClientRect();
       coordinator.addInteractionEvent({
         type: "panmove",
@@ -638,6 +1086,9 @@ export function Plot(props: Props): React.JSX.Element {
     });
 
     hammerManager.on("panend", (event) => {
+      if (isBoxZoomActiveRef.current) {
+        return;
+      }
       const boundingRect = event.target.getBoundingClientRect();
       coordinator.addInteractionEvent({
         type: "panend",
@@ -655,9 +1106,14 @@ export function Plot(props: Props): React.JSX.Element {
     });
 
     return () => {
+      panRecognizerRef.current = undefined;
       hammerManager.destroy();
     };
   }, [canvasDiv, coordinator]);
+
+  useEffect(() => {
+    panRecognizerRef.current?.set({ enable: !isBoxZoomActive });
+  }, [isBoxZoomActive]);
 
   const rangePlanningInputs = useDeepMemo({
     paths: series.map(({ enabled, timestampMethod, value }) => ({
@@ -667,13 +1123,7 @@ export function Plot(props: Props): React.JSX.Element {
     })),
     globalVariables,
     xAxisMode,
-    xAxisPath:
-      xAxisPath == undefined
-        ? undefined
-        : {
-            enabled: (xAxisPath as { enabled?: boolean }).enabled ?? true,
-            value: xAxisPath.value,
-          },
+    xAxisPath: xAxisPath == undefined ? undefined : { value: xAxisPath.value },
   });
   const subscriptionPlans = useMemo(
     () =>
@@ -896,6 +1346,19 @@ export function Plot(props: Props): React.JSX.Element {
   }, [coordinator, globalBounds, shouldSync, subscriberId]);
 
   useEffect(() => {
+    if (!coordinator) {
+      setCanReset(false);
+      return;
+    }
+
+    coordinator.on("viewportChange", setCanReset);
+    return () => {
+      coordinator.off("viewportChange", setCanReset);
+      setCanReset(false);
+    };
+  }, [coordinator]);
+
+  useEffect(() => {
     if (!coordinator || !shouldSync) {
       return;
     }
@@ -909,10 +1372,8 @@ export function Plot(props: Props): React.JSX.Element {
       });
     };
     coordinator.on("timeseriesBounds", onTimeseriesBounds);
-    coordinator.on("viewportChange", setCanReset);
     return () => {
       coordinator.off("timeseriesBounds", onTimeseriesBounds);
-      coordinator.off("viewportChange", setCanReset);
     };
   }, [coordinator, setGlobalBounds, shouldSync, subscriberId]);
 
@@ -927,6 +1388,17 @@ export function Plot(props: Props): React.JSX.Element {
       setGlobalBounds(undefined);
     }
   }, [coordinator, setGlobalBounds, shouldSync]);
+
+  const toggleLegend = useCallback(() => {
+    saveConfig({ showLegend: !showLegend });
+  }, [saveConfig, showLegend]);
+
+  const isShortcutTarget = useCallback(() => {
+    if (activeHoveredPlotPanelId != undefined) {
+      return activeHoveredPlotPanelId === panelId;
+    }
+    return getSelectedPanelIds().includes(panelId);
+  }, [getSelectedPanelIds, panelId]);
 
   const hoveredValuesBySeriesIndex = useMemo(() => {
     if (!config.showPlotValuesInLegend) {
@@ -945,26 +1417,227 @@ export function Plot(props: Props): React.JSX.Element {
     return values;
   }, [activeTooltip, config.paths.length, config.showPlotValuesInLegend]);
 
-  const { keyDownHandlers, keyUphandlers } = useMemo(() => {
+  const { keyDownHandlers, keyUpHandlers } = useMemo(() => {
+    const syncDragModifiers = (event: KeyboardEvent) => {
+      if (boxZoomDragRef.current != undefined) {
+        const nextMode = resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey });
+        setBoxZoomDrag((prev) => (prev ? { ...prev, mode: nextMode } : prev));
+      }
+      return false;
+    };
+
     return {
       keyDownHandlers: {
-        v: () => {
-          coordinator?.setZoomMode("y");
+        KeyZ: (event: KeyboardEvent) => {
+          if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey ||
+            event.shiftKey ||
+            !isShortcutTarget()
+          ) {
+            return false;
+          }
+          toggleBoxZoom();
+          return true;
         },
-        b: () => {
-          coordinator?.setZoomMode("xy");
+        KeyM: (event: KeyboardEvent) => {
+          if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey ||
+            event.shiftKey ||
+            !isShortcutTarget()
+          ) {
+            return false;
+          }
+          toggleMeasureMode();
+          return true;
         },
+        KeyR: (event: KeyboardEvent) => {
+          if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey ||
+            event.shiftKey ||
+            !isShortcutTarget()
+          ) {
+            return false;
+          }
+          onResetView();
+          return true;
+        },
+        Escape: () => {
+          if (isBoxZoomActiveRef.current || boxZoomDragRef.current != undefined) {
+            exitBoxZoomMode({ suppressTrailingClick: true });
+            return true;
+          }
+          if (isMeasureModeRef.current || measurementPointsRef.current.length > 0) {
+            clearMeasurement();
+            return true;
+          }
+          return false;
+        },
+        KeyV: (event: KeyboardEvent) => {
+          if (event.metaKey || event.ctrlKey || event.altKey || !isShortcutTarget()) {
+            return false;
+          }
+          legacyZoomModeRef.current = "y";
+          return true;
+        },
+        KeyB: (event: KeyboardEvent) => {
+          if (event.metaKey || event.ctrlKey || event.altKey || !isShortcutTarget()) {
+            return false;
+          }
+          legacyZoomModeRef.current = "xy";
+          return true;
+        },
+        Alt: syncDragModifiers,
+        Shift: syncDragModifiers,
       },
-      keyUphandlers: {
-        v: () => {
-          coordinator?.setZoomMode("x");
+      keyUpHandlers: {
+        KeyV: () => {
+          legacyZoomModeRef.current = "x";
+          return false;
         },
-        b: () => {
-          coordinator?.setZoomMode("x");
+        KeyB: () => {
+          legacyZoomModeRef.current = "x";
+          return false;
         },
+        Alt: syncDragModifiers,
+        Shift: syncDragModifiers,
       },
     };
-  }, [coordinator]);
+  }, [
+    clearMeasurement,
+    exitBoxZoomMode,
+    isShortcutTarget,
+    onResetView,
+    toggleBoxZoom,
+    toggleMeasureMode,
+  ]);
+
+  const toolbarIcons = useMemo(
+    () => (
+      <>
+        <ToolbarIconButton
+          data-testid="plot-box-zoom-button"
+          className={isBoxZoomActive ? classes.toolbarButtonActive : undefined}
+          title={isBoxZoomActive ? `${t("cancelZoomTool")} (Esc)` : `${t("zoomTool")} (Z)`}
+          aria-label={t("zoomTool")}
+          aria-pressed={isBoxZoomActive}
+          onClick={toggleBoxZoom}
+        >
+          {isBoxZoomActive ? <ZoomIn20Filled /> : <ZoomIn20Regular />}
+        </ToolbarIconButton>
+        <ToolbarIconButton
+          data-testid="plot-measure-button"
+          className={isMeasureMode ? classes.toolbarButtonActive : undefined}
+          title={isMeasureMode ? `${t("exitMeasureTool")} (Esc)` : `${t("measureTool")} (M)`}
+          aria-label={t("measureTool")}
+          aria-pressed={isMeasureMode}
+          onClick={toggleMeasureMode}
+        >
+          {isMeasureMode ? <Ruler20Filled /> : <Ruler20Regular />}
+        </ToolbarIconButton>
+        <ToolbarIconButton
+          data-testid="plot-reset-view-button"
+          title={`${t("resetView")} (R)`}
+          aria-label={t("resetView")}
+          disabled={!canReset}
+          onClick={onResetView}
+        >
+          <ArrowReset20Regular />
+        </ToolbarIconButton>
+        {legendDisplay !== "none" && (
+          <ToolbarIconButton
+            data-testid="plot-legend-toggle-button"
+            className={showLegend ? classes.toolbarButtonActive : undefined}
+            title={showLegend ? t("hideLegend") : t("showLegend")}
+            aria-label={showLegend ? t("hideLegend") : t("showLegend")}
+            aria-pressed={showLegend}
+            onClick={toggleLegend}
+          >
+            {showLegend ? <TextBulletListLtr20Filled /> : <TextBulletListLtr20Regular />}
+          </ToolbarIconButton>
+        )}
+      </>
+    ),
+    [
+      canReset,
+      classes.toolbarButtonActive,
+      isBoxZoomActive,
+      isMeasureMode,
+      legendDisplay,
+      onResetView,
+      showLegend,
+      t,
+      toggleBoxZoom,
+      toggleLegend,
+      toggleMeasureMode,
+    ],
+  );
+
+  const canvasCursor = useMemo(() => {
+    if (boxZoomDrag != undefined || isMeasureMode) {
+      return "crosshair";
+    }
+    if (isBoxZoomActive) {
+      return "zoom-in";
+    }
+    if (hoveredAxisRegion === "x") {
+      return "ew-resize";
+    }
+    if (hoveredAxisRegion === "y") {
+      return "ns-resize";
+    }
+    return "crosshair";
+  }, [boxZoomDrag, hoveredAxisRegion, isBoxZoomActive, isMeasureMode]);
+
+  const formatMeasurementXValue = useCallback(
+    (x: number): string => {
+      if (xAxisMode === "timestamp") {
+        const {
+          playerState: { activeData: { startTime: start } = {} },
+        } = getMessagePipelineState();
+        if (start && x >= 0) {
+          return formatTime(addTimes(start, fromSec(x)));
+        }
+      }
+      return formatMeasurementNumber(x);
+    },
+    [formatTime, getMessagePipelineState, xAxisMode],
+  );
+
+  const onCanvasDoubleClick = useCallback(() => {
+    if (isMeasureModeRef.current) {
+      return;
+    }
+    onResetView();
+  }, [onResetView]);
+
+  const latestScales = coordinator?.getLatestScales();
+  const boxZoomRect = useMemo(() => {
+    if (!boxZoomDrag || !latestScales) {
+      return undefined;
+    }
+    return computeBoxZoomRect({
+      start: boxZoomDrag.start,
+      end: boxZoomDrag.current,
+      chartArea: latestScales.chartArea,
+      mode: boxZoomDrag.mode,
+    });
+  }, [boxZoomDrag, latestScales]);
+
+  const handlePanelMouseEnter = useCallback(() => {
+    activeHoveredPlotPanelId = panelId;
+  }, [panelId]);
+
+  const handlePanelMouseLeave = useCallback(() => {
+    if (activeHoveredPlotPanelId === panelId) {
+      activeHoveredPlotPanelId = undefined;
+    }
+  }, [panelId]);
 
   return (
     <Stack
@@ -973,8 +1646,10 @@ export function Plot(props: Props): React.JSX.Element {
       justifyContent="center"
       overflow="hidden"
       position="relative"
+      onMouseEnter={handlePanelMouseEnter}
+      onMouseLeave={handlePanelMouseLeave}
     >
-      <PanelToolbar />
+      <PanelToolbar additionalIcons={toolbarIcons} />
       {xAxisMode === "timestamp" && timeFormat === "REL" && (
         <Typography variant="caption" className={classes.layout1}>
           {t("general:relativeTimeSeconds")}
@@ -999,12 +1674,14 @@ export function Plot(props: Props): React.JSX.Element {
             sidebarDimension={sidebarDimension}
             showValues={config.showPlotValuesInLegend}
             hoveredValuesBySeriesIndex={hoveredValuesBySeriesIndex}
+            highlightedSeriesIndex={highlightedSeriesIndex}
+            onHoverSeries={setHoveredLegendSeriesIndex}
           />
         )}
         <Tooltip
           arrow={false}
           classes={{ tooltip: classes.tooltip }}
-          open={tooltipContent != undefined}
+          open={tooltipContent != undefined && boxZoomDrag == undefined}
           placement="right"
           title={tooltipContent ?? <></>}
           disableInteractive
@@ -1019,12 +1696,39 @@ export function Plot(props: Props): React.JSX.Element {
           <div className={classes.verticalBarWrapper}>
             <div
               className={classes.canvasDiv}
+              style={{ cursor: canvasCursor }}
               ref={setCanvasDiv}
               onWheel={onWheel}
               onMouseMove={onMouseMove}
               onMouseOut={onMouseOut}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerCancel}
               onClick={onClick}
-              onDoubleClick={onResetView}
+              onDoubleClick={onCanvasDoubleClick}
+            />
+            {boxZoomRect && (
+              <div
+                data-testid="plot-box-zoom-rect"
+                className={classes.boxZoomRect}
+                style={{
+                  left: boxZoomRect.left,
+                  top: boxZoomRect.top,
+                  width: boxZoomRect.width,
+                  height: boxZoomRect.height,
+                }}
+              />
+            )}
+            <PlotMeasurementOverlay
+              coordinator={coordinator}
+              points={measurementPoints}
+              xAxisMode={xAxisMode}
+              colorsByConfigIndex={colorsByDatasetIndex}
+              labelsByConfigIndex={labelsByDatasetIndex}
+              formatXValue={formatMeasurementXValue}
+              legendDisplay={legendDisplay}
+              onClear={clearMeasurement}
             />
             <VerticalBars
               coordinator={coordinator}
@@ -1033,21 +1737,9 @@ export function Plot(props: Props): React.JSX.Element {
             />
           </div>
         </Tooltip>
-        {canReset && (
-          <div className={classes.resetZoomButton}>
-            <Button
-              variant="contained"
-              color="inherit"
-              title="(shortcut: double-click)"
-              onClick={onResetView}
-            >
-              {t("resetView")}
-            </Button>
-          </div>
-        )}
         <PanelContextMenu getItems={getPanelContextMenuItems} />
       </Stack>
-      <KeyListener global keyDownHandlers={keyDownHandlers} keyUpHandlers={keyUphandlers} />
+      <KeyListener global keyDownHandlers={keyDownHandlers} keyUpHandlers={keyUpHandlers} />
     </Stack>
   );
 }
