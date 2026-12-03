@@ -5,6 +5,12 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { create } from "@bufbuild/protobuf";
+import { FileSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/resources/file_pb";
+import { ListFilesResponseSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/services/file_pb";
+import { McapWriter } from "@mcap/core";
+
+import { TempBuffer } from "@foxglove/mcap-support";
 import {
   IterablePlayer,
   WorkerIterableSource,
@@ -14,6 +20,7 @@ import {
 import CoSceneDataPlatformDataSourceFactory, {
   buildManifestUrl,
 } from "./CoSceneDataPlatformDataSourceFactory";
+import { DEFAULT_DIRECT_MINI_MCAP_MAX_BYTES, MCAP_TAIL_BYTES } from "./createDirectMiniMcapPlayer";
 import {
   COSCENE_VIZ_DATA_BASE_URL,
   ManifestStorageSource,
@@ -290,6 +297,373 @@ describe("CoSceneDataPlatformDataSourceFactory manifest storage selection", () =
 
     expect(mockWorkerSerializedIterableSource.mock.calls[0]?.[0]).toMatchObject({
       initArgs: { params: { url: manifestUrl, profile: "hd15" } },
+    });
+  });
+});
+
+async function createIndexedMcapFixture(): Promise<Uint8Array> {
+  const buffer = new TempBuffer();
+  const writer = new McapWriter({ writable: buffer, useChunks: true, useSummaryOffsets: true });
+  await writer.start({ library: "test", profile: "ros2" });
+  const schemaId = await writer.registerSchema({
+    name: "std_msgs/msg/String",
+    encoding: "ros2msg",
+    data: new TextEncoder().encode("string data\n"),
+  });
+  const channelId = await writer.registerChannel({
+    schemaId,
+    topic: "/chatter",
+    messageEncoding: "cdr",
+    metadata: new Map(),
+  });
+  await writer.addMessage({
+    channelId,
+    sequence: 1,
+    logTime: 1_700_000_000_000_000_000n,
+    publishTime: 1_700_000_000_000_000_000n,
+    data: new Uint8Array([1, 2, 3, 4]),
+  });
+  await writer.end();
+  return buffer.get();
+}
+
+describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () => {
+  const originalFetch = global.fetch;
+  const recordName = "warehouses/warehouse-id/projects/project-id/records/record-id";
+  const miniFileName = `${recordName}/files/drive.mini.mcap`;
+  const preSignedUrl = "https://storage.example.com/drive.mini.mcap?sig=direct";
+
+  beforeEach(() => {
+    mockGetAppConfig.mockReturnValue({
+      OBJECT_STORAGE_BASE_URL: undefined,
+      DIRECT_MINI_MCAP_ENABLED: true,
+    });
+    mockGetWebBasePathname.mockReturnValue("/viz");
+    mockIterablePlayer.mockClear();
+    mockWorkerIterableSource.mockClear();
+    mockWorkerSerializedIterableSource.mockClear();
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  function mockDirectProbeFetch(
+    mcapBytes: Uint8Array,
+    options?: { manifestExists?: boolean },
+  ): jest.Mock {
+    return jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (init?.method === "HEAD" && url.endsWith("/manifest.json")) {
+        return { ok: options?.manifestExists === true } as Response;
+      }
+      const headers = new Headers(init?.headers);
+      if (headers.get("range") != undefined) {
+        const tail = mcapBytes.slice(mcapBytes.byteLength - MCAP_TAIL_BYTES);
+        return {
+          status: 206,
+          ok: true,
+          headers: new Headers({
+            "accept-ranges": "bytes",
+            "content-length": String(tail.byteLength),
+          }),
+          arrayBuffer: async () =>
+            tail.buffer.slice(tail.byteOffset, tail.byteOffset + tail.byteLength),
+        } as Response;
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers({
+          "accept-ranges": "bytes",
+          "content-length": String(mcapBytes.byteLength),
+        }),
+      } as Response;
+    });
+  }
+
+  function makeConsoleApi(overrides?: Record<string, unknown>) {
+    return {
+      getApiBaseInfo: () => ({
+        warehouseId: "warehouse-id",
+        projectId: "project-id",
+        recordId: "record-id",
+      }),
+      getAuthHeader: () => "Bearer token",
+      getBaseUrl: () => "https://api.example.com",
+      getBffUrl: () => "https://bff.example.com",
+      listFiles: jest.fn().mockResolvedValue(
+        create(ListFilesResponseSchema, {
+          files: [
+            create(FileSchema, {
+              name: miniFileName,
+              filename: "drive.mini.mcap",
+              sha256: "deadbeef",
+              size: 2048n,
+            }),
+          ],
+          nextPageToken: "",
+          totalSize: 1n,
+        }),
+      ),
+      generateFileDownloadUrl: jest.fn().mockResolvedValue({ preSignedUrl }),
+      ...overrides,
+    };
+  }
+
+  it("routes a single mini.mcap record directly to McapIterableSource when enabled", async () => {
+    const mcapBytes = await createIndexedMcapFixture();
+    global.fetch = mockDirectProbeFetch(mcapBytes);
+    const consoleApi = makeConsoleApi();
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: {
+        warehouseId: "warehouse-id",
+        projectId: "project-id",
+        recordId: "record-id",
+        files: [{ recordName }],
+      },
+      enablePlaybackSpillCache: true,
+    });
+
+    expect(mockWorkerSerializedIterableSource).toHaveBeenCalledTimes(1);
+    expect(mockWorkerSerializedIterableSource.mock.calls[0]?.[0]).toMatchObject({
+      initArgs: { url: preSignedUrl },
+    });
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+    expect(mockIterablePlayer.mock.calls[0]?.[0]).toMatchObject({
+      sourceId: "coscene-data-platform",
+      name: "drive.mini.mcap",
+      urlParams: { key: "short-key" },
+      enablePlaybackSpillCache: true,
+    });
+    expect(mockIterablePlayer.mock.calls[0]?.[0]?.urlParams).not.toHaveProperty("url");
+  });
+
+  it("forces fallback to getStreams when ds.profile=raw is set", async () => {
+    const mcapBytes = await createIndexedMcapFixture();
+    global.fetch = mockDirectProbeFetch(mcapBytes);
+    const consoleApi = makeConsoleApi();
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key", profile: "raw" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: {
+        warehouseId: "warehouse-id",
+        projectId: "project-id",
+        recordId: "record-id",
+        files: [{ recordName }],
+      },
+    });
+
+    expect(consoleApi.listFiles).not.toHaveBeenCalled();
+    expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to getStreams when record contains both raw .mcap and .mini.mcap", async () => {
+    const consoleApi = makeConsoleApi({
+      listFiles: jest.fn().mockResolvedValue(
+        create(ListFilesResponseSchema, {
+          files: [
+            create(FileSchema, {
+              name: `${recordName}/files/drive.mcap`,
+              filename: "drive.mcap",
+              sha256: "111",
+              size: 8192n,
+            }),
+            create(FileSchema, {
+              name: miniFileName,
+              filename: "drive.mini.mcap",
+              sha256: "222",
+              size: 2048n,
+            }),
+          ],
+          nextPageToken: "",
+          totalSize: 2n,
+        }),
+      ),
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(consoleApi.generateFileDownloadUrl).not.toHaveBeenCalled();
+    expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to getStreams when file size exceeds the direct-read limit", async () => {
+    const consoleApi = makeConsoleApi({
+      listFiles: jest.fn().mockResolvedValue(
+        create(ListFilesResponseSchema, {
+          files: [
+            create(FileSchema, {
+              name: miniFileName,
+              filename: "drive.mini.mcap",
+              sha256: "222",
+              size: BigInt(DEFAULT_DIRECT_MINI_MCAP_MAX_BYTES + 1),
+            }),
+          ],
+          nextPageToken: "",
+          totalSize: 1n,
+        }),
+      ),
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(consoleApi.generateFileDownloadUrl).not.toHaveBeenCalled();
+    expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to getStreams when presigning or direct probing fails", async () => {
+    const consoleApiPresignFail = makeConsoleApi({
+      generateFileDownloadUrl: jest.fn().mockRejectedValue(new Error("Forbidden")),
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApiPresignFail as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+
+    mockWorkerIterableSource.mockClear();
+    global.fetch = jest.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+    const consoleApiProbeFail = makeConsoleApi();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApiProbeFail as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+  });
+
+  it("keeps ShardManifest higher priority than direct mini.mcap when manifest.json exists", async () => {
+    mockGetAppConfig.mockReturnValue({
+      OBJECT_STORAGE_BASE_URL: "default-storage.example.com",
+      DIRECT_MINI_MCAP_ENABLED: true,
+    });
+    const mcapBytes = await createIndexedMcapFixture();
+    global.fetch = mockDirectProbeFetch(mcapBytes, { manifestExists: true });
+    const consoleApi = makeConsoleApi();
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(consoleApi.listFiles).not.toHaveBeenCalled();
+    expect(consoleApi.generateFileDownloadUrl).not.toHaveBeenCalled();
+    expect(mockWorkerSerializedIterableSource).toHaveBeenCalledTimes(1);
+    expect(mockWorkerSerializedIterableSource.mock.calls[0]?.[0]).toMatchObject({
+      initArgs: {
+        params: {
+          url: "https://default-storage.example.com/projects/project-id/records/record-id/manifest.json",
+        },
+      },
+    });
+  });
+
+  it("respects outbound traffic entitlement check before creating direct player", async () => {
+    const mcapBytes = await createIndexedMcapFixture();
+    global.fetch = mockDirectProbeFetch(mcapBytes);
+    const consoleApi = makeConsoleApi();
+    const checkOutboundTrafficEntitlement = jest.fn().mockReturnValue(false);
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const player = await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: { files: [{ recordName }] },
+      checkOutboundTrafficEntitlement,
+    });
+
+    expect(player).toBeUndefined();
+    expect(checkOutboundTrafficEntitlement).toHaveBeenCalledTimes(1);
+    expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+  });
+
+  it("uses direct mini.mcap when OBJECT_STORAGE_BASE_URL is set but manifest.json does not exist", async () => {
+    mockGetAppConfig.mockReturnValue({
+      OBJECT_STORAGE_BASE_URL: "default-storage.example.com",
+      DIRECT_MINI_MCAP_ENABLED: true,
+    });
+    const mcapBytes = await createIndexedMcapFixture();
+    global.fetch = mockDirectProbeFetch(mcapBytes, { manifestExists: false });
+    const consoleApi = makeConsoleApi();
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(mockWorkerSerializedIterableSource).toHaveBeenCalledTimes(1);
+    expect(mockWorkerSerializedIterableSource.mock.calls[0]?.[0]).toMatchObject({
+      initArgs: { url: preSignedUrl },
+    });
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+  });
+
+  it("allows enabling direct mini.mcap per-URL with ds.directMiniMcap=1 when config flag is off", async () => {
+    mockGetAppConfig.mockReturnValue({
+      OBJECT_STORAGE_BASE_URL: undefined,
+      DIRECT_MINI_MCAP_ENABLED: false,
+    });
+    const mcapBytes = await createIndexedMcapFixture();
+    global.fetch = mockDirectProbeFetch(mcapBytes);
+    const consoleApi = makeConsoleApi();
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "short-key", directMiniMcap: "1" },
+      consoleApi: consoleApi as never,
+      externalInitConfig: { files: [{ recordName }] },
+    });
+
+    expect(mockWorkerSerializedIterableSource).toHaveBeenCalledTimes(1);
+    expect(mockWorkerSerializedIterableSource.mock.calls[0]?.[0]).toMatchObject({
+      initArgs: { url: preSignedUrl },
     });
   });
 });

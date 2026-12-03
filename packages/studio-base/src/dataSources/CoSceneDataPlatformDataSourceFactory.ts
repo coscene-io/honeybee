@@ -7,6 +7,7 @@
 
 import { t } from "i18next";
 
+import Logger from "@foxglove/log";
 import {
   getReadAheadDurationDefaultTime,
   getRequestWindowDefaultTime,
@@ -39,10 +40,17 @@ import {
   SHARD_MODE_PARAM,
 } from "@foxglove/studio-base/util/shardManifestUrlParams";
 
+import {
+  createDirectMiniMcapPlayer,
+  isDirectMiniMcapEnabled,
+  resolveDirectMiniMcapTarget,
+} from "./createDirectMiniMcapPlayer";
 import { createShardManifestPlayer, definedUrlParams } from "./createShardManifestPlayer";
 import { buildManifestUrl, getManifestStorageBaseUrl, manifestExists } from "./manifestStorage";
 
 export { buildManifestUrl } from "./manifestStorage";
+
+const log = Logger.getLogger(__filename);
 
 interface MinimalManifest {
   profiles?: ManifestProfile[];
@@ -133,32 +141,103 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
       return;
     }
 
+    const appConfig = getAppConfig();
     const objectStorageBaseUrl = getManifestStorageBaseUrl(
       args.manifestStorageSource,
-      getAppConfig().OBJECT_STORAGE_BASE_URL,
+      appConfig.OBJECT_STORAGE_BASE_URL,
     );
     const { projectId, recordId } = consoleApi.getApiBaseInfo();
-    if (!objectStorageBaseUrl || !projectId || !recordId) {
-      return this.#createDataPlatformPlayer(args);
-    }
-
-    const manifestUrl = buildManifestUrl(objectStorageBaseUrl, projectId, recordId);
     const requestedProfile = args.params?.profile;
-    if (requestedProfile === RAW_PROFILE) {
-      return this.#createDataPlatformPlayer(args, manifestUrl);
+
+    if (objectStorageBaseUrl && projectId && recordId) {
+      const manifestUrl = buildManifestUrl(objectStorageBaseUrl, projectId, recordId);
+      if (requestedProfile === RAW_PROFILE) {
+        return this.#createDataPlatformPlayer(args, manifestUrl);
+      }
+
+      if (await manifestExists(manifestUrl)) {
+        const profile = await this.#resolveManifestProfile(manifestUrl, requestedProfile);
+        if (profile === RAW_PROFILE) {
+          return this.#createDataPlatformPlayer(withProfile(args, profile), manifestUrl);
+        }
+        // Manifest playback reads directly from object storage and is intentionally
+        // not subject to the OUTBOUND_TRAFFIC entitlement check for now.
+        return this.#createShardManifestPlayer(withProfile(args, profile), manifestUrl);
+      }
     }
 
-    if (await manifestExists(manifestUrl)) {
-      const profile = await this.#resolveManifestProfile(manifestUrl, requestedProfile);
-      if (profile === RAW_PROFILE) {
-        return this.#createDataPlatformPlayer(withProfile(args, profile), manifestUrl);
+    if (requestedProfile !== RAW_PROFILE) {
+      const directResult = await this.#tryCreateDirectMiniMcapPlayer(args, appConfig);
+      if (directResult.handled) {
+        return directResult.player;
       }
-      // Manifest playback reads directly from object storage and is intentionally
-      // not subject to the OUTBOUND_TRAFFIC entitlement check for now.
-      return this.#createShardManifestPlayer(withProfile(args, profile), manifestUrl);
     }
 
     return this.#createDataPlatformPlayer(args);
+  }
+
+  async #tryCreateDirectMiniMcapPlayer(
+    args: DataSourceFactoryInitializeArgs,
+    appConfig: ReturnType<typeof getAppConfig>,
+  ): Promise<{ handled: boolean; player?: Player }> {
+    const consoleApi = args.consoleApi;
+    if (!consoleApi) {
+      return { handled: false };
+    }
+
+    const enabled = isDirectMiniMcapEnabled({
+      params: args.params,
+      configEnabled: appConfig.DIRECT_MINI_MCAP_ENABLED,
+    });
+    if (!enabled) {
+      return { handled: false };
+    }
+
+    const resolution = await resolveDirectMiniMcapTarget({
+      consoleApi,
+      params: args.params,
+      externalInitConfig: args.externalInitConfig,
+      enabled,
+    });
+    if (resolution.status === "fallback") {
+      if (
+        resolution.reason === "file-lookup-failed" ||
+        resolution.reason === "presign-failed" ||
+        resolution.reason === "probe-failed"
+      ) {
+        log.warn(
+          `Direct mini.mcap playback unavailable (${resolution.reason}); falling back to getStreams`,
+          resolution.detail,
+        );
+      } else {
+        log.debug(
+          `Skipping direct mini.mcap playback (${resolution.reason}); falling back to getStreams`,
+          resolution.detail,
+        );
+      }
+      return { handled: false };
+    }
+
+    if (args.checkOutboundTrafficEntitlement?.() === false) {
+      return { handled: true, player: undefined };
+    }
+
+    log.info(
+      `Using direct object-storage playback for mini.mcap: ${resolution.target.displayName} (${resolution.target.sizeBytes} bytes)`,
+    );
+
+    return {
+      handled: true,
+      player: createDirectMiniMcapPlayer({
+        metricsCollector: args.metricsCollector,
+        sourceId: this.id,
+        preSignedUrl: resolution.target.preSignedUrl,
+        name: resolution.target.displayName,
+        urlParams: args.params,
+        readAheadDuration: args.readAheadDuration,
+        enablePlaybackSpillCache: args.enablePlaybackSpillCache === true,
+      }),
+    };
   }
 
   async #resolveManifestProfile(

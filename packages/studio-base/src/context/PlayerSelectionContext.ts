@@ -8,6 +8,7 @@
 import { createContext, useContext } from "react";
 
 import type { Time } from "@foxglove/rostime";
+import type { ExternalInitConfig } from "@foxglove/studio-base/context/CoreDataContext";
 import type { LayoutData } from "@foxglove/studio-base/context/CurrentLayoutContext/actions";
 import type { confirmTypes } from "@foxglove/studio-base/hooks/useConfirm";
 import type AnalyticsMetricsCollector from "@foxglove/studio-base/players/AnalyticsMetricsCollector";
@@ -22,6 +23,7 @@ export type DataSourceFactoryInitializeArgs = {
   files?: File[];
   params?: Record<string, string | undefined>;
   consoleApi?: ConsoleApi;
+  externalInitConfig?: ExternalInitConfig;
   confirm?: confirmTypes;
   requestWindow?: Time;
   readAheadDuration?: Time;
