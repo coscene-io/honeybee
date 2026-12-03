@@ -1240,4 +1240,35 @@ describe("TimestampDatasetsBuilderImpl", () => {
     expect(downsampleVisited).toBe(1_000);
     expect(extremaVisited).toBe(1_000);
   });
+
+  it("looks up latched values at or before x across full, current, disabled, and derivative series", () => {
+    const impl = new TimestampDatasetsBuilderImpl();
+    const sparse = makeSeries("sparse", 0);
+    const live = makeSeries("live", 1);
+    const disabled = makeSeries("disabled", 2, { enabled: false });
+    const deriv = makeSeries("deriv", 3, { path: "/topic.value.@delta" });
+
+    impl.applyActions([
+      updateSeries([sparse, live, disabled, deriv]),
+      append("append-full", sparse, [makeItem(1, 10), makeItem(5, 50)]),
+      append("append-full", live, [makeItem(1, 2)]),
+      append("append-current", live, [makeItem(3, 8), makeItem(6, 14)]),
+      append("append-full", disabled, [makeItem(1, 99)]),
+      append("append-full", deriv, [makeItem(1, 10), makeItem(3, 25)]),
+    ]);
+
+    expect(impl.getLatchedValuesAtX(0.5)).toEqual([]);
+
+    expect(impl.getLatchedValuesAtX(4)).toEqual([
+      { configIndex: 0, x: 1, y: 10, value: 10 },
+      { configIndex: 1, x: 3, y: 8, value: 8 },
+      { configIndex: 3, x: 3, y: 15, value: 15 },
+    ]);
+
+    // At index 0 of a time-series delta chain there is no predecessor, so no latched value is returned.
+    expect(impl.getLatchedValuesAtX(1)).toEqual([
+      { configIndex: 0, x: 1, y: 10, value: 10 },
+      { configIndex: 1, x: 1, y: 2, value: 2 },
+    ]);
+  });
 });

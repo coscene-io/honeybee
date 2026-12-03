@@ -15,7 +15,7 @@ import { SaveConfig } from "@foxglove/studio-base/types/panels";
 
 import type { PlotCoordinator } from "./PlotCoordinator";
 import { PlotLegendRow, ROW_HEIGHT } from "./PlotLegendRow";
-import { PlotPath, PlotConfig } from "./config";
+import { isFloatingLegendDisplay, PlotConfig, PlotLegendDisplay, PlotPath } from "./config";
 import { DEFAULT_PATH } from "./settings";
 
 const minLegendWidth = 25;
@@ -23,14 +23,16 @@ const maxLegendWidth = 800;
 
 type Props = Immutable<{
   coordinator: PlotCoordinator | undefined;
-  legendDisplay: "floating" | "top" | "left";
-  onClickPath: (index: number) => void;
+  legendDisplay: Exclude<PlotLegendDisplay, "none">;
+  onClickPath: (index: number, field?: "color") => void;
   paths: PlotPath[];
   saveConfig: SaveConfig<PlotConfig>;
   showLegend: boolean;
   sidebarDimension: number;
   showValues: boolean;
   hoveredValuesBySeriesIndex?: string[];
+  highlightedSeriesIndex?: number;
+  onHoverSeries?: (index: number | undefined) => void;
 }>;
 
 const useStyles = makeStyles<void, "grid">()(
@@ -49,7 +51,7 @@ const useStyles = makeStyles<void, "grid">()(
       width: "100%",
       overflow: "hidden",
       zIndex: 1000,
-      padding: spacing(1, 3.75, 4, 4.5),
+      padding: spacing(1, 1.5, 4, 4.5),
 
       [`.${classes.grid}`]: {
         pointerEvents: "auto",
@@ -67,6 +69,18 @@ const useStyles = makeStyles<void, "grid">()(
         backdropFilter: "blur(3px)",
         boxShadow: shadows[3],
       },
+    },
+    rootFloatingTopRight: {
+      alignItems: "flex-start",
+      justifyContent: "flex-end",
+    },
+    rootFloatingBottomLeft: {
+      alignItems: "flex-end",
+      justifyContent: "flex-start",
+    },
+    rootFloatingBottomRight: {
+      alignItems: "flex-end",
+      justifyContent: "flex-end",
     },
     rootLeft: {
       alignItems: "flex-start",
@@ -116,14 +130,17 @@ function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
     sidebarDimension,
     showValues,
     hoveredValuesBySeriesIndex,
+    highlightedSeriesIndex,
+    onHoverSeries,
   } = props;
   const { classes, cx } = useStyles();
+  const isFloating = isFloatingLegendDisplay(legendDisplay);
 
   const dragStart = useRef({ x: 0, y: 0, sidebarDimension: 0 });
 
   const handlePointerMove = useCallback(
     (event: React.PointerEvent) => {
-      if (legendDisplay === "floating" || event.buttons !== 1) {
+      if (isFloating || event.buttons !== 1) {
         return;
       }
       const delta =
@@ -137,7 +154,7 @@ function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
       );
       saveConfig({ sidebarDimension: newDimension });
     },
-    [legendDisplay, saveConfig],
+    [isFloating, legendDisplay, saveConfig],
   );
 
   const handlePointerDown = useCallback(
@@ -202,10 +219,15 @@ function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
   return (
     <div
       className={cx(classes.root, {
-        [classes.rootFloating]: legendDisplay === "floating",
+        [classes.rootFloating]: isFloating,
+        [classes.rootFloatingTopRight]: legendDisplay === "floating-top-right",
+        [classes.rootFloatingBottomLeft]: legendDisplay === "floating-bottom-left",
+        [classes.rootFloatingBottomRight]: legendDisplay === "floating-bottom-right",
         [classes.rootLeft]: legendDisplay === "left",
         [classes.rootTop]: legendDisplay === "top",
       })}
+      data-testid="plot-legend"
+      data-legend-display={legendDisplay}
     >
       <div
         className={classes.grid}
@@ -217,11 +239,29 @@ function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
         {(paths.length === 0 ? [DEFAULT_PATH] : paths).map((path, index) => (
           <PlotLegendRow
             hasMismatchedDataLength={pathsWithMismatchedDataLengths.includes(path.value)}
+            highlighted={highlightedSeriesIndex === index}
             index={index}
             key={index}
+            onClickColor={() => {
+              onClickPath(index, "color");
+            }}
             onClickPath={() => {
               onClickPath(index);
             }}
+            onHoverStart={
+              onHoverSeries
+                ? () => {
+                    onHoverSeries(index);
+                  }
+                : undefined
+            }
+            onHoverEnd={
+              onHoverSeries
+                ? () => {
+                    onHoverSeries(undefined);
+                  }
+                : undefined
+            }
             path={path}
             paths={paths}
             savePaths={savePaths}
@@ -230,7 +270,7 @@ function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
           />
         ))}
       </div>
-      {legendDisplay !== "floating" && (
+      {!isFloating && (
         <div
           className={classes.dragHandle}
           onPointerDown={handlePointerDown}

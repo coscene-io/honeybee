@@ -34,6 +34,7 @@ import {
   CsvDataChunkCallback,
   CsvDataset,
   IDatasetsBuilder,
+  LatchedSeriesValue,
   MAX_CSV_DATUMS_PER_CHUNK,
   SeriesConfigKey,
   SeriesItem,
@@ -113,8 +114,10 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
   };
 
   #latestScales?: ChartScales;
+  #highlightedSeriesIndex?: number;
 
   #queueDispatchRender = debouncePromise(this.#dispatchRender.bind(this));
+  #queueDispatchHighlight = debouncePromise(this.#dispatchHighlight.bind(this));
   #queueDispatchDatasets = debouncePromise(this.#dispatchDatasets.bind(this));
   #queueBlocks = debouncePromise(this.#dispatchBlocks.bind(this));
 
@@ -346,6 +349,25 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     this.#queueDispatchRender();
   }
 
+  /** Highlight a single series on the rendered chart without rebuilding datasets. */
+  public setHighlightedSeriesIndex(index: number | undefined): void {
+    if (this.isDestroyed() || this.#highlightedSeriesIndex === index) {
+      return;
+    }
+    this.#highlightedSeriesIndex = index;
+    this.#queueDispatchHighlight();
+  }
+
+  /**
+   * Look up the latest sample at or before `x` (seconds since start) for each enabled series.
+   */
+  public async getLatchedValuesAtX(x: number): Promise<readonly LatchedSeriesValue[]> {
+    if (this.isDestroyed() || !this.#datasetsBuilder.getLatchedValuesAtX) {
+      return [];
+    }
+    return await this.#datasetsBuilder.getLatchedValuesAtX(x);
+  }
+
   /**
    * Apply explicit interaction bounds (for example from drag box zoom) on one or both axes.
    */
@@ -568,13 +590,11 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
         interactionEvents?.every((event) => event.type === "wheel" && event.zoomMode === "x") ??
         false;
       const xChanged =
-        previousScales == undefined
-          ? !allYOnlyWheels
-          : scales.x.min !== previousScales.x.min || scales.x.max !== previousScales.x.max;
+        !allYOnlyWheels &&
+        (previousScales?.x.min !== scales.x.min || previousScales.x.max !== scales.x.max);
       const yChanged =
-        previousScales == undefined
-          ? !allXOnlyWheels
-          : scales.y.min !== previousScales.y.min || scales.y.max !== previousScales.y.max;
+        !allXOnlyWheels &&
+        (previousScales?.y.min !== scales.y.min || previousScales.y.max !== scales.y.max);
 
       if (xChanged || yChanged) {
         this.#interactionBounds = {
@@ -597,6 +617,16 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
 
     this.emit("viewportChange", await this.#canReset());
     this.#queueDispatchDatasets();
+  }
+
+  async #dispatchHighlight(): Promise<void> {
+    if (this.isDestroyed()) {
+      return;
+    }
+    await this.#renderer.update({
+      type: "update",
+      highlightedSeries: { configIndex: this.#highlightedSeriesIndex },
+    });
   }
 
   async #dispatchDatasets(): Promise<void> {

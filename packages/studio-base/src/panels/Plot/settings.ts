@@ -218,7 +218,10 @@ function buildSettingsTree(
           input: "select",
           value: config.legendDisplay,
           options: [
-            { value: "floating", label: t("floating") },
+            { value: "floating", label: t("floatingTopLeft") },
+            { value: "floating-top-right", label: t("floatingTopRight") },
+            { value: "floating-bottom-left", label: t("floatingBottomLeft") },
+            { value: "floating-bottom-right", label: t("floatingBottomRight") },
             { value: "left", label: t("left") },
             { value: "top", label: t("top") },
             { value: "none", label: t("hidden") },
@@ -356,7 +359,7 @@ export function usePlotPanelSettings(
               draft.legendDisplay = value;
               draft.showLegend = true;
             } else if (_.isEqual(path, ["xAxis", "xAxisPath"])) {
-              _.set(draft, ["xAxisPath", "value"], value);
+              draft.xAxisPath = { value: typeof value === "string" ? value : "" };
             } else {
               _.set(draft, path.slice(1), value);
 

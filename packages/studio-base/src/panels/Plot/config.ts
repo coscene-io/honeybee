@@ -21,6 +21,30 @@ export type BasePlotPath = {
   enabled: boolean;
 };
 
+export type XAxisPlotPath = {
+  value: string;
+  /** @deprecated No longer used; kept optional for legacy layouts. */
+  enabled?: boolean;
+};
+
+export type PlotLegendDisplay =
+  | "floating"
+  | "floating-top-right"
+  | "floating-bottom-left"
+  | "floating-bottom-right"
+  | "top"
+  | "left"
+  | "none";
+
+export function isFloatingLegendDisplay(display: PlotLegendDisplay): boolean {
+  return (
+    display === "floating" ||
+    display === "floating-top-right" ||
+    display === "floating-bottom-left" ||
+    display === "floating-bottom-right"
+  );
+}
+
 export type PlotPath = BasePlotPath & {
   color?: string;
   label?: string;
@@ -97,13 +121,13 @@ export type PlotConfig = DeprecatedPlotConfig & {
   minYValue?: string | number;
   maxYValue?: string | number;
   showLegend: boolean;
-  legendDisplay: "floating" | "top" | "left" | "none";
+  legendDisplay: PlotLegendDisplay;
   showPlotValuesInLegend: boolean;
   showXAxisLabels: boolean;
   showYAxisLabels: boolean;
   isSynced: boolean;
   xAxisVal: PlotXAxisVal;
-  xAxisPath?: BasePlotPath;
+  xAxisPath?: XAxisPlotPath;
   followingViewWidth?: number;
   sidebarDimension: number;
   [PANEL_TITLE_CONFIG_KEY]?: string;

@@ -88,6 +88,8 @@ type ChartType = Chart<"scatter", Datum[]>;
 export type HoverElement = {
   data: Datum;
   configIndex: number;
+  /** Euclidean pixel distance from the queried cursor coordinate to this element. */
+  distancePx?: number;
 };
 
 export type Size = { width: number; height: number };
@@ -102,7 +104,62 @@ export type UpdateAction = {
   zoomMode?: ZoomMode;
   referenceLines?: { color: string; value: number }[];
   interactionEvents?: InteractionEvent[];
+  /** Series config index to highlight on canvas, or `{ configIndex: undefined }` to clear. */
+  highlightedSeries?: { configIndex: number | undefined };
 };
+
+type DatasetBaseStyle = {
+  borderWidth: ChartDataset<"scatter", Datum[]>["borderWidth"];
+  pointRadius: ChartDataset<"scatter", Datum[]>["pointRadius"];
+  borderColor: ChartDataset<"scatter", Datum[]>["borderColor"];
+  pointBackgroundColor: ChartDataset<"scatter", Datum[]>["pointBackgroundColor"];
+  pointBorderColor: ChartDataset<"scatter", Datum[]>["pointBorderColor"];
+  order: ChartDataset<"scatter", Datum[]>["order"];
+};
+
+const DIMMED_SERIES_ALPHA = 0.25;
+const HIGHLIGHT_BORDER_WIDTH_BOOST = 1.5;
+const HIGHLIGHT_POINT_RADIUS_BOOST = 1.5;
+
+function dimColor(color: unknown, alphaFactor: number): unknown {
+  if (typeof color !== "string") {
+    return color;
+  }
+  const trimmed = color.trim();
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      const r = parseInt(hex[0]! + hex[0]!, 16);
+      const g = parseInt(hex[1]! + hex[1]!, 16);
+      const b = parseInt(hex[2]! + hex[2]!, 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return `rgba(${r}, ${g}, ${b}, ${alphaFactor})`;
+      }
+    } else if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b) && !Number.isNaN(a)) {
+        return `rgba(${r}, ${g}, ${b}, ${+(a * alphaFactor).toFixed(3)})`;
+      }
+    }
+    return color;
+  }
+
+  const rgbMatch =
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(trimmed);
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1]);
+    const g = Number(rgbMatch[2]);
+    const b = Number(rgbMatch[3]);
+    const a = rgbMatch[4] != undefined ? Number(rgbMatch[4]) : 1;
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+      return `rgba(${r}, ${g}, ${b}, ${+(a * alphaFactor).toFixed(3)})`;
+    }
+  }
+  return color;
+}
 
 const fixedNumberFormat = new Intl.NumberFormat(undefined, {
   minimumFractionDigits: 2,
@@ -161,6 +218,8 @@ export class ChartRenderer {
   #fakeNodeEvents = new EventEmitter();
   #fakeDocumentEvents = new EventEmitter();
   #zoomMode: ZoomMode = "x";
+  #highlightedConfigIndex: number | undefined;
+  #datasetBaseStyles: DatasetBaseStyle[] = [];
 
   public constructor(args: {
     canvas: OffscreenCanvas;
@@ -363,6 +422,11 @@ export class ChartRenderer {
       annotation.annotations = newAnnotations;
     }
 
+    if (action.highlightedSeries != undefined) {
+      this.#highlightedConfigIndex = action.highlightedSeries.configIndex;
+      this.#applyHighlightStyles();
+    }
+
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
@@ -408,9 +472,12 @@ export class ChartRenderer {
         continue;
       }
 
+      const dx = pixel.x - element.element.x;
+      const dy = pixel.y - element.element.y;
       out.push({
         data,
         configIndex: element.datasetIndex,
+        distancePx: Math.hypot(dx, dy),
       });
     }
 
@@ -418,9 +485,9 @@ export class ChartRenderer {
   }
 
   public updateDatasets(datasets: Dataset[]): ChartScales | undefined {
-    this.#chartInstance.data.datasets = datasets.map((dataset) => {
+    const unpackedDatasets = datasets.map((dataset) => {
       if (!dataset.packedData) {
-        return dataset;
+        return { ...dataset };
       }
       const { packedData, ...chartDataset } = dataset;
       return {
@@ -429,6 +496,18 @@ export class ChartRenderer {
       };
     });
 
+    this.#datasetBaseStyles = unpackedDatasets.map((dataset) => ({
+      borderWidth: dataset.borderWidth,
+      pointRadius: dataset.pointRadius,
+      borderColor: dataset.borderColor,
+      pointBackgroundColor: dataset.pointBackgroundColor,
+      pointBorderColor: dataset.pointBorderColor,
+      order: dataset.order,
+    }));
+
+    this.#chartInstance.data.datasets = unpackedDatasets;
+    this.#applyHighlightStyles();
+
     // While the chartjs API doesn't indicate update should be called after resize, in practice
     // we've found that performing a resize after an update sometimes results in a blank chart.
     //
@@ -436,6 +515,65 @@ export class ChartRenderer {
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
     return this.#getScales();
+  }
+
+  #applyHighlightStyles(): void {
+    const datasets = this.#chartInstance.data.datasets;
+    const highlighted = this.#highlightedConfigIndex;
+    const hasValidHighlight =
+      highlighted != undefined &&
+      highlighted >= 0 &&
+      highlighted < datasets.length &&
+      (datasets[highlighted]?.data.length ?? 0) > 0;
+
+    for (let idx = 0; idx < datasets.length; idx++) {
+      const dataset = datasets[idx];
+      const base = this.#datasetBaseStyles[idx];
+      if (!dataset || !base) {
+        continue;
+      }
+
+      if (!hasValidHighlight) {
+        dataset.borderWidth = base.borderWidth;
+        dataset.pointRadius = base.pointRadius;
+        dataset.borderColor = base.borderColor;
+        dataset.pointBackgroundColor = base.pointBackgroundColor;
+        dataset.pointBorderColor = base.pointBorderColor;
+        dataset.order = base.order;
+        continue;
+      }
+
+      if (idx === highlighted) {
+        dataset.borderWidth =
+          typeof base.borderWidth === "number"
+            ? base.borderWidth + HIGHLIGHT_BORDER_WIDTH_BOOST
+            : base.borderWidth;
+        dataset.pointRadius =
+          typeof base.pointRadius === "number" && base.pointRadius > 0
+            ? base.pointRadius + HIGHLIGHT_POINT_RADIUS_BOOST
+            : base.pointRadius;
+        dataset.borderColor = base.borderColor;
+        dataset.pointBackgroundColor = base.pointBackgroundColor;
+        dataset.pointBorderColor = base.pointBorderColor;
+        dataset.order = -1;
+      } else {
+        dataset.borderWidth = base.borderWidth;
+        dataset.pointRadius = base.pointRadius;
+        dataset.borderColor = dimColor(
+          base.borderColor,
+          DIMMED_SERIES_ALPHA,
+        ) as DatasetBaseStyle["borderColor"];
+        dataset.pointBackgroundColor = dimColor(
+          base.pointBackgroundColor,
+          DIMMED_SERIES_ALPHA,
+        ) as DatasetBaseStyle["pointBackgroundColor"];
+        dataset.pointBorderColor = dimColor(
+          base.pointBorderColor,
+          DIMMED_SERIES_ALPHA,
+        ) as DatasetBaseStyle["pointBorderColor"];
+        dataset.order = base.order ?? 0;
+      }
+    }
   }
 
   #setPluginZoomMode(mode: ZoomMode): void {

@@ -7,7 +7,7 @@
 
 import type { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
 
-import type { BasePlotPath, PlotPath, PlotXAxisVal } from "./config";
+import type { PlotPath, PlotXAxisVal } from "./config";
 import {
   planPlotSubscriptions,
   PlotRangeSubscriptionManager,
@@ -226,12 +226,12 @@ describe("planPlotSubscriptions", () => {
     ]);
   });
 
-  it("keeps legacy custom x-axis paths without an enabled flag", () => {
+  it("supports custom x-axis paths without a legacy enabled flag", () => {
     expect(
       planPlotSubscriptions({
         paths: [path("/topic.y")],
         xAxisMode: "custom",
-        xAxisPath: { value: "/topic.x" } as BasePlotPath,
+        xAxisPath: { value: "/topic.x" },
         globalVariables: {},
       })[0]?.subscription.fields,
     ).toEqual(["header", "y", "x"]);
@@ -258,7 +258,7 @@ describe("planPlotSubscriptions", () => {
     );
   });
 
-  it("does not add a disabled custom x-axis path", () => {
+  it("ignores deprecated enabled=false on custom x-axis paths", () => {
     expect(
       planPlotSubscriptions({
         paths: [path("/topic.y")],
@@ -266,7 +266,7 @@ describe("planPlotSubscriptions", () => {
         xAxisPath: { enabled: false, value: "/x-axis.value" },
         globalVariables: {},
       }).map(({ subscription }) => subscription.topic),
-    ).toEqual(["/topic"]);
+    ).toEqual(["/topic", "/x-axis"]);
   });
 });
 

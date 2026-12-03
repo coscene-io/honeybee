@@ -82,6 +82,49 @@ it("keeps the zoom fork's worker wheel and pan bridge compatible with Chart.js 4
     })!;
     expect(panned.x.min).not.toBe(zoomedXY.x.min);
     expect(panned.x.max - panned.x.min).toBeCloseTo(zoomedXY.x.max - zoomedXY.x.min);
+
+    // Highlighting boosts the active series and dims sibling series, and clearing restores defaults.
+    renderer.updateDatasets([
+      {
+        borderColor: "#4e98e2",
+        borderWidth: 1,
+        pointRadius: 2,
+        data: [
+          { x: 0, y: 0 },
+          { x: 50, y: 0.5 },
+          { x: 100, y: 1 },
+        ],
+      },
+      {
+        borderColor: "#f5774d",
+        borderWidth: 1,
+        pointRadius: 2,
+        data: [
+          { x: 0, y: 1 },
+          { x: 50, y: 0.5 },
+          { x: 100, y: 0 },
+        ],
+      },
+    ]);
+    const resetScales = renderer.update({
+      type: "update",
+      xBounds: { min: 0, max: 100 },
+      yBounds: { min: 0, max: 1 },
+      highlightedSeries: { configIndex: 0 },
+    })!;
+    const chart = Chart.getChart(canvas)!;
+    expect(chart.data.datasets[0]?.borderWidth).toBeGreaterThan(1);
+    expect(chart.data.datasets[1]?.borderColor).toBe("rgba(245, 119, 77, 0.25)");
+
+    renderer.update({ type: "update", highlightedSeries: { configIndex: undefined } });
+    expect(chart.data.datasets[0]?.borderWidth).toBe(1);
+    expect(chart.data.datasets[1]?.borderColor).toBe("#f5774d");
+
+    const midX = (resetScales.x.left + resetScales.x.right) / 2;
+    const midY = (resetScales.y.top + resetScales.y.bottom) / 2;
+    const hovered = renderer.getElementsAtPixel({ x: midX, y: midY });
+    expect(hovered.length).toBeGreaterThan(0);
+    expect(hovered[0]?.distancePx).toBeLessThan(1);
   } finally {
     Chart.getChart(canvas)?.destroy();
     globalThis.OffscreenCanvas = originalOffscreenCanvas;

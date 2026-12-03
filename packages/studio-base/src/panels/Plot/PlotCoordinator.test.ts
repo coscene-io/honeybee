@@ -555,4 +555,106 @@ describe("PlotCoordinator", () => {
     );
     coordinator.destroy();
   });
+
+  it("does not lock X bounds when a Y-only wheel coalesces with a following-window playback advance", async () => {
+    let currentX = { min: 0, max: 10 };
+    let currentY = { min: -10, max: 10 };
+    const makeScales = (): ChartScales => ({
+      x: { min: currentX.min, max: currentX.max, left: 50, right: 550, top: 360, bottom: 400 },
+      y: { min: currentY.min, max: currentY.max, left: 0, right: 50, top: 20, bottom: 360 },
+      chartArea: { left: 50, right: 550, top: 20, bottom: 360 },
+    });
+    const update = jest.fn(async (action: UpdateAction): Promise<ChartScales> => {
+      if (action.xBounds?.min != undefined && action.xBounds.max != undefined) {
+        currentX = { min: action.xBounds.min, max: action.xBounds.max };
+      }
+      if (
+        action.interactionEvents?.some((ev) => ev.type === "wheel" && ev.zoomMode === "y") === true
+      ) {
+        currentY = { min: -4, max: 4 };
+      }
+      return makeScales();
+    });
+    const renderer = {
+      update,
+      updateDatasets: jest.fn(async () => makeScales()),
+    } as unknown as OffscreenCanvasRenderer;
+    const coordinator = new PlotCoordinator(
+      renderer,
+      makeBuilder(jest.fn(async () => emptyViewportResult())),
+    );
+    const timeseriesBounds = jest.fn();
+    coordinator.on("timeseriesBounds", timeseriesBounds);
+
+    coordinator.handleConfig(
+      { ...makeConfig(), followingViewWidth: 10, xAxisVal: "timestamp" },
+      "light",
+      {},
+    );
+    coordinator.handlePlayerState(makePlayerState({ currentSec: 10 }));
+    await waitForCondition(() => coordinator.getLatestScales()?.x.max === 10);
+    timeseriesBounds.mockClear();
+
+    // Coalesce a playback advance and a Y-only wheel zoom into the same render cycle.
+    coordinator.handlePlayerState(makePlayerState({ currentSec: 12 }));
+    coordinator.addInteractionEvent({
+      type: "wheel",
+      zoomMode: "y",
+      cancelable: false,
+      deltaX: 0,
+      deltaY: -100,
+      clientX: 25,
+      clientY: 190,
+      boundingClientRect: {
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 400,
+        width: 600,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      },
+    });
+    await waitForCondition(() => currentY.max === 4 && currentX.max === 12);
+
+    expect(timeseriesBounds).not.toHaveBeenCalled();
+
+    // Following window still advances on the next playback frame.
+    coordinator.handlePlayerState(makePlayerState({ currentSec: 15 }));
+    await waitForCondition(() =>
+      update.mock.calls.some(([action]) => action.xBounds?.min === 5 && action.xBounds.max === 15),
+    );
+    coordinator.destroy();
+  });
+
+  it("highlights a series without rebuilding datasets and forwards latched lookups", async () => {
+    const update = jest.fn(async () => undefined);
+    const renderer = {
+      update,
+      updateDatasets: jest.fn(async () => undefined),
+    } as unknown as OffscreenCanvasRenderer;
+    const getViewportDatasets = jest.fn(async () => emptyViewportResult());
+    const builder = makeBuilder(getViewportDatasets);
+    builder.getLatchedValuesAtX = jest.fn(async () => [
+      { configIndex: 0, x: 4.5, y: 12, value: 12 },
+    ]);
+    const coordinator = new PlotCoordinator(renderer, builder);
+
+    coordinator.setHighlightedSeriesIndex(0);
+    await waitForCondition(() => update.mock.calls.length === 1);
+    expect(update).toHaveBeenLastCalledWith({
+      type: "update",
+      highlightedSeries: { configIndex: 0 },
+    });
+    expect(getViewportDatasets).not.toHaveBeenCalled();
+
+    await expect(coordinator.getLatchedValuesAtX(5)).resolves.toEqual([
+      { configIndex: 0, x: 4.5, y: 12, value: 12 },
+    ]);
+
+    coordinator.destroy();
+    await expect(coordinator.getLatchedValuesAtX(5)).resolves.toEqual([]);
+  });
 });

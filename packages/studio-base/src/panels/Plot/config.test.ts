@@ -5,7 +5,26 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { isReferenceLinePlotPathType, normalizePlotXAxisVal } from "./config";
+import {
+  isFloatingLegendDisplay,
+  isReferenceLinePlotPathType,
+  normalizePlotXAxisVal,
+} from "./config";
+
+describe("isFloatingLegendDisplay", () => {
+  it.each([
+    "floating",
+    "floating-top-right",
+    "floating-bottom-left",
+    "floating-bottom-right",
+  ] as const)("returns true for '%s'", (display) => {
+    expect(isFloatingLegendDisplay(display)).toBe(true);
+  });
+
+  it.each(["left", "top", "none"] as const)("returns false for '%s'", (display) => {
+    expect(isFloatingLegendDisplay(display)).toBe(false);
+  });
+});
 
 describe("normalizePlotXAxisVal", () => {
   it("migrates the deprecated partial timestamp layout value", () => {
