@@ -511,7 +511,7 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
           : undefined;
       const frameData = rewritten ?? frame.data;
       const transferable =
-        rewritten == undefined && isSoleOwnedFullArrayBuffer(frame.data, bufferCounts);
+        rewritten != undefined || isSoleOwnedFullArrayBuffer(frame.data, bufferCounts);
 
       queuedFrames.push({
         data: frameData,
@@ -836,7 +836,7 @@ async function submitStreamChunksSerialized(
         : undefined;
     const frameData = rewritten ?? frame.data;
     const transferable =
-      rewritten == undefined && isSoleOwnedFullArrayBuffer(frame.data, bufferCounts);
+      rewritten != undefined || isSoleOwnedFullArrayBuffer(frame.data, bufferCounts);
 
     const submittedAtMs = performance.now();
     lastStreamFrameSeq = chunk.frameSeq;

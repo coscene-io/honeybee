@@ -444,4 +444,48 @@ describe("H264", () => {
       expectedSnapshot,
     );
   });
+
+  it("skips low-latency SPS rewrite when SPS declares B-frame reordering and returns exact-sized buffers when rewriting", () => {
+    // 1. SPS declaring max_num_reorder_frames = 2 MUST NOT be rewritten to 0.
+    const spsData = H264.GetFirstNALUOfType(SAMPLE_SPS_FRAME, H264NaluType.SPS)!;
+    const bFrameSps = new SPS(spsData);
+    bFrameSps.vui_parameters_present_flag = 1;
+    bFrameSps.bitstream_restriction_flag = 1;
+    bFrameSps.max_num_reorder_frames = 2;
+    bFrameSps.max_dec_frame_buffering = 4;
+    const rawSps = new Uint8Array(256);
+    const writer = new BitstreamWriter(rawSps);
+    bFrameSps.writeToBitstream(writer);
+    writer.finish();
+    const bFrameKey = new Uint8Array([
+      0x00,
+      0x00,
+      0x01,
+      ...rawSps.subarray(0, writer.bytesWritten()),
+      0x00,
+      0x00,
+      0x01,
+      0x65,
+      0x88,
+    ]);
+    expect(H264.HasBFrames(bFrameKey)).toBe(true);
+    expect(H264.RewriteForLowLatencyDecoding(bFrameKey)).toBeUndefined();
+
+    // 2. Single-SPS rewrite returns exact-sized Uint8Array (zero-copy transferable).
+    const rewritten = H264.RewriteForLowLatencyDecoding(SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME);
+    expect(rewritten).toBeDefined();
+    expect(rewritten!.byteOffset).toBe(0);
+    expect(rewritten!.byteLength).toBe(rewritten!.buffer.byteLength);
+
+    // 3. Duplicate-SPS rewrite removes duplicate and still returns exact-sized Uint8Array.
+    const duplicateSpsFrame = new Uint8Array([
+      ...SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME.subarray(0, 10),
+      ...SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME,
+    ]);
+    const rewrittenDup = H264.RewriteForLowLatencyDecoding(duplicateSpsFrame);
+    expect(rewrittenDup).toBeDefined();
+    expect(rewrittenDup!.byteOffset).toBe(0);
+    expect(rewrittenDup!.byteLength).toBe(rewrittenDup!.buffer.byteLength);
+    expect(rewrittenDup).toEqual(rewritten);
+  });
 });

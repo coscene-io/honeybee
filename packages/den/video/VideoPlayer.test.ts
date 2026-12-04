@@ -113,6 +113,8 @@ class MockVideoDecoder {
     this.decodeQueueSize = 0;
   }
 
+  public readonly flush = jest.fn(async (): Promise<void> => {});
+
   public close(): void {
     this.state = "closed";
     this.decodeQueueSize = 0;
@@ -145,6 +147,7 @@ describe("VideoPlayer", () => {
 
   beforeEach(() => {
     jest.useFakeTimers();
+    VideoPlayer.ClearConfigSupportCache();
     MockVideoDecoder.instances.length = 0;
     MockVideoDecoder.isConfigSupported.mockClear();
   });
@@ -732,5 +735,144 @@ describe("VideoPlayer", () => {
     decoder.decodeQueueSize = 1;
     decoder.emitFrame(30);
     await expect(followUp).resolves.toBeUndefined();
+  });
+
+  it("lazily creates VideoDecoder on first init and caches isConfigSupported across players", async () => {
+    const player1 = new VideoPlayer();
+    // Lazy creation: no VideoDecoder instantiated before init().
+    expect(MockVideoDecoder.instances).toHaveLength(0);
+
+    await player1.init({ codec: "avc1.640028", codedWidth: 1920, codedHeight: 1080 });
+    expect(MockVideoDecoder.instances).toHaveLength(1);
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(1);
+
+    // Second player with identical config + hwAccel hits session cache (0 extra probes).
+    const player2 = new VideoPlayer();
+    await player2.init({ codec: "avc1.640028", codedWidth: 1920, codedHeight: 1080 });
+    expect(MockVideoDecoder.instances).toHaveLength(2);
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(1);
+
+    // Different hardwareAcceleration misses cache and probes once.
+    const player3 = new VideoPlayer();
+    await player3.init(
+      { codec: "avc1.640028", codedWidth: 1920, codedHeight: 1080 },
+      { hardwareAcceleration: "prefer-software" },
+    );
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(2);
+  });
+
+  it("correlates B-frame POC reordered streaming outputs cleanly and supports flush()", async () => {
+    const player = new VideoPlayer();
+    await player.init({ codec: "avc1.640028" }, { hasBFrames: true });
+    const decoder = MockVideoDecoder.instances[0]!;
+    expect(decoder.configuredConfig?.optimizeForLatency).toBe(false);
+
+    const outputs: Array<{ seq: number; pts: number }> = [];
+    const callbacks = {
+      onOutput: ({
+        frame,
+        metadata,
+      }: {
+        frame: VideoFrame;
+        metadata: { seq: number; pts: number };
+      }) => {
+        outputs.push(metadata);
+        frame.close();
+      },
+    };
+
+    // Submit in decode order (I0, P3, B1, B2) with monotonic decode tokens 1..4.
+    player.submitStreamChunk(
+      {
+        data: new Uint8Array([1]),
+        timestampMicros: 1,
+        type: "key",
+        retainOutput: true,
+        metadata: { seq: 0, pts: 0 },
+      },
+      callbacks,
+    );
+    player.submitStreamChunk(
+      {
+        data: new Uint8Array([2]),
+        timestampMicros: 2,
+        type: "delta",
+        retainOutput: true,
+        metadata: { seq: 1, pts: 100 },
+      },
+      callbacks,
+    );
+    player.submitStreamChunk(
+      {
+        data: new Uint8Array([3]),
+        timestampMicros: 3,
+        type: "delta",
+        retainOutput: true,
+        metadata: { seq: 2, pts: 33 },
+      },
+      callbacks,
+    );
+    player.submitStreamChunk(
+      {
+        data: new Uint8Array([4]),
+        timestampMicros: 4,
+        type: "delta",
+        retainOutput: true,
+        metadata: { seq: 3, pts: 66 },
+      },
+      callbacks,
+    );
+
+    expect(player.hasPendingStreamOutput()).toBe(true);
+
+    // Emit in POC presentation order: I0 (1), B1 (3), B2 (4), P3 (2).
+    decoder.emitFrame(1);
+    decoder.emitFrame(3);
+    decoder.emitFrame(4);
+    await player.flush();
+    expect(decoder.flush).toHaveBeenCalledTimes(1);
+    decoder.emitFrame(2);
+
+    expect(player.hasPendingStreamOutput()).toBe(false);
+    expect(outputs).toEqual([
+      { seq: 0, pts: 0 },
+      { seq: 2, pts: 33 },
+      { seq: 3, pts: 66 },
+      { seq: 1, pts: 100 },
+    ]);
+
+    // Per WebCodecs spec, flush() resets keyframe requirement so a following delta is ignored until keyframe.
+    expect(
+      player.submitStreamChunk(
+        {
+          data: new Uint8Array([5]),
+          timestampMicros: 5,
+          type: "delta",
+          retainOutput: true,
+          metadata: { seq: 4, pts: 133 },
+        },
+        callbacks,
+      ),
+    ).toBe(false);
+
+    // discardStreamTimestamp marks a single token discarded without resetting the decoder.
+    expect(
+      player.submitStreamChunk(
+        {
+          data: new Uint8Array([6]),
+          timestampMicros: 6,
+          type: "key",
+          retainOutput: true,
+          metadata: { seq: 5, pts: 166 },
+        },
+        callbacks,
+      ),
+    ).toBe(true);
+    expect(player.hasPendingStreamTimestamp(6)).toBe(true);
+    player.discardStreamTimestamp(6);
+    expect(player.hasPendingStreamTimestamp(6)).toBe(false);
+    const discarded = decoder.emitFrame(6);
+    expect(discarded.close).toHaveBeenCalledTimes(1);
+    expect(outputs).toHaveLength(4);
   });
 });

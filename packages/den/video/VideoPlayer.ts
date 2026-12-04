@@ -5,6 +5,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+/* eslint-disable @coscene-io/prefer-hash-private -- SWC lowers #private fields to WeakMap lookups on hot video decode paths; TS private uses direct V8 IC slots. */
+
 import { Mutex } from "async-mutex";
 import EventEmitter from "eventemitter3";
 
@@ -26,6 +28,11 @@ export type VideoPlayerInitOptions = {
    * Defaults to `"prefer-hardware"`.
    */
   hardwareAcceleration?: HardwareAcceleration;
+  /**
+   * Set to `true` when the stream's SPS declares B-frame reordering (`max_num_reorder_frames > 0`).
+   * Keeps `optimizeForLatency: false` so hardware decoders preserve POC display-order reordering.
+   */
+  hasBFrames?: boolean;
 };
 
 export type QueuedVideoFrame<TMetadata> = {
@@ -95,6 +102,46 @@ const log = Logger.getLogger(__filename);
 const MAX_BUFFERED_FRAMES = 1;
 const MAX_TIMED_OUT_TIMESTAMPS = 1024;
 
+/**
+ * Session-level cache for `VideoDecoder.isConfigSupported()`, keyed by the active
+ * `VideoDecoder` constructor and `${codec}|${codedWidth}x${codedHeight}|...|${hwAccel}|${lowLatency}`.
+ * Eliminates repeated 5-40ms MediaFoundation / VideoToolbox / VAAPI probe stalls across
+ * multiple camera tracks and decoder recreations.
+ */
+const configSupportCacheByDecoder = new WeakMap<typeof VideoDecoder, Map<string, boolean>>();
+
+function buildConfigSupportCacheKey(config: VideoDecoderConfig): string | undefined {
+  if (config.description != undefined || config.colorSpace != undefined) {
+    return undefined;
+  }
+  return `${config.codec}|${config.codedWidth ?? 0}x${config.codedHeight ?? 0}|${
+    config.displayAspectWidth ?? 0
+  }x${config.displayAspectHeight ?? 0}|${config.hardwareAcceleration ?? "default"}|${
+    config.optimizeForLatency === true ? 1 : 0
+  }`;
+}
+
+function getCachedConfigSupport(config: VideoDecoderConfig): boolean | undefined {
+  const key = buildConfigSupportCacheKey(config);
+  if (key == undefined) {
+    return undefined;
+  }
+  return configSupportCacheByDecoder.get(VideoDecoder)?.get(key);
+}
+
+function setCachedConfigSupport(config: VideoDecoderConfig, support: { supported: boolean }): void {
+  const key = buildConfigSupportCacheKey(config);
+  if (key == undefined) {
+    return;
+  }
+  let cache = configSupportCacheByDecoder.get(VideoDecoder);
+  if (cache == undefined) {
+    cache = new Map();
+    configSupportCacheByDecoder.set(VideoDecoder, cache);
+  }
+  cache.set(key, support.supported);
+}
+
 function isCodecReclaimedError(error: unknown): error is Error {
   return (
     typeof error === "object" &&
@@ -132,35 +179,36 @@ function makeEncodedVideoChunk(args: {
  * frame decode would cause performance issues and visual artifacts.
  */
 export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
-  #decoder: VideoDecoder;
-  #decoderConfig: VideoDecoderConfig | undefined;
-  #initGeneration = 0;
-  #decoderInstanceId = 0;
-  readonly #mutex = new Mutex();
-  #codedSize: { width: number; height: number } | undefined;
+  /** Lazily instantiated on first `init()` to avoid allocating idle hardware sessions. */
+  private decoder: VideoDecoder | undefined;
+  private currentDecoderConfig: VideoDecoderConfig | undefined;
+  private initGeneration = 0;
+  private decoderInstanceId = 0;
+  private readonly mutex = new Mutex();
+  private currentCodedSize: { width: number; height: number } | undefined;
 
   /** Buffer of decoded frames, newest frames are pushed to the end */
-  #frameBuffer: VideoFrame[] = [];
+  private frameBuffer: VideoFrame[] = [];
 
   /** Whether we have received a keyframe and can start decoding */
-  #foundKeyFrame = false;
+  private foundKeyFrame = false;
 
-  #pendingByTimestamp = new Map<
+  private pendingByTimestamp = new Map<
     number,
     { resolve: (frame: VideoFrame | undefined) => void; timer: ReturnType<typeof setTimeout> }
   >();
-  #timedOutTimestamps = new Set<number>();
-  #queuedByTimestamp = new Map<
+  private timedOutTimestamps = new Set<number>();
+  private queuedByTimestamp = new Map<
     number,
     {
       metadata: unknown;
       onFrame: (frame: QueuedDecodedVideoFrame<unknown>) => void;
     }
   >();
-  #discardQueuedTimestamps = new Set<number>();
-  #streamCallbacks = new Map<number, StreamCallbackEntry>();
-  #discardStreamTimestamps = new Set<number>();
-  #activeQueueBatch: ActiveQueueBatch | undefined;
+  private discardQueuedTimestamps = new Set<number>();
+  private streamCallbacks = new Map<number, StreamCallbackEntry>();
+  private discardStreamTimestamps = new Set<number>();
+  private activeQueueBatch: ActiveQueueBatch | undefined;
 
   // Stores the last decoded frame as an ImageBitmap, should be set after decode()
   public lastImageBitmap: ImageBitmap | undefined;
@@ -170,43 +218,47 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     return self.isSecureContext && "VideoDecoder" in globalThis;
   }
 
-  public constructor() {
-    super();
-    this.#decoder = this.#createDecoder();
+  /** Clears the session-level `VideoDecoder.isConfigSupported()` cache (useful for tests). */
+  public static ClearConfigSupportCache(): void {
+    if (typeof VideoDecoder !== "undefined") {
+      configSupportCacheByDecoder.delete(VideoDecoder);
+    }
   }
 
-  #createDecoder(): VideoDecoder {
-    const instanceId = ++this.#decoderInstanceId;
+  public constructor() {
+    super();
+  }
+
+  private createDecoder(): VideoDecoder {
+    const instanceId = ++this.decoderInstanceId;
     return new VideoDecoder({
       output: (videoFrame: VideoFrame) => {
-        if (instanceId !== this.#decoderInstanceId) {
+        if (instanceId !== this.decoderInstanceId) {
           videoFrame.close();
           return;
         }
-        this.#handleDecoderOutput(videoFrame);
+        this.handleDecoderOutput(videoFrame);
       },
       error: (error) => {
-        if (instanceId !== this.#decoderInstanceId) {
+        if (instanceId !== this.decoderInstanceId) {
           return;
         }
-        this.#handleDecoderError(error);
+        this.handleDecoderError(error);
       },
     });
   }
 
-  #handleDecoderOutput(videoFrame: VideoFrame): void {
+  private handleDecoderOutput(videoFrame: VideoFrame): void {
     // Update coded size from the frame
-    if (!this.#codedSize) {
-      this.#codedSize = { width: 0, height: 0 };
-    }
-    this.#codedSize.width = videoFrame.codedWidth;
-    this.#codedSize.height = videoFrame.codedHeight;
+    this.currentCodedSize ??= { width: 0, height: 0 };
+    this.currentCodedSize.width = videoFrame.codedWidth;
+    this.currentCodedSize.height = videoFrame.codedHeight;
 
     this.emit("frame", videoFrame);
 
-    const streamEntry = this.#streamCallbacks.get(videoFrame.timestamp);
+    const streamEntry = this.streamCallbacks.get(videoFrame.timestamp);
     if (streamEntry != undefined) {
-      this.#streamCallbacks.delete(videoFrame.timestamp);
+      this.streamCallbacks.delete(videoFrame.timestamp);
       const queueSize = this.decodeQueueSize();
       if (!streamEntry.retainOutput) {
         videoFrame.close();
@@ -224,44 +276,44 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
       return;
     }
 
-    if (this.#discardStreamTimestamps.delete(videoFrame.timestamp)) {
+    if (this.discardStreamTimestamps.delete(videoFrame.timestamp)) {
       videoFrame.close();
       return;
     }
 
-    const queued = this.#queuedByTimestamp.get(videoFrame.timestamp);
+    const queued = this.queuedByTimestamp.get(videoFrame.timestamp);
     if (queued) {
-      this.#queuedByTimestamp.delete(videoFrame.timestamp);
+      this.queuedByTimestamp.delete(videoFrame.timestamp);
       queued.onFrame({ frame: videoFrame, metadata: queued.metadata });
       return;
     }
 
-    if (this.#discardQueuedTimestamps.delete(videoFrame.timestamp)) {
+    if (this.discardQueuedTimestamps.delete(videoFrame.timestamp)) {
       videoFrame.close();
       return;
     }
 
-    const pending = this.#pendingByTimestamp.get(videoFrame.timestamp);
+    const pending = this.pendingByTimestamp.get(videoFrame.timestamp);
     if (pending) {
-      this.#pendingByTimestamp.delete(videoFrame.timestamp);
+      this.pendingByTimestamp.delete(videoFrame.timestamp);
       clearTimeout(pending.timer);
       pending.resolve(videoFrame);
       return;
     }
 
-    if (this.#timedOutTimestamps.delete(videoFrame.timestamp)) {
+    if (this.timedOutTimestamps.delete(videoFrame.timestamp)) {
       videoFrame.close();
       return;
     }
 
-    this.#frameBuffer.push(videoFrame);
-    while (this.#frameBuffer.length > MAX_BUFFERED_FRAMES) {
-      this.#frameBuffer.shift()?.close();
+    this.frameBuffer.push(videoFrame);
+    while (this.frameBuffer.length > MAX_BUFFERED_FRAMES) {
+      this.frameBuffer.shift()?.close();
     }
   }
 
-  #handleDecoderError(error: Error): void {
-    const batch = this.#activeQueueBatch;
+  private handleDecoderError(error: Error): void {
+    const batch = this.activeQueueBatch;
     if (batch?.settle != undefined) {
       batch.settle(error);
     } else if (batch != undefined) {
@@ -272,10 +324,10 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     // decoder generation. In particular, decodeQueueSize may reach zero before WebCodecs
     // reports an EncodingError, after queueFrames() has already returned. Do not leave those
     // callbacks looking like viable late outputs.
-    this.#clearPending();
-    this.#clearQueued({ discardOutput: true });
-    this.#clearStream({ discardOutput: true });
-    this.#foundKeyFrame = false;
+    this.clearPending();
+    this.clearQueued({ discardOutput: true });
+    this.clearStream({ discardOutput: true });
+    this.foundKeyFrame = false;
 
     if (isCodecReclaimedError(error)) {
       this.emit("codecReclaimed", error);
@@ -296,11 +348,17 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     decoderConfig: VideoDecoderConfig,
     options?: VideoPlayerInitOptions,
   ): Promise<void> {
-    const initGeneration = this.#initGeneration;
-    await this.#mutex.runExclusive(async () => {
+    const initGeneration = this.initGeneration;
+    await this.mutex.runExclusive(async () => {
       // Optimize for latency means we do not have to call flush() in every decode() call
       // See <https://github.com/w3c/webcodecs/issues/206>
-      const latencyConfig: VideoDecoderConfig = { ...decoderConfig, optimizeForLatency: true };
+      // When the stream declares B-frame reordering, keep optimizeForLatency=false so the
+      // decoder preserves full DPB picture reordering.
+      // When the stream declares B-frame reordering, keep optimizeForLatency=false so the
+      // decoder preserves full DPB picture reordering.
+      const optimizeForLatency =
+        decoderConfig.optimizeForLatency ?? (options?.hasBFrames === true ? false : true);
+      const latencyConfig: VideoDecoderConfig = { ...decoderConfig, optimizeForLatency };
       const preferredAcceleration =
         decoderConfig.hardwareAcceleration ?? options?.hardwareAcceleration ?? "prefer-hardware";
 
@@ -309,11 +367,17 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
         hardwareAcceleration: preferredAcceleration,
       };
 
-      let support = await VideoDecoder.isConfigSupported(selectedConfig);
-      if (initGeneration !== this.#initGeneration) {
-        return;
+      let supported = getCachedConfigSupport(selectedConfig);
+      if (supported == undefined) {
+        const support = await VideoDecoder.isConfigSupported(selectedConfig);
+        if (initGeneration !== this.initGeneration) {
+          return;
+        }
+        supported = support.supported === true;
+        setCachedConfigSupport(selectedConfig, { supported });
       }
-      if (support.supported !== true) {
+
+      if (!supported) {
         log.warn(
           `VideoDecoder does not support configuration ${JSON.stringify(
             selectedConfig,
@@ -321,10 +385,18 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
         );
         // If preferred acceleration is not supported, try without it
         selectedConfig = latencyConfig;
-        support = await VideoDecoder.isConfigSupported(selectedConfig);
+        supported = getCachedConfigSupport(selectedConfig);
+        if (supported == undefined) {
+          const support = await VideoDecoder.isConfigSupported(selectedConfig);
+          if (initGeneration !== this.initGeneration) {
+            return;
+          }
+          supported = support.supported === true;
+          setCachedConfigSupport(selectedConfig, { supported });
+        }
       }
 
-      if (support.supported !== true) {
+      if (!supported) {
         const err = new Error(
           `VideoDecoder does not support configuration ${JSON.stringify(decoderConfig)}`,
         );
@@ -332,42 +404,81 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
         return;
       }
 
-      if (initGeneration !== this.#initGeneration) {
+      if (initGeneration !== this.initGeneration) {
         return;
       }
 
-      if (this.#decoder.state === "closed") {
-        this.emit("debug", "VideoDecoder is closed, creating a new one");
-        this.#decoder = this.#createDecoder();
+      if (this.decoder == undefined || this.decoder.state === "closed") {
+        if (this.decoder != undefined) {
+          this.emit("debug", "VideoDecoder is closed, creating a new one");
+        }
+        this.decoder = this.createDecoder();
       }
 
       this.emit("debug", `Configuring VideoDecoder with ${JSON.stringify(selectedConfig)}`);
-      this.#decoder.configure(selectedConfig);
-      this.#decoderConfig = selectedConfig;
-      this.#codedSize = undefined;
+      this.decoder.configure(selectedConfig);
+      this.currentDecoderConfig = selectedConfig;
+      this.currentCodedSize = undefined;
       if (selectedConfig.codedWidth != undefined && selectedConfig.codedHeight != undefined) {
-        this.#codedSize = { width: selectedConfig.codedWidth, height: selectedConfig.codedHeight };
+        this.currentCodedSize = {
+          width: selectedConfig.codedWidth,
+          height: selectedConfig.codedHeight,
+        };
       }
     });
   }
 
   /** Returns true if the VideoDecoder is open and configured, ready for decoding. */
   public isInitialized(): boolean {
-    return this.#decoder.state === "configured";
+    return this.decoder?.state === "configured";
   }
 
   /** Returns the VideoDecoderConfig given to init(), or undefined if init() has not been called. */
   public decoderConfig(): VideoDecoderConfig | undefined {
-    return this.#decoderConfig;
+    return this.currentDecoderConfig;
   }
 
   public decodeQueueSize(): number {
-    return this.#decoder.state === "configured" ? this.#decoder.decodeQueueSize : 0;
+    return this.decoder?.state === "configured" ? this.decoder.decodeQueueSize : 0;
+  }
+
+  /** Returns true when at least one streaming chunk callback is still awaiting decoder output. */
+  public hasPendingStreamOutput(): boolean {
+    return this.streamCallbacks.size > 0;
+  }
+
+  /** Returns true when a specific streaming decode token is still awaiting decoder output. */
+  public hasPendingStreamTimestamp(timestampMicros: number): boolean {
+    return this.streamCallbacks.has(Math.trunc(timestampMicros));
+  }
+
+  /**
+   * Marks a single pending streaming decode token to be closed and ignored on arrival
+   * without resetting or flushing the underlying decoder's DPB reference chain.
+   */
+  public discardStreamTimestamp(timestampMicros: number): void {
+    const ts = Math.trunc(timestampMicros);
+    if (this.streamCallbacks.delete(ts)) {
+      this.discardStreamTimestamps.add(ts);
+      this.trimTimestampSet(this.discardStreamTimestamps);
+    }
   }
 
   /** Returns the dimensions of the coded video frames, if known. */
   public codedSize(): { width: number; height: number } | undefined {
-    return this.#codedSize;
+    return this.currentCodedSize;
+  }
+
+  /**
+   * Flushes any pictures buffered in the decoder's reorder DPB (essential for ephemeral
+   * B-frame decoders). Per the W3C WebCodecs spec, `VideoDecoder.flush()` requires a key
+   * frame on the next `decode()`, so `foundKeyFrame` is reset to `false`.
+   */
+  public async flush(): Promise<void> {
+    if (this.decoder?.state === "configured" && typeof this.decoder.flush === "function") {
+      this.foundKeyFrame = false;
+      await this.decoder.flush();
+    }
   }
 
   /**
@@ -380,27 +491,29 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * @param type "key" if this chunk contains a keyframe, "delta" otherwise
    */
   public decodeAsync(data: Uint8Array, timestampMicros: number, type: "key" | "delta"): void {
-    if (this.#decoder.state === "closed") {
-      this.emit("warn", "VideoDecoder is closed, creating a new one");
-      this.#decoder = this.#createDecoder();
+    if (this.decoder == undefined || this.decoder.state === "unconfigured") {
+      this.emit("debug", "Waiting for initialization...");
+      return;
     }
 
-    if (this.#decoder.state === "unconfigured") {
+    if (this.decoder.state === "closed") {
+      this.emit("warn", "VideoDecoder is closed, creating a new one");
+      this.decoder = this.createDecoder();
       this.emit("debug", "Waiting for initialization...");
       return;
     }
 
     // Track keyframe state - we need a keyframe before we can decode delta frames
     if (type === "key") {
-      this.#foundKeyFrame = true;
+      this.foundKeyFrame = true;
     }
 
-    if (!this.#foundKeyFrame) {
+    if (!this.foundKeyFrame) {
       return;
     }
 
     try {
-      this.#decoder.decode(new EncodedVideoChunk({ type, data, timestamp: timestampMicros }));
+      this.decoder.decode(new EncodedVideoChunk({ type, data, timestamp: timestampMicros }));
     } catch (unk) {
       const error = new Error(
         `Failed to decode ${data.byteLength} byte chunk at time ${timestampMicros}: ${
@@ -414,32 +527,35 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
   /**
    * Non-blocking chunk submission for the streaming lookahead pipeline.
    * Never awaits `decodeQueueSize === 0`; correlates outputs strictly by `timestampMicros`
-   * and immediately closes non-retained intermediate `VideoFrame`s inside `output()`.
+   * (supporting out-of-order POC B-frame output natively) and immediately closes non-retained
+   * intermediate `VideoFrame`s inside `output()`.
    */
   public submitStreamChunk<TMetadata>(
     chunk: StreamVideoChunk<TMetadata>,
     callbacks: StreamChunkCallbacks<TMetadata>,
   ): boolean {
-    if (this.#decoder.state === "closed") {
-      this.emit("warn", "VideoDecoder is closed, creating a new one");
-      this.#decoder = this.#createDecoder();
+    if (this.decoder == undefined || this.decoder.state === "unconfigured") {
+      this.emit("debug", "Waiting for initialization...");
+      return false;
     }
 
-    if (this.#decoder.state === "unconfigured") {
+    if (this.decoder.state === "closed") {
+      this.emit("warn", "VideoDecoder is closed, creating a new one");
+      this.decoder = this.createDecoder();
       this.emit("debug", "Waiting for initialization...");
       return false;
     }
 
     if (chunk.type === "key") {
-      this.#foundKeyFrame = true;
+      this.foundKeyFrame = true;
     }
-    if (!this.#foundKeyFrame) {
+    if (!this.foundKeyFrame) {
       return false;
     }
 
     const ts = Math.trunc(chunk.timestampMicros);
-    this.#discardStreamTimestamps.delete(ts);
-    this.#streamCallbacks.set(ts, {
+    this.discardStreamTimestamps.delete(ts);
+    this.streamCallbacks.set(ts, {
       retainOutput: chunk.retainOutput,
       metadata: chunk.metadata,
       onOutput: callbacks.onOutput as (frame: StreamDecodedVideoFrame<unknown>) => void,
@@ -448,7 +564,7 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     });
 
     try {
-      this.#decoder.decode(
+      this.decoder.decode(
         makeEncodedVideoChunk({
           type: chunk.type,
           data: chunk.data,
@@ -458,7 +574,7 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
       );
       return true;
     } catch (unk) {
-      this.#streamCallbacks.delete(ts);
+      this.streamCallbacks.delete(ts);
       if (isCodecReclaimedError(unk)) {
         this.emit("codecReclaimed", unk);
         if (this.listenerCount("codecReclaimed") === 0) {
@@ -506,19 +622,19 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     onFrame: (frame: QueuedDecodedVideoFrame<TMetadata>) => void,
     options?: QueueFramesOptions,
   ): Promise<void> {
-    if (this.#activeQueueBatch != undefined) {
+    if (this.activeQueueBatch != undefined) {
       throw new Error("Cannot queue a new video batch while the previous batch is decoding");
     }
     const batch: ActiveQueueBatch = {};
-    this.#activeQueueBatch = batch;
+    this.activeQueueBatch = batch;
 
     try {
-      if (this.#decoder.state === "closed") {
+      if (this.decoder?.state === "closed") {
         this.emit("warn", "VideoDecoder is closed, creating a new one");
-        this.#decoder = this.#createDecoder();
+        this.decoder = this.createDecoder();
       }
 
-      if (this.#decoder.state === "unconfigured") {
+      if (this.decoder == undefined || this.decoder.state === "unconfigured") {
         this.emit("debug", "Waiting for initialization...");
         throw new Error("Video decoder is not configured");
       }
@@ -526,21 +642,21 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
       let submittedFrameCount = 0;
       for (const frame of frames) {
         if (frame.type === "key") {
-          this.#foundKeyFrame = true;
+          this.foundKeyFrame = true;
         }
-        if (!this.#foundKeyFrame) {
+        if (!this.foundKeyFrame) {
           continue;
         }
 
         const ts = Math.trunc(frame.timestampMicros);
-        this.#discardQueuedTimestamps.delete(ts);
-        this.#queuedByTimestamp.set(ts, {
+        this.discardQueuedTimestamps.delete(ts);
+        this.queuedByTimestamp.set(ts, {
           metadata: frame.metadata,
           onFrame: onFrame as (frame: QueuedDecodedVideoFrame<unknown>) => void,
         });
 
         try {
-          this.#decoder.decode(
+          this.decoder.decode(
             makeEncodedVideoChunk({
               type: frame.type,
               data: frame.data,
@@ -550,7 +666,7 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
           );
           submittedFrameCount++;
         } catch (unk) {
-          this.#queuedByTimestamp.delete(ts);
+          this.queuedByTimestamp.delete(ts);
           if (isCodecReclaimedError(unk)) {
             this.emit("codecReclaimed", unk);
             if (this.listenerCount("codecReclaimed") === 0) {
@@ -572,16 +688,16 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
         throw new Error("No video frames were submitted to the decoder");
       }
 
-      await this.#waitForDecodeQueueToDrain(batch, options);
+      await this.waitForDecodeQueueToDrain(batch, options);
     } catch (error) {
       // A decode failure can leave earlier chunks from this batch in the decoder queue, or close
       // the decoder entirely. Reset and restore it so those chunks cannot overlap the next batch,
       // which must start decoding from a new keyframe.
-      this.#resetAfterQueueFailure();
+      this.resetAfterQueueFailure();
       throw error;
     } finally {
-      if (this.#activeQueueBatch === batch) {
-        this.#activeQueueBatch = undefined;
+      if (this.activeQueueBatch === batch) {
+        this.activeQueueBatch = undefined;
       }
     }
   }
@@ -590,14 +706,14 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
   public discardQueuedFramesExcept(timestampMicros?: number): void {
     const retainedTimestamp =
       timestampMicros == undefined ? undefined : Math.trunc(timestampMicros);
-    for (const timestamp of this.#queuedByTimestamp.keys()) {
+    for (const timestamp of this.queuedByTimestamp.keys()) {
       if (timestamp === retainedTimestamp) {
         continue;
       }
-      this.#queuedByTimestamp.delete(timestamp);
-      this.#discardQueuedTimestamps.add(timestamp);
+      this.queuedByTimestamp.delete(timestamp);
+      this.discardQueuedTimestamps.add(timestamp);
     }
-    this.#trimTimestampSet(this.#discardQueuedTimestamps);
+    this.trimTimestampSet(this.discardQueuedTimestamps);
   }
 
   /**
@@ -605,7 +721,7 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * outputs are closed on arrival while preserving the decoder's DPB reference chain).
    */
   public cancelPendingStream(): void {
-    this.#clearStream({ discardOutput: true });
+    this.clearStream({ discardOutput: true });
   }
 
   /** Resets the decoder for a new stream epoch while preserving the current decoder config. */
@@ -619,51 +735,59 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * and closed.
    */
   public recreateDecoder(options?: { preserveConfig?: boolean }): void {
-    this.#initGeneration++;
-    this.#settleActiveQueueBatch();
+    this.initGeneration++;
+    this.settleActiveQueueBatch();
 
-    const oldDecoder = this.#decoder;
-    this.#decoder = this.#createDecoder();
-    try {
-      if (oldDecoder.state !== "closed") {
-        oldDecoder.close();
+    const oldDecoder = this.decoder;
+    // Increment instanceId even when lazily deferring decoder creation so stray outputs/errors
+    // from `oldDecoder` are deterministically closed/ignored.
+    this.decoderInstanceId++;
+    this.decoder = undefined;
+    if (oldDecoder != undefined) {
+      try {
+        if (oldDecoder.state !== "closed") {
+          oldDecoder.close();
+        }
+      } catch {
+        // Closing an already-reclaimed or errored decoder may throw; ignore.
       }
-    } catch {
-      // Closing an already-reclaimed or errored decoder may throw; ignore.
     }
 
-    for (const frame of this.#frameBuffer) {
+    for (const frame of this.frameBuffer) {
       frame.close();
     }
-    this.#frameBuffer = [];
+    this.frameBuffer = [];
 
-    this.#clearPending();
-    this.#clearQueued({ discardOutput: true });
-    this.#clearStream({ discardOutput: true });
-    this.#foundKeyFrame = false;
+    this.clearPending();
+    this.clearQueued({ discardOutput: true });
+    this.clearStream({ discardOutput: true });
+    this.foundKeyFrame = false;
 
-    if (options?.preserveConfig === true && this.#decoderConfig != undefined) {
+    if (options?.preserveConfig === true && this.currentDecoderConfig != undefined) {
       try {
-        this.#decoder.configure(this.#decoderConfig);
+        const replacement = this.createDecoder();
+        replacement.configure(this.currentDecoderConfig);
+        this.decoder = replacement;
         return;
       } catch {
+        this.decoder = undefined;
         // Fall through and leave unconfigured so the next keyframe re-initializes cleanly.
       }
     }
 
-    this.#decoderConfig = undefined;
-    this.#codedSize = undefined;
+    this.currentDecoderConfig = undefined;
+    this.currentCodedSize = undefined;
   }
 
-  async #waitForDecodeQueueToDrain(
+  private async waitForDecodeQueueToDrain(
     batch: ActiveQueueBatch,
     options?: QueueFramesOptions,
   ): Promise<void> {
     if (batch.error != undefined) {
       throw batch.error;
     }
-    const decoder = this.#decoder;
-    if (decoder.state !== "configured" || decoder.decodeQueueSize === 0) {
+    const decoder = this.decoder;
+    if (decoder?.state !== "configured" || decoder.decodeQueueSize === 0) {
       return;
     }
     if (options?.signal?.aborted === true) {
@@ -704,8 +828,8 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
           signal.removeEventListener("abort", onAbort);
         }
         batch.settle = undefined;
-        if (error == undefined && this.#activeQueueBatch === batch) {
-          this.#activeQueueBatch = undefined;
+        if (error == undefined && this.activeQueueBatch === batch) {
+          this.activeQueueBatch = undefined;
         }
         if (error != undefined) {
           reject(error);
@@ -729,21 +853,21 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     });
   }
 
-  #settleActiveQueueBatch(): void {
-    const batch = this.#activeQueueBatch;
-    this.#activeQueueBatch = undefined;
+  private settleActiveQueueBatch(): void {
+    const batch = this.activeQueueBatch;
+    this.activeQueueBatch = undefined;
     batch?.settle?.();
   }
 
-  #resetAfterQueueFailure(): void {
+  private resetAfterQueueFailure(): void {
     this.resetForSeek();
-    if (this.#decoderConfig == undefined || this.#decoder.state === "configured") {
+    if (this.currentDecoderConfig == undefined || this.decoder?.state === "configured") {
       return;
     }
-    if (this.#decoder.state === "closed") {
-      this.#decoder = this.#createDecoder();
+    if (this.decoder == undefined || this.decoder.state === "closed") {
+      this.decoder = this.createDecoder();
     }
-    this.#decoder.configure(this.#decoderConfig);
+    this.decoder.configure(this.currentDecoderConfig);
   }
 
   /**
@@ -751,18 +875,18 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * Returns undefined if no frames are available.
    */
   public getLatestFrame(): VideoFrame | undefined {
-    if (this.#frameBuffer.length === 0) {
+    if (this.frameBuffer.length === 0) {
       return undefined;
     }
 
     // Get the latest frame (last in buffer)
-    const latestFrame = this.#frameBuffer.pop();
+    const latestFrame = this.frameBuffer.pop();
 
     // Close all older frames to free resources
-    for (const oldFrame of this.#frameBuffer) {
+    for (const oldFrame of this.frameBuffer) {
       oldFrame.close();
     }
-    this.#frameBuffer = [];
+    this.frameBuffer = [];
 
     return latestFrame;
   }
@@ -771,7 +895,7 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * Returns the number of frames currently buffered.
    */
   public bufferedFrameCount(): number {
-    return this.#frameBuffer.length;
+    return this.frameBuffer.length;
   }
 
   public async decodeAndWaitForFrame(
@@ -780,54 +904,55 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     type: "key" | "delta",
     timeoutMs = 1000,
   ): Promise<VideoFrame | undefined> {
-    if (this.#decoder.state === "closed") {
-      this.emit("warn", "VideoDecoder is closed, creating a new one");
-      this.#decoder = this.#createDecoder();
+    if (this.decoder == undefined || this.decoder.state === "unconfigured") {
+      return undefined;
     }
 
-    if (this.#decoder.state === "unconfigured") {
+    if (this.decoder.state === "closed") {
+      this.emit("warn", "VideoDecoder is closed, creating a new one");
+      this.decoder = this.createDecoder();
       return undefined;
     }
 
     if (type === "key") {
-      this.#foundKeyFrame = true;
+      this.foundKeyFrame = true;
     }
-    if (!this.#foundKeyFrame) {
+    if (!this.foundKeyFrame) {
       return undefined;
     }
 
     const ts = Math.trunc(timestampMicros);
-    this.#timedOutTimestamps.delete(ts);
+    this.timedOutTimestamps.delete(ts);
 
-    const existing = this.#pendingByTimestamp.get(ts);
+    const existing = this.pendingByTimestamp.get(ts);
     if (existing) {
       clearTimeout(existing.timer);
-      this.#pendingByTimestamp.delete(ts);
+      this.pendingByTimestamp.delete(ts);
       existing.resolve(undefined);
     }
 
     const framePromise = new Promise<VideoFrame | undefined>((resolve) => {
       const timer = setTimeout(() => {
-        this.#pendingByTimestamp.delete(ts);
-        this.#timedOutTimestamps.add(ts);
-        if (this.#timedOutTimestamps.size > MAX_TIMED_OUT_TIMESTAMPS) {
-          const oldestTimedOutTimestamp = this.#timedOutTimestamps.values().next().value;
+        this.pendingByTimestamp.delete(ts);
+        this.timedOutTimestamps.add(ts);
+        if (this.timedOutTimestamps.size > MAX_TIMED_OUT_TIMESTAMPS) {
+          const oldestTimedOutTimestamp = this.timedOutTimestamps.values().next().value;
           if (oldestTimedOutTimestamp != undefined) {
-            this.#timedOutTimestamps.delete(oldestTimedOutTimestamp);
+            this.timedOutTimestamps.delete(oldestTimedOutTimestamp);
           }
         }
         resolve(undefined);
       }, timeoutMs);
-      this.#pendingByTimestamp.set(ts, { resolve, timer });
+      this.pendingByTimestamp.set(ts, { resolve, timer });
     });
 
     try {
-      this.#decoder.decode(new EncodedVideoChunk({ type, data, timestamp: ts }));
+      this.decoder.decode(new EncodedVideoChunk({ type, data, timestamp: ts }));
     } catch (unk) {
-      const pending = this.#pendingByTimestamp.get(ts);
+      const pending = this.pendingByTimestamp.get(ts);
       if (pending) {
         clearTimeout(pending.timer);
-        this.#pendingByTimestamp.delete(ts);
+        this.pendingByTimestamp.delete(ts);
         pending.resolve(undefined);
       }
       this.emit(
@@ -842,42 +967,42 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     return await framePromise;
   }
 
-  #clearPending(): void {
-    for (const pending of this.#pendingByTimestamp.values()) {
+  private clearPending(): void {
+    for (const pending of this.pendingByTimestamp.values()) {
       clearTimeout(pending.timer);
       pending.resolve(undefined);
     }
-    this.#pendingByTimestamp.clear();
-    this.#timedOutTimestamps.clear();
+    this.pendingByTimestamp.clear();
+    this.timedOutTimestamps.clear();
   }
 
-  #clearQueued(options: { discardOutput: boolean }): void {
+  private clearQueued(options: { discardOutput: boolean }): void {
     const { discardOutput } = options;
     if (discardOutput) {
-      for (const timestamp of this.#queuedByTimestamp.keys()) {
-        this.#discardQueuedTimestamps.add(timestamp);
+      for (const timestamp of this.queuedByTimestamp.keys()) {
+        this.discardQueuedTimestamps.add(timestamp);
       }
-      this.#trimTimestampSet(this.#discardQueuedTimestamps);
+      this.trimTimestampSet(this.discardQueuedTimestamps);
     } else {
-      this.#discardQueuedTimestamps.clear();
+      this.discardQueuedTimestamps.clear();
     }
-    this.#queuedByTimestamp.clear();
+    this.queuedByTimestamp.clear();
   }
 
-  #clearStream(options: { discardOutput: boolean }): void {
+  private clearStream(options: { discardOutput: boolean }): void {
     const { discardOutput } = options;
     if (discardOutput) {
-      for (const timestamp of this.#streamCallbacks.keys()) {
-        this.#discardStreamTimestamps.add(timestamp);
+      for (const timestamp of this.streamCallbacks.keys()) {
+        this.discardStreamTimestamps.add(timestamp);
       }
-      this.#trimTimestampSet(this.#discardStreamTimestamps);
+      this.trimTimestampSet(this.discardStreamTimestamps);
     } else {
-      this.#discardStreamTimestamps.clear();
+      this.discardStreamTimestamps.clear();
     }
-    this.#streamCallbacks.clear();
+    this.streamCallbacks.clear();
   }
 
-  #trimTimestampSet(timestamps: Set<number>): void {
+  private trimTimestampSet(timestamps: Set<number>): void {
     while (timestamps.size > MAX_TIMED_OUT_TIMESTAMPS) {
       const oldestTimestamp = timestamps.values().next().value;
       if (oldestTimestamp == undefined) {
@@ -896,29 +1021,29 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * reconfigure it with the saved config.
    */
   public resetForSeek(): void {
-    this.#initGeneration++;
-    this.#settleActiveQueueBatch();
+    this.initGeneration++;
+    this.settleActiveQueueBatch();
 
-    if (this.#decoder.state === "configured") {
-      this.#decoder.reset();
+    if (this.decoder?.state === "configured") {
+      this.decoder.reset();
       // After reset(), decoder is in "unconfigured" state, need to reconfigure
-      if (this.#decoderConfig) {
-        this.#decoder.configure(this.#decoderConfig);
+      if (this.currentDecoderConfig) {
+        this.decoder.configure(this.currentDecoderConfig);
       }
     }
 
     // Clear the frame buffer
-    for (const frame of this.#frameBuffer) {
+    for (const frame of this.frameBuffer) {
       frame.close();
     }
-    this.#frameBuffer = [];
+    this.frameBuffer = [];
 
-    this.#clearPending();
-    this.#clearQueued({ discardOutput: true });
-    this.#clearStream({ discardOutput: true });
+    this.clearPending();
+    this.clearQueued({ discardOutput: true });
+    this.clearStream({ discardOutput: true });
 
     // Reset keyframe tracking - need a new keyframe after seek
-    this.#foundKeyFrame = false;
+    this.foundKeyFrame = false;
   }
 
   /**
@@ -926,23 +1051,25 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
    * stream information or decoder configuration.
    */
   public close(): void {
-    this.#initGeneration++;
-    this.#decoderInstanceId++;
-    this.#settleActiveQueueBatch();
+    this.initGeneration++;
+    this.decoderInstanceId++;
+    this.settleActiveQueueBatch();
 
-    if (this.#decoder.state !== "closed") {
-      this.#decoder.close();
+    const oldDecoder = this.decoder;
+    this.decoder = undefined;
+    if (oldDecoder != undefined && oldDecoder.state !== "closed") {
+      oldDecoder.close();
     }
 
     // Clear the frame buffer
-    for (const frame of this.#frameBuffer) {
+    for (const frame of this.frameBuffer) {
       frame.close();
     }
-    this.#frameBuffer = [];
+    this.frameBuffer = [];
 
-    this.#clearPending();
-    this.#clearQueued({ discardOutput: false });
-    this.#clearStream({ discardOutput: false });
-    this.#foundKeyFrame = false;
+    this.clearPending();
+    this.clearQueued({ discardOutput: false });
+    this.clearStream({ discardOutput: false });
+    this.foundKeyFrame = false;
   }
 }

@@ -11,51 +11,79 @@ import { annexBBoxSize } from "./AnnexB";
 
 type Bytes = Uint8Array | readonly number[];
 
-// Slice and PPS prefixes are short. Read only the syntax needed for diagnosis, stripping
-// emulation-prevention bytes and rejecting truncated or overlong Exp-Golomb codes.
-class HeaderReader {
-  #offset: number;
-  #bits = 0;
-  #byte = 0;
-  #zeros = 0;
-  public constructor(
-    private data: Bytes,
-    start: number,
-    private end: number,
-  ) {
-    this.#offset = start;
-  }
-  public bit(): number {
-    if (this.#bits === 0) {
-      if (this.#zeros === 2 && this.data[this.#offset] === 3) {
-        this.#offset++;
-        this.#zeros = 0;
-      }
-      if (this.#offset >= this.end) {
-        throw new RangeError("Truncated video header");
-      }
-      this.#byte = this.data[this.#offset++]!;
-      this.#zeros = this.#byte === 0 ? Math.min(2, this.#zeros + 1) : 0;
-      this.#bits = 8;
+const SEEN_VPS = 1 << 0;
+const SEEN_SPS = 1 << 1;
+const SEEN_PPS = 1 << 2;
+
+// Reusable scalar bit-cursor (JS is single-threaded per isolate and inspectVideoPacket is
+// synchronous, avoiding per-NALU HeaderReader heap allocations and RangeError throws).
+let curData: Bytes = [];
+let curOffset = 0;
+let curEnd = 0;
+let curBits = 0;
+let curByte = 0;
+let curZeros = 0;
+
+function resetCursor(data: Bytes, start: number, end: number): void {
+  curData = data;
+  curOffset = start;
+  curEnd = end;
+  curBits = 0;
+  curByte = 0;
+  curZeros = 0;
+}
+
+function readBit(): number {
+  if (curBits === 0) {
+    if (curZeros === 2 && curData[curOffset] === 3) {
+      curOffset++;
+      curZeros = 0;
     }
-    return (this.#byte >> --this.#bits) & 1;
-  }
-  public bits(n: number): number {
-    let value = 0;
-    for (let i = 0; i < n; i++) {
-      value = 2 * value + this.bit();
+    if (curOffset >= curEnd) {
+      return -1;
     }
-    return value;
+    const byte = curData[curOffset++]!;
+    curByte = byte;
+    curZeros = byte === 0 ? (curZeros < 2 ? curZeros + 1 : 2) : 0;
+    curBits = 8;
   }
-  public ue(): number {
-    let zeros = 0;
-    while (this.bit() === 0) {
-      if (++zeros > 24) {
-        throw new RangeError("Invalid video header");
-      }
+  return (curByte >> --curBits) & 1;
+}
+
+function readBits(n: number): number {
+  let value = 0;
+  for (let i = 0; i < n; i++) {
+    const bit = readBit();
+    if (bit < 0) {
+      return -1;
     }
-    return 2 ** zeros - 1 + this.bits(zeros);
+    value = value * 2 + bit;
   }
+  return value;
+}
+
+function readUe(): number {
+  let zeros = 0;
+  for (; zeros <= 24; zeros++) {
+    const bit = readBit();
+    if (bit < 0) {
+      return -1;
+    }
+    if (bit === 1) {
+      break;
+    }
+  }
+  if (zeros > 24) {
+    return -1;
+  }
+  if (zeros === 0) {
+    return 0;
+  }
+  const suffix = readBits(zeros);
+  if (suffix < 0) {
+    return -1;
+  }
+  return (1 << zeros) - 1 + suffix;
 }
 
 export type PacketInspection = {
@@ -78,7 +106,9 @@ function nextDelimiter(data: Bytes, start: number): number {
     if (data[one - 1] === 0 && data[one - 2] === 0) {
       return one;
     }
-    one = data.indexOf(1, one + 1);
+    // If data[one] === 1 without two preceding 0x00 bytes, the earliest possible
+    // next `0x00 0x00 0x01` has its `0x01` at `one + 3`.
+    one = data.indexOf(1, one + 3);
   }
   return data.length;
 }
@@ -95,10 +125,13 @@ export function inspectVideoPacket(
     return { ...result, problem: data.length === 0 ? "empty" : "annexB" };
   }
   const hevc = format === "h265";
-  const seen = new Set<number>();
+  const isUint8 = data instanceof Uint8Array;
+  let seenMask = 0;
   let unknownSlice = false;
   let bSlice = false;
   let sliceCount = 0;
+  let malformed = false;
+
   try {
     while (start < data.length) {
       const next = nextDelimiter(data, start);
@@ -110,81 +143,147 @@ export function inspectVideoPacket(
       const type = hevc ? (header >> 1) & 63 : header & 31;
       const headerEnd = start + (hevc ? 2 : 1);
       if ((header & 128) !== 0 || headerEnd >= end || (hevc && (data[start + 1]! & 7) === 0)) {
-        throw new RangeError("Invalid NAL header");
+        malformed = true;
+        break;
       }
-      seen.add(type);
-      result.key ||= hevc ? type >= 16 && type <= 21 : type === 5;
-      if (!hevc && (type === 5 || type === 7)) {
-        result.mayNeedRewrite = true;
-      }
-      const reader = new HeaderReader(data, headerEnd, end);
-      if (hevc && type === 34) {
-        const id = reader.ue();
-        if (id > 63 || reader.ue() > 15) {
-          throw new RangeError("Invalid PPS identifier");
+
+      if (hevc) {
+        if (type === 32) {
+          seenMask |= SEEN_VPS;
+        } else if (type === 33) {
+          seenMask |= SEEN_SPS;
+        } else if (type === 34) {
+          seenMask |= SEEN_PPS;
         }
-        reader.bits(2);
-        pps.set(id, reader.bits(3));
-      } else if (hevc && type <= 31) {
-        sliceCount++;
-        if (reader.bit() === 0) {
-          unknownSlice = true; // A dependent/non-first slice needs additional SPS geometry.
-        } else {
-          if (type >= 16 && type <= 23) {
-            reader.bit();
+        if (type >= 16 && type <= 21) {
+          result.key = true;
+        }
+        if (type === 34) {
+          resetCursor(data, headerEnd, end);
+          const id = readUe();
+          const spsId = readUe();
+          if (id < 0 || id > 63 || spsId < 0 || spsId > 15) {
+            malformed = true;
+            break;
           }
-          const extra = pps.get(reader.ue());
-          if (extra == undefined) {
-            unknownSlice = true;
+          if (readBits(2) < 0) {
+            malformed = true;
+            break;
+          }
+          const extra = readBits(3);
+          if (extra < 0) {
+            malformed = true;
+            break;
+          }
+          pps.set(id, extra);
+        } else if (type <= 31) {
+          sliceCount++;
+          resetCursor(data, headerEnd, end);
+          const firstSlice = readBit();
+          if (firstSlice < 0) {
+            malformed = true;
+            break;
+          }
+          if (firstSlice === 0) {
+            unknownSlice = true; // A dependent/non-first slice needs additional SPS geometry.
           } else {
-            reader.bits(extra);
-            const slice = reader.ue();
-            if (slice > 2) {
-              throw new RangeError("Invalid HEVC slice type");
+            if (type >= 16 && type <= 23 && readBit() < 0) {
+              malformed = true;
+              break;
             }
-            bSlice ||= slice === 0;
+            const ppsId = readUe();
+            if (ppsId < 0) {
+              malformed = true;
+              break;
+            }
+            const extra = pps.get(ppsId);
+            if (extra == undefined) {
+              unknownSlice = true;
+            } else {
+              if (extra > 0 && readBits(extra) < 0) {
+                malformed = true;
+                break;
+              }
+              const slice = readUe();
+              if (slice < 0 || slice > 2) {
+                malformed = true;
+                break;
+              }
+              bSlice ||= slice === 0;
+            }
+          }
+        } else if (type === 33 && end - start < 4096) {
+          if (isUint8) {
+            result.reorder = H265.HasBFramesRange(data, start, end);
+          } else {
+            const sps = new Uint8Array(data.slice(start, end));
+            result.reorder = H265.HasBFramesRange(sps, 0, sps.length);
           }
         }
-      } else if (!hevc && (type === 1 || type === 2 || type === 5)) {
-        sliceCount++;
-        reader.ue();
-        const slice = reader.ue();
-        if (slice > 9) {
-          throw new RangeError("Invalid AVC slice type");
+      } else {
+        if (type === 7) {
+          seenMask |= SEEN_SPS;
+          result.mayNeedRewrite = true;
+        } else if (type === 8) {
+          seenMask |= SEEN_PPS;
+        } else if (type === 5) {
+          result.key = true;
+          // Backward-compatible parity: H.264 IDR sets mayNeedRewrite = true (matching H264.GetFrameInfo).
+          result.mayNeedRewrite = true;
         }
-        bSlice ||= slice % 5 === 1;
+
+        if (type === 1 || type === 2 || type === 5) {
+          sliceCount++;
+          resetCursor(data, headerEnd, end);
+          if (readUe() < 0) {
+            malformed = true;
+            break;
+          }
+          const slice = readUe();
+          if (slice < 0 || slice > 9) {
+            malformed = true;
+            break;
+          }
+          bSlice ||= slice % 5 === 1;
+        } else if (type === 7 && end - start < 4096) {
+          if (isUint8) {
+            result.reorder = H264.AnalyzeSpsRange(data, start, end).hasBFrames;
+          } else {
+            const sps = new Uint8Array(data.slice(start, end));
+            result.reorder = H264.AnalyzeSpsRange(sps, 0, sps.length).hasBFrames;
+          }
+        }
       }
-      if (type === (hevc ? 33 : 7) && end - start < 4096) {
-        // Reuse the codec's SPS parser only for a bounded parameter set, never copy the frame.
-        const sps = new Uint8Array(3 + end - start);
-        sps[2] = 1;
-        sps.set(data instanceof Uint8Array ? data.subarray(start, end) : data.slice(start, end), 3);
-        result.reorder = hevc ? H265.HasBFrames(sps) : H264.HasBFrames(sps);
-      }
+
       if (next === data.length - 1) {
-        throw new RangeError("Missing NAL after start code");
+        malformed = true;
+        break;
       }
       start = next + 1;
     }
-    if (sliceCount === 0) {
+
+    if (malformed || sliceCount === 0) {
       result.problem = "malformed";
-    }
-    if (bSlice || (!unknownSlice && sliceCount > 0)) {
-      result.bFrame = bSlice;
-    }
-    if (result.key) {
-      if (hevc && !seen.has(32)) {
-        result.missing.push("VPS");
+    } else {
+      if (bSlice || (!unknownSlice && sliceCount > 0)) {
+        result.bFrame = bSlice;
       }
-      if (!seen.has(hevc ? 33 : 7)) {
-        result.missing.push("SPS");
-      }
-      if (!seen.has(hevc ? 34 : 8)) {
-        result.missing.push("PPS");
+      if (result.key) {
+        if (hevc && (seenMask & SEEN_VPS) === 0) {
+          result.missing.push("VPS");
+        }
+        if ((seenMask & SEEN_SPS) === 0) {
+          result.missing.push("SPS");
+        }
+        if ((seenMask & SEEN_PPS) === 0) {
+          result.missing.push("PPS");
+        }
       }
     }
   } catch {
     result.problem = "malformed";
+  } finally {
+    curData = [];
   }
   return result;
 }
