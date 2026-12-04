@@ -60,10 +60,16 @@ class HeaderReader {
 
 export type PacketInspection = {
   key: boolean;
+  /** True for H.264 packets containing an IDR or SPS NALU; always false for H.265. */
+  mayNeedRewrite?: boolean;
   bFrame?: boolean;
   reorder?: boolean;
   missing: string[];
   problem?: "empty" | "annexB" | "malformed";
+};
+
+export type InspectVideoPacketResult = PacketInspection & {
+  mayNeedRewrite: boolean;
 };
 
 function nextDelimiter(data: Bytes, start: number): number {
@@ -82,8 +88,8 @@ export function inspectVideoPacket(
   format: string,
   data: Bytes,
   pps: Map<number, number>,
-): PacketInspection {
-  const result: PacketInspection = { key: false, missing: [] };
+): InspectVideoPacketResult {
+  const result: InspectVideoPacketResult = { key: false, mayNeedRewrite: false, missing: [] };
   let start = annexBBoxSize(data);
   if (start == undefined) {
     return { ...result, problem: data.length === 0 ? "empty" : "annexB" };
@@ -108,6 +114,9 @@ export function inspectVideoPacket(
       }
       seen.add(type);
       result.key ||= hevc ? type >= 16 && type <= 21 : type === 5;
+      if (!hevc && (type === 5 || type === 7)) {
+        result.mayNeedRewrite = true;
+      }
       const reader = new HeaderReader(data, headerEnd, end);
       if (hevc && type === 34) {
         const id = reader.ue();

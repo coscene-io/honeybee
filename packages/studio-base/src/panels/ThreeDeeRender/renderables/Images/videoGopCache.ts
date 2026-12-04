@@ -13,7 +13,45 @@ import { hasIntegerTime } from "@foxglove/studio-base/util/time";
 
 const VIDEO_FORMATS = new Set(["h264", "h265"]);
 export const DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const MIN_VIDEO_GOP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC = 20_000;
+
+type PerformanceWithMemory = Performance & {
+  memory?: {
+    jsHeapSizeLimit?: number;
+    usedJSHeapSize?: number;
+  };
+};
+
+/**
+ * Compute a heap-aware per-track GOP cache byte budget:
+ * `clamp(16 MiB, min(64 MiB, 10% free JS heap), 64 MiB)` when `performance.memory` is exposed,
+ * falling back to `DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES` (64 MiB).
+ */
+export function computeVideoGopCacheMaxBytes(
+  perf: PerformanceWithMemory | undefined = typeof performance !== "undefined"
+    ? performance
+    : undefined,
+): number {
+  const limit = perf?.memory?.jsHeapSizeLimit;
+  const used = perf?.memory?.usedJSHeapSize;
+  if (
+    typeof limit !== "number" ||
+    !Number.isFinite(limit) ||
+    limit <= 0 ||
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    used < 0
+  ) {
+    return DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES;
+  }
+  const freeHeapBytes = Math.max(0, limit - used);
+  const tenPercentFree = Math.floor(freeHeapBytes * 0.1);
+  return Math.max(
+    MIN_VIDEO_GOP_CACHE_MAX_BYTES,
+    Math.min(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES, tenPercentFree),
+  );
+}
 
 type CompressedVideoLike = {
   timestamp: Time;
@@ -27,6 +65,7 @@ type CachedVideoFrame = {
   receiveTimeNs: bigint;
   publishTimeNs: bigint;
   isKeyframe: boolean;
+  mayNeedRewrite: boolean;
   byteLength: number;
   insertionOrder: number;
 };
@@ -42,6 +81,16 @@ export type VideoFrameInfo = {
   mayNeedRewrite: boolean;
   byteLength: number;
 };
+
+export type PreParsedVideoFrameInfo = {
+  isKeyframe: boolean;
+  mayNeedRewrite: boolean;
+  byteLength?: number;
+};
+
+export type VideoFrameInfoLookup = (
+  msg: MessageEvent,
+) => VideoFrameInfo | PreParsedVideoFrameInfo | undefined;
 
 export function parseVideoFrameInfo(msg: MessageEvent): VideoFrameInfo | undefined {
   const message = msg.message as Partial<CompressedVideoLike> | undefined;
@@ -71,16 +120,18 @@ export function parseVideoFrameInfo(msg: MessageEvent): VideoFrameInfo | undefin
           byteLength: message.data.length,
         };
       }
-      case "h265":
+      case "h265": {
         if (!H265.IsAnnexB(message.data)) {
           return undefined;
         }
+        const h265Info = H265.GetFrameInfo(message.data);
         return {
           frame: message as CompressedVideoLike,
-          isKeyframe: H265.IsKeyframe(message.data),
-          mayNeedRewrite: false,
+          isKeyframe: h265Info.isKeyFrame,
+          mayNeedRewrite: h265Info.mayNeedRewrite,
           byteLength: message.data.length,
         };
+      }
       default:
         return undefined;
     }
@@ -134,6 +185,11 @@ export class VideoGopCache {
   // #pruneToBudget eviction: even after a region's frame data is evicted we still know where the
   // keyframes are, so a later seek can read exactly [keyframe, target] instead of guessing windows.
   readonly #keyframeReceiveTimesByTopic = new Map<string, bigint[]>();
+  /** Per-cache parsed metadata for cached immutable MessageEvent wrappers (zero re-scan on lookup). */
+  readonly #frameMetaByMessage = new WeakMap<
+    MessageEvent,
+    { isKeyframe: boolean; mayNeedRewrite: boolean }
+  >();
   readonly #maxBytes: number;
   readonly #maxKeyframeIndexEntriesPerTopic: number;
   #byteSize = 0;
@@ -148,12 +204,26 @@ export class VideoGopCache {
       options.maxKeyframeIndexEntriesPerTopic ?? DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC;
   }
 
-  public addFrame(msg: MessageEvent): boolean {
+  /** Retrieve cached parse metadata for a MessageEvent previously added to this cache. */
+  public getFrameInfo(
+    msg: MessageEvent,
+  ): { isKeyframe: boolean; mayNeedRewrite: boolean } | undefined {
+    return this.#frameMetaByMessage.get(msg);
+  }
+
+  public addFrame(
+    msg: MessageEvent,
+    preParsed?: VideoFrameInfo | PreParsedVideoFrameInfo,
+  ): boolean {
     this.#changed();
-    const cachedFrame = cachedVideoFrame(msg, this.#nextFrameInsertionOrder);
+    const cachedFrame = cachedVideoFrame(msg, this.#nextFrameInsertionOrder, preParsed);
     if (cachedFrame == undefined) {
       return false;
     }
+    this.#frameMetaByMessage.set(msg, {
+      isKeyframe: cachedFrame.isKeyframe,
+      mayNeedRewrite: cachedFrame.mayNeedRewrite,
+    });
     this.#nextFrameInsertionOrder++;
 
     this.#targetReceiveTimeNs = cachedFrame.receiveTimeNs;
@@ -205,7 +275,10 @@ export class VideoGopCache {
     this.#activeRangeByTopic.clear();
   }
 
-  public addFrameRange(messages: readonly MessageEvent[]): void {
+  public addFrameRange(
+    messages: readonly MessageEvent[],
+    frameInfoLookup?: VideoFrameInfoLookup,
+  ): void {
     this.#changed();
     if (messages.length === 0) {
       return;
@@ -213,10 +286,14 @@ export class VideoGopCache {
 
     const framesByTopic = new Map<string, CachedVideoFrame[]>();
     for (const msg of messages) {
-      const frame = cachedVideoFrame(msg, this.#nextFrameInsertionOrder);
+      const frame = cachedVideoFrame(msg, this.#nextFrameInsertionOrder, frameInfoLookup?.(msg));
       if (frame == undefined) {
         continue;
       }
+      this.#frameMetaByMessage.set(msg, {
+        isKeyframe: frame.isKeyframe,
+        mayNeedRewrite: frame.mayNeedRewrite,
+      });
       this.#nextFrameInsertionOrder++;
       this.#recordKeyframe(frame);
       const frames = framesByTopic.get(msg.topic) ?? [];
@@ -247,9 +324,12 @@ export class VideoGopCache {
     }
   }
 
-  public addFrames(messages: readonly MessageEvent[]): void {
+  public addFrames(
+    messages: readonly MessageEvent[],
+    frameInfoLookup?: VideoFrameInfoLookup,
+  ): void {
     for (const msg of messages) {
-      this.addFrame(msg);
+      this.addFrame(msg, frameInfoLookup?.(msg));
     }
   }
 
@@ -972,8 +1052,42 @@ function sumByteLength(frames: readonly CachedVideoFrame[]): number {
   return frames.reduce((sum, frame) => sum + frame.byteLength, 0);
 }
 
-function cachedVideoFrame(msg: MessageEvent, insertionOrder: number): CachedVideoFrame | undefined {
-  const frameInfo = parseVideoFrameInfo(msg);
+function resolvePreParsedVideoFrameInfo(
+  msg: MessageEvent,
+  preParsed: VideoFrameInfo | PreParsedVideoFrameInfo,
+): VideoFrameInfo | undefined {
+  if ("frame" in preParsed) {
+    return preParsed;
+  }
+  const message = msg.message as Partial<CompressedVideoLike> | undefined;
+  if (
+    message == undefined ||
+    !hasIntegerTime(message.timestamp) ||
+    typeof message.frame_id !== "string" ||
+    typeof message.format !== "string" ||
+    !VIDEO_FORMATS.has(message.format) ||
+    (!(message.data instanceof Uint8Array) && !Array.isArray(message.data)) ||
+    message.data.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    frame: message as CompressedVideoLike,
+    isKeyframe: preParsed.isKeyframe,
+    mayNeedRewrite: preParsed.mayNeedRewrite,
+    byteLength: preParsed.byteLength ?? message.data.length,
+  };
+}
+
+function cachedVideoFrame(
+  msg: MessageEvent,
+  insertionOrder: number,
+  preParsed?: VideoFrameInfo | PreParsedVideoFrameInfo,
+): CachedVideoFrame | undefined {
+  const frameInfo =
+    preParsed != undefined
+      ? resolvePreParsedVideoFrameInfo(msg, preParsed)
+      : parseVideoFrameInfo(msg);
   if (frameInfo == undefined) {
     return undefined;
   }
@@ -982,6 +1096,7 @@ function cachedVideoFrame(msg: MessageEvent, insertionOrder: number): CachedVide
     receiveTimeNs: toNanoSec(msg.receiveTime),
     publishTimeNs: toNanoSec(frameInfo.frame.timestamp),
     isKeyframe: frameInfo.isKeyframe,
+    mayNeedRewrite: frameInfo.mayNeedRewrite,
     byteLength: frameInfo.byteLength,
     insertionOrder,
   };

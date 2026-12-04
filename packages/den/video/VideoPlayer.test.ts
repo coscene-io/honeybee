@@ -17,9 +17,11 @@ class MockVideoFrame {
 
 class MockEncodedVideoChunk {
   public readonly timestamp: number;
+  public readonly transfer: ArrayBuffer[] | undefined;
 
-  public constructor(init: EncodedVideoChunkInit) {
+  public constructor(init: EncodedVideoChunkInit & { transfer?: ArrayBuffer[] }) {
     this.timestamp = init.timestamp;
+    this.transfer = init.transfer;
   }
 }
 
@@ -516,5 +518,219 @@ describe("VideoPlayer", () => {
 
     await queuePromise;
     expect(decoder.dequeueListenerCount()).toBe(0);
+  });
+
+  it("supports hardwareAcceleration override in init options", async () => {
+    const player = new VideoPlayer();
+    await player.init({ codec: "avc1.640028" }, { hardwareAcceleration: "no-preference" });
+
+    const decoder = MockVideoDecoder.instances[0]!;
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledWith({
+      codec: "avc1.640028",
+      optimizeForLatency: true,
+      hardwareAcceleration: "no-preference",
+    });
+    expect(decoder.configuredConfig?.hardwareAcceleration).toBe("no-preference");
+  });
+
+  it("closes stale outputs and ignores stale errors from replaced or closed decoder instances", async () => {
+    const player = new VideoPlayer();
+    await player.init({ codec: "avc1.640028" });
+    const oldDecoder = MockVideoDecoder.instances[0]!;
+    const onError = jest.fn();
+    const onFrame = jest.fn();
+    player.on("error", onError);
+    player.on("frame", onFrame);
+
+    player.recreateDecoder({ preserveConfig: true });
+    const newDecoder = MockVideoDecoder.instances[1]!;
+    expect(newDecoder.state).toBe("configured");
+
+    // Stray output and error from the abandoned decoder must be dropped/closed cleanly.
+    const strayFrame = oldDecoder.emitOutput(42);
+    expect(strayFrame.close).toHaveBeenCalledTimes(1);
+    expect(onFrame).not.toHaveBeenCalled();
+
+    oldDecoder.emitError(new DOMException("stale error", "EncodingError"));
+    expect(onError).not.toHaveBeenCalled();
+
+    // New decoder continues working normally.
+    const onOutput = jest.fn();
+    expect(
+      player.submitStreamChunk(
+        {
+          data: new Uint8Array([1]),
+          timestampMicros: 100,
+          type: "key",
+          retainOutput: true,
+          metadata: "fresh",
+        },
+        { onOutput },
+      ),
+    ).toBe(true);
+    const freshFrame = newDecoder.emitFrame(100);
+    expect(onOutput).toHaveBeenCalledWith({
+      frame: freshFrame,
+      metadata: "fresh",
+      decodeQueueSize: 0,
+    });
+  });
+
+  it("emits codecReclaimed for QuotaExceededError and falls back to error when unhandled", async () => {
+    const player = new VideoPlayer();
+    await player.init({ codec: "avc1.640028" });
+    const decoder = MockVideoDecoder.instances[0]!;
+    const onReclaimed = jest.fn();
+    const onError = jest.fn();
+    player.on("codecReclaimed", onReclaimed);
+    player.on("error", onError);
+
+    decoder.emitError(new DOMException("hardware decoder reclaimed", "QuotaExceededError"));
+    expect(onReclaimed).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+
+    // Without a codecReclaimed listener, falls back to error event for legacy callers.
+    const legacyPlayer = new VideoPlayer();
+    await legacyPlayer.init({ codec: "avc1.640028" });
+    const legacyDecoder = MockVideoDecoder.instances[1]!;
+    const legacyError = jest.fn();
+    legacyPlayer.on("error", legacyError);
+
+    legacyDecoder.emitError(new DOMException("reclaimed", "QuotaExceededError"));
+    expect(legacyError).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits streaming chunks non-blockingly, closes non-retained frames immediately, and transfers only sole-owned full ArrayBuffers", async () => {
+    const player = new VideoPlayer();
+    await player.init({ codec: "avc1.640028" });
+    const decoder = MockVideoDecoder.instances[0]!;
+
+    const onOutput = jest.fn();
+    const onProgress = jest.fn();
+
+    const soleOwned = new Uint8Array([1, 2, 3, 4]);
+    const backing = new Uint8Array([0, 9, 8, 7, 6]);
+    const subarrayView = backing.subarray(1, 4);
+    const nonTransferable = new Uint8Array([5, 6]);
+
+    // Delta before keyframe is skipped.
+    expect(
+      player.submitStreamChunk(
+        {
+          data: nonTransferable,
+          timestampMicros: 5,
+          type: "delta",
+          retainOutput: true,
+          metadata: "early-delta",
+        },
+        { onOutput, onProgress },
+      ),
+    ).toBe(false);
+
+    expect(
+      player.submitStreamChunk(
+        {
+          data: soleOwned,
+          timestampMicros: 10,
+          type: "key",
+          retainOutput: false,
+          transferable: true,
+          metadata: { seq: 1 },
+        },
+        { onOutput, onProgress },
+      ),
+    ).toBe(true);
+    expect(
+      player.submitStreamChunk(
+        {
+          data: subarrayView,
+          timestampMicros: 20,
+          type: "delta",
+          retainOutput: true,
+          transferable: true,
+          metadata: { seq: 2 },
+        },
+        { onOutput, onProgress },
+      ),
+    ).toBe(true);
+    expect(
+      player.submitStreamChunk(
+        {
+          data: nonTransferable,
+          timestampMicros: 30,
+          type: "delta",
+          retainOutput: true,
+          transferable: false,
+          metadata: { seq: 3 },
+        },
+        { onOutput, onProgress },
+      ),
+    ).toBe(true);
+
+    // Transfer safety: only sole-owned full ArrayBuffer with transferable=true gets transfer list.
+    expect(decoder.chunks[0]!.transfer).toEqual([soleOwned.buffer]);
+    expect(decoder.chunks[1]!.transfer).toBeUndefined();
+    expect(decoder.chunks[2]!.transfer).toBeUndefined();
+
+    // Non-retained frame is immediately closed and fires onProgress instead of onOutput.
+    const frame1 = decoder.emitFrame(10);
+    expect(frame1.close).toHaveBeenCalledTimes(1);
+    expect(onOutput).not.toHaveBeenCalled();
+    expect(onProgress).toHaveBeenCalledWith({ metadata: { seq: 1 }, decodeQueueSize: 2 });
+
+    // Retained frame is handed to onOutput without being closed.
+    const frame2 = decoder.emitFrame(20);
+    expect(frame2.close).not.toHaveBeenCalled();
+    expect(onOutput).toHaveBeenCalledWith({
+      frame: frame2,
+      metadata: { seq: 2 },
+      decodeQueueSize: 1,
+    });
+
+    // cancelPendingStream discards remaining callback without resetting decoder.
+    player.cancelPendingStream();
+    expect(decoder.resetCount).toBe(0);
+    const frame3 = decoder.emitFrame(30);
+    expect(frame3.close).toHaveBeenCalledTimes(1);
+    expect(onOutput).toHaveBeenCalledTimes(1);
+    expect(player.bufferedFrameCount()).toBe(0);
+  });
+
+  it("honors queueFrames deadlineMs and AbortSignal without resetting the decoder", async () => {
+    const player = new VideoPlayer();
+    await player.init({ codec: "avc1.640028" });
+    const decoder = MockVideoDecoder.instances[0]!;
+
+    // 1. Deadline expiry settles queueFrames without calling reset().
+    const deadlineBatch = player.queueFrames(
+      [{ data: new Uint8Array([1]), timestampMicros: 10, type: "key", metadata: "k1" }],
+      () => {},
+      { deadlineMs: performance.now() + 25 },
+    );
+    expect(decoder.dequeueListenerCount()).toBe(1);
+    await jest.advanceTimersByTimeAsync(25);
+    await expect(deadlineBatch).resolves.toBeUndefined();
+    expect(decoder.dequeueListenerCount()).toBe(0);
+    expect(decoder.resetCount).toBe(0);
+
+    // 2. AbortSignal settles queueFrames synchronously and allows immediate follow-up batch.
+    const controller = new AbortController();
+    const abortedBatch = player.queueFrames(
+      [{ data: new Uint8Array([2]), timestampMicros: 20, type: "delta", metadata: "d1" }],
+      () => {},
+      { signal: controller.signal },
+    );
+    controller.abort();
+    await expect(abortedBatch).resolves.toBeUndefined();
+    expect(decoder.dequeueListenerCount()).toBe(0);
+    expect(decoder.resetCount).toBe(0);
+
+    const followUp = player.queueFrames(
+      [{ data: new Uint8Array([3]), timestampMicros: 30, type: "delta", metadata: "d2" }],
+      () => {},
+    );
+    decoder.decodeQueueSize = 1;
+    decoder.emitFrame(30);
+    await expect(followUp).resolves.toBeUndefined();
   });
 });

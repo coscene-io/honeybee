@@ -30,6 +30,91 @@ export type H264FrameInfo = {
   mayNeedRewrite: boolean;
 };
 
+const SPS_CACHE_MAX_ENTRIES = 16;
+const SPS_CACHE_MAX_NALU_BYTES = 4096;
+const HEX_LUT = Array.from({ length: 256 }, (_, value) => value.toString(16).padStart(2, "0"));
+
+type CachedSpsAnalysis = {
+  hasBFrames: boolean | undefined;
+  /** Pre-encoded low-latency SPS NALU bytes, or `undefined` when no rewrite is needed / possible. */
+  rewrittenSps: Uint8Array | undefined;
+};
+
+const spsAnalysisCache = new Map<string, CachedSpsAnalysis>();
+
+function bytesToHexKey(data: Uint8Array): string {
+  let key = "";
+  for (const byte of data) {
+    key += HEX_LUT[byte]!;
+  }
+  return key;
+}
+
+function analyzeSps(spsData: Uint8Array): CachedSpsAnalysis {
+  const sps = new SPSNALU(spsData);
+  const maxNumReorderFrames = sps.max_num_reorder_frames;
+  const hasBFrames = maxNumReorderFrames == undefined ? undefined : maxNumReorderFrames > 0;
+
+  if (
+    sps.vui_parameters_present_flag === 1 &&
+    sps.bitstream_restriction_flag === 1 &&
+    sps.max_num_reorder_frames === 0 &&
+    sps.max_dec_frame_buffering === sps.max_num_ref_frames
+  ) {
+    return { hasBFrames, rewrittenSps: undefined };
+  }
+
+  sps.vui_parameters_present_flag = 1;
+  sps.bitstream_restriction_flag = 1;
+  sps.max_num_reorder_frames = 0;
+  sps.max_dec_frame_buffering = sps.max_num_ref_frames;
+  sps.aspect_ratio_info_present_flag ??= 0;
+  sps.overscan_info_present_flag ??= 0;
+  sps.video_signal_type_present_flag ??= 0;
+  sps.chroma_loc_info_present_flag ??= 0;
+  sps.timing_info_present_flag ??= 0;
+  sps.nal_hrd_parameters_present_flag ??= 0;
+  sps.vcl_hrd_parameters_present_flag ??= 0;
+  sps.pic_struct_present_flag ??= 0;
+
+  try {
+    const buffer = new Uint8Array(spsData.byteLength + 64);
+    const writer = new BitstreamWriter(buffer);
+    sps.writeToBitstream(writer);
+    writer.finish();
+    return {
+      hasBFrames,
+      rewrittenSps: buffer.slice(0, writer.bytesWritten()),
+    };
+  } catch {
+    return { hasBFrames, rewrittenSps: undefined };
+  }
+}
+
+function getOrAnalyzeSps(spsData: Uint8Array): CachedSpsAnalysis {
+  if (spsData.byteLength > SPS_CACHE_MAX_NALU_BYTES) {
+    return analyzeSps(spsData);
+  }
+  const key = bytesToHexKey(spsData);
+  const cached = spsAnalysisCache.get(key);
+  if (cached != undefined) {
+    // Refresh LRU recency.
+    spsAnalysisCache.delete(key);
+    spsAnalysisCache.set(key, cached);
+    return cached;
+  }
+
+  const analysis = analyzeSps(spsData);
+  if (spsAnalysisCache.size >= SPS_CACHE_MAX_ENTRIES) {
+    const oldestKey = spsAnalysisCache.keys().next().value;
+    if (oldestKey != undefined) {
+      spsAnalysisCache.delete(oldestKey);
+    }
+  }
+  spsAnalysisCache.set(key, analysis);
+  return analysis;
+}
+
 export class H264 implements H26xCodec {
   public IsAnnexB(data: ArrayLike<number>): boolean {
     return H264.IsAnnexB(data);
@@ -147,8 +232,7 @@ export class H264 implements H26xCodec {
     if (spsData == undefined) {
       return undefined;
     }
-    const maxNumReorderFrames = new SPSNALU(spsData).max_num_reorder_frames;
-    return maxNumReorderFrames == undefined ? undefined : maxNumReorderFrames > 0;
+    return getOrAnalyzeSps(spsData).hasBFrames;
   }
 
   public static RewriteForLowLatencyDecoding(data: Uint8Array): Uint8Array | undefined {
@@ -157,30 +241,13 @@ export class H264 implements H26xCodec {
       return undefined;
     }
 
-    const sps = new SPSNALU(spsData);
-    if (
-      sps.vui_parameters_present_flag === 1 &&
-      sps.bitstream_restriction_flag === 1 &&
-      sps.max_num_reorder_frames === 0 &&
-      sps.max_dec_frame_buffering === sps.max_num_ref_frames
-    ) {
+    const { rewrittenSps } = getOrAnalyzeSps(spsData);
+    if (rewrittenSps == undefined) {
       return undefined;
     }
 
-    sps.vui_parameters_present_flag = 1;
-    sps.bitstream_restriction_flag = 1;
-    sps.max_num_reorder_frames = 0;
-    sps.max_dec_frame_buffering = sps.max_num_ref_frames;
-    sps.aspect_ratio_info_present_flag ??= 0;
-    sps.overscan_info_present_flag ??= 0;
-    sps.video_signal_type_present_flag ??= 0;
-    sps.chroma_loc_info_present_flag ??= 0;
-    sps.timing_info_present_flag ??= 0;
-    sps.nal_hrd_parameters_present_flag ??= 0;
-    sps.vcl_hrd_parameters_present_flag ??= 0;
-    sps.pic_struct_present_flag ??= 0;
-
-    const rewritten = new Uint8Array(data.byteLength + 64);
+    const extraBytes = Math.max(64, rewrittenSps.byteLength - spsData.byteLength + 16);
+    const rewritten = new Uint8Array(data.byteLength + extraBytes);
     let writeOffset = 0;
     let readOffset = 0;
     let replacedSps = false;
@@ -209,10 +276,8 @@ export class H264 implements H26xCodec {
 
         rewritten.set(data.subarray(readOffset, naluStart), writeOffset);
         writeOffset += boxSize;
-        const writer = new BitstreamWriter(rewritten.subarray(writeOffset));
-        sps.writeToBitstream(writer);
-        writer.finish();
-        writeOffset += writer.bytesWritten();
+        rewritten.set(rewrittenSps, writeOffset);
+        writeOffset += rewrittenSps.byteLength;
         replacedSps = true;
         readOffset = nextStart;
       }

@@ -46,6 +46,47 @@ export enum H265NaluType {
 const IRAP_MIN = H265NaluType.BLA_W_LP;
 const IRAP_MAX = H265NaluType.CRA_NUT;
 
+export type H265FrameInfo = {
+  isKeyFrame: boolean;
+  mayNeedRewrite: false;
+};
+
+const SPS_CACHE_MAX_ENTRIES = 16;
+const SPS_CACHE_MAX_NALU_BYTES = 4096;
+const HEX_LUT = Array.from({ length: 256 }, (_, value) => value.toString(16).padStart(2, "0"));
+const spsHasBFramesCache = new Map<string, boolean>();
+
+function bytesToHexKey(data: Uint8Array): string {
+  let key = "";
+  for (const byte of data) {
+    key += HEX_LUT[byte]!;
+  }
+  return key;
+}
+
+function getOrAnalyzeSpsHasBFrames(spsData: Uint8Array): boolean {
+  if (spsData.byteLength > SPS_CACHE_MAX_NALU_BYTES) {
+    return new SPSSNALU(spsData).max_num_reorder_pics > 0;
+  }
+  const key = bytesToHexKey(spsData);
+  const cached = spsHasBFramesCache.get(key);
+  if (cached != undefined) {
+    spsHasBFramesCache.delete(key);
+    spsHasBFramesCache.set(key, cached);
+    return cached;
+  }
+
+  const hasBFrames = new SPSSNALU(spsData).max_num_reorder_pics > 0;
+  if (spsHasBFramesCache.size >= SPS_CACHE_MAX_ENTRIES) {
+    const oldestKey = spsHasBFramesCache.keys().next().value;
+    if (oldestKey != undefined) {
+      spsHasBFramesCache.delete(oldestKey);
+    }
+  }
+  spsHasBFramesCache.set(key, hasBFrames);
+  return hasBFrames;
+}
+
 export class H265 implements H26xCodec {
   public IsAnnexB(data: ArrayLike<number>): boolean {
     return H265.IsAnnexB(data);
@@ -57,6 +98,10 @@ export class H265 implements H26xCodec {
 
   public IsKeyframe(data: ArrayLike<number>): boolean {
     return H265.IsKeyframe(data);
+  }
+
+  public GetFrameInfo(data: ArrayLike<number>): H265FrameInfo {
+    return H265.GetFrameInfo(data);
   }
 
   public GetFirstNALUOfType(data: Uint8Array, naluType: number): Uint8Array | undefined {
@@ -98,6 +143,10 @@ export class H265 implements H26xCodec {
     return false;
   }
 
+  public static GetFrameInfo(data: ArrayLike<number>): H265FrameInfo {
+    return { isKeyFrame: H265.IsKeyframe(data), mayNeedRewrite: false };
+  }
+
   public static GetFirstNALUOfType(
     data: Uint8Array,
     naluType: H265NaluType,
@@ -137,7 +186,7 @@ export class H265 implements H26xCodec {
     if (spsData == undefined) {
       return undefined;
     }
-    return new SPSSNALU(spsData).max_num_reorder_pics > 0;
+    return getOrAnalyzeSpsHasBFrames(spsData);
   }
 
   public static FindNextStartCode(data: Uint8Array, start: number): number {
