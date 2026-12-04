@@ -1641,14 +1641,14 @@ describe("IterablePlayer", () => {
     });
 
     const events: string[] = [];
-    let holdSecondTick = false;
     let secondTargetPlanned = false;
     let secondPresentationStarted = false;
     let finishFirstRender: (() => void) | undefined;
     const firstRender = new Promise<void>((resolve) => {
       finishFirstRender = resolve;
     });
-    let secondTickAborted = false;
+    let thirdElapsedMs = 0;
+    let thirdTickAborted = false;
     let commitSeq = 10;
     let bridgeActive = true;
     const pushedLookaheadCounts: number[] = [];
@@ -1677,7 +1677,10 @@ describe("IterablePlayer", () => {
         events.push(`playing:${String(isPlaying)}`);
       },
       planNextTarget: ({ fromTimeNs, untilTimeNs, elapsedWallMs, targetSpeed }) => {
-        secondTargetPlanned ||= holdSecondTick;
+        secondTargetPlanned ||= commitSeq >= 11;
+        if (commitSeq === 12) {
+          thirdElapsedMs = elapsedWallMs;
+        }
         const next = fromTimeNs + BigInt(Math.round(elapsedWallMs * targetSpeed * 1e6));
         return next <= untilTimeNs ? next : untilTimeNs;
       },
@@ -1685,20 +1688,19 @@ describe("IterablePlayer", () => {
         pushedLookaheadCounts.push(args.videoMessages.length);
       },
       preparePresentation: async (args) => {
-        if (holdSecondTick) {
-          secondPresentationStarted = true;
+        secondPresentationStarted ||= commitSeq >= 11;
+        if (commitSeq === 12) {
           return await new Promise((resolve) => {
             args.signal.addEventListener(
               "abort",
               () => {
-                secondTickAborted = true;
+                thirdTickAborted = true;
                 resolve({ action: "aborted" });
               },
               { once: true },
             );
           });
         }
-        holdSecondTick = true;
         return {
           action: "commit",
           commitId: ++commitSeq,
@@ -1727,7 +1729,7 @@ describe("IterablePlayer", () => {
     expect(events).toContain("discontinuity:seek");
     expect(events.some((e) => e.startsWith("seekBackfill:"))).toBe(true);
 
-    // Start playback -> commit 11 emits with presentationCommitId, then tick 2 enters Group Hold and aborts cleanly on pause!
+    // Hold the first presentation while the second target is planned.
     player.startPlayback();
     await waitFor(() => emittedCommitIds.includes(11));
     expect(pushedLookaheadCounts.some((c) => c > 0)).toBe(true);
@@ -1736,14 +1738,16 @@ describe("IterablePlayer", () => {
     // the listener is still drawing. Release the listener even if the assertion fails.
     await waitFor(() => secondTargetPlanned);
     try {
+      await new Promise((resolve) => setTimeout(resolve, 85));
       expect(secondPresentationStarted).toBe(false);
     } finally {
       finishFirstRender?.();
     }
-    await waitFor(() => secondPresentationStarted);
+    await waitFor(() => thirdElapsedMs > 0);
     player.pausePlayback();
-    await waitFor(() => secondTickAborted);
-    expect(secondTickAborted).toBe(true);
+    await waitFor(() => thirdTickAborted);
+    // Rendering uses wall time even when decode is healthy.
+    expect(thirdElapsedMs).toBeGreaterThanOrEqual(75);
 
     // Legacy fallback when bridge deactivates (feature flag off).
     bridgeActive = false;

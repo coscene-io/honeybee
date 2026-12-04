@@ -1707,9 +1707,11 @@ export class IterablePlayer implements Player {
 
     // Preparing a new presentation supersedes the previous commit. Let the listener
     // finish drawing that group first; its lookahead has already been submitted above.
+    const renderWaitStartedMs = performance.now();
     while (isStillSameTick() && this.#queueEmitState.currentPromise != undefined) {
       await this.#queueEmitState.currentPromise;
     }
+    const renderWaitMs = performance.now() - renderWaitStartedMs;
     if (!isStillSameTick()) {
       preserveAlreadyPushedOnAbort();
       return;
@@ -1767,11 +1769,11 @@ export class IterablePlayer implements Player {
       return;
     }
 
-    // Include normal preparation work in the playback clock, but never accumulate a
-    // long Group Hold as catch-up debt on the next tick.
+    // Rendering belongs to elapsed playback time. Cap only the other preparation work
+    // so a long source or decoder hold does not accumulate catch-up debt.
     this.#lastTickMillis = Math.max(
       tickStartMs,
-      performance.now() - lookaheadCfg.targetCommitIntervalMs,
+      performance.now() - renderWaitMs - lookaheadCfg.targetCommitIntervalMs,
     );
     this.#presence = PlayerPresence.PRESENT;
     this.#currentTime = fromNanoSec(presentationResult.targetTimeNs);
