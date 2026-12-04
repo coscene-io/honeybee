@@ -37,6 +37,7 @@ import {
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 
 import type { FramePromise } from "./pauseFrameForPromise";
+import { createPresentedTimeStore, type PresentedTimeStore } from "./presentedTimeStore";
 import type { MessagePipelineContext } from "./types";
 
 const log = Log.getLogger(__filename);
@@ -63,6 +64,13 @@ export type MessagePipelineInternalState = {
   player?: Player;
   diagnostics: PlaybackDiagnostics;
   syncCoordinator?: SyncPresentationCoordinator;
+  /**
+   * Dedicated vanilla store for the visible presented playback clock. Updated directly by
+   * `SyncPresentationCoordinator.onPresented` without mutating `state.public`, avoiding
+   * per-frame React re-renders across MessagePipeline subscribers.
+   * Optional on the interface so custom test stores omitting it fall back to `activeData.currentTime`.
+   */
+  presentedTimeStore?: PresentedTimeStore;
 
   /** used to keep track of whether we need to update public.startPlayback/playUntil/etc. */
   lastCapabilities: string[];
@@ -85,6 +93,15 @@ export type MessagePipelineInternalState = {
   lastMessageEventByTopic: Map<string, MessageEvent>;
   /** Function to call when react render has completed with the latest state */
   renderDone?: () => void;
+  /**
+   * Internal mutable tracker set around synchronous `update-player-state` dispatches so
+   * `createPlayerListener` knows whether any mounted React `useMessagePipeline` consumer observed
+   * a changed slice on this tick (enabling 0 React commits/s on pure-imperative playback ticks).
+   */
+  reactTickTracker?: {
+    inPlayerStateUpdate: boolean;
+    reactConsumerChanged: boolean;
+  };
 
   /** Part of the state that is exposed to consumers via useMessagePipeline */
   public: MessagePipelineContext;
@@ -124,6 +141,12 @@ export function createMessagePipelineStore({
   let pendingClose: Promise<void> | undefined;
   let reopenAfterClose = false;
 
+  const presentedTimeStore = createPresentedTimeStore();
+  const reactTickTracker = {
+    inPlayerStateUpdate: false,
+    reactConsumerChanged: false,
+  };
+
   return createStore((set, get) => {
     const createSyncCoordinator = (
       diagnostics: PlaybackDiagnostics,
@@ -132,7 +155,12 @@ export function createMessagePipelineStore({
         config: getSyncConfig?.(),
         diagnostics,
         onPresented: (timeNs) => {
-          set((state) => ({ public: { ...state.public, presentedTime: fromNanoSec(timeNs) } }));
+          const nextTime = fromNanoSec(timeNs);
+          const prevTime = presentedTimeStore.getState().presentedTime;
+          if (prevTime?.sec === nextTime.sec && prevTime.nsec === nextTime.nsec) {
+            return;
+          }
+          presentedTimeStore.setState({ presentedTime: nextTime });
         },
         startTimeNs: () => {
           const startTime = get().public.playerState.activeData?.startTime;
@@ -155,6 +183,8 @@ export function createMessagePipelineStore({
       player: initialPlayer,
       diagnostics: initialDiagnostics,
       syncCoordinator: initialSyncCoordinator,
+      presentedTimeStore,
+      reactTickTracker,
       publishersById: {},
       allPublishers: [],
       subscriptionMemoizer: makeSubscriptionMemoizer(),
@@ -165,7 +195,27 @@ export function createMessagePipelineStore({
       lastCapabilities: [],
 
       dispatch(action) {
+        const prevCurrentTime =
+          action.type === "update-player-state"
+            ? get().public.playerState.activeData?.currentTime
+            : undefined;
         set((state) => reducer(state, action));
+        if (action.type === "update-player-state") {
+          const nextState = get();
+          const isSyncActive =
+            nextState.syncCoordinator?.isActive() === true &&
+            nextState.public.playerState.activeData != undefined;
+          if (!isSyncActive) {
+            if (presentedTimeStore.getState().presentedTime != undefined) {
+              presentedTimeStore.setState({ presentedTime: undefined });
+            }
+          } else if (
+            presentedTimeStore.getState().presentedTime == undefined &&
+            prevCurrentTime != undefined
+          ) {
+            presentedTimeStore.setState({ presentedTime: prevCurrentTime });
+          }
+        }
       },
 
       reset() {
@@ -179,6 +229,7 @@ export function createMessagePipelineStore({
             ...prev,
             diagnostics: nextDiagnostics,
             syncCoordinator: nextSyncCoordinator,
+            presentedTimeStore,
             publishersById: {},
             allPublishers: [],
             subscriptionMemoizer: makeSubscriptionMemoizer(),
@@ -187,6 +238,7 @@ export function createMessagePipelineStore({
             newTopicsBySubscriberId: new Map(),
             lastMessageEventByTopic: new Map(),
             lastCapabilities: [],
+            renderDone: undefined,
             public: {
               ...prev.public,
               playerState: defaultPlayerState(),
@@ -208,6 +260,11 @@ export function createMessagePipelineStore({
             },
           };
         });
+        reactTickTracker.inPlayerStateUpdate = false;
+        reactTickTracker.reactConsumerChanged = false;
+        if (presentedTimeStore.getState().presentedTime != undefined) {
+          presentedTimeStore.setState({ presentedTime: undefined });
+        }
       },
 
       public: {
@@ -500,8 +557,6 @@ function updatePlayerStateAction(
 ): MessagePipelineInternalState {
   const messages = action.playerState.activeData?.messages;
 
-  const seenTopics = new Set<string>();
-
   // We need a new set of message arrays for each subscriber since downstream users rely
   // on object instance reference checks to determine if there are new messages
   const messagesBySubscriberId = new Map<string, MessageEvent[]>();
@@ -517,7 +572,6 @@ function updatePlayerStateAction(
       // to newly subscribed panels.
       lastMessageEventByTopic.set(messageEvent.topic, messageEvent);
 
-      seenTopics.add(messageEvent.topic);
       const ids = subscriberIdsByTopic.get(messageEvent.topic);
       if (!ids) {
         continue;
@@ -537,10 +591,6 @@ function updatePlayerStateAction(
   const newPublicState = {
     ...prevState.public,
     playerState: action.playerState,
-    presentedTime:
-      prevState.syncCoordinator?.isActive() === true && action.playerState.activeData != undefined
-        ? (prevState.public.presentedTime ?? prevState.public.playerState.activeData?.currentTime)
-        : undefined,
     messageEventsBySubscriberId: messagesBySubscriberId,
   };
   const topics = action.playerState.activeData?.topics;

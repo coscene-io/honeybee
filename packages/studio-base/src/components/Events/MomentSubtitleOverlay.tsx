@@ -10,9 +10,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import { Time } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
   useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import {
   getCachedEventLaneLayout,
@@ -154,7 +157,6 @@ const useStyles = makeStyles<void, "controls" | "controlsVisible" | "dragging" |
   }),
 );
 
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
 const selectEvents = (store: EventsStore) => store.events;
@@ -207,7 +209,8 @@ function isDefaultPosition(position: undefined | MomentSubtitlePosition): boolea
 
 export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
   const enabled = useWorkspaceStore(selectMomentSubtitleEnabled);
-  if (!enabled) {
+  const events = useEvents(selectEvents);
+  if (!enabled || (events.value?.length ?? 0) === 0) {
     return ReactNull;
   }
   return <ActiveMomentSubtitleOverlay />;
@@ -218,9 +221,10 @@ function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
   const { t } = useTranslation("general");
   const subtitle = useWorkspaceStore(selectMomentSubtitle);
   const events = useEvents(selectEvents);
-  const currentTime = useMessagePipeline(selectCurrentTime);
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const {
     playbackControlActions: { setMomentSubtitleFontSize, setMomentSubtitlePosition },
   } = useWorkspaceActions();
@@ -251,37 +255,56 @@ function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
     };
   }, [endTime, events.value, startTime, subtitle.enabled]);
 
-  const activeEventsCandidate = useMemo((): TimelinePositionedEvent[] => {
-    if (currentTime == undefined || startTime == undefined || subtitleTimeline == undefined) {
-      return [];
-    }
-    const { durationSeconds, laneByEventName, index } = subtitleTimeline;
-    const playbackSeconds = timelineDurationSeconds(startTime, currentTime);
-    return index.atRelativeTime(playbackSeconds, durationSeconds).sort((left, right) => {
-      const laneDelta =
-        (laneByEventName.get(left.event.name)?.lane ?? Number.MAX_SAFE_INTEGER) -
-        (laneByEventName.get(right.event.name)?.lane ?? Number.MAX_SAFE_INTEGER);
-      if (laneDelta !== 0) {
-        return laneDelta;
+  const computeActiveEvents = useCallback(
+    (currentTime: Time | undefined): TimelinePositionedEvent[] => {
+      if (currentTime == undefined || startTime == undefined || subtitleTimeline == undefined) {
+        return [];
       }
+      const { durationSeconds, laneByEventName, index } = subtitleTimeline;
+      const playbackSeconds = timelineDurationSeconds(startTime, currentTime);
+      return index.atRelativeTime(playbackSeconds, durationSeconds).sort((left, right) => {
+        const laneDelta =
+          (laneByEventName.get(left.event.name)?.lane ?? Number.MAX_SAFE_INTEGER) -
+          (laneByEventName.get(right.event.name)?.lane ?? Number.MAX_SAFE_INTEGER);
+        if (laneDelta !== 0) {
+          return laneDelta;
+        }
 
-      const startDelta = left.secondsSinceStart - right.secondsSinceStart;
-      if (startDelta !== 0) {
-        return startDelta;
+        const startDelta = left.secondsSinceStart - right.secondsSinceStart;
+        if (startDelta !== 0) {
+          return startDelta;
+        }
+
+        return left.event.name.localeCompare(right.event.name);
+      });
+    },
+    [startTime, subtitleTimeline],
+  );
+
+  // Subscribe imperatively to currentTime so React only commits when the active subtitle set
+  // actually enters/leaves an event (0 React commits/s during steady playback!).
+  const [activeEvents, setActiveEvents] = useState<TimelinePositionedEvent[]>(() =>
+    computeActiveEvents(getMessagePipeline().playerState.activeData?.currentTime),
+  );
+  const activeEventsRef = useRef(activeEvents);
+  activeEventsRef.current = activeEvents;
+
+  useEffect(() => {
+    const syncActiveEvents = (currentTime: Time | undefined) => {
+      const next = computeActiveEvents(currentTime);
+      const prev = activeEventsRef.current;
+      if (next.length === prev.length && next.every((event, index) => event === prev[index])) {
+        return;
       }
+      activeEventsRef.current = next;
+      setActiveEvents(next);
+    };
 
-      return left.event.name.localeCompare(right.event.name);
+    syncActiveEvents(getMessagePipeline().playerState.activeData?.currentTime);
+    return subscribeMessagePipeline((ctx) => {
+      syncActiveEvents(ctx.playerState.activeData?.currentTime);
     });
-  }, [currentTime, startTime, subtitleTimeline]);
-
-  const activeEventsRef = useRef(activeEventsCandidate);
-  if (
-    activeEventsCandidate.length !== activeEventsRef.current.length ||
-    activeEventsCandidate.some((event, index) => event !== activeEventsRef.current[index])
-  ) {
-    activeEventsRef.current = activeEventsCandidate;
-  }
-  const activeEvents = activeEventsRef.current;
+  }, [computeActiveEvents, getMessagePipeline, subscribeMessagePipeline]);
 
   const subtitleLines = useMemo(
     () =>

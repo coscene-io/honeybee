@@ -23,6 +23,7 @@ import {
   MessagePipelineContext,
   useMessagePipeline,
   useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { getSnappedEventMark } from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
 import { timelineDurationSeconds } from "@foxglove/studio-base/components/PlaybackControls/eventTimeContainment";
@@ -170,10 +171,6 @@ const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeDat
 const selectBagFiles = (state: CoScenePlaylistStore) => state.bagFiles;
 const selectEventMarks = (store: EventsStore) => store.eventMarks;
 const selectSetEventMarks = (store: EventsStore) => store.setEventMarks;
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
-const selectLastSeekTime = (ctx: MessagePipelineContext) =>
-  ctx.playerState.activeData?.lastSeekTime;
-const selectPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 const selectPause = (ctx: MessagePipelineContext) => ctx.pausePlayback;
 const selectSeek = (ctx: MessagePipelineContext) => ctx.seekPlayback;
 const selectLoopedEvent = (store: TimelineInteractionStateStore) => store.loopedEvent;
@@ -194,34 +191,43 @@ function ActiveLoopedEventPlaybackSync({
 }: {
   loopedEvent: NonNullable<ReturnType<typeof selectLoopedEvent>>;
 }): ReactNull {
-  const currentTime = useMessagePipeline(selectCurrentTime);
-  const lastSeekTime = useMessagePipeline(selectLastSeekTime);
-  const presence = useMessagePipeline(selectPresence);
-  const seek = useMessagePipeline(selectSeek);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const setLoopedEvent = useTimelineInteractionState(selectSetLoopedEvent);
-  const previousSeekTime = useRef(lastSeekTime);
+  const previousSeekTimeRef = useRef<number | undefined>(
+    getMessagePipeline().playerState.activeData?.lastSeekTime,
+  );
 
   useEffect(() => {
-    // A slow seek can acknowledge its target before lastSeekTime changes.
-    // Wait for completion so a manual seek is not mistaken for playback overshoot.
-    if (presence === PlayerPresence.BUFFERING) {
-      return;
-    }
+    const handlePipelineState = (ctx: MessagePipelineContext) => {
+      // A slow seek can acknowledge its target before lastSeekTime changes.
+      // Wait for completion so a manual seek is not mistaken for playback overshoot.
+      if (ctx.playerState.presence === PlayerPresence.BUFFERING) {
+        return;
+      }
 
-    const hasSeeked = previousSeekTime.current !== lastSeekTime;
-    previousSeekTime.current = lastSeekTime;
+      const activeData = ctx.playerState.activeData;
+      const lastSeekTime = activeData?.lastSeekTime;
+      const hasSeeked = previousSeekTimeRef.current !== lastSeekTime;
+      previousSeekTimeRef.current = lastSeekTime;
 
-    if (currentTime != undefined && seek != undefined) {
-      if (!isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
-        // Playback can overshoot the boundary at high speed; only a seek exits the loop.
-        if (hasSeeked) {
-          setLoopedEvent(undefined);
-        } else {
-          seek(loopedEvent.startTime);
+      const currentTime = activeData?.currentTime;
+      const seek = ctx.seekPlayback;
+      if (currentTime != undefined && seek != undefined) {
+        if (!isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
+          // Playback can overshoot the boundary at high speed; only a seek exits the loop.
+          if (hasSeeked) {
+            setLoopedEvent(undefined);
+          } else {
+            seek(loopedEvent.startTime);
+          }
         }
       }
-    }
-  }, [currentTime, lastSeekTime, presence, loopedEvent, seek, setLoopedEvent]);
+    };
+
+    handlePipelineState(getMessagePipeline());
+    return subscribeMessagePipeline(handlePipelineState);
+  }, [getMessagePipeline, loopedEvent, setLoopedEvent, subscribeMessagePipeline]);
 
   return ReactNull;
 }

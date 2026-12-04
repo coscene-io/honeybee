@@ -1,0 +1,1618 @@
+/** @jest-environment jsdom */
+// SPDX-FileCopyrightText: Copyright (C) 2022-2024 Shanghai coScene Information Technology Co., Ltd.<hi@coscene.io>
+// SPDX-License-Identifier: MPL-2.0
+
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/
+
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { SnackbarProvider } from "notistack";
+import { Profiler, type ReactNode, useContext, useLayoutEffect } from "react";
+import { createStore } from "zustand";
+
+import type { MessageEvent } from "@foxglove/studio";
+import { useAutoDisconnection } from "@foxglove/studio-base/components/AppBar/hooks/useAutoDisconnection";
+import {
+  ContextInternal,
+  MessagePipelineProvider,
+  type MessagePipelineContext,
+  useMessagePipeline,
+  usePresentedTime,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
+} from "@foxglove/studio-base/components/MessagePipeline";
+import FakePlayer from "@foxglove/studio-base/components/MessagePipeline/FakePlayer";
+import {
+  createMessagePipelineStore,
+  type MessagePipelineInternalState,
+} from "@foxglove/studio-base/components/MessagePipeline/store";
+import PanelContext, { type PanelContextType } from "@foxglove/studio-base/components/PanelContext";
+import type { MessagePathDropConfig } from "@foxglove/studio-base/components/PanelExtensionAdapter";
+import { PANEL_ROOT_CLASS_NAME } from "@foxglove/studio-base/components/PanelRoot";
+import AnalyticsContext from "@foxglove/studio-base/context/AnalyticsContext";
+import AppConfigurationContext, {
+  type AppConfigurationValue,
+  type IAppConfiguration,
+} from "@foxglove/studio-base/context/AppConfigurationContext";
+import MockS3FileServiceContextProvider from "@foxglove/studio-base/context/MockS3FileServiceContextProvider";
+import MockUrdfStorageContextProvider from "@foxglove/studio-base/context/MockUrdfStorageContextProvider";
+import { PanelStateContext } from "@foxglove/studio-base/context/PanelStateContext";
+import { TabVisibilityContext } from "@foxglove/studio-base/context/TabVisibilityContext";
+import {
+  PlayerCapabilities,
+  PlayerPresence,
+  type PlaybackSpeed,
+  type PlayerState,
+  type Topic,
+  type TopicStats,
+} from "@foxglove/studio-base/players/types";
+import MockCurrentLayoutProvider from "@foxglove/studio-base/providers/CurrentLayoutProvider/MockCurrentLayoutProvider";
+import { PanelStateContextProvider } from "@foxglove/studio-base/providers/PanelStateContextProvider";
+import type {
+  SegmentationImageMetadata,
+  SegmentationPanelBridge,
+  SegmentationRendererSources,
+} from "@foxglove/studio-base/segmentation/imageSource";
+import type IAnalytics from "@foxglove/studio-base/services/IAnalytics";
+import { AppEvent } from "@foxglove/studio-base/services/IAnalytics";
+import type { IUrdfStorage } from "@foxglove/studio-base/services/IUrdfStorage";
+import type { S3FileService } from "@foxglove/studio-base/services/S3FileService";
+import {
+  PlaybackDiagnostics,
+  PlaybackDiagnosticsContext,
+} from "@foxglove/studio-base/services/playbackDiagnostics";
+import {
+  SyncPresentationContext,
+  type FullResSnapshotResult,
+  type ImperativeCommitPayload,
+  type ParticipantRegistrationOptions,
+  type ParticipantViewportState,
+  type PausedFrameCloneResult,
+  type SyncPresentationCoordinator,
+} from "@foxglove/studio-base/services/videoSync";
+import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
+import type { PanelConfig } from "@foxglove/studio-base/types/panels";
+
+import { FastImagePanel, type FastImagePanelProps } from "./FastImagePanel";
+import type {
+  FastImageFrameMeta,
+  FastImageInputFrame,
+  FastImageViewportCallbacks,
+  IFastImageViewport,
+} from "./fastImage";
+import type { CompressedVideo } from "./renderables/Images/ImageTypes";
+
+// Mock PanelToolbar so tests focus purely on FastImagePanel behavior without full layout chrome.
+jest.mock("@foxglove/studio-base/components/PanelToolbar", () => ({
+  __esModule: true,
+  default: ({ additionalIcons }: { additionalIcons?: ReactNode }) => (
+    <div data-testid="mock-panel-toolbar">{additionalIcons}</div>
+  ),
+}));
+
+// Expose getItems callback from PanelContextMenu so tests can invoke Download PNG directly.
+let latestContextMenuGetItems:
+  | (() => Array<{ type: string; label?: string; onclick?: () => unknown; disabled?: boolean }>)
+  | undefined;
+jest.mock("@foxglove/studio-base/components/PanelContextMenu", () => ({
+  PanelContextMenu: ({
+    getItems,
+  }: {
+    getItems: () => Array<{
+      type: string;
+      label?: string;
+      onclick?: () => unknown;
+      disabled?: boolean;
+    }>;
+  }) => {
+    latestContextMenuGetItems = getItems;
+    return <div data-testid="mock-panel-context-menu" />;
+  },
+}));
+
+// Stub ImageData in jsdom if not already provided.
+if (typeof globalThis.ImageData === "undefined") {
+  class PolyfillImageData {
+    public readonly width: number;
+    public readonly height: number;
+    public readonly data: Uint8ClampedArray;
+    public constructor(width: number, height: number) {
+      this.width = width;
+      this.height = height;
+      this.data = new Uint8ClampedArray(width * height * 4);
+    }
+  }
+  (globalThis as unknown as { ImageData: typeof PolyfillImageData }).ImageData = PolyfillImageData;
+}
+
+type MockVideoFrame = VideoFrame & {
+  close: jest.Mock;
+  clone: jest.Mock;
+  clones: MockVideoFrame[];
+};
+
+function createMockVideoFrame(width = 640, height = 480): MockVideoFrame {
+  const clones: MockVideoFrame[] = [];
+  const frame = {
+    displayWidth: width,
+    displayHeight: height,
+    codedWidth: width,
+    codedHeight: height,
+    close: jest.fn(),
+    clone: jest.fn(() => {
+      const copy = createMockVideoFrame(width, height);
+      clones.push(copy);
+      return copy;
+    }),
+    clones,
+  } as unknown as MockVideoFrame;
+  return frame;
+}
+
+function makeCompressedVideoEvent(
+  topic: string,
+  sec: number,
+  nsec = 0,
+): MessageEvent<CompressedVideo> {
+  return {
+    topic,
+    schemaName: "foxglove.CompressedVideo",
+    receiveTime: { sec, nsec },
+    sizeInBytes: 100,
+    message: {
+      timestamp: { sec, nsec },
+      frame_id: "cam0",
+      data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      format: "h264",
+    },
+  };
+}
+
+class FakeViewport implements IFastImageViewport {
+  public readonly callbacks: FastImageViewportCallbacks;
+  public readonly canvas: HTMLCanvasElement;
+  public readonly presentFrame = jest.fn((input: FastImageInputFrame, meta: FastImageFrameMeta) => {
+    this.lastInput = input;
+    this.lastMeta = meta;
+    this.captureBlocked = false;
+    this.decodedIdentity = {};
+    this.callbacks.onFramePresented?.();
+  });
+  public readonly clearDisplay = jest.fn(() => {
+    this.lastInput = undefined;
+    this.lastMeta = undefined;
+    this.decodedIdentity = undefined;
+  });
+  public readonly invalidateForSeek = jest.fn(() => {
+    this.captureBlocked = true;
+  });
+  public readonly setAnnotations = jest.fn();
+  public readonly setSettings = jest.fn();
+  public readonly setCameraInfo = jest.fn();
+  public readonly setPlaybackActive = jest.fn();
+  public readonly setPickingEnabled = jest.fn();
+  // eslint-disable-next-line @coscene-io/no-boolean-parameters -- Implements IFastImageViewport.setTabVisible
+  public readonly setTabVisible = jest.fn((visible: boolean) => {
+    this.tabVisible = visible;
+    this.callbacks.onViewportStateChange?.({
+      visible,
+      cssWidth: 640,
+      cssHeight: 480,
+      dpr: 2,
+    });
+  });
+  public readonly resetView = jest.fn();
+  public readonly zoomAt = jest.fn();
+  public readonly panBy = jest.fn();
+  public readonly dispose = jest.fn();
+  public readonly exportPngBlob = jest.fn(async () => new Blob(["png"], { type: "image/png" }));
+  public readonly encodeDataUrlSync = jest.fn(() => "data:image/png;base64,TEST");
+
+  public lastInput: FastImageInputFrame | undefined;
+  public lastMeta: FastImageFrameMeta | undefined;
+  public decodedIdentity: object | undefined;
+  public captureBlocked = false;
+  public tabVisible = true;
+  public modified = false;
+
+  public constructor(callbacks: FastImageViewportCallbacks) {
+    this.callbacks = callbacks;
+    this.canvas = document.createElement("canvas");
+    this.canvas.width = 640;
+    this.canvas.height = 480;
+  }
+
+  public mount(container: HTMLElement): void {
+    container.appendChild(this.canvas);
+    this.callbacks.onViewportStateChange?.({
+      visible: this.tabVisible,
+      cssWidth: 640,
+      cssHeight: 480,
+      dpr: 2,
+    });
+  }
+
+  public hasModifiedView(): boolean {
+    return this.modified;
+  }
+
+  public getCanvasElement(): HTMLCanvasElement | undefined {
+    return this.canvas;
+  }
+
+  public getNativeImageView(): undefined {
+    return undefined;
+  }
+
+  public getDisplayedMetadata(): SegmentationImageMetadata | undefined {
+    if (this.captureBlocked || !this.lastMeta || !this.decodedIdentity) {
+      return undefined;
+    }
+    return {
+      imageWidth: 640,
+      imageHeight: 480,
+      topic: this.lastMeta.topic,
+      timestamp: this.lastMeta.timestamp,
+      receiveTime: this.lastMeta.receiveTime,
+      decodedIdentity: this.decodedIdentity,
+    };
+  }
+}
+
+function createMockSyncCoordinator() {
+  let registeredCallback: ((payload: ImperativeCommitPayload) => void) | undefined;
+  let currentEpoch = 1;
+  const cached: MessageEvent[] = [];
+
+  const coordinator = {
+    isTopicManaged: jest.fn(() => true),
+    isActive: jest.fn(() => true),
+    getEpoch: jest.fn(() => currentEpoch),
+    setEpoch(nextEpoch: number) {
+      currentEpoch = nextEpoch;
+    },
+    registerParticipant: jest.fn(
+      (_panelId: string, _topic: string, options?: ParticipantRegistrationOptions) => {
+        registeredCallback = options?.onImperativeCommit;
+      },
+    ),
+    unregisterParticipant: jest.fn(() => {
+      registeredCallback = undefined;
+    }),
+    setParticipantViewport: jest.fn((_panelId: string, _state: ParticipantViewportState) => {}),
+    clonePausedFrame: jest.fn((): PausedFrameCloneResult | undefined => undefined),
+    requestFullResSnapshot: jest.fn(
+      async (): Promise<FullResSnapshotResult | undefined> => undefined,
+    ),
+    cachedFrames: jest.fn(() => cached),
+    emitCommit(payload: ImperativeCommitPayload) {
+      registeredCallback?.(payload);
+    },
+    cached,
+  };
+
+  return coordinator;
+}
+
+function makePlayerState(opts: {
+  topics?: Topic[];
+  topicStats?: Map<string, TopicStats>;
+  messages?: MessageEvent[];
+  currentTimeSec?: number;
+  isPlaying?: boolean;
+  lastSeekTime?: number;
+  speed?: PlaybackSpeed;
+}): PlayerState {
+  return {
+    presence: PlayerPresence.PRESENT,
+    progress: {},
+    capabilities: [PlayerCapabilities.playbackControl],
+    profile: "ros2",
+    playerId: "player-1",
+    activeData: {
+      messages: opts.messages ?? [],
+      totalBytesReceived: 0,
+      currentTime: { sec: opts.currentTimeSec ?? 10, nsec: 0 },
+      startTime: { sec: 0, nsec: 0 },
+      endTime: { sec: 100, nsec: 0 },
+      isPlaying: opts.isPlaying ?? true,
+      repeatEnabled: false,
+      speed: opts.speed ?? 1,
+      lastSeekTime: opts.lastSeekTime ?? 0,
+      topics: opts.topics ?? [{ name: "/cam0", schemaName: "foxglove.CompressedVideo" }],
+      topicStats:
+        opts.topicStats ??
+        new Map([
+          [
+            "/cam0",
+            {
+              numMessages: 301,
+              firstMessageTime: { sec: 0, nsec: 0 },
+              lastMessageTime: { sec: 10, nsec: 0 },
+            },
+          ],
+        ]),
+      datatypes: new Map(),
+    },
+  };
+}
+
+function setupHarness(options?: {
+  config?: Record<string, unknown>;
+  topics?: Topic[];
+  tabVisible?: boolean;
+  initiallyManaged?: boolean;
+  segmentation?: SegmentationPanelBridge;
+  onDownloadImage?: (blob: Blob, fileName: string) => void;
+}) {
+  const store = createMessagePipelineStore({
+    promisesToWaitForRef: { current: [] },
+    initialPlayer: undefined,
+    urdfStorage: {} as IUrdfStorage,
+    s3FileService: {} as S3FileService,
+  });
+  const topics = options?.topics ?? [
+    { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
+    { name: "/cam0/annotations", schemaName: "foxglove.ImageAnnotations" },
+    { name: "/other/annotations", schemaName: "foxglove.ImageAnnotations" },
+  ];
+  store.getState().dispatch({
+    type: "update-player-state",
+    playerState: makePlayerState({ topics }),
+  });
+
+  const syncCoordinator = createMockSyncCoordinator();
+  if (options?.initiallyManaged === false) {
+    syncCoordinator.isTopicManaged.mockReturnValue(false);
+  }
+  const diagnostics = new PlaybackDiagnostics();
+  const bindSpy = jest.spyOn(diagnostics, "bind");
+  const saveConfig = jest.fn();
+  const logEvent = jest.fn(async () => {});
+  const analytics: IAnalytics = {
+    logEvent,
+    setSpeed: jest.fn(),
+    initPlayer: jest.fn(),
+  };
+  let dropConfig: MessagePathDropConfig | undefined;
+  const setMessagePathDropConfig = jest.fn((cfg: MessagePathDropConfig | undefined) => {
+    dropConfig = cfg;
+  });
+
+  const panelContextValue: PanelContextType<PanelConfig> = {
+    type: "Image",
+    id: "Image!test",
+    title: "Image",
+    config: options?.config ?? { imageMode: { imageTopic: "/cam0" } },
+    saveConfig,
+    updatePanelConfigs: jest.fn(),
+    openSiblingPanel: jest.fn(),
+    replacePanel: jest.fn(),
+    enterFullscreen: jest.fn(),
+    exitFullscreen: jest.fn(),
+    isFullscreen: false,
+    hasFullscreenDescendant: false,
+    setHasFullscreenDescendant: jest.fn(),
+    setMessagePathDropConfig,
+  };
+
+  let createdViewport: FakeViewport | undefined;
+  const createViewport: FastImagePanelProps["createViewport"] = (cbs) => {
+    createdViewport = new FakeViewport(cbs ?? {});
+    return createdViewport;
+  };
+
+  const updateSettingsTree = jest.fn();
+  const panelStateStore = createStore(() => ({
+    sequenceNumbers: {},
+    settingsTrees: {},
+    defaultTitles: {},
+    incrementSequenceNumber: jest.fn(),
+    updateSettingsTree,
+    updateDefaultTitle: jest.fn(),
+  }));
+
+  const appConfigValues = new Map<string, AppConfigurationValue>();
+  const appConfig: IAppConfiguration = {
+    get: (key) => appConfigValues.get(key),
+    set: async (key, value) => {
+      appConfigValues.set(key, value);
+    },
+    addChangeListener: jest.fn(),
+    removeChangeListener: jest.fn(),
+  };
+
+  let commitCount = 0;
+
+  const renderElement = (override?: { config?: Record<string, unknown>; tabVisible?: boolean }) => (
+    <ThemeProvider isDark>
+      <AppConfigurationContext.Provider value={appConfig}>
+        <SnackbarProvider>
+          <AnalyticsContext.Provider value={analytics}>
+            <PlaybackDiagnosticsContext.Provider value={diagnostics}>
+              <SyncPresentationContext.Provider
+                value={syncCoordinator as unknown as SyncPresentationCoordinator}
+              >
+                <ContextInternal.Provider value={store}>
+                  <PanelStateContext.Provider value={panelStateStore}>
+                    <PanelContext.Provider value={panelContextValue}>
+                      <TabVisibilityContext.Provider
+                        value={override?.tabVisible ?? options?.tabVisible ?? true}
+                      >
+                        <div className={PANEL_ROOT_CLASS_NAME} data-testid="panel-root">
+                          <Profiler
+                            id="FastImagePanel"
+                            onRender={() => {
+                              commitCount++;
+                            }}
+                          >
+                            <FastImagePanel
+                              config={override?.config ?? panelContextValue.config}
+                              saveConfig={saveConfig}
+                              onDownloadImage={options?.onDownloadImage}
+                              segmentation={options?.segmentation}
+                              createViewport={createViewport}
+                            />
+                          </Profiler>
+                        </div>
+                      </TabVisibilityContext.Provider>
+                    </PanelContext.Provider>
+                  </PanelStateContext.Provider>
+                </ContextInternal.Provider>
+              </SyncPresentationContext.Provider>
+            </PlaybackDiagnosticsContext.Provider>
+          </AnalyticsContext.Provider>
+        </SnackbarProvider>
+      </AppConfigurationContext.Provider>
+    </ThemeProvider>
+  );
+
+  const utils = render(renderElement());
+
+  return {
+    ...utils,
+    rerenderPanel: (override?: { config?: Record<string, unknown>; tabVisible?: boolean }) => {
+      utils.rerender(renderElement(override));
+    },
+    store,
+    syncCoordinator,
+    diagnostics,
+    bindSpy,
+    saveConfig,
+    analytics,
+    logEvent,
+    panelStateStore,
+    updateSettingsTree,
+    getViewport: () => createdViewport!,
+    getDropConfig: () => dropConfig,
+    getCommitCount: () => commitCount,
+    resetCommitCount: () => {
+      commitCount = 0;
+    },
+  };
+}
+
+describe("FastImagePanel", () => {
+  beforeEach(() => {
+    latestContextMenuGetItems = undefined;
+  });
+
+  it("achieves 0 React re-renders across 20 playback frames, uses borrowed frames with 0 clones, updates FPS DOM ref, and records diagnostics", () => {
+    const stableTopics: Topic[] = [
+      { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
+      { name: "/cam0/annotations", schemaName: "foxglove.ImageAnnotations" },
+    ];
+    const stableTopicStats = new Map<string, TopicStats>([
+      [
+        "/cam0",
+        {
+          numMessages: 301,
+          firstMessageTime: { sec: 0, nsec: 0 },
+          lastMessageTime: { sec: 10, nsec: 0 },
+        },
+      ],
+    ]);
+    const harness = setupHarness({ topics: stableTopics });
+    const viewport = harness.getViewport();
+
+    // Verify FPS pill DOM element was updated imperatively (300 intervals / 10s = 30.00 Hz).
+    const fpsEl = screen.getByTestId("image-topic-frequency");
+    const fpsValue = fpsEl.querySelector("[data-topic-stat='frequency']")!;
+    expect(fpsValue.getAttribute("data-topic")).toBe("/cam0");
+    expect(fpsValue.textContent).toBe("30.00 Hz");
+
+    expect(harness.syncCoordinator.registerParticipant).toHaveBeenCalledWith(
+      "Image!test",
+      "/cam0",
+      expect.objectContaining({ mode: "imperative" }),
+    );
+    expect(harness.bindSpy).toHaveBeenCalledWith("Image!test", "/cam0");
+
+    // Present frame 0 so the initial "waiting for images" HUD clears before measuring steady-state playback.
+    const initialFrame = createMockVideoFrame(1280, 720);
+    act(() => {
+      harness.syncCoordinator.emitCommit({
+        commitId: 0,
+        epoch: 1,
+        targetTimeNs: 10_000_000_000n,
+        isPlaying: true,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: initialFrame,
+              frameSeq: 0,
+              event: makeCompressedVideoEvent("/cam0", 10),
+              receiveTimeNs: 10_000_000_000n,
+              mediaTimeNs: 10_000_000_000n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+
+    harness.resetCommitCount();
+
+    const frames: MockVideoFrame[] = [];
+    for (let i = 1; i <= 20; i++) {
+      const frame = createMockVideoFrame(1280, 720);
+      frames.push(frame);
+      const event = makeCompressedVideoEvent("/cam0", 10 + i);
+      const timeNs = BigInt(10 + i) * 1_000_000_000n;
+
+      act(() => {
+        // Advance presentedTimeStore AND player currentTime AND imperative commit.
+        harness.store
+          .getState()
+          .presentedTimeStore?.setState({ presentedTime: { sec: 10 + i, nsec: 0 } });
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            topics: stableTopics,
+            topicStats: stableTopicStats,
+            currentTimeSec: 10 + i,
+            isPlaying: true,
+          }),
+        });
+        harness.syncCoordinator.emitCommit({
+          commitId: i,
+          epoch: 1,
+          targetTimeNs: timeNs,
+          isPlaying: true,
+          borrowedFrames: true,
+          slots: new Map([
+            [
+              "/cam0",
+              {
+                status: "ready",
+                frame,
+                frameSeq: i,
+                event,
+                receiveTimeNs: timeNs,
+                mediaTimeNs: timeNs,
+                skewMs: 0,
+              },
+            ],
+          ]),
+        });
+      });
+    }
+
+    // ZERO React commits across 20 steady-state playback frames!
+    expect(harness.getCommitCount()).toBe(0);
+    expect(viewport.presentFrame).toHaveBeenCalledTimes(21);
+    for (const frame of frames) {
+      expect(frame.clone).not.toHaveBeenCalled();
+      expect(frame.close).not.toHaveBeenCalled();
+    }
+    expect(viewport.lastInput).toEqual(
+      expect.objectContaining({ kind: "video-frame", borrowed: true, width: 1280, height: 720 }),
+    );
+    expect(harness.diagnostics.panel("Image!test", "/cam0").status).toBe("displayed");
+
+    // Verify waiting_keyframe updates diagnostics status to "waiting".
+    act(() => {
+      harness.syncCoordinator.emitCommit({
+        commitId: 21,
+        epoch: 1,
+        targetTimeNs: 31_000_000_000n,
+        isPlaying: true,
+        borrowedFrames: true,
+        slots: new Map([["/cam0", { status: "waiting_keyframe" }]]),
+      });
+    });
+    expect(harness.diagnostics.panel("Image!test", "/cam0").status).toBe("waiting");
+  });
+
+  it("propagates TabVisibilityContext changes to FastImageViewport and syncCoordinator.setParticipantViewport", () => {
+    const harness = setupHarness({ tabVisible: true });
+    const viewport = harness.getViewport();
+
+    harness.rerenderPanel({ tabVisible: false });
+    expect(viewport.setTabVisible).toHaveBeenCalledWith(false);
+    expect(harness.syncCoordinator.setParticipantViewport).toHaveBeenCalledWith(
+      "Image!test",
+      expect.objectContaining({ visible: false }),
+    );
+
+    harness.rerenderPanel({ tabVisible: true });
+    expect(viewport.setTabVisible).toHaveBeenCalledWith(true);
+    expect(harness.syncCoordinator.setParticipantViewport).toHaveBeenCalledWith(
+      "Image!test",
+      expect.objectContaining({ visible: true }),
+    );
+  });
+
+  it("holds at most 1 cloned deferred candidate VideoFrame in synchronize mode and flushes when matching annotations arrive", () => {
+    const harness = setupHarness({
+      config: {
+        imageMode: {
+          imageTopic: "/cam0",
+          synchronize: true,
+          annotations: { "/cam0/annotations": { visible: true } },
+        },
+      },
+    });
+    const viewport = harness.getViewport();
+
+    // Commit frame t=10s before annotations arrive -> cloned & deferred, NOT painted yet.
+    const frame10 = createMockVideoFrame();
+    const event10 = makeCompressedVideoEvent("/cam0", 10);
+    act(() => {
+      harness.syncCoordinator.emitCommit({
+        commitId: 1,
+        epoch: 1,
+        targetTimeNs: 10_000_000_000n,
+        isPlaying: true,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: frame10,
+              frameSeq: 1,
+              event: event10,
+              receiveTimeNs: 10_000_000_000n,
+              mediaTimeNs: 10_000_000_000n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+
+    expect(viewport.presentFrame).not.toHaveBeenCalled();
+    expect(frame10.clone).toHaveBeenCalledTimes(1);
+    const clone10 = frame10.clones[0]!;
+    expect(clone10.close).not.toHaveBeenCalled();
+
+    // Commit frame t=11s before t=10s annotations arrive -> t=10s clone MUST be closed immediately.
+    const frame11 = createMockVideoFrame();
+    const event11 = makeCompressedVideoEvent("/cam0", 11);
+    act(() => {
+      harness.syncCoordinator.emitCommit({
+        commitId: 2,
+        epoch: 1,
+        targetTimeNs: 11_000_000_000n,
+        isPlaying: true,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: frame11,
+              frameSeq: 2,
+              event: event11,
+              receiveTimeNs: 11_000_000_000n,
+              mediaTimeNs: 11_000_000_000n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+
+    expect(clone10.close).toHaveBeenCalledTimes(1);
+    expect(frame11.clone).toHaveBeenCalledTimes(1);
+    const clone11 = frame11.clones[0]!;
+    expect(viewport.presentFrame).not.toHaveBeenCalled();
+
+    // Matching annotation at t=11s arrives -> deferred clone11 is presented with borrowed: false!
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({
+          topics: [
+            { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
+            { name: "/cam0/annotations", schemaName: "foxglove.ImageAnnotations" },
+            { name: "/other/annotations", schemaName: "foxglove.ImageAnnotations" },
+          ],
+          currentTimeSec: 11,
+          messages: [
+            {
+              topic: "/cam0/annotations",
+              schemaName: "foxglove.ImageAnnotations",
+              receiveTime: { sec: 11, nsec: 0 },
+              sizeInBytes: 64,
+              message: {
+                circles: [
+                  {
+                    timestamp: { sec: 11, nsec: 0 },
+                    position: { x: 100, y: 120 },
+                    diameter: 20,
+                    thickness: 2,
+                    outline_color: { r: 1, g: 0, b: 0, a: 1 },
+                    fill_color: { r: 0, g: 0, b: 0, a: 0 },
+                  },
+                ],
+                points: [],
+                texts: [],
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+    expect(viewport.lastInput).toEqual(
+      expect.objectContaining({ kind: "video-frame", frame: clone11, borrowed: false }),
+    );
+    expect(viewport.setAnnotations).toHaveBeenCalled();
+
+    // Unmatched frame t=12s followed by unmount closes its clone without leaking.
+    const frame12 = createMockVideoFrame();
+    act(() => {
+      harness.syncCoordinator.emitCommit({
+        commitId: 3,
+        epoch: 1,
+        targetTimeNs: 12_000_000_000n,
+        isPlaying: true,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: frame12,
+              frameSeq: 3,
+              event: makeCompressedVideoEvent("/cam0", 12),
+              receiveTimeNs: 12_000_000_000n,
+              mediaTimeNs: 12_000_000_000n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+    const clone12 = frame12.clones[0]!;
+    expect(clone12.close).not.toHaveBeenCalled();
+    harness.unmount();
+    expect(clone12.close).toHaveBeenCalledTimes(1);
+    (console.warn as jest.Mock).mockClear();
+  });
+
+  it("publishes SettingsTree with conditional raw-image colorMode fields, prefix-sorted annotations, and preserves sibling config keys", () => {
+    const siblingConfig = {
+      cameraState: { distance: 15 },
+      topics: { "/lidar": { visible: false } },
+      imageMode: { imageTopic: "/cam0" },
+    };
+    const harness = setupHarness({
+      config: siblingConfig,
+      topics: [
+        { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
+        { name: "/raw_cam", schemaName: "sensor_msgs/Image" },
+        { name: "/other/ann", schemaName: "foxglove.ImageAnnotations" },
+        { name: "/cam0/ann", schemaName: "foxglove.ImageAnnotations" },
+      ],
+    });
+
+    const updateTreeMock = harness.updateSettingsTree;
+    const latestTreeCall = updateTreeMock.mock.calls.at(-1)!;
+    const tree = latestTreeCall[1] as {
+      enableFilter: boolean;
+      actionHandler: (action: unknown) => void;
+      nodes: {
+        imageMode: { fields: Record<string, unknown> };
+        imageAnnotations: { children: Record<string, unknown> };
+      };
+    };
+
+    expect(tree.enableFilter).toBe(true);
+    expect(tree.nodes.imageMode.fields.colorMode).toBeUndefined();
+    expect(Object.keys(tree.nodes.imageAnnotations.children)).toEqual(["/cam0/ann", "/other/ann"]);
+
+    // Updating rotation preserves untouched sibling keys (cameraState, topics).
+    act(() => {
+      tree.actionHandler({
+        action: "update",
+        payload: { path: ["imageMode", "rotation"], value: 90, input: "toggle" },
+      });
+    });
+    expect(harness.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cameraState: { distance: 15 },
+        topics: { "/lidar": { visible: false } },
+        imageMode: expect.objectContaining({ imageTopic: "/cam0", rotation: 90 }),
+      }),
+    );
+
+    // Switching to RawImage topic enables colorModeSettingsFields.
+    harness.rerenderPanel({
+      config: { ...siblingConfig, imageMode: { imageTopic: "/raw_cam" } },
+    });
+    const rawTree = updateTreeMock.mock.calls.at(-1)![1] as {
+      nodes: { imageMode: { fields: Record<string, unknown> } };
+    };
+    expect(rawTree.nodes.imageMode.fields.colorMode).toBeDefined();
+  });
+
+  it("handles drag-and-drop for image topics (replace) and annotation topics (add)", () => {
+    const harness = setupHarness({
+      config: { cameraState: { distance: 10 }, imageMode: { imageTopic: "/cam0" } },
+    });
+    const dropConfig = harness.getDropConfig()!;
+    expect(dropConfig).toBeDefined();
+
+    expect(
+      dropConfig.getDropStatus([
+        {
+          path: "/cam1",
+          rootSchemaName: "foxglove.CompressedVideo",
+          isTopic: true,
+          isLeaf: false,
+          topicName: "/cam1",
+        },
+      ]),
+    ).toEqual({ canDrop: true, effect: "replace" });
+
+    expect(
+      dropConfig.getDropStatus([
+        {
+          path: "/cam0/annotations",
+          rootSchemaName: "foxglove.ImageAnnotations",
+          isTopic: true,
+          isLeaf: false,
+          topicName: "/cam0/annotations",
+        },
+      ]),
+    ).toEqual({ canDrop: true, effect: "add" });
+
+    expect(
+      dropConfig.getDropStatus([
+        {
+          path: "/imu",
+          rootSchemaName: "sensor_msgs/Imu",
+          isTopic: true,
+          isLeaf: false,
+          topicName: "/imu",
+        },
+      ]),
+    ).toEqual({ canDrop: false });
+
+    act(() => {
+      dropConfig.handleDrop([
+        {
+          path: "/cam1",
+          rootSchemaName: "foxglove.CompressedVideo",
+          isTopic: true,
+          isLeaf: false,
+          topicName: "/cam1",
+        },
+        {
+          path: "/cam0/annotations",
+          rootSchemaName: "foxglove.ImageAnnotations",
+          isTopic: true,
+          isLeaf: false,
+          topicName: "/cam0/annotations",
+        },
+      ]);
+    });
+
+    expect(harness.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cameraState: { distance: 10 },
+        imageMode: expect.objectContaining({
+          imageTopic: "/cam1",
+          annotations: { "/cam0/annotations": { visible: true } },
+        }),
+      }),
+    );
+  });
+
+  it("downloads PNG via clonePausedFrame when paused and requestFullResSnapshot when playing, always closing clones", async () => {
+    const onDownloadImage = jest.fn();
+    const harness = setupHarness({ onDownloadImage });
+    const viewport = harness.getViewport();
+
+    // Initially disabled before any frame is displayed.
+    expect(latestContextMenuGetItems!()[0]!.disabled).toBe(true);
+
+    // Pause and present frame at timestamp 123.456.
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 123, isPlaying: false }),
+      });
+      const liveFrame = createMockVideoFrame();
+      harness.syncCoordinator.emitCommit({
+        commitId: 1,
+        epoch: 1,
+        targetTimeNs: 123_000_000_456n,
+        isPlaying: false,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: liveFrame,
+              frameSeq: 1,
+              event: makeCompressedVideoEvent("/cam0", 123, 456),
+              receiveTimeNs: 123_000_000_456n,
+              mediaTimeNs: 123_000_000_456n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+
+    const pausedClone = createMockVideoFrame();
+    const pausedOnClosed = jest.fn();
+    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce({
+      frame: pausedClone,
+      event: makeCompressedVideoEvent("/cam0", 123, 456),
+      onFrameClosed: pausedOnClosed,
+    });
+
+    const items = latestContextMenuGetItems!();
+    expect(items[0]!.disabled).toBe(false);
+    await act(async () => {
+      await items[0]!.onclick!();
+    });
+
+    expect(harness.syncCoordinator.clonePausedFrame).toHaveBeenCalledWith("/cam0");
+    expect(viewport.exportPngBlob).toHaveBeenCalledWith(pausedClone);
+    expect(pausedClone.close).toHaveBeenCalledTimes(1);
+    expect(pausedOnClosed).toHaveBeenCalledTimes(1);
+    expect(onDownloadImage).toHaveBeenCalledWith(expect.any(Blob), "cam0-123-456");
+    expect(harness.logEvent).toHaveBeenCalledWith(AppEvent.IMAGE_DOWNLOAD);
+
+    // While playing -> uses requestFullResSnapshot.
+    const playSnap = createMockVideoFrame();
+    const playOnClosed = jest.fn();
+    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
+      frame: playSnap,
+      onFrameClosed: playOnClosed,
+    });
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 124, isPlaying: true }),
+      });
+    });
+    await act(async () => {
+      await latestContextMenuGetItems!()[0]!.onclick!();
+    });
+    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledWith(
+      "/cam0",
+      123_000_000_456n,
+    );
+    expect(viewport.exportPngBlob).toHaveBeenLastCalledWith(playSnap);
+    expect(playSnap.close).toHaveBeenCalledTimes(1);
+    expect(playOnClosed).toHaveBeenCalledTimes(1);
+
+    // While paused with clonePausedFrame returning undefined (e.g. immediately after Play -> Pause),
+    // Download PNG MUST fall back to requestFullResSnapshot instead of exporting the scaled canvas!
+    const fallbackSnap = createMockVideoFrame();
+    const fallbackOnClosed = jest.fn();
+    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce(undefined);
+    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
+      frame: fallbackSnap,
+      onFrameClosed: fallbackOnClosed,
+    });
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 124, isPlaying: false }),
+      });
+    });
+    await act(async () => {
+      await latestContextMenuGetItems!()[0]!.onclick!();
+    });
+    expect(harness.syncCoordinator.clonePausedFrame).toHaveBeenCalledTimes(2);
+    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledTimes(2);
+    expect(viewport.exportPngBlob).toHaveBeenLastCalledWith(fallbackSnap);
+    expect(fallbackSnap.close).toHaveBeenCalledTimes(1);
+    expect(fallbackOnClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers with SyncPresentationCoordinator even when isTopicManaged() is initially false on mount and supports borrowPausedFrame + hover Interactions", () => {
+    const harness = setupHarness({ initiallyManaged: false });
+    const viewport = harness.getViewport();
+
+    // Parent MessagePipelineProvider attaches AFTER child FastImagePanel mounts:
+    // participant MUST already be registered on mount even though isTopicManaged() was false!
+    expect(harness.syncCoordinator.registerParticipant).toHaveBeenCalledWith(
+      "Image!test",
+      "/cam0",
+      expect.objectContaining({ mode: "imperative" }),
+    );
+
+    // Once parent attaches (with ZERO React re-renders of FastImagePanel!), commits & borrowPausedFrame work.
+    harness.syncCoordinator.isTopicManaged.mockReturnValue(true);
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 15, isPlaying: false }),
+      });
+      harness.syncCoordinator.emitCommit({
+        commitId: 9,
+        epoch: 1,
+        targetTimeNs: 15_000_000_000n,
+        isPlaying: false,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: createMockVideoFrame(),
+              frameSeq: 9,
+              event: makeCompressedVideoEvent("/cam0", 15),
+              receiveTimeNs: 15_000_000_000n,
+              mediaTimeNs: 15_000_000_000n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+
+    const borrowCb = viewport.callbacks.borrowPausedFrame;
+    expect(borrowCb).toBeDefined();
+
+    const pausedClone = createMockVideoFrame();
+    const pausedOnClosed = jest.fn();
+    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce({
+      frame: pausedClone,
+      event: makeCompressedVideoEvent("/cam0", 15),
+      onFrameClosed: pausedOnClosed,
+    });
+    const borrowed = borrowCb!();
+    expect(borrowed?.frame).toBe(pausedClone);
+    borrowed!.release();
+    expect(pausedClone.close).toHaveBeenCalledTimes(1);
+    expect(pausedOnClosed).toHaveBeenCalledTimes(1);
+
+    // Hovering panel root reveals <Interactions /> inside a pointer-events: auto container.
+    expect(screen.queryByRole("button", { name: "Inspect objects" })).toBeNull();
+    fireEvent.mouseEnter(screen.getByTestId("panel-root"));
+    const inspectBtn = screen.getByRole("button", { name: "Inspect objects" });
+    expect(inspectBtn).toBeTruthy();
+    expect(inspectBtn.closest("[style*='pointer-events: auto']")).toBeTruthy();
+  });
+
+  it("publishes SegmentationPanelBridge sources, blocks capture across seek, encodes paused frames synchronously, and dispatches wheel/mouseDown on canvas", () => {
+    let publishedSources: SegmentationRendererSources | undefined;
+    const unpublish = jest.fn();
+    const notifyFrame = jest.fn();
+    const bridge = {
+      publish: jest.fn((sources: SegmentationRendererSources) => {
+        publishedSources = sources;
+        return unpublish;
+      }),
+      notifyFrame,
+      maskOverlay: {
+        get: () => undefined,
+        set: jest.fn(),
+        invalidate: jest.fn(),
+        subscribe: jest.fn(() => () => {}),
+      },
+    } as unknown as SegmentationPanelBridge;
+
+    const harness = setupHarness({ segmentation: bridge });
+    const viewport = harness.getViewport();
+    expect(publishedSources).toBeDefined();
+
+    // Cached frames delegates synchronously to syncCoordinator.cachedFrames.
+    const cachedEv = makeCompressedVideoEvent("/cam0", 5);
+    harness.syncCoordinator.cached.push(cachedEv);
+    expect(publishedSources!.cachedFrames()).toEqual([cachedEv]);
+
+    // Pause and present frame -> notifyFrame fires and imageMetadata returns fresh decodedIdentity.
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 10, isPlaying: false }),
+      });
+      harness.syncCoordinator.emitCommit({
+        commitId: 1,
+        epoch: 1,
+        targetTimeNs: 10_000_000_000n,
+        isPlaying: false,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              frame: createMockVideoFrame(),
+              frameSeq: 1,
+              event: makeCompressedVideoEvent("/cam0", 10),
+              receiveTimeNs: 10_000_000_000n,
+              mediaTimeNs: 10_000_000_000n,
+              skewMs: 0,
+            },
+          ],
+        ]),
+      });
+    });
+
+    expect(notifyFrame).toHaveBeenCalled();
+    const img = publishedSources!.image();
+    expect(img).toBeDefined();
+    expect(img!.topic).toBe("/cam0");
+
+    // Synchronous paused encodeImageUrl clones paused frame, encodes via viewport, closes clone, and memoizes.
+    const pausedClone = createMockVideoFrame();
+    const pausedOnClosed = jest.fn();
+    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce({
+      frame: pausedClone,
+      event: makeCompressedVideoEvent("/cam0", 10),
+      onFrameClosed: pausedOnClosed,
+    });
+    expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
+    expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
+    expect(harness.syncCoordinator.clonePausedFrame).toHaveBeenCalledTimes(1);
+    expect(pausedClone.close).toHaveBeenCalledTimes(1);
+    expect(pausedOnClosed).toHaveBeenCalledTimes(1);
+
+    // Zero-sized canvas suppresses metadata.
+    viewport.canvas.width = 0;
+    expect(publishedSources!.imageMetadata()).toBeUndefined();
+    viewport.canvas.width = 640;
+    expect(publishedSources!.imageMetadata()).toBeDefined();
+
+    // Seek invalidates capture until next frame paints.
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 20, lastSeekTime: 1, isPlaying: false }),
+      });
+    });
+    expect(viewport.invalidateForSeek).toHaveBeenCalledTimes(1);
+    expect(publishedSources!.imageMetadata()).toBeUndefined();
+
+    // viewControls.wheel and mouseDown dispatch on viewport.getCanvasElement().
+    const wheelListener = jest.fn();
+    const mouseDownListener = jest.fn();
+    viewport.canvas.addEventListener("wheel", wheelListener);
+    viewport.canvas.addEventListener("mousedown", mouseDownListener);
+    publishedSources!.viewControls.wheel(new WheelEvent("wheel", { deltaY: -10 }));
+    publishedSources!.viewControls.mouseDown(
+      new MouseEvent("mousedown", { clientX: 50, clientY: 50 }),
+    );
+    expect(wheelListener).toHaveBeenCalledTimes(1);
+    expect(mouseDownListener).toHaveBeenCalledTimes(1);
+
+    harness.unmount();
+    expect(unpublish).toHaveBeenCalledTimes(1);
+  });
+
+  it("decodes non-managed RawImage messages and enforces foxgloveConfigVersion <= 1", () => {
+    const harness = setupHarness({
+      config: { imageMode: { imageTopic: "/raw_cam" } },
+      topics: [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }],
+    });
+    const viewport = harness.getViewport();
+
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({
+          topics: [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }],
+          messages: [
+            {
+              topic: "/raw_cam",
+              schemaName: "sensor_msgs/Image",
+              receiveTime: { sec: 5, nsec: 0 },
+              sizeInBytes: 12,
+              message: {
+                header: { seq: 1, stamp: { sec: 5, nsec: 0 }, frame_id: "cam0" },
+                height: 2,
+                width: 2,
+                encoding: "rgb8",
+                is_bigendian: 0,
+                step: 6,
+                data: new Uint8Array(12).fill(255),
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    expect(viewport.presentFrame).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "image-data", width: 2, height: 2 }),
+      expect.objectContaining({ topic: "/raw_cam" }),
+    );
+
+    // Clicking reset view when viewport reports modified view works.
+    act(() => {
+      viewport.callbacks.onViewModifiedChange?.(true);
+    });
+    fireEvent.click(screen.getByTestId("reset-view"));
+    expect(viewport.resetView).toHaveBeenCalledTimes(1);
+
+    // Config version > 1 renders PanelConfigVersionError.
+    harness.rerenderPanel({
+      config: { foxgloveConfigVersion: 2, imageMode: { imageTopic: "/raw_cam" } },
+    });
+    expect(screen.queryByTestId("image-topic-frequency")).toBeNull();
+  });
+
+  it("falls back seamlessly to activeData.currentTime when presentedTimeStore is absent on ContextInternal", () => {
+    const bareStore = createStore<MessagePipelineInternalState>(
+      () =>
+        ({
+          public: {
+            playerState: makePlayerState({ currentTimeSec: 77 }),
+          },
+        }) as unknown as MessagePipelineInternalState,
+    );
+
+    const observed: Array<{ sec: number; nsec: number } | undefined> = [];
+    const { result } = renderHook(
+      () => ({
+        time: usePresentedTime(),
+        getTime: usePresentedTimeGetter(),
+        subscribe: usePresentedTimeSubscribe(),
+      }),
+      {
+        wrapper: ({ children }) => (
+          <PanelStateContextProvider>
+            <ContextInternal.Provider value={bareStore}>{children}</ContextInternal.Provider>
+          </PanelStateContextProvider>
+        ),
+      },
+    );
+
+    expect(result.current.time).toEqual({ sec: 77, nsec: 0 });
+    expect(result.current.getTime()).toEqual({ sec: 77, nsec: 0 });
+
+    const unsub = result.current.subscribe((t) => {
+      observed.push(t);
+    });
+    act(() => {
+      bareStore.setState({
+        public: {
+          ...bareStore.getState().public,
+          playerState: makePlayerState({ currentTimeSec: 78 }),
+        },
+      });
+    });
+    expect(result.current.time).toEqual({ sec: 78, nsec: 0 });
+    expect(observed).toEqual([{ sec: 78, nsec: 0 }]);
+    unsub();
+  });
+
+  it("does not invalidate or clear an already-painted post-seek imperative frame when lastSeekTime arrives later", () => {
+    jest.useFakeTimers();
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/cam0" } },
+      });
+      const viewport = harness.getViewport();
+
+      // Seek advances coordinator epoch to 2 and paints the post-seek frame BEFORE PlayerState's
+      // debounced lastSeekTime update arrives.
+      harness.syncCoordinator.setEpoch(2);
+      const frame = createMockVideoFrame();
+      const event = makeCompressedVideoEvent("/cam0", 12);
+      act(() => {
+        harness.syncCoordinator.emitCommit({
+          commitId: 10,
+          epoch: 2,
+          targetTimeNs: 12_000_000_000n,
+          isPlaying: false,
+          borrowedFrames: true,
+          slots: new Map([
+            [
+              "/cam0",
+              {
+                status: "ready",
+                frame,
+                event,
+                frameSeq: 10,
+                receiveTimeNs: 12_000_000_000n,
+                mediaTimeNs: 12_000_000_000n,
+                skewMs: 0,
+              },
+            ],
+          ]),
+        });
+      });
+      viewport.invalidateForSeek.mockClear();
+      viewport.clearDisplay.mockClear();
+
+      // Now the debounced PlayerState carrying the new lastSeekTime arrives.
+      act(() => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({ currentTimeSec: 12, isPlaying: false, lastSeekTime: 123 }),
+        });
+      });
+
+      expect(viewport.invalidateForSeek).not.toHaveBeenCalled();
+      act(() => {
+        jest.advanceTimersByTime(1000);
+      });
+      expect(viewport.clearDisplay).not.toHaveBeenCalled();
+      expect(viewport.getDisplayedMetadata()?.topic).toBe("/cam0");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("bypasses React commits on steady imperative synced playback ticks while preserving pauseFrame & retained-participant fallbacks", async () => {
+    const player = new FakePlayer();
+    let attachedBridge: SyncPresentationCoordinator | undefined;
+    Object.assign(player, {
+      setPlaybackSyncBridge: jest.fn((bridge: SyncPresentationCoordinator | undefined) => {
+        attachedBridge = bridge;
+        return bridge != undefined;
+      }),
+    });
+
+    const selectIsPlaying = (ctx: MessagePipelineContext) =>
+      ctx.playerState.activeData?.isPlaying === true;
+    const selectFirstMsgTopic = (ctx: MessagePipelineContext) =>
+      ctx.playerState.activeData?.messages[0]?.topic;
+
+    let stableConsumerRenders = 0;
+    let volatileConsumerRenders = 0;
+    let resumePauseFrame: (() => void) | undefined;
+    let armPauseFrameOnNextLayout = false;
+    let capturedCoordinator: SyncPresentationCoordinator | undefined;
+
+    function TestTree() {
+      capturedCoordinator = useContext(SyncPresentationContext);
+      const isPlaying = useMessagePipeline(selectIsPlaying);
+      stableConsumerRenders++;
+      return (
+        <div data-playing={String(isPlaying)}>
+          <VolatileConsumer />
+        </div>
+      );
+    }
+
+    function VolatileConsumer() {
+      const firstTopic = useMessagePipeline(selectFirstMsgTopic);
+      const pauseFrame = useMessagePipeline((ctx) => ctx.pauseFrame);
+      volatileConsumerRenders++;
+      useLayoutEffect(() => {
+        if (armPauseFrameOnNextLayout) {
+          armPauseFrameOnNextLayout = false;
+          resumePauseFrame = pauseFrame("test-extension");
+        }
+      });
+      return <span data-topic={firstTopic ?? ""} />;
+    }
+
+    let providerCommits = 0;
+    render(
+      <MockS3FileServiceContextProvider>
+        <MockUrdfStorageContextProvider>
+          <MockCurrentLayoutProvider>
+            <Profiler
+              id="pipeline-root"
+              onRender={() => {
+                providerCommits++;
+              }}
+            >
+              <MessagePipelineProvider player={player}>
+                <TestTree />
+              </MessagePipelineProvider>
+            </Profiler>
+          </MockCurrentLayoutProvider>
+        </MockUrdfStorageContextProvider>
+      </MockS3FileServiceContextProvider>,
+    );
+
+    expect(attachedBridge).toBeDefined();
+    expect(capturedCoordinator).toBe(attachedBridge);
+    const coordinator = attachedBridge!;
+
+    const isActiveSpy = jest.spyOn(coordinator, "isActive").mockReturnValue(true);
+    let retainedParticipants = false;
+    Object.assign(coordinator, {
+      hasRetainedParticipants: jest.fn(() => retainedParticipants),
+    });
+
+    const pendingSettlements = new Map<number, () => void>();
+    const onDispatchedSpy = jest
+      .spyOn(coordinator, "onPlayerStateDispatched")
+      .mockImplementation(() => {});
+    const awaitSettledSpy = jest
+      .spyOn(coordinator, "awaitCommitSettled")
+      .mockImplementation(async (commitId: number) => {
+        await new Promise<void>((resolve) => {
+          pendingSettlements.set(commitId, resolve);
+        });
+      });
+
+    const makePlayingState = (
+      sec: number,
+      commitId: number,
+      messages: MessageEvent[] = [],
+    ): PlayerState => ({
+      presence: PlayerPresence.PRESENT,
+      progress: {},
+      capabilities: [PlayerCapabilities.playbackControl],
+      profile: "ros2",
+      playerId: "p-fast",
+      activeData: {
+        messages,
+        totalBytesReceived: sec * 100,
+        currentTime: { sec, nsec: 0 },
+        startTime: { sec: 0, nsec: 0 },
+        endTime: { sec: 100, nsec: 0 },
+        isPlaying: true,
+        repeatEnabled: false,
+        speed: 4,
+        lastSeekTime: 0,
+        presentationCommitId: commitId,
+        topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo" }],
+        topicStats: new Map(),
+        datatypes: new Map(),
+      },
+    });
+
+    // Warm-up tick 1 transitions isPlaying false -> true (commits once via <MessagePipelineRenderDone />).
+    let p1!: Promise<void>;
+    act(() => {
+      p1 = player.emit(makePlayingState(1, 1));
+    });
+    await Promise.resolve();
+    pendingSettlements.get(1)?.();
+    await p1;
+
+    // Tick 2 clears renderDone fn -> undefined on the leaf component once.
+    let p2!: Promise<void>;
+    act(() => {
+      p2 = player.emit(makePlayingState(2, 2));
+    });
+    await Promise.resolve();
+    pendingSettlements.get(2)?.();
+    await p2;
+
+    // Steady-state playback: 10 consecutive ticks MUST cause ZERO React commits!
+    const commitsBefore = providerCommits;
+    const stableBefore = stableConsumerRenders;
+    const volatileBefore = volatileConsumerRenders;
+
+    for (let i = 3; i <= 12; i++) {
+      let resolved = false;
+      const emitPromise = player.emit(makePlayingState(i, i)).then(() => {
+        resolved = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      // Must still await coordinator.awaitCommitSettled(commitId)!
+      expect(resolved).toBe(false);
+      expect(onDispatchedSpy).toHaveBeenCalledWith(i);
+      expect(awaitSettledSpy).toHaveBeenCalledWith(i);
+
+      pendingSettlements.get(i)?.();
+      await emitPromise;
+      expect(resolved).toBe(true);
+    }
+
+    expect(providerCommits).toBe(commitsBefore);
+    expect(stableConsumerRenders).toBe(stableBefore);
+    expect(volatileConsumerRenders).toBe(volatileBefore);
+
+    // Fallback 1: when a React consumer's selected slice DOES change and calls pauseFrame in
+    // useLayoutEffect, listener() MUST wait for both pauseFrame release and awaitCommitSettled.
+    armPauseFrameOnNextLayout = true;
+    let fallbackResolved = false;
+    let emitFallbackPromise!: Promise<void>;
+    act(() => {
+      emitFallbackPromise = player
+        .emit(makePlayingState(13, 13, [makeCompressedVideoEvent("/cam0", 13)]))
+        .then(() => {
+          fallbackResolved = true;
+        });
+    });
+    await Promise.resolve();
+    expect(volatileConsumerRenders).toBe(volatileBefore + 1);
+    expect(resumePauseFrame).toBeDefined();
+
+    // Settling the rAF commit alone must NOT resolve while pauseFrame is still held.
+    pendingSettlements.get(13)?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fallbackResolved).toBe(false);
+
+    // Releasing pauseFrame resolves listener().
+    resumePauseFrame?.();
+    await emitFallbackPromise;
+    expect(fallbackResolved).toBe(true);
+
+    // Fallback 2: when hasRetainedParticipants() is true, renderDone routes via React leaf.
+    retainedParticipants = true;
+    const commitsBeforeRetained = providerCommits;
+    let pRetained!: Promise<void>;
+    act(() => {
+      pRetained = player.emit(makePlayingState(14, 14));
+    });
+    await Promise.resolve();
+    pendingSettlements.get(14)?.();
+    await pRetained;
+    expect(providerCommits).toBeGreaterThan(commitsBeforeRetained);
+    // MessagePipelineProvider's stable children STILL did not re-render!
+    expect(stableConsumerRenders).toBe(stableBefore);
+
+    isActiveSpy.mockRestore();
+    onDispatchedSpy.mockRestore();
+    awaitSettledSpy.mockRestore();
+  });
+
+  it("does not re-render useAutoDisconnection consumers on playback ticks while presence is unchanged", () => {
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: undefined,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+    const confirm = jest.fn(async () => "ok" as const);
+    let renderCount = 0;
+
+    function Probe() {
+      renderCount++;
+      useAutoDisconnection({
+        confirm,
+        foregroundTimeout: 60_000,
+        backgroundTimeout: 60_000,
+        disableTimeout: true,
+      });
+      return <div />;
+    }
+
+    render(
+      <ContextInternal.Provider value={store}>
+        <Probe />
+      </ContextInternal.Provider>,
+    );
+
+    // First PRESENT tick updates presence NOT_PRESENT -> PRESENT.
+    act(() => {
+      store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 1 }),
+      });
+    });
+    const rendersAfterPresent = renderCount;
+
+    // 10 subsequent playback ticks with unchanged PRESENT presence MUST cause 0 re-renders.
+    for (let sec = 2; sec <= 11; sec++) {
+      act(() => {
+        store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({ currentTimeSec: sec }),
+        });
+      });
+    }
+    expect(renderCount).toBe(rendersAfterPresent);
+    store.getState().syncCoordinator?.dispose();
+  });
+});

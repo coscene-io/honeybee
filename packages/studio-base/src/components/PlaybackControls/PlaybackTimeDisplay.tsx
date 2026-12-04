@@ -14,16 +14,14 @@
 //   found at http://www.apache.org/licenses/LICENSE-2.0
 //   You may not use this file except in compliance with the License.
 
-import { useCallback } from "react";
-
 import { Time } from "@foxglove/rostime";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import {
   MessagePipelineContext,
   selectPresentedTime,
   useMessagePipeline,
-  useMessagePipelineGetter,
-  useMessagePipelineSubscribe,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
@@ -50,28 +48,9 @@ function PlaybackTimeDisplay(props: Props): React.JSX.Element {
   const endTime = useMessagePipeline(selectEndTime);
   const hasCurrentTime = useMessagePipeline(selectHasCurrentTime);
   const playerId = useMessagePipeline(selectPlayerId);
-  const getMessagePipeline = useMessagePipelineGetter();
-  const subscribeMessagePipeline = useMessagePipelineSubscribe();
+  const getCurrentTime = usePresentedTimeGetter();
+  const subscribeCurrentTime = usePresentedTimeSubscribe();
   const appTimeFormat = usePlaybackTimeFormat();
-
-  const getCurrentTime = useCallback(
-    () => selectPresentedTime(getMessagePipeline()),
-    [getMessagePipeline],
-  );
-
-  const subscribeCurrentTime = useCallback(
-    (listener: (time: Time | undefined) => void) => {
-      let lastTime = selectPresentedTime(getMessagePipeline());
-      return subscribeMessagePipeline((ctx) => {
-        const nextTime = selectPresentedTime(ctx);
-        if (nextTime !== lastTime) {
-          lastTime = nextTime;
-          listener(nextTime);
-        }
-      });
-    },
-    [getMessagePipeline, subscribeMessagePipeline],
-  );
 
   return (
     <UnconnectedPlaybackTimeDisplay

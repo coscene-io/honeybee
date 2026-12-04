@@ -35,8 +35,8 @@ import {
   MessagePipelineContext,
   selectPresentedTime,
   useMessagePipeline,
-  useMessagePipelineGetter,
-  useMessagePipelineSubscribe,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { DiagnosticPreview } from "@foxglove/studio-base/components/PlaybackDiagnostics/DiagnosticPreview";
 import Stack from "@foxglove/studio-base/components/Stack";
@@ -481,8 +481,8 @@ export default function Scrubber(props: Props): React.JSX.Element {
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
   const hasCurrentTime = useMessagePipeline(selectHasCurrentTime);
-  const getMessagePipeline = useMessagePipelineGetter();
-  const subscribeMessagePipeline = useMessagePipelineSubscribe();
+  const getPresentedTime = usePresentedTimeGetter();
+  const subscribePresentedTime = usePresentedTimeSubscribe();
   const presence = useMessagePipeline(selectPresence);
   const enableList = useCoreData(selectEnableList);
   const project = useCoreData(selectProject);
@@ -613,14 +613,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
       return undefined;
     }
 
-    let lastCurrentTime = selectPresentedTime(getMessagePipeline());
-    return subscribeMessagePipeline((ctx) => {
-      const nextTime = selectPresentedTime(ctx);
-      if (nextTime === lastCurrentTime) {
-        return;
-      }
-      lastCurrentTime = nextTime;
-
+    return subscribePresentedTime((nextTime) => {
       const currentViewport = latestViewport.current;
       const start = latestStartTime.current;
       if (currentViewport == undefined || start == undefined || nextTime == undefined) {
@@ -650,14 +643,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
         return viewportEquals(sourceViewport, nextViewport) ? sourceViewport : nextViewport;
       });
     });
-  }, [
-    getMessagePipeline,
-    isZoomed,
-    latestStartTime,
-    latestViewport,
-    setViewport,
-    subscribeMessagePipeline,
-  ]);
+  }, [isZoomed, latestStartTime, latestViewport, setViewport, subscribePresentedTime]);
 
   const onChange = useCallback(
     (playbackSeconds: number) => {
@@ -965,13 +951,13 @@ export default function Scrubber(props: Props): React.JSX.Element {
 
   const getZoomAnchorSec = useCallback((): number | undefined => {
     const start = latestStartTime.current;
-    const current = selectPresentedTime(getMessagePipeline());
+    const current = getPresentedTime();
     if (start == undefined || current == undefined) {
       return undefined;
     }
 
     return timelineDurationSeconds(start, current);
-  }, [getMessagePipeline, latestStartTime]);
+  }, [getPresentedTime, latestStartTime]);
 
   const disableZoomControls =
     zoomPercent == undefined || !hasCurrentTime || startTime == undefined || endTime == undefined;

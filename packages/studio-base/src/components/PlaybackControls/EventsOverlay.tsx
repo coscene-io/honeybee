@@ -18,7 +18,7 @@ import { useResizeDetector } from "react-resize-detector";
 import { makeStyles } from "tss-react/mui";
 
 import { useGuaranteedContext } from "@foxglove/hooks";
-import { add, areEqual, fromSec, subtract, toSec } from "@foxglove/rostime";
+import { add, areEqual, fromSec, subtract, toSec, type Time } from "@foxglove/rostime";
 import { CreateEventContainer } from "@foxglove/studio-base/components/Events/CreateEventContainer/index";
 import { EventDetails } from "@foxglove/studio-base/components/Events/EventDetails";
 import { deleteEventWithFile } from "@foxglove/studio-base/components/Events/deleteEventWithFile";
@@ -31,6 +31,7 @@ import {
   MessagePipelineContext,
   useMessagePipeline,
   useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { type EventContextMenuRequest } from "@foxglove/studio-base/components/PlaybackControls/Scrubber";
 import { getSnappedEventMark } from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
@@ -675,18 +676,45 @@ function EventContextMenu({
 }): React.JSX.Element {
   const { t } = useTranslation("event");
   const confirm = useConfirm();
-  const currentTime = useMessagePipeline((ctx) => ctx.playerState.activeData?.currentTime);
+  const getPipeline = useMessagePipelineGetter();
+  const subscribePipeline = useMessagePipelineSubscribe();
   const startTime = useMessagePipeline(selectStartTime);
-  const cursorSec =
-    currentTime != undefined && startTime != undefined
-      ? toSec(subtract(currentTime, startTime))
-      : undefined;
-  const range = {
-    startSec: event.secondsSinceStart,
-    endSec: event.secondsSinceStart + toSec(subtract(event.endTime, event.startTime)),
-  };
-  const alignedStart = alignEventBoundaryToCursor({ cursorSec, edge: "start", range, viewport });
-  const alignedEnd = alignEventBoundaryToCursor({ cursorSec, edge: "end", range, viewport });
+  const computeCanAlign = useCallback(
+    (currentTime: Time | undefined) => {
+      const cursorSec =
+        currentTime != undefined && startTime != undefined
+          ? toSec(subtract(currentTime, startTime))
+          : undefined;
+      const range = {
+        startSec: event.secondsSinceStart,
+        endSec: event.secondsSinceStart + toSec(subtract(event.endTime, event.startTime)),
+      };
+      return {
+        canAlignStart:
+          alignEventBoundaryToCursor({ cursorSec, edge: "start", range, viewport }) != undefined,
+        canAlignEnd:
+          alignEventBoundaryToCursor({ cursorSec, edge: "end", range, viewport }) != undefined,
+      };
+    },
+    [event.endTime, event.secondsSinceStart, event.startTime, startTime, viewport],
+  );
+  const [{ canAlignStart, canAlignEnd }, setAlignState] = useState(() =>
+    computeCanAlign(getPipeline().playerState.activeData?.currentTime),
+  );
+  useEffect(() => {
+    const sync = (currentTime: Time | undefined) => {
+      const next = computeCanAlign(currentTime);
+      setAlignState((prev) =>
+        prev.canAlignStart === next.canAlignStart && prev.canAlignEnd === next.canAlignEnd
+          ? prev
+          : next,
+      );
+    };
+    sync(getPipeline().playerState.activeData?.currentTime);
+    return subscribePipeline((ctx) => {
+      sync(ctx.playerState.activeData?.currentTime);
+    });
+  }, [computeCanAlign, getPipeline, subscribePipeline]);
   return (
     <Menu
       onPointerDown={(event) => {
@@ -728,7 +756,7 @@ function EventContextMenu({
       </MenuItem>
       {canWriteEvents && (
         <MenuItem
-          disabled={alignedStart == undefined}
+          disabled={!canAlignStart}
           onClick={() => {
             onClose();
             void onAlign("start");
@@ -739,7 +767,7 @@ function EventContextMenu({
       )}
       {canWriteEvents && (
         <MenuItem
-          disabled={alignedEnd == undefined}
+          disabled={!canAlignEnd}
           onClick={() => {
             onClose();
             void onAlign("end");

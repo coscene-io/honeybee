@@ -12,10 +12,9 @@ import { makeStyles } from "tss-react/mui";
 import type { Time } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
-  selectPresentedTime,
   useMessagePipeline,
-  useMessagePipelineGetter,
-  useMessagePipelineSubscribe,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 
 import {
@@ -113,8 +112,8 @@ function RenderSlider({
   const theme = useTheme();
 
   const startTime = useMessagePipeline(selectStartTime);
-  const getMessagePipeline = useMessagePipelineGetter();
-  const subscribeMessagePipeline = useMessagePipelineSubscribe();
+  const getPresentedTime = usePresentedTimeGetter();
+  const subscribePresentedTime = usePresentedTimeSubscribe();
   const indicatorRef = useRef<HTMLDivElement | ReactNull>(ReactNull);
   const latestStartTimeRef = useRef(startTime);
   latestStartTimeRef.current = startTime;
@@ -125,7 +124,7 @@ function RenderSlider({
   const [, setVisibilityTick] = useState(0);
 
   const fraction = computeIndicatorFraction(
-    selectPresentedTime(getMessagePipeline()),
+    getPresentedTime(),
     startTime,
     viewport,
     previewSeconds,
@@ -135,7 +134,7 @@ function RenderSlider({
 
   useLayoutEffect(() => {
     const nextFraction = computeIndicatorFraction(
-      selectPresentedTime(getMessagePipeline()),
+      getPresentedTime(),
       startTime,
       viewport,
       previewSeconds,
@@ -148,7 +147,7 @@ function RenderSlider({
       visibleRef.current = nextVisible;
       setVisibilityTick((tick) => tick + 1);
     }
-  }, [getMessagePipeline, previewSeconds, startTime, viewport]);
+  }, [getPresentedTime, previewSeconds, startTime, viewport]);
 
   useEffect(() => {
     const syncCurrentTime = (nextCurrentTime: Time | undefined) => {
@@ -174,19 +173,11 @@ function RenderSlider({
       }
     };
 
-    let lastCurrentTime = selectPresentedTime(getMessagePipeline());
-    const unsubscribe = subscribeMessagePipeline((ctx) => {
-      const nextCurrentTime = selectPresentedTime(ctx);
-      if (nextCurrentTime === lastCurrentTime) {
-        return;
-      }
-      lastCurrentTime = nextCurrentTime;
-      syncCurrentTime(nextCurrentTime);
-    });
+    const unsubscribe = subscribePresentedTime(syncCurrentTime);
     // Close any gap between useLayoutEffect and async useEffect subscription setup.
-    syncCurrentTime(lastCurrentTime);
+    syncCurrentTime(getPresentedTime());
     return unsubscribe;
-  }, [getMessagePipeline, subscribeMessagePipeline]);
+  }, [getPresentedTime, subscribePresentedTime]);
 
   if (fraction == undefined) {
     return ReactNull;
