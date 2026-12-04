@@ -12,6 +12,7 @@ import { Time } from "@foxglove/rostime";
 import { Immutable, Metadata, ParameterValue } from "@foxglove/studio";
 import { Asset } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
+import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import {
   AdvertiseOptions,
   MessageEvent,
@@ -22,7 +23,9 @@ import {
   SubscribeMessageRangeArgs,
   SubscribePayload,
 } from "@foxglove/studio-base/players/types";
+import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
 
+import { AliasingStateProcessor } from "./AliasingStateProcessor";
 import { IStateProcessor } from "./IStateProcessor";
 import { NoopStateProcessor } from "./NoopStateProcessor";
 import {
@@ -56,6 +59,7 @@ export class TopicAliasingPlayer implements Player {
   #stateProcessor: IStateProcessor = new NoopStateProcessor();
 
   #lastPlayerState?: PlayerState;
+  #syncBridge?: PlaybackSyncBridge;
 
   // We only want to be emitting one state at a time however we also queue emits from global
   // variable updates which can happen at a different time to new state from the wrapped player. The
@@ -87,6 +91,62 @@ export class TopicAliasingPlayer implements Player {
   public setAliasFunctions(aliasFunctions: Immutable<TopicAliasFunctions>): void {
     this.#inputs = { ...this.#inputs, aliasFunctions };
     this.#skipAliasing = aliasFunctions.length === 0;
+  }
+
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): void {
+    this.#syncBridge = bridge;
+    if (bridge == undefined) {
+      this.#player.setPlaybackSyncBridge?.(undefined);
+      return;
+    }
+
+    const expandVideoMessages = (
+      videoMessages: readonly MessageEvent<CompressedVideo>[],
+    ): readonly MessageEvent<CompressedVideo>[] => {
+      if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
+        return videoMessages;
+      }
+      return this.#stateProcessor.aliasMessages(
+        videoMessages,
+      ) as readonly MessageEvent<CompressedVideo>[];
+    };
+
+    const wrappedBridge: PlaybackSyncBridge = {
+      isActive: () => bridge.isActive(),
+      getManagedVideoTopics: () => {
+        const requested = bridge.getManagedVideoTopics();
+        if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
+          return requested;
+        }
+        const sourceTopics = new Set<string>();
+        for (const topic of requested) {
+          for (const sourceTopic of this.#stateProcessor.getSourceTopicsForAlias(topic)) {
+            sourceTopics.add(sourceTopic);
+          }
+        }
+        return sourceTopics;
+      },
+      getLookaheadConfig: () => bridge.getLookaheadConfig(),
+      setExcludedTopics: bridge.setExcludedTopics
+        ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
+      onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {
+        bridge.onSeekBackfill(epoch, targetTimeNs, expandVideoMessages(videoMessages));
+      },
+      onSpeedChange: (speed) => bridge.onSpeedChange(speed),
+      onPlaybackStateChange: (state) => {
+        bridge.onPlaybackStateChange(state);
+      },
+      pushLookaheadMessages: (args) => {
+        bridge.pushLookaheadMessages({
+          ...args,
+          videoMessages: expandVideoMessages(args.videoMessages),
+        });
+      },
+      preparePresentation: async (args) => await bridge.preparePresentation(args),
+    };
+    this.#player.setPlaybackSyncBridge?.(wrappedBridge);
   }
 
   public async close(): Promise<void> {
@@ -189,6 +249,7 @@ export class TopicAliasingPlayer implements Player {
     // If we have a new processor we might also have new subscriptions for downstream
     if (shouldReprocess) {
       this.#resetSubscriptions();
+      this.#syncBridge?.onDiscontinuity("reset-iterator");
     }
 
     // Re-process the last player state if the processor has changed since we might have new downstream topics
@@ -234,6 +295,7 @@ export class TopicAliasingPlayer implements Player {
         if (this.#stateProcessor !== stateProcessor) {
           this.#stateProcessor = stateProcessor;
           this.#resetSubscriptions();
+          this.#syncBridge?.onDiscontinuity("reset-iterator");
         }
       }
 

@@ -18,6 +18,10 @@ import {
   REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES,
   type RemoteVideoFrameReference,
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
+import {
+  closeVideoFrameSafe,
+  type TopicPresentationSlot,
+} from "@foxglove/studio-base/services/videoSync";
 
 import {
   CompressedVideoController,
@@ -94,6 +98,8 @@ export class Images extends SceneExtension<ImageRenderable> {
    */
   #cameraInfoByTopic = new Map<string, CameraInfo>();
   #compressedVideoControllers = new Map<string, CompressedVideoController>();
+  #syncRegisteredTopics = new Set<string>();
+  #lastStagedSyncEpochByTopic = new Map<string, number>();
 
   #diagnosticBindings = new Map<string, () => void>();
 
@@ -109,6 +115,7 @@ export class Images extends SceneExtension<ImageRenderable> {
   public override dispose(): void {
     this.renderer.off("topicsChanged", this.#handleTopicsChanged);
     this.renderer.off("configApplied", this.#handleConfigChange);
+    this.#unregisterAllSyncTopics();
     for (const controller of this.#compressedVideoControllers.values()) {
       controller.dispose();
     }
@@ -140,6 +147,13 @@ export class Images extends SceneExtension<ImageRenderable> {
 
   public override handleSeek(): void {
     for (const topic of this.#visibleTopics(COMPRESSED_VIDEO_DATATYPES)) {
+      if (this.#isTopicManagedBySync(topic)) {
+        const coordinator = this.renderer.syncCoordinator!;
+        if (this.#lastStagedSyncEpochByTopic.get(topic) !== coordinator.getEpoch()) {
+          this.renderables.get(topic)?.invalidateImage();
+        }
+        continue;
+      }
       this.#compressedVideoControllerForTopic(topic).handleSeek();
     }
   }
@@ -229,6 +243,7 @@ export class Images extends SceneExtension<ImageRenderable> {
   };
 
   #handleConfigChange = (): void => {
+    this.#updateSyncRegistrations();
     this.#disposeHiddenVideoControllers();
     const diag = this.renderer.diagnostics;
     if (!diag) {
@@ -419,8 +434,26 @@ export class Images extends SceneExtension<ImageRenderable> {
   #processCompressedVideoQueue = async (
     queue: readonly PartialMessageEvent<CompressedVideo>[],
   ): Promise<void> => {
+    this.#updateSyncRegistrations();
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    const commitId = this.renderer.activePresentationCommitId;
+
+    if (coordinator != undefined && panelId != undefined && commitId != undefined) {
+      for (const topic of this.#syncRegisteredTopics) {
+        const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
+        if (slot != undefined) {
+          this.#lastStagedSyncEpochByTopic.set(topic, coordinator.getEpoch());
+          this.#applySyncPresentationSlot(topic, commitId, slot);
+        }
+      }
+    }
+
     const framesByTopic = new Map<string, PartialMessageEvent<CompressedVideo>[]>();
     for (const event of queue) {
+      if (this.#isTopicManagedBySync(event.topic)) {
+        continue;
+      }
       const frames = framesByTopic.get(event.topic);
       if (frames) {
         frames.push(event);
@@ -435,6 +468,9 @@ export class Images extends SceneExtension<ImageRenderable> {
       this.renderer.endTime != undefined && this.renderer.currentTime >= this.renderer.endTime;
     await Promise.all(
       Array.from(this.#compressedVideoControllers, async ([topic, controller]) => {
+        if (this.#isTopicManagedBySync(topic)) {
+          return;
+        }
         controller.updatePlaybackState();
         await controller.enqueueVideoFrames(
           framesByTopic.get(topic) ?? [],
@@ -444,6 +480,154 @@ export class Images extends SceneExtension<ImageRenderable> {
       }),
     );
   };
+
+  #isTopicManagedBySync(topic: string): boolean {
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    if (coordinator == undefined || panelId == undefined) {
+      return false;
+    }
+    const topicObj =
+      this.renderer.topicsByName?.get(topic) ??
+      this.renderer.topics?.find((candidate) => candidate.name === topic);
+    if (topicObj == undefined || !COMPRESSED_VIDEO_DATATYPES.has(topicObj.schemaName)) {
+      return false;
+    }
+    return coordinator.isTopicManaged(topic);
+  }
+
+  #updateSyncRegistrations(): void {
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    const visibleVideoTopics = this.#visibleTopics(COMPRESSED_VIDEO_DATATYPES);
+    const desired = new Set<string>();
+    if (coordinator != undefined && panelId != undefined) {
+      for (const topic of visibleVideoTopics) {
+        if (this.#isTopicManagedBySync(topic)) {
+          desired.add(topic);
+        }
+      }
+    }
+
+    for (const topic of [...this.#syncRegisteredTopics]) {
+      if (!desired.has(topic)) {
+        this.#syncRegisteredTopics.delete(topic);
+        this.#lastStagedSyncEpochByTopic.delete(topic);
+        if (panelId != undefined) {
+          coordinator?.unregisterParticipant(panelId, topic);
+        }
+      }
+    }
+
+    for (const topic of desired) {
+      if (!this.#syncRegisteredTopics.has(topic)) {
+        const legacy = this.#compressedVideoControllers.get(topic);
+        if (legacy != undefined) {
+          legacy.dispose();
+          this.#compressedVideoControllers.delete(topic);
+        }
+        this.#syncRegisteredTopics.add(topic);
+        coordinator!.registerParticipant(panelId!, topic, {
+          onDirectCommit: this.#handleDirectSyncCommit,
+        });
+      }
+    }
+  }
+
+  #unregisterAllSyncTopics(): void {
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    if (panelId != undefined && coordinator != undefined) {
+      for (const topic of this.#syncRegisteredTopics) {
+        coordinator.unregisterParticipant(panelId, topic);
+      }
+    }
+    this.#syncRegisteredTopics.clear();
+    this.#lastStagedSyncEpochByTopic.clear();
+  }
+
+  #handleDirectSyncCommit = (commitId: number): void => {
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    if (coordinator == undefined || panelId == undefined) {
+      return;
+    }
+    for (const topic of this.#syncRegisteredTopics) {
+      const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
+      if (slot != undefined) {
+        if (this.#lastStagedSyncEpochByTopic.get(topic) !== coordinator.getEpoch()) {
+          this.renderables.get(topic)?.invalidateImage();
+          this.#lastStagedSyncEpochByTopic.set(topic, coordinator.getEpoch());
+        }
+        this.#applySyncPresentationSlot(topic, commitId, slot);
+      }
+    }
+    void coordinator.awaitCommitRender(commitId, panelId, () => {
+      this.renderer.animationFrame();
+    });
+  };
+
+  #applySyncPresentationSlot(topic: string, commitId: number, slot: TopicPresentationSlot): void {
+    const coordinator = this.renderer.syncCoordinator;
+    switch (slot.status) {
+      case "ready": {
+        if (slot.frame != undefined) {
+          const renderable = this.#prepareImageRenderable(slot.event, slot.event.message, {
+            deferImageState: true,
+          });
+          renderable.stagePreDecodedVideoFrame({
+            frame: slot.frame,
+            event: slot.event,
+            commitId,
+            canCommitNow: () =>
+              coordinator != undefined ? !coordinator.isCommitActive(commitId) : true,
+            onFrameClosed: slot.onFrameClosed,
+          });
+        }
+        break;
+      }
+      case "stale_source": {
+        if (slot.clearDisplay) {
+          if (slot.frame != undefined) {
+            closeVideoFrameSafe(slot.frame);
+            slot.onFrameClosed?.();
+          }
+          this.renderables.get(topic)?.clearDisplayedVideoFrame();
+        } else if (slot.frame != undefined) {
+          const renderable = this.#prepareImageRenderable(slot.event, slot.event.message, {
+            deferImageState: true,
+          });
+          renderable.stagePreDecodedVideoFrame({
+            frame: slot.frame,
+            event: slot.event,
+            commitId,
+            canCommitNow: () =>
+              coordinator != undefined ? !coordinator.isCommitActive(commitId) : true,
+            onFrameClosed: slot.onFrameClosed,
+          });
+        }
+        break;
+      }
+      case "no_frame_before_t": {
+        this.renderables.get(topic)?.clearDisplayedVideoFrame();
+        break;
+      }
+      case "waiting_keyframe": {
+        const diag = this.renderer.diagnostics;
+        if (diag != undefined) {
+          diag.session.panel(diag.panelId, topic).status = "waiting";
+        }
+        break;
+      }
+      case "error": {
+        this.renderer.settings.errors.addToTopic(topic, "SyncVideoDecodeError", slot.error);
+        break;
+      }
+      case "decoder_recovering":
+      case "decoder_stalled":
+        break;
+    }
+  }
 
   #disposeHiddenVideoControllers(): void {
     const visibleTopics = this.#visibleTopics(COMPRESSED_VIDEO_DATATYPES);

@@ -19,10 +19,12 @@ import {
   compare,
   fromMillis,
   fromNanoSec,
+  toNanoSec,
   toRFC3339String,
 } from "@foxglove/rostime";
 import { Immutable, MessageEvent, Metadata, ParameterValue } from "@foxglove/studio";
 import { getReadAheadDurationDefaultTime } from "@foxglove/studio-base/constants/appSettingsDefaults";
+import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import { DeserializedSourceWrapper } from "@foxglove/studio-base/players/IterablePlayer/DeserializedSourceWrapper";
 import { freezeMetadata } from "@foxglove/studio-base/players/IterablePlayer/freezeMetadata";
 import NoopMetricsCollector from "@foxglove/studio-base/players/NoopMetricsCollector";
@@ -44,6 +46,7 @@ import {
   TopicSelection,
   TopicStats,
 } from "@foxglove/studio-base/players/types";
+import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import delay from "@foxglove/studio-base/util/delay";
 
@@ -217,6 +220,17 @@ export class IterablePlayer implements Player {
 
   #untilTime?: Time;
 
+  // Synchronized multi-camera lookahead bridge & decoupled read-ahead queue
+  #syncBridge?: PlaybackSyncBridge;
+  #syncEpoch = 0;
+  #presentationCommitId?: number;
+  #effectiveSpeed?: number;
+  #lookaheadQueue: MessageEvent[] = [];
+  #lookaheadBytes = 0;
+  #sourceWatermarkNs?: bigint;
+  #sourceExhausted = false;
+  #tickAbort?: AbortController;
+
   /** Promise that settles after all player resources have finished closing. */
   public readonly isClosed: Promise<void>;
   #resolveIsClosed: () => void = () => {};
@@ -299,6 +313,23 @@ export class IterablePlayer implements Player {
     this.#setState("initialize");
   }
 
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): void {
+    if (this.#syncBridge === bridge) {
+      return;
+    }
+    this.#syncBridge = bridge;
+    this.#effectiveSpeed = undefined;
+    this.#presentationCommitId = undefined;
+    this.#clearLookaheadBuffer();
+    if (bridge != undefined) {
+      this.#syncEpoch = bridge.onDiscontinuity(
+        "reset-iterator",
+        this.#currentTime != undefined ? toNanoSec(this.#currentTime) : undefined,
+      );
+      bridge.onPlaybackStateChange({ isPlaying: this.#isPlaying, speed: this.#speed });
+    }
+  }
+
   public startPlayback(): void {
     this.#startPlayImpl();
   }
@@ -321,6 +352,7 @@ export class IterablePlayer implements Player {
 
     this.#metricsCollector.play(this.#speed);
     this.#isPlaying = true;
+    this.#syncBridge?.onPlaybackStateChange({ isPlaying: true, speed: this.#speed });
 
     // A resume can arrive before the paused tick finishes. Replace its pending idle transition
     // so entering idle does not overwrite this request to continue playing.
@@ -336,11 +368,16 @@ export class IterablePlayer implements Player {
       return;
     }
     this.#metricsCollector.pause();
+    // Abort any active synchronized Group Hold / presentation wait immediately (<16ms reaction).
+    this.#tickAbort?.abort();
+    this.#tickAbort = undefined;
     // clear out last tick millis so we don't read a huge chunk when we unpause
     this.#lastTickMillis = undefined;
     this.#isPlaying = false;
     this.#untilTime = undefined;
     this.#lastRangeMillis = undefined;
+    this.#effectiveSpeed = undefined;
+    this.#syncBridge?.onPlaybackStateChange({ isPlaying: false, speed: this.#speed });
     if (this.#state === "play") {
       this.#setState("idle");
     } else {
@@ -351,7 +388,9 @@ export class IterablePlayer implements Player {
   public setPlaybackSpeed(speed: PlaybackSpeed): void {
     this.#lastRangeMillis = undefined;
     this.#speed = speed;
+    this.#effectiveSpeed = speed;
     this.#metricsCollector.setSpeed(speed);
+    this.#syncBridge?.onSpeedChange(speed);
 
     // Queue event state update to update speed in player state to UI
     this.#queueEmitState();
@@ -611,8 +650,11 @@ export class IterablePlayer implements Player {
     this.#nextState = newState;
     this.#abort?.abort();
     this.#abort = undefined;
+    this.#tickAbort?.abort();
+    this.#tickAbort = undefined;
     if (newState !== "idle" && newState !== "play") {
       this.#pendingPlaybackResults = undefined;
+      this.#clearLookaheadBuffer();
       this.#abortPlaybackIterator();
     }
     void this.#runState();
@@ -871,6 +913,7 @@ export class IterablePlayer implements Player {
 
     log.debug("Ending previous iterator");
     this.#pendingPlaybackResults = undefined;
+    this.#clearLookaheadBuffer();
     this.#lastStamp = undefined;
     this.#abortPlaybackIterator();
     await this.#playbackIterator?.return?.();
@@ -908,6 +951,12 @@ export class IterablePlayer implements Player {
       throw new Error("Invariant: Tried to reset playback iterator with no start time.");
     }
 
+    if (this.#syncBridge != undefined) {
+      this.#syncEpoch = this.#syncBridge.onDiscontinuity(
+        "reset-iterator",
+        toNanoSec(this.#currentTime),
+      );
+    }
     await this.#resetPlaybackIterator("complete");
     // Only transition if no external action has set a nextState during resetPlaybackIterator.
     if (!this.#nextState) {
@@ -947,8 +996,16 @@ export class IterablePlayer implements Player {
     // Ensure the seek time is always within the data source bounds
     const startTime = this.#start;
     const targetTime = clampTime(this.#seekTarget, startTime, this.#end);
+    const targetTimeNs = toNanoSec(targetTime);
 
     this.#pendingPlaybackResults = undefined;
+    this.#clearLookaheadBuffer();
+    this.#effectiveSpeed = undefined;
+    this.#presentationCommitId = undefined;
+
+    if (this.#syncBridge != undefined) {
+      this.#syncEpoch = this.#syncBridge.onDiscontinuity("seek", targetTimeNs);
+    }
 
     // If the backfill does not complete within 100 milliseconds, we emit with no messages to
     // indicate buffering. This provides feedback to the user that we've acknowledged their seek
@@ -989,6 +1046,17 @@ export class IterablePlayer implements Player {
           messageCount: messages.length,
         });
         this.#seekStartTime = undefined;
+      }
+
+      if (this.#syncBridge != undefined) {
+        const managedTopics = this.#syncBridge.getManagedVideoTopics();
+        const videoBackfill =
+          managedTopics.size > 0
+            ? (messages.filter((msg) =>
+                managedTopics.has(msg.topic),
+              ) as MessageEvent<CompressedVideo>[])
+            : [];
+        this.#syncBridge.onSeekBackfill(this.#syncEpoch, targetTimeNs, videoBackfill);
       }
 
       this.#queueEmitState();
@@ -1038,10 +1106,12 @@ export class IterablePlayer implements Player {
     }
 
     const messages = this.#messages;
+    const presentationCommitId = this.#presentationCommitId;
 
     // After we emit the messages we clear the outgoing message array so we do not emit the messages again
     // Use a stable EMPTY_ARRAY so we don't keep emitting a new messages reference as if messages have changed
     this.#messages = EMPTY_ARRAY;
+    this.#presentationCommitId = undefined;
 
     let activeData: PlayerStateActiveData | undefined;
     if (this.#start && this.#end && this.#currentTime) {
@@ -1059,6 +1129,7 @@ export class IterablePlayer implements Player {
           this.#acceptedSeek && this.#seekStartTime != undefined
             ? { ...this.#acceptedSeek, backfillPending: true }
             : this.#acceptedSeek,
+        presentationCommitId,
         topics: this.#providerTopics,
         topicStats: this.#providerTopicStats,
         datatypes: this.#providerDatatypes,
@@ -1090,6 +1161,26 @@ export class IterablePlayer implements Player {
     }
     if (!this.#start || !this.#end) {
       throw new Error("Invariant: start & end should be set before tick()");
+    }
+
+    if (this.#syncBridge?.isActive() === true) {
+      await this.#tickSynchronized(this.#syncBridge);
+      return;
+    }
+
+    // If sync pipeline just deactivated while lookahead messages were buffered, fold them back
+    // into pendingPlaybackResults so zero messages are lost on live feature-flag toggle.
+    if (this.#lookaheadQueue.length > 0) {
+      const preserved: IteratorResult[] = this.#lookaheadQueue.map((msgEvent) => ({
+        type: "message-event",
+        msgEvent,
+      }));
+      const existing = this.#pendingPlaybackResults;
+      if (existing != undefined) {
+        preserved.push(...existing.results.slice(existing.index));
+      }
+      this.#pendingPlaybackResults = { results: preserved, index: 0 };
+      this.#clearLookaheadBuffer();
     }
 
     // compute how long of a time range we want to read by taking into account
@@ -1242,6 +1333,322 @@ export class IterablePlayer implements Player {
     }
   }
 
+  #clearLookaheadBuffer(): void {
+    this.#lookaheadQueue = [];
+    this.#lookaheadBytes = 0;
+    this.#sourceWatermarkNs = undefined;
+    this.#sourceExhausted = false;
+  }
+
+  /**
+   * Synchronized multi-camera lookahead tick:
+   * - Phase 1 (blocking strictly <= T_next): guarantees all messages needed for the current tick.
+   * - Phase 2 (opportunistic non-blocking (T_next..T_decode]): drains only already-buffered results
+   *   via BufferedIterableSource.hasBufferedResult() (never awaiting network past T_next), plus
+   *   opportunistic dataAvailable top-up while awaiting preparePresentation.
+   * - Awaits SyncPresentationCoordinator.preparePresentation() BEFORE advancing #currentTime and
+   *   emitting PlayerState so playhead, non-video panels, and all video panels commit atomically.
+   */
+  async #tickSynchronized(syncBridge: PlaybackSyncBridge): Promise<void> {
+    if (!this.#start || !this.#end || !this.#currentTime) {
+      throw new Error(
+        "Invariant: start, end & currentTime should be set before tickSynchronized()",
+      );
+    }
+
+    const lookaheadCfg = syncBridge.getLookaheadConfig();
+    const tickTime = performance.now();
+    const durationMillis =
+      this.#lastTickMillis != undefined && this.#lastTickMillis !== 0
+        ? tickTime - this.#lastTickMillis
+        : Math.max(16, lookaheadCfg.targetCommitIntervalMs);
+    this.#lastTickMillis = tickTime;
+
+    const activeSpeed = this.#effectiveSpeed ?? lookaheadCfg.effectiveSpeed;
+    let rangeMillis = Math.min(durationMillis * activeSpeed, 300);
+    if (this.#lastRangeMillis != undefined) {
+      rangeMillis = this.#lastRangeMillis * 0.9 + rangeMillis * 0.1;
+    }
+    this.#lastRangeMillis = rangeMillis;
+
+    const fromTimeNs = toNanoSec(this.#currentTime);
+    const upperBound = this.#untilTime ?? this.#end;
+    const upperBoundNs = toNanoSec(upperBound);
+    const targetTime = add(this.#currentTime, fromMillis(rangeMillis));
+    const end: Time = clampTime(targetTime, this.#start, upperBound);
+    const endNs = toNanoSec(end);
+    const decodeHorizonNs = (() => {
+      const raw = endNs + BigInt(Math.max(1, Math.round(lookaheadCfg.maxWallAheadMs * 1e6)));
+      return raw <= upperBoundNs ? raw : upperBoundNs;
+    })();
+
+    const managedTopics = syncBridge.getManagedVideoTopics();
+    const msgEvents: MessageEvent[] = [];
+    const newlyReadVideoMsgs: MessageEvent<CompressedVideo>[] = [];
+
+    // Drain any pre-buffered lookahead messages with receiveTime <= end (already pushed to syncBridge).
+    let consumedLookahead = 0;
+    while (
+      consumedLookahead < this.#lookaheadQueue.length &&
+      compare(this.#lookaheadQueue[consumedLookahead]!.receiveTime, end) <= 0
+    ) {
+      const msg = this.#lookaheadQueue[consumedLookahead]!;
+      msgEvents.push(msg);
+      this.#lookaheadBytes = Math.max(0, this.#lookaheadBytes - msg.sizeInBytes);
+      consumedLookahead++;
+    }
+    if (consumedLookahead > 0) {
+      this.#lookaheadQueue.splice(0, consumedLookahead);
+    }
+
+    let pendingResults = this.#pendingPlaybackResults?.results ?? [];
+    let pendingIndex = this.#pendingPlaybackResults?.index ?? 0;
+    this.#pendingPlaybackResults = undefined;
+
+    const updateWatermark = (ns: bigint) => {
+      if (this.#sourceWatermarkNs == undefined || ns > this.#sourceWatermarkNs) {
+        this.#sourceWatermarkNs = ns;
+      }
+    };
+
+    // Phase 1: Blocking read strictly <= end (if lookahead doesn't already cover `end`).
+    let stallStartTime: number | undefined;
+    const tickTimeout = setTimeout(() => {
+      this.#presence = PlayerPresence.BUFFERING;
+      stallStartTime = Date.now();
+      this.#queueEmitState();
+    }, 500);
+
+    try {
+      while (
+        this.#isPlaybackTickCurrent() &&
+        this.#lookaheadQueue.length === 0 &&
+        !this.#sourceExhausted &&
+        (this.#sourceWatermarkNs == undefined || this.#sourceWatermarkNs < endNs)
+      ) {
+        if (pendingIndex === pendingResults.length && this.#lastStamp != undefined) {
+          updateWatermark(toNanoSec(this.#lastStamp));
+          if (compare(this.#lastStamp, end) >= 0) {
+            break;
+          }
+          this.#lastStamp = undefined;
+        }
+        if (!this.#playbackIterator) {
+          throw new Error("Invariant. this.#playbackIterator is undefined.");
+        }
+
+        const fromPending = pendingIndex < pendingResults.length;
+        const result = fromPending
+          ? { done: false as const, value: pendingResults[pendingIndex++]! }
+          : await this.#playbackIterator.next();
+
+        if (result.done === true) {
+          this.#sourceExhausted = true;
+          updateWatermark(toNanoSec(this.#end));
+          break;
+        }
+
+        const iterResult = result.value;
+        if (!this.#isPlaybackTickCurrent()) {
+          if (fromPending) {
+            pendingIndex--;
+          } else if (iterResult.type === "message-event") {
+            this.#lookaheadQueue.push(iterResult.msgEvent);
+            this.#lookaheadBytes += iterResult.msgEvent.sizeInBytes;
+          }
+          break;
+        }
+
+        if (iterResult.type === "problem") {
+          this.#problemManager.addProblem(`connid-${iterResult.connectionId}`, iterResult.problem);
+          continue;
+        }
+
+        if (iterResult.type === "stamp") {
+          const stampNs = toNanoSec(iterResult.stamp);
+          updateWatermark(stampNs);
+          if (compare(iterResult.stamp, end) >= 0) {
+            this.#lastStamp = iterResult.stamp;
+            break;
+          }
+          continue;
+        }
+
+        const msgEvent = iterResult.msgEvent;
+        updateWatermark(toNanoSec(msgEvent.receiveTime));
+        if (managedTopics.has(msgEvent.topic)) {
+          newlyReadVideoMsgs.push(msgEvent as MessageEvent<CompressedVideo>);
+        }
+        if (compare(msgEvent.receiveTime, end) > 0) {
+          this.#lookaheadQueue.push(msgEvent);
+          this.#lookaheadBytes += msgEvent.sizeInBytes;
+          break;
+        }
+        msgEvents.push(msgEvent);
+      }
+    } finally {
+      clearTimeout(tickTimeout);
+      if (stallStartTime != undefined) {
+        this.#metricsCollector.recordStallDuration(Date.now() - stallStartTime);
+      }
+    }
+
+    if (pendingIndex < pendingResults.length) {
+      this.#pendingPlaybackResults = { results: pendingResults, index: pendingIndex };
+      pendingResults = [];
+    }
+
+    // Helper for Phase 2: Opportunistic non-blocking drain of (end..decodeHorizonNs] ONLY while cached!
+    const drainOpportunisticLookahead = async (): Promise<void> => {
+      const batchVideo: MessageEvent<CompressedVideo>[] = [];
+      while (
+        this.#isPlaybackTickCurrent() &&
+        !this.#sourceExhausted &&
+        this.#playbackIterator != undefined &&
+        (this.#sourceWatermarkNs == undefined || this.#sourceWatermarkNs < decodeHorizonNs) &&
+        this.#lookaheadQueue.length < lookaheadCfg.maxLookaheadMsgs &&
+        this.#lookaheadBytes < lookaheadCfg.maxLookaheadBytes &&
+        this.#bufferImpl.hasBufferedResult()
+      ) {
+        const result = await this.#playbackIterator.next();
+        if (result.done === true) {
+          this.#sourceExhausted = true;
+          updateWatermark(toNanoSec(this.#end!));
+          break;
+        }
+        const iterResult = result.value;
+        if (iterResult.type === "problem") {
+          this.#problemManager.addProblem(`connid-${iterResult.connectionId}`, iterResult.problem);
+          continue;
+        }
+        if (iterResult.type === "stamp") {
+          updateWatermark(toNanoSec(iterResult.stamp));
+          this.#lastStamp = iterResult.stamp;
+          continue;
+        }
+        const msgEvent = iterResult.msgEvent;
+        updateWatermark(toNanoSec(msgEvent.receiveTime));
+        this.#lookaheadQueue.push(msgEvent);
+        this.#lookaheadBytes += msgEvent.sizeInBytes;
+        if (managedTopics.has(msgEvent.topic)) {
+          batchVideo.push(msgEvent as MessageEvent<CompressedVideo>);
+        }
+      }
+
+      if (batchVideo.length > 0 || this.#sourceExhausted) {
+        syncBridge.pushLookaheadMessages({
+          epoch: this.#syncEpoch,
+          videoMessages: batchVideo,
+          sourceWatermarkNs: this.#sourceWatermarkNs ?? endNs,
+          sourceExhausted: this.#sourceExhausted,
+        });
+      }
+    };
+
+    // Push Phase 1 newly-read video messages immediately, then opportunistically drain Phase 2.
+    if (this.#isPlaybackTickCurrent()) {
+      if (this.#bufferImpl.isProducerDone() && !this.#bufferImpl.hasBufferedResult()) {
+        this.#sourceExhausted = true;
+        updateWatermark(toNanoSec(this.#end));
+      }
+      syncBridge.pushLookaheadMessages({
+        epoch: this.#syncEpoch,
+        videoMessages: newlyReadVideoMsgs,
+        sourceWatermarkNs: this.#sourceWatermarkNs ?? endNs,
+        sourceExhausted: this.#sourceExhausted,
+      });
+      await drainOpportunisticLookahead();
+    }
+
+    const preserveConsumedOnAbort = () => {
+      if (
+        msgEvents.length > 0 &&
+        this.#closePromise == undefined &&
+        !this.#hasError &&
+        (this.#nextState == undefined || this.#nextState === "idle" || this.#nextState === "play")
+      ) {
+        for (const msg of msgEvents) {
+          this.#lookaheadBytes += msg.sizeInBytes;
+        }
+        this.#lookaheadQueue.unshift(...msgEvents);
+      }
+    };
+
+    if (!this.#isPlaybackTickCurrent()) {
+      preserveConsumedOnAbort();
+      return;
+    }
+
+    // While awaiting preparePresentation, keep topping up lookahead opportunistically as cache fills.
+    let drainingDataAvailable = false;
+    const onDataAvailable = () => {
+      if (drainingDataAvailable || !this.#isPlaybackTickCurrent()) {
+        return;
+      }
+      drainingDataAvailable = true;
+      void drainOpportunisticLookahead().finally(() => {
+        drainingDataAvailable = false;
+      });
+    };
+    this.#bufferImpl.on("dataAvailable", onDataAvailable);
+
+    const tickAbort = new AbortController();
+    this.#tickAbort = tickAbort;
+    let presentationResult:
+      | { action: "commit"; commitId: number; targetTimeNs: bigint; effectiveSpeed: number }
+      | { action: "aborted" };
+    try {
+      presentationResult = await syncBridge.preparePresentation({
+        epoch: this.#syncEpoch,
+        fromTimeNs,
+        proposedTargetTimeNs: endNs,
+        untilTimeNs: upperBoundNs,
+        targetSpeed: this.#speed,
+        signal: tickAbort.signal,
+        onBufferingChange: ({ buffering }) => {
+          if (!this.#isPlaybackTickCurrent()) {
+            return;
+          }
+          const nextPresence = buffering ? PlayerPresence.BUFFERING : PlayerPresence.PRESENT;
+          if (this.#presence !== nextPresence) {
+            this.#presence = nextPresence;
+            this.#queueEmitState();
+          }
+        },
+      });
+    } finally {
+      this.#bufferImpl.off("dataAvailable", onDataAvailable);
+      if (this.#tickAbort === tickAbort) {
+        this.#tickAbort = undefined;
+      }
+    }
+
+    if (presentationResult.action === "aborted" || !this.#isPlaybackTickCurrent()) {
+      preserveConsumedOnAbort();
+      return;
+    }
+
+    while (this.#isPlaybackTickCurrent() && this.#queueEmitState.currentPromise != undefined) {
+      await this.#queueEmitState.currentPromise;
+    }
+    if (!this.#isPlaybackTickCurrent()) {
+      preserveConsumedOnAbort();
+      return;
+    }
+
+    this.#presence = PlayerPresence.PRESENT;
+    this.#effectiveSpeed = presentationResult.effectiveSpeed;
+    this.#currentTime = fromNanoSec(presentationResult.targetTimeNs);
+    this.#messages = msgEvents;
+    this.#presentationCommitId =
+      presentationResult.commitId > 0 ? presentationResult.commitId : undefined;
+    this.#queueEmitState();
+
+    if (this.#untilTime && compare(this.#currentTime, this.#untilTime) >= 0) {
+      this.pausePlayback();
+    }
+  }
+
   #isPlaybackTickCurrent(): boolean {
     return (
       this.#isPlaying &&
@@ -1296,6 +1703,7 @@ export class IterablePlayer implements Player {
       return;
     }
     if (this.#start) {
+      this.#syncBridge?.onDiscontinuity("repeat", toNanoSec(this.#start));
       this.seekPlayback(this.#start);
     }
   }
@@ -1367,10 +1775,13 @@ export class IterablePlayer implements Player {
         }
 
         const time = Date.now() - start;
-        // make sure we've slept at least 16 millis or so (aprox 1 frame)
-        // to give the UI some time to breathe and not burn in a tight loop
-        if (time < 16) {
-          await delay(16 - time);
+        // Respect PresentationScheduler cadence widening (16.7 -> 33.3 -> 50ms) when sync pipeline is active.
+        const minLoopMs =
+          this.#syncBridge?.isActive() === true
+            ? Math.max(16, Math.round(this.#syncBridge.getLookaheadConfig().targetCommitIntervalMs))
+            : 16;
+        if (time < minLoopMs) {
+          await this.#delayAbortable(minLoopMs - time);
         }
       }
     } catch (err) {
@@ -1379,9 +1790,38 @@ export class IterablePlayer implements Player {
     }
   }
 
+  async #delayAbortable(ms: number): Promise<void> {
+    if (ms <= 0 || !this.#isPlaybackTickCurrent()) {
+      return;
+    }
+    const controller = new AbortController();
+    this.#tickAbort = controller;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        controller.signal.removeEventListener("abort", onAbort);
+        if (this.#tickAbort === controller) {
+          this.#tickAbort = undefined;
+        }
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        if (this.#tickAbort === controller) {
+          this.#tickAbort = undefined;
+        }
+        resolve();
+      };
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   async #closeImpl(): Promise<void> {
     this.#isPlaying = false;
     this.#pendingPlaybackResults = undefined;
+    this.#clearLookaheadBuffer();
+    this.#tickAbort?.abort();
+    this.#tickAbort = undefined;
+    this.#syncBridge?.onDiscontinuity("close");
     this.#abortPlaybackIterator();
 
     let closeError: unknown;

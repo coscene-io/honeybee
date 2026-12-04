@@ -931,4 +931,79 @@ describe("ImageRenderable error handling", () => {
     expect(mockRemove).toHaveBeenCalledWith(["imageMode", "imageTopic"], "decode");
     expect(mockRemoveFromTopic).toHaveBeenCalledWith(mockUserData.topic, "decode");
   });
+
+  it("reuses WebGL2 material/uniforms on video frame swaps, respects canCommitNow hold guard, and closes VideoFrames exactly once", () => {
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, {
+      ...mockUserData,
+    });
+    const makeEvent = (sec: number): CompressedVideoFrameEvent => ({
+      topic: mockUserData.topic,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec, nsec: 0 },
+      sizeInBytes: 10,
+      message: {
+        timestamp: { sec, nsec: 0 },
+        frame_id: "camera",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    });
+
+    const vf1 = new MockVideoFrame(640, 480);
+    const vf2 = new MockVideoFrame(640, 480);
+    const closed1 = jest.fn();
+    const closed2 = jest.fn();
+    let allowCommit1 = false;
+
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf1 as unknown as VideoFrame,
+      event: makeEvent(1),
+      commitId: 1,
+      canCommitNow: () => allowCommit1,
+      onFrameClosed: closed1,
+    });
+
+    // Unrelated startFrame while commit barrier is still active must HOLD candidate without closing it!
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    expect(vf1.close).not.toHaveBeenCalled();
+    expect(closed1).not.toHaveBeenCalled();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    // Barrier releases -> frame 1 commits and stays open while displayed!
+    allowCommit1 = true;
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    expect(renderable.getDecodedImage()).toBe(vf1);
+    expect(vf1.close).not.toHaveBeenCalled();
+    const firstMaterial = renderable.userData.material!;
+    expect(firstMaterial).toBeDefined();
+    const versionAfterFirstFrame = firstMaterial.version;
+
+    // Stage frame 2 (same dimensions) -> reuses material & uniforms in-place without recompiling shader!
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf2 as unknown as VideoFrame,
+      event: makeEvent(2),
+      commitId: 2,
+      canCommitNow: () => true,
+      onFrameClosed: closed2,
+    });
+    emitter.emit("startFrame", 2_000_000_000n, mockRenderer);
+    expect(renderable.getDecodedImage()).toBe(vf2);
+    expect(renderable.userData.material).toBe(firstMaterial);
+    // Material.version increments only if material.needsUpdate = true is assigned (shader recompile).
+    expect(firstMaterial.version).toBe(versionAfterFirstFrame);
+    // Previous displayed VideoFrame was closed exactly once upon swap!
+    expect(vf1.close).toHaveBeenCalledTimes(1);
+    expect(closed1).toHaveBeenCalledTimes(1);
+    expect(vf2.close).not.toHaveBeenCalled();
+
+    // clearDisplayedVideoFrame closes vf2 cleanly (used by clear_on_stale / no_frame_before_t).
+    renderable.clearDisplayedVideoFrame();
+    expect(vf2.close).toHaveBeenCalledTimes(1);
+    expect(closed2).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    renderable.dispose();
+    // Dispose does not double-close vf2!
+    expect(closed2).toHaveBeenCalledTimes(1);
+  });
 });

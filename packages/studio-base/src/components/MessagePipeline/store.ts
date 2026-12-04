@@ -13,6 +13,7 @@ import { createStore } from "zustand";
 
 import { Condvar } from "@foxglove/den/async";
 import Log from "@foxglove/log";
+import { toNanoSec } from "@foxglove/rostime";
 import type { Immutable, MessageEvent } from "@foxglove/studio";
 import {
   makeSubscriptionMemoizer,
@@ -28,6 +29,11 @@ import { PlayerCapabilities, PlayerPresence } from "@foxglove/studio-base/player
 import type { IUrdfStorage } from "@foxglove/studio-base/services/IUrdfStorage";
 import type { S3FileService } from "@foxglove/studio-base/services/S3FileService";
 import { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import {
+  SyncPresentationCoordinator,
+  type AcquireKeyframeSearchLockFn,
+  type SyncCoordinatorConfig,
+} from "@foxglove/studio-base/services/videoSync";
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 
 import type { FramePromise } from "./pauseFrameForPromise";
@@ -56,6 +62,7 @@ export type MessagePipelineInternalState = {
 
   player?: Player;
   diagnostics: PlaybackDiagnostics;
+  syncCoordinator?: SyncPresentationCoordinator;
 
   /** used to keep track of whether we need to update public.startPlayback/playUntil/etc. */
   lastCapabilities: string[];
@@ -104,250 +111,289 @@ export function createMessagePipelineStore({
   initialPlayer,
   urdfStorage,
   s3FileService,
+  getSyncConfig,
+  acquireKeyframeSearchLock,
 }: {
   promisesToWaitForRef: RefObject<FramePromise[]>;
   initialPlayer: Player | undefined;
   urdfStorage: IUrdfStorage;
   s3FileService: S3FileService;
+  getSyncConfig?: () => Partial<SyncCoordinatorConfig>;
+  acquireKeyframeSearchLock?: AcquireKeyframeSearchLockFn;
 }): StoreApi<MessagePipelineInternalState> {
   let pendingClose: Promise<void> | undefined;
   let reopenAfterClose = false;
 
-  return createStore((set, get) => ({
-    player: initialPlayer,
-    diagnostics: new PlaybackDiagnostics(),
-    publishersById: {},
-    allPublishers: [],
-    subscriptionMemoizer: makeSubscriptionMemoizer(),
-    subscriptionsById: new Map(),
-    subscriberIdsByTopic: new Map(),
-    newTopicsBySubscriberId: new Map(),
-    lastMessageEventByTopic: new Map(),
-    lastCapabilities: [],
-
-    dispatch(action) {
-      set((state) => reducer(state, action));
-    },
-
-    reset() {
-      set((prev) => ({
-        ...prev,
-        diagnostics: new PlaybackDiagnostics(),
-        publishersById: {},
-        allPublishers: [],
-        subscriptionMemoizer: makeSubscriptionMemoizer(),
-        subscriptionsById: new Map(),
-        subscriberIdsByTopic: new Map(),
-        newTopicsBySubscriberId: new Map(),
-        lastMessageEventByTopic: new Map(),
-        lastCapabilities: [],
-        public: {
-          ...prev.public,
-          playerState: defaultPlayerState(),
-          messageEventsBySubscriberId: new Map(),
-          subscriptions: [],
-          sortedTopics: [],
-          datatypes: new Map(),
-          startPlayback: undefined,
-          // subscribeMessageRange is intentionally preserved: it is a closure over the store's
-          // current player (not a bound player method like the playback controls below), and the
-          // capabilities reducer never rebinds it. Clearing it here would permanently disable
-          // range subscriptions after a player switch.
-          playUntil: undefined,
-          pausePlayback: undefined,
-          setPlaybackSpeed: undefined,
-          seekPlayback: undefined,
-          enableRepeatPlayback: undefined,
+  return createStore((set, get) => {
+    const createSyncCoordinator = (
+      diagnostics: PlaybackDiagnostics,
+      player?: Player,
+    ): SyncPresentationCoordinator => {
+      const coordinator = new SyncPresentationCoordinator({
+        config: getSyncConfig?.(),
+        diagnostics,
+        startTimeNs: () => {
+          const startTime = get().public.playerState.activeData?.startTime;
+          return startTime != undefined ? toNanoSec(startTime) : undefined;
         },
-      }));
-    },
+        subscribeMessageRange: (args) => get().public.subscribeMessageRange?.(args),
+        acquireKeyframeSearchLock,
+      });
+      coordinator.setAttachedToPlayer(
+        player?.setPlaybackSyncBridge != undefined ? "attached" : "detached",
+      );
+      return coordinator;
+    };
 
-    public: {
-      playerState: defaultPlayerState(initialPlayer),
-      messageEventsBySubscriberId: new Map(),
-      subscriptions: [],
-      sortedTopics: [],
-      datatypes: new Map(),
-      setSubscriptions(id, payloads) {
-        get().dispatch({ type: "update-subscriber", id, payloads });
-      },
-      subscribeMessageRange(args) {
-        const player = get().player;
-        if (player?.subscribeMessageRange == undefined) {
-          return undefined;
-        }
-        return player.subscribeMessageRange(args);
-      },
-      setPublishers(id, payloads) {
-        get().dispatch({ type: "set-publishers", id, payloads });
-        get().player?.setPublishers(get().allPublishers);
-      },
-      setParameter(key, value) {
-        get().player?.setParameter(key, value);
-      },
-      publish(payload) {
-        get().player?.publish(payload);
-      },
-      async callService(service, request) {
-        const player = get().player;
-        if (!player) {
-          throw new Error("callService called when player is not present");
-        }
-        return await player.callService(service, request);
-      },
-      async fetchAsset(uri, options) {
-        const { protocol } = new URL(uri);
-        const { player, lastCapabilities } = get();
+    const initialDiagnostics = new PlaybackDiagnostics();
+    const initialSyncCoordinator = createSyncCoordinator(initialDiagnostics, initialPlayer);
 
-        const cachedFetchAsset = async (fileUri: string, opts?: { signal?: AbortSignal }) => {
-          if (fileUri.startsWith("s3://")) {
-            return await builtinS3Fetch(fileUri, s3FileService, urdfStorage, opts);
+    return {
+      player: initialPlayer,
+      diagnostics: initialDiagnostics,
+      syncCoordinator: initialSyncCoordinator,
+      publishersById: {},
+      allPublishers: [],
+      subscriptionMemoizer: makeSubscriptionMemoizer(),
+      subscriptionsById: new Map(),
+      subscriberIdsByTopic: new Map(),
+      newTopicsBySubscriberId: new Map(),
+      lastMessageEventByTopic: new Map(),
+      lastCapabilities: [],
+
+      dispatch(action) {
+        set((state) => reducer(state, action));
+      },
+
+      reset() {
+        set((prev) => {
+          prev.syncCoordinator?.dispose();
+          const nextDiagnostics = new PlaybackDiagnostics();
+          const nextSyncCoordinator = createSyncCoordinator(nextDiagnostics, prev.player);
+          if (prev.player?.setPlaybackSyncBridge != undefined) {
+            prev.player.setPlaybackSyncBridge(nextSyncCoordinator);
           }
+          return {
+            ...prev,
+            diagnostics: nextDiagnostics,
+            syncCoordinator: nextSyncCoordinator,
+            publishersById: {},
+            allPublishers: [],
+            subscriptionMemoizer: makeSubscriptionMemoizer(),
+            subscriptionsById: new Map(),
+            subscriberIdsByTopic: new Map(),
+            newTopicsBySubscriberId: new Map(),
+            lastMessageEventByTopic: new Map(),
+            lastCapabilities: [],
+            public: {
+              ...prev.public,
+              playerState: defaultPlayerState(),
+              messageEventsBySubscriberId: new Map(),
+              subscriptions: [],
+              sortedTopics: [],
+              datatypes: new Map(),
+              startPlayback: undefined,
+              // subscribeMessageRange is intentionally preserved: it is a closure over the store's
+              // current player (not a bound player method like the playback controls below), and the
+              // capabilities reducer never rebinds it. Clearing it here would permanently disable
+              // range subscriptions after a player switch.
+              playUntil: undefined,
+              pausePlayback: undefined,
+              setPlaybackSpeed: undefined,
+              seekPlayback: undefined,
+              enableRepeatPlayback: undefined,
+            },
+          };
+        });
+      },
 
-          return await builtinFetch(fileUri, urdfStorage, opts);
-        };
-
-        if (protocol === "s3:") {
-          try {
-            return await cachedFetchAsset(uri, options);
-          } catch {
-            // Do nothing here as one of the fallback methods below might work.
+      public: {
+        playerState: defaultPlayerState(initialPlayer),
+        messageEventsBySubscriberId: new Map(),
+        subscriptions: [],
+        sortedTopics: [],
+        datatypes: new Map(),
+        setSubscriptions(id, payloads) {
+          get().dispatch({ type: "update-subscriber", id, payloads });
+        },
+        subscribeMessageRange(args) {
+          const player = get().player;
+          if (player?.subscribeMessageRange == undefined) {
+            return undefined;
           }
-        }
+          return player.subscribeMessageRange(args);
+        },
+        setPublishers(id, payloads) {
+          get().dispatch({ type: "set-publishers", id, payloads });
+          get().player?.setPublishers(get().allPublishers);
+        },
+        setParameter(key, value) {
+          get().player?.setParameter(key, value);
+        },
+        publish(payload) {
+          get().player?.publish(payload);
+        },
+        async callService(service, request) {
+          const player = get().player;
+          if (!player) {
+            throw new Error("callService called when player is not present");
+          }
+          return await player.callService(service, request);
+        },
+        async fetchAsset(uri, options) {
+          const { protocol } = new URL(uri);
+          const { player, lastCapabilities } = get();
 
-        if (protocol === "package:") {
-          // For the desktop app, package:// is registered as a supported schema for builtin _fetch_ calls.
-          const canBuiltinFetchPkgUri = isDesktopApp();
-          const pkgPath = uri.slice("package://".length);
-          const pkgName = pkgPath.split("/")[0];
+          const cachedFetchAsset = async (fileUri: string, opts?: { signal?: AbortSignal }) => {
+            if (fileUri.startsWith("s3://")) {
+              return await builtinS3Fetch(fileUri, s3FileService, urdfStorage, opts);
+            }
 
-          if (lastCapabilities.includes(PlayerCapabilities.assets) && player?.fetchAsset) {
+            return await builtinFetch(fileUri, urdfStorage, opts);
+          };
+
+          if (protocol === "s3:") {
             try {
-              const etag = await urdfStorage.getEtag(uri);
-
-              // if etag is same as fetchedUrdfFile.etag, return empty file
-              const fetchedUrdfFile = await player.fetchAsset(uri, etag);
-
-              if (etag && etag === fetchedUrdfFile.etag) {
-                const cachedFile = await urdfStorage.getFile(uri);
-                return {
-                  uri,
-                  data: cachedFile ?? new Uint8Array(),
-                  mediaType: undefined,
-                };
-              }
-
-              if (urdfStorage.checkUriNeedsCache(uri) && fetchedUrdfFile.etag) {
-                await urdfStorage.set(uri, fetchedUrdfFile.etag, fetchedUrdfFile.data);
-              }
-
-              return fetchedUrdfFile;
+              return await cachedFetchAsset(uri, options);
             } catch {
               // Do nothing here as one of the fallback methods below might work.
             }
           }
 
-          if (canBuiltinFetchPkgUri) {
-            try {
-              return await cachedFetchAsset(uri, options);
-            } catch {
-              // Do nothing here as the fallback method below might work.
-            }
-          }
+          if (protocol === "package:") {
+            // For the desktop app, package:// is registered as a supported schema for builtin _fetch_ calls.
+            const canBuiltinFetchPkgUri = isDesktopApp();
+            const pkgPath = uri.slice("package://".length);
+            const pkgName = pkgPath.split("/")[0];
 
-          if (
-            pkgName &&
-            options?.referenceUrl != undefined &&
-            !options.referenceUrl.startsWith("package://") &&
-            options.referenceUrl.includes(pkgName)
-          ) {
-            // As last resort to load the package://<pkgName>/<pkgPath> URL, we resolve the package URL to
-            // be relative of the base URL (which contains <pkgName> and is not a package:// URL itself).
-            // Example:
-            //   base URL: https://example.com/<pkgName>/urdf/robot.urdf
-            //   resolved: https://example.com/<pkgName>/<pkgPath>
-            const resolvedUrl =
-              options.referenceUrl.slice(0, options.referenceUrl.lastIndexOf(pkgName)) + pkgPath;
-            return await cachedFetchAsset(resolvedUrl, options);
-          }
+            if (lastCapabilities.includes(PlayerCapabilities.assets) && player?.fetchAsset) {
+              try {
+                const etag = await urdfStorage.getEtag(uri);
 
-          throw new Error(`Failed to load asset ${uri}`);
-        }
+                // if etag is same as fetchedUrdfFile.etag, return empty file
+                const fetchedUrdfFile = await player.fetchAsset(uri, etag);
 
-        // Use a regular fetch for all other protocols
-        return await cachedFetchAsset(uri, options);
-      },
-      getMetadata() {
-        const player = get().player;
-        return player?.getMetadata?.() ?? Object.freeze([]);
-      },
-      startPlayback: undefined,
-      playUntil: undefined,
-      pausePlayback: undefined,
-      setPlaybackSpeed: undefined,
-      seekPlayback: undefined,
-      enableRepeatPlayback: undefined,
-
-      pauseFrame(name: string) {
-        const condvar = new Condvar();
-        promisesToWaitForRef.current.push({ name, promise: condvar.wait() });
-        return () => {
-          condvar.notifyAll();
-        };
-      },
-
-      close() {
-        reopenAfterClose = false;
-        if (pendingClose != undefined) {
-          return;
-        }
-
-        const state = get();
-        const player = state.player;
-
-        if (player) {
-          const closePromise = Promise.resolve().then(async () => {
-            await player.close();
-          });
-          pendingClose = closePromise;
-          void closePromise
-            .catch((error: unknown) => {
-              log.error("Error calling player.close():", error);
-            })
-            .finally(() => {
-              if (pendingClose !== closePromise) {
-                return;
-              }
-              pendingClose = undefined;
-              if (reopenAfterClose && get().player === player) {
-                reopenAfterClose = false;
-                try {
-                  player.reOpen();
-                } catch (error) {
-                  log.error("Error calling player.reOpen():", error);
+                if (etag && etag === fetchedUrdfFile.etag) {
+                  const cachedFile = await urdfStorage.getFile(uri);
+                  return {
+                    uri,
+                    data: cachedFile ?? new Uint8Array(),
+                    mediaType: undefined,
+                  };
                 }
+
+                if (urdfStorage.checkUriNeedsCache(uri) && fetchedUrdfFile.etag) {
+                  await urdfStorage.set(uri, fetchedUrdfFile.etag, fetchedUrdfFile.data);
+                }
+
+                return fetchedUrdfFile;
+              } catch {
+                // Do nothing here as one of the fallback methods below might work.
               }
+            }
+
+            if (canBuiltinFetchPkgUri) {
+              try {
+                return await cachedFetchAsset(uri, options);
+              } catch {
+                // Do nothing here as the fallback method below might work.
+              }
+            }
+
+            if (
+              pkgName &&
+              options?.referenceUrl != undefined &&
+              !options.referenceUrl.startsWith("package://") &&
+              options.referenceUrl.includes(pkgName)
+            ) {
+              // As last resort to load the package://<pkgName>/<pkgPath> URL, we resolve the package URL to
+              // be relative of the base URL (which contains <pkgName> and is not a package:// URL itself).
+              // Example:
+              //   base URL: https://example.com/<pkgName>/urdf/robot.urdf
+              //   resolved: https://example.com/<pkgName>/<pkgPath>
+              const resolvedUrl =
+                options.referenceUrl.slice(0, options.referenceUrl.lastIndexOf(pkgName)) + pkgPath;
+              return await cachedFetchAsset(resolvedUrl, options);
+            }
+
+            throw new Error(`Failed to load asset ${uri}`);
+          }
+
+          // Use a regular fetch for all other protocols
+          return await cachedFetchAsset(uri, options);
+        },
+        getMetadata() {
+          const player = get().player;
+          return player?.getMetadata?.() ?? Object.freeze([]);
+        },
+        startPlayback: undefined,
+        playUntil: undefined,
+        pausePlayback: undefined,
+        setPlaybackSpeed: undefined,
+        seekPlayback: undefined,
+        enableRepeatPlayback: undefined,
+
+        pauseFrame(name: string) {
+          const condvar = new Condvar();
+          promisesToWaitForRef.current.push({ name, promise: condvar.wait() });
+          return () => {
+            condvar.notifyAll();
+          };
+        },
+
+        close() {
+          reopenAfterClose = false;
+          if (pendingClose != undefined) {
+            return;
+          }
+
+          const state = get();
+          const player = state.player;
+
+          if (player) {
+            const closePromise = Promise.resolve().then(async () => {
+              await player.close();
             });
-        } else {
-          log.debug("No player available to close - player may have already been disconnected");
-        }
+            pendingClose = closePromise;
+            void closePromise
+              .catch((error: unknown) => {
+                log.error("Error calling player.close():", error);
+              })
+              .finally(() => {
+                if (pendingClose !== closePromise) {
+                  return;
+                }
+                pendingClose = undefined;
+                if (reopenAfterClose && get().player === player) {
+                  reopenAfterClose = false;
+                  try {
+                    player.reOpen();
+                  } catch (error) {
+                    log.error("Error calling player.reOpen():", error);
+                  }
+                }
+              });
+          } else {
+            log.debug("No player available to close - player may have already been disconnected");
+          }
+        },
+
+        reOpen() {
+          const player = get().player;
+          if (player == undefined) {
+            return;
+          }
+
+          if (pendingClose == undefined) {
+            player.reOpen();
+            return;
+          }
+
+          reopenAfterClose = true;
+        },
       },
-
-      reOpen() {
-        const player = get().player;
-        if (player == undefined) {
-          return;
-        }
-
-        if (pendingClose == undefined) {
-          player.reOpen();
-          return;
-        }
-
-        reopenAfterClose = true;
-      },
-    },
-  }));
+    };
+  });
 }
 /** Update subscriptions. New topics that have already emit messages previously we emit the last message on the topic to the subscriber */
 function updateSubscriberAction(

@@ -21,13 +21,21 @@ import { useStoreWithEqualityFn } from "zustand/traditional";
 
 import { useGuaranteedContext } from "@foxglove/hooks";
 import type { Immutable } from "@foxglove/studio";
+import { AppSetting } from "@foxglove/studio-base/AppSetting";
+import { SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT } from "@foxglove/studio-base/constants/appSettingsDefaults";
+import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import type { LayoutState } from "@foxglove/studio-base/context/CurrentLayoutContext";
 import CurrentLayoutContext from "@foxglove/studio-base/context/CurrentLayoutContext";
+import { usePlaybackInteractionState } from "@foxglove/studio-base/context/PlaybackInteractionStateContext";
 import { useS3FileService } from "@foxglove/studio-base/context/S3FileServiceContext";
 import { useUrdfStorage } from "@foxglove/studio-base/context/UrdfStorageContext";
 import type { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
 import type { Player, PlayerState, SubscribePayload } from "@foxglove/studio-base/players/types";
 import { PlaybackDiagnosticsContext } from "@foxglove/studio-base/services/playbackDiagnostics";
+import {
+  SyncPresentationContext,
+  type SyncCoordinatorConfig,
+} from "@foxglove/studio-base/services/videoSync";
 
 import MessageOrderTracker from "./MessageOrderTracker";
 import type { FramePromise } from "./pauseFrameForPromise";
@@ -91,8 +99,30 @@ type ProviderProps = {
 };
 
 const selectDiagnostics = (state: MessagePipelineInternalState) => state.diagnostics;
+const selectSyncCoordinator = (state: MessagePipelineInternalState) => state.syncCoordinator;
 const selectRenderDone = (state: MessagePipelineInternalState) => state.renderDone;
 const selectSubscriptions = (state: MessagePipelineInternalState) => state.public.subscriptions;
+const selectAcquireKeyframeSearchLock = (store: { acquireKeyframeSearchLock: () => () => void }) =>
+  store.acquireKeyframeSearchLock;
+
+function readSyncConfig(
+  appConfiguration: React.ContextType<typeof AppConfigurationContext>,
+): Partial<SyncCoordinatorConfig> {
+  const rawEnabled = appConfiguration?.get(AppSetting.SYNC_PLAYBACK_PIPELINE_ENABLED);
+  const enabled =
+    typeof rawEnabled === "boolean" ? rawEnabled : SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT;
+  const rawHwAccel = appConfiguration?.get(AppSetting.VIDEO_H264_HARDWARE_ACCELERATION);
+  const h264HardwareAcceleration: HardwareAcceleration | undefined =
+    rawHwAccel === "prefer-hardware" ||
+    rawHwAccel === "prefer-software" ||
+    rawHwAccel === "no-preference"
+      ? rawHwAccel
+      : undefined;
+  return {
+    enabled,
+    h264HardwareAcceleration,
+  };
+}
 
 export function MessagePipelineProvider({ children, player }: ProviderProps): React.ReactElement {
   const promisesToWaitForRef = useRef<FramePromise[]>([]);
@@ -100,6 +130,14 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
   const urdfStorage = useUrdfStorage();
 
   const s3FileService = useS3FileService();
+
+  const appConfiguration = useContext(AppConfigurationContext);
+  const appConfigRef = useRef(appConfiguration);
+  appConfigRef.current = appConfiguration;
+
+  const acquireKeyframeSearchLock = usePlaybackInteractionState(selectAcquireKeyframeSearchLock);
+  const acquireKeyframeSearchLockRef = useRef(acquireKeyframeSearchLock);
+  acquireKeyframeSearchLockRef.current = acquireKeyframeSearchLock;
 
   // We make a new store when the player changes. This throws away any state from the previous store
   // and re-creates the pipeline functions and references. We make a new store to avoid holding onto
@@ -115,11 +153,46 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
         initialPlayer: player,
         urdfStorage,
         s3FileService,
+        getSyncConfig: () => readSyncConfig(appConfigRef.current),
+        acquireKeyframeSearchLock: () => acquireKeyframeSearchLockRef.current(),
       }),
     [player, urdfStorage, s3FileService],
   );
   const diagnostics = useStore(store, selectDiagnostics);
+  const syncCoordinator = useStore(store, selectSyncCoordinator);
   const subscriptions = useStore(store, selectSubscriptions);
+
+  useEffect(() => {
+    return diagnostics.installWindowMetricsHook();
+  }, [diagnostics]);
+
+  useEffect(() => {
+    syncCoordinator?.updateConfig(readSyncConfig(appConfiguration));
+    if (appConfiguration == undefined) {
+      return;
+    }
+    const handleSettingChange = () => {
+      store.getState().syncCoordinator?.updateConfig(readSyncConfig(appConfiguration));
+    };
+    appConfiguration.addChangeListener(
+      AppSetting.SYNC_PLAYBACK_PIPELINE_ENABLED,
+      handleSettingChange,
+    );
+    appConfiguration.addChangeListener(
+      AppSetting.VIDEO_H264_HARDWARE_ACCELERATION,
+      handleSettingChange,
+    );
+    return () => {
+      appConfiguration.removeChangeListener(
+        AppSetting.SYNC_PLAYBACK_PIPELINE_ENABLED,
+        handleSettingChange,
+      );
+      appConfiguration.removeChangeListener(
+        AppSetting.VIDEO_H264_HARDWARE_ACCELERATION,
+        handleSettingChange,
+      );
+    };
+  }, [appConfiguration, store, syncCoordinator]);
 
   // Debounce the subscription updates for players. This batches multiple subscribe calls
   // into one update for the player which avoids fetching data that will be immediately discarded.
@@ -195,6 +268,16 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
       return;
     }
 
+    const coordinator = store.getState().syncCoordinator;
+    if (coordinator != undefined) {
+      if (player.setPlaybackSyncBridge != undefined) {
+        coordinator.setAttachedToPlayer("attached");
+        player.setPlaybackSyncBridge(coordinator);
+      } else {
+        coordinator.setAttachedToPlayer("detached");
+      }
+    }
+
     const { listener, cleanupListener } = createPlayerListener({
       msPerFrameRef,
       promisesToWaitForRef,
@@ -203,6 +286,8 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
     player.setListener(listener);
     return () => {
       cleanupListener();
+      player.setPlaybackSyncBridge?.(undefined);
+      store.getState().syncCoordinator?.dispose();
       void player.close();
       dispatch({
         type: "update-player-state",
@@ -214,7 +299,9 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
 
   return (
     <PlaybackDiagnosticsContext.Provider value={diagnostics}>
-      <ContextInternal.Provider value={store}>{children}</ContextInternal.Provider>
+      <SyncPresentationContext.Provider value={syncCoordinator}>
+        <ContextInternal.Provider value={store}>{children}</ContextInternal.Provider>
+      </SyncPresentationContext.Provider>
     </PlaybackDiagnosticsContext.Provider>
   );
 }
@@ -319,6 +406,14 @@ function createPlayerListener(args: {
         resolveFn();
       }, frameTime);
     }
+
+    // Notify SyncPresentationCoordinator synchronously before dispatching PlayerState so
+    // panels can claim their pre-decoded slots without polluting @foxglove/studio RenderState.
+    store
+      .getState()
+      .syncCoordinator?.onPlayerStateDispatched(
+        listenerPlayerState.activeData?.presentationCommitId,
+      );
 
     updateState({
       type: "update-player-state",

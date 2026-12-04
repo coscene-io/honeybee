@@ -19,6 +19,7 @@ import type { Time } from "@foxglove/rostime";
 import type { MessageEvent, ParameterValue, Immutable, Metadata } from "@foxglove/studio";
 import type { Asset } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import type { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
+import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
 import type { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import type { Range } from "@foxglove/studio-base/util/ranges";
 import type { NotificationSeverity } from "@foxglove/studio-base/util/sendNotification";
@@ -144,6 +145,8 @@ export interface Player {
   setPlaybackSpeed?(speedFraction: PlaybackSpeed): void;
   setGlobalVariables(globalVariables: GlobalVariables): void;
   getMetadata?: () => ReadonlyArray<Readonly<Metadata>>;
+  /** Optional hook for synchronized multi-camera lookahead playback coordination. */
+  setPlaybackSyncBridge?(bridge?: PlaybackSyncBridge): void;
 }
 
 export enum PlayerPresence {
@@ -296,6 +299,8 @@ export type PlayerStateActiveData = {
   lastSeekTime: number;
   /** Monotonic start of the last accepted user seek, including its backfill. */
   acceptedSeek?: { sequence: number; started: number; target: Time; backfillPending?: true };
+  /** Internal synchronized presentation commit token consumed by MessagePipeline (never exposed on public RenderState). */
+  presentationCommitId?: number;
 
   // A list of topics that panels can subscribe to. This list may change across states,
   // but when a topic is removed from the list we should treat it as a seek (i.e. lastSeekTime

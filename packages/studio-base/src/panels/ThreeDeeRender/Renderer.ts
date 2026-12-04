@@ -49,6 +49,7 @@ import type {
 } from "@foxglove/studio-base/segmentation/imageSource";
 import IAnalytics from "@foxglove/studio-base/services/IAnalytics";
 import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import type { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import { palette, fontMonospace } from "@foxglove/theme";
 import { LabelMaterial } from "@foxglove/three-text";
 
@@ -252,6 +253,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   public subscribeMessageRange: SubscribeMessageRange | undefined;
   public getPlaybackIsPlaying?: () => boolean;
   public diagnostics?: PanelDiagnostics;
+  public syncCoordinator?: SyncPresentationCoordinator;
+  public syncPanelId?: string;
+  public activePresentationCommitId?: number;
   public acquireKeyframeSearchLock?: () => () => void;
   public endTime?: bigint;
 
@@ -290,8 +294,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     fetchAsset: BuiltinPanelExtensionContext["unstable_fetchAsset"];
     displayTemporaryError?: (message: string) => void;
     testOptions: TestOptions;
+    syncCoordinator?: SyncPresentationCoordinator;
+    syncPanelId?: string;
   }) {
     super();
+    this.syncCoordinator = args.syncCoordinator;
+    this.syncPanelId = args.syncPanelId;
     this.displayTemporaryError = args.displayTemporaryError;
     // NOTE: Global side effect
     THREE.Object3D.DEFAULT_UP = new THREE.Vector3(0, 0, 1);

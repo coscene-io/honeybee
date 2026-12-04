@@ -50,6 +50,8 @@ type Options = {
 interface EventTypes {
   /** Dispatched when the loaded ranges have changed. Use `loadedRanges()` to get the new ranges. */
   loadedRangesChange: () => void;
+  /** Dispatched opportunistically when newly produced results enter the in-memory read cache or producer finishes. */
+  dataAvailable: () => void;
 }
 
 /**
@@ -172,6 +174,8 @@ class BufferedIterableSource<MessageType = unknown>
         this.#initResult.end,
       );
 
+      let enqueuedSinceDataEvent = 0;
+
       for await (const result of sourceIterator) {
         if (this.#aborted) {
           return;
@@ -199,8 +203,13 @@ class BufferedIterableSource<MessageType = unknown>
 
             // enqueue the stamp and wakeup the reader
             // but the reader might not be reading - cause it is not being read from
+            const wasEmpty = this.#cache.size() === 0;
             this.#cache.enqueue(result);
             this.#readSignal.notifyAll();
+            if (wasEmpty) {
+              enqueuedSinceDataEvent = 0;
+              this.emit("dataAvailable");
+            }
 
             await this.#writeSignal.wait();
             readUntil = addTime(this.#readHead, this.#readAheadDuration);
@@ -208,7 +217,13 @@ class BufferedIterableSource<MessageType = unknown>
           continue;
         }
 
+        const wasEmpty = this.#cache.size() === 0;
         this.#cache.enqueue(result);
+        enqueuedSinceDataEvent++;
+        if (wasEmpty || enqueuedSinceDataEvent >= 32) {
+          enqueuedSinceDataEvent = 0;
+          this.emit("dataAvailable");
+        }
 
         // We tend to expect message revents (not problems) so optimistically grab the receive time
         // and minReadAheadUntil
@@ -255,6 +270,7 @@ class BufferedIterableSource<MessageType = unknown>
       // Indicate to the consumer that it can try reading again
       this.#readSignal.notifyAll();
       this.#readDone = true;
+      this.emit("dataAvailable");
     }
 
     log.debug("producer done");
@@ -320,6 +336,16 @@ class BufferedIterableSource<MessageType = unknown>
 
   public getCacheSize(): number {
     return this.#source.getCacheSize();
+  }
+
+  /** Returns true when at least one IteratorResult is already cached for non-blocking lookahead drain. */
+  public hasBufferedResult(): boolean {
+    return this.#cache.size() > 0;
+  }
+
+  /** Returns true once the background producer has finished reading all results from the source. */
+  public isProducerDone(): boolean {
+    return this.#readDone;
   }
 
   public messageIterator(

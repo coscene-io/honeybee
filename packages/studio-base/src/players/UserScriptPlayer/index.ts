@@ -60,6 +60,7 @@ import {
   PlaybackSpeed,
 } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
+import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import { UserScript, UserScripts } from "@foxglove/studio-base/types/panels";
 import Rpc from "@foxglove/studio-base/util/Rpc";
@@ -127,6 +128,7 @@ export default class UserScriptPlayer implements Player {
   #memoizedScriptDatatypes: readonly RosDatatypes[] = [];
   #memoizedScriptTopics: readonly Topic[] = [];
   #scriptRegistrationsByOutputTopic = new Map<string, ScriptRegistration>();
+  #syncBridge?: PlaybackSyncBridge;
 
   #subscriptions: SubscribePayload[] = [];
   #scriptSubscriptions: Record<string, SubscribePayload> = {};
@@ -463,6 +465,48 @@ export default class UserScriptPlayer implements Player {
 
   public setGlobalVariables(globalVariables: GlobalVariables): void {
     this.#globalVariables = globalVariables;
+  }
+
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): void {
+    this.#syncBridge = bridge;
+    if (bridge == undefined) {
+      this.#player.setPlaybackSyncBridge?.(undefined);
+      return;
+    }
+    bridge.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
+    const wrappedBridge: PlaybackSyncBridge = {
+      isActive: () => bridge.isActive(),
+      getManagedVideoTopics: () => {
+        const topics = bridge.getManagedVideoTopics();
+        if (this.#scriptRegistrationsByOutputTopic.size === 0) {
+          return topics;
+        }
+        const filtered = new Set<string>();
+        for (const topic of topics) {
+          if (!this.#scriptRegistrationsByOutputTopic.has(topic)) {
+            filtered.add(topic);
+          }
+        }
+        return filtered;
+      },
+      getLookaheadConfig: () => bridge.getLookaheadConfig(),
+      setExcludedTopics: bridge.setExcludedTopics
+        ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
+      onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {
+        bridge.onSeekBackfill(epoch, targetTimeNs, videoMessages);
+      },
+      onSpeedChange: (speed) => bridge.onSpeedChange(speed),
+      onPlaybackStateChange: (state) => {
+        bridge.onPlaybackStateChange(state);
+      },
+      pushLookaheadMessages: (args) => {
+        bridge.pushLookaheadMessages(args);
+      },
+      preparePresentation: async (args) => await bridge.preparePresentation(args),
+    };
+    this.#player.setPlaybackSyncBridge?.(wrappedBridge);
   }
 
   // Called when userScript state is updated (i.e. scripts are saved)
@@ -914,6 +958,7 @@ export default class UserScriptPlayer implements Player {
     }
     state.scriptRegistrations = [];
     this.#scriptRegistrationsByOutputTopic = new Map();
+    this.#syncBridge?.setExcludedTopics?.(new Set());
 
     const rosLib = await this.#getRosLib(state);
     const typesLib = await this.#getTypesLib(state);
@@ -1022,6 +1067,7 @@ export default class UserScriptPlayer implements Player {
     this.#scriptRegistrationsByOutputTopic = new Map(
       validScriptRegistrations.map((registration) => [registration.output.name, registration]),
     );
+    this.#syncBridge?.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
     const scriptTopics = state.scriptRegistrations.map(({ output }) => output);
     if (!_.isEqual(scriptTopics, this.#memoizedScriptTopics)) {
       this.#memoizedScriptTopics = scriptTopics;
@@ -1528,6 +1574,7 @@ export default class UserScriptPlayer implements Player {
         state.lastPlayerStateActiveData = undefined;
         state.inputsByOutputTopic.clear();
         this.#scriptRegistrationsByOutputTopic = new Map();
+        this.#syncBridge?.setExcludedTopics?.(new Set());
         this.#memoizedScriptDatatypes = [];
         this.#memoizedScriptTopics = [];
         this.#lastMessageByInputTopic.clear();

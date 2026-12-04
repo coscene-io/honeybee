@@ -20,7 +20,10 @@ import {
   clampBrightness,
   clampContrast,
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/ImageMode/utils";
-import type { DecodeVideoFramesResult } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/WorkerImageDecoder";
+import type {
+  DecodeVideoFramesResult,
+  VideoFrameMetadata,
+} from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/WorkerImageDecoder";
 import { WorkerImageDecoder } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/WorkerImageDecoder";
 import { projectPixel } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/projections";
 import {
@@ -122,15 +125,30 @@ export type SetCompressedVideoFramesOptions = {
   retainLateTarget?: boolean;
   canDisplayFrame?: (event: CompressedVideoFrameEvent) => boolean;
   isVideoFrameRequestCurrent?: () => boolean;
+  getFrameInfo?: (event: CompressedVideoFrameEvent) => VideoFrameMetadata | undefined;
+  h264HardwareAcceleration?: HardwareAcceleration;
+};
+
+export type StagePreDecodedVideoFrameArgs = {
+  frame: VideoFrame;
+  event: CompressedVideoFrameEvent;
+  commitId: number;
+  canCommitNow: () => boolean;
+  canDisplay?: () => boolean;
+  onDecoded?: () => void;
+  updateImageState?: (event: CompressedVideoFrameEvent) => void;
+  onFrameClosed?: () => void;
 };
 
 type PendingDecodedImage = {
   seq: number;
   generation: number;
+  commitId?: number;
   result: DecodedImageResource;
   decodedFrame?: CompressedVideoFrameEvent;
   event?: { message: AnyImage; receiveTime: MessageEvent["receiveTime"] };
   isRequestCurrent?: () => boolean;
+  canCommitNow?: () => boolean;
   onDecoded?: () => void;
   canDisplay?: () => boolean;
 };
@@ -162,6 +180,8 @@ type VideoDecodeBatchOptions = Pick<
   | "retainLateTarget"
   | "isVideoFrameRequestCurrent"
   | "onLateTargetFrameSettled"
+  | "getFrameInfo"
+  | "h264HardwareAcceleration"
 >;
 
 type VideoDecodeBatch = {
@@ -219,6 +239,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
   #activeVideoDecodeBatch: PendingVideoDecode[] | undefined;
   #videoDecoderResetPromise: Promise<void> | undefined;
   #compressedVideoFrameEventsByReceiveTime = new Map<bigint, CompressedVideoFrameEvent>();
+  readonly #frameClosedByResource = new WeakMap<object, () => void>();
 
   #disposed = false;
 
@@ -250,9 +271,9 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.#pendingImage?.resolve({ ok: false, reason: "stale" });
     this.#pendingImage = undefined;
     const textureImage = this.userData.texture?.image;
-    closeDecodedImageResource(textureImage);
+    this.#closeResource(textureImage);
     if (this.#decodedImage !== textureImage) {
-      closeDecodedImageResource(this.#decodedImage);
+      this.#closeResource(this.#decodedImage);
     }
     this.#clearPendingDecodedImage(this.#decodedImage);
     this.#cancelPendingVideoDecodes();
@@ -573,6 +594,70 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     });
   }
 
+  /**
+   * Stage a pre-decoded VideoFrame from SyncPresentationCoordinator to be committed atomically
+   * on the coordinator's shared requestAnimationFrame when `canCommitNow()` turns true.
+   */
+  public stagePreDecodedVideoFrame(args: StagePreDecodedVideoFrameArgs): void {
+    const {
+      frame,
+      event,
+      commitId,
+      canCommitNow,
+      canDisplay,
+      onDecoded,
+      updateImageState,
+      onFrameClosed,
+    } = args;
+
+    if (onFrameClosed != undefined) {
+      this.#frameClosedByResource.set(frame, onFrameClosed);
+    }
+
+    if (this.#disposed) {
+      this.#closeResource(frame);
+      return;
+    }
+
+    this.#recordLatestCompressedVideoMessage(event);
+    const seq = ++this.#receivedImageSequenceNumber;
+    this.#clearPendingDecodedImage(frame);
+    this.#pendingDecodedImage = {
+      seq,
+      generation: this.#imageGeneration,
+      commitId,
+      result: frame,
+      decodedFrame: event,
+      event,
+      canCommitNow,
+      canDisplay,
+      onDecoded: () => {
+        updateImageState?.(event);
+        onDecoded?.();
+      },
+    };
+  }
+
+  /** Clear the displayed texture without disposing the renderable (used by clear_on_stale policy). */
+  public clearDisplayedVideoFrame(): void {
+    this.#clearPendingDecodedImage();
+    const textureImage = this.userData.texture?.image;
+    this.#closeResource(textureImage);
+    if (this.#decodedImage !== textureImage) {
+      this.#closeResource(this.#decodedImage);
+    }
+    this.#decodedImage = undefined;
+    this.userData.displayedFrameState = undefined;
+    this.userData.image = undefined;
+    if (this.userData.texture != undefined) {
+      this.userData.texture.dispose();
+      this.userData.texture = undefined;
+    }
+    if (this.userData.mesh != undefined) {
+      this.userData.mesh.visible = false;
+    }
+  }
+
   #handleDecodedImage(
     seq: number,
     decoded: DecodedImageResult,
@@ -639,6 +724,12 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       this.#closeDecodedImageIfUnused(candidate.result);
       return;
     }
+    // If a synced commit barrier has not activated this commitId yet, hold the staged candidate
+    // without dropping or closing it so unrelated queueAnimationFrame() draws (pan/zoom/resize)
+    // neither prematurely commit nor discard the pre-decoded frame.
+    if (candidate.canCommitNow?.() === false) {
+      return;
+    }
     // Annotations can arrive in a later tick, even while paused. Keep the one decoded candidate
     // until it matches, is superseded, or becomes invalid; never decode its GOP again.
     if (
@@ -651,6 +742,9 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.#displayedImageSequenceNumber = candidate.seq;
     this.#decodedImage = candidate.result;
     this.#textureNeedsUpdate = true;
+    if (this.userData.mesh != undefined) {
+      this.userData.mesh.visible = true;
+    }
     if (candidate.event != undefined && receiveTime != undefined) {
       this.userData.image = candidate.event.message;
       this.userData.receiveTime = receiveTime;
@@ -728,9 +822,23 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     return !this.isDisposed() && this.userData.settings.visible;
   }
 
+  #closeResource(resource: unknown): void {
+    if (resource == undefined) {
+      return;
+    }
+    closeDecodedImageResource(resource);
+    if (typeof resource === "object") {
+      const cb = this.#frameClosedByResource.get(resource);
+      if (cb != undefined) {
+        this.#frameClosedByResource.delete(resource);
+        cb();
+      }
+    }
+  }
+
   #closeDecodedImageIfUnused(result: DecodedImageResource): void {
     if (result !== this.#decodedImage) {
-      closeDecodedImageResource(result);
+      this.#closeResource(result);
     }
   }
 
@@ -871,10 +979,18 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     try {
       result = await decoder.decodeVideoFrames({
         requestId,
-        frames: entries.map((entry) => ({ frame: entry.frame, receiveTime: entry.receiveTime })),
+        frames: entries.map((entry) => ({
+          frame: entry.frame,
+          receiveTime: entry.receiveTime,
+          frameInfo:
+            entry.messageEvent != undefined
+              ? options.getFrameInfo?.(entry.messageEvent)
+              : undefined,
+        })),
         targetFrameTimeoutMs: options.targetFrameTimeoutMs ?? DEFAULT_VIDEO_TARGET_FRAME_TIMEOUT_MS,
         anyFrameTimeoutMs: options.anyFrameTimeoutMs,
         retainLateTarget: options.retainLateTarget === true,
+        h264HardwareAcceleration: options.h264HardwareAcceleration,
       });
     } catch (error) {
       log.error(error);
@@ -1153,6 +1269,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       "Decoded image must be set before texture can be updated or created",
     );
     const decodedImage = this.#decodedImage;
+    let textureReplaced = false;
     // Create or update the texture
     if (isVideoFrame(decodedImage)) {
       const texture = this.userData.texture;
@@ -1161,14 +1278,15 @@ export class ImageRenderable extends Renderable<ImageUserData> {
         !(texture.image instanceof VideoFrame) ||
         !videoFrameDimensionsEqual(decodedImage, texture.image)
       ) {
-        closeDecodedImageResource(texture?.image);
+        this.#closeResource(texture?.image);
         texture?.dispose();
         this.userData.texture = createVideoFrameTexture(decodedImage);
+        textureReplaced = true;
       } else {
         if (texture.image === decodedImage) {
           return;
         }
-        texture.image.close();
+        this.#closeResource(texture.image);
         texture.image = decodedImage;
         texture.needsUpdate = true;
       }
@@ -1180,14 +1298,15 @@ export class ImageRenderable extends Renderable<ImageUserData> {
         !(canvasTexture instanceof THREE.CanvasTexture) ||
         !bitmapDimensionsEqual(decodedImage, canvasTexture.image as ImageBitmap | undefined)
       ) {
-        closeDecodedImageResource(canvasTexture?.image);
+        this.#closeResource(canvasTexture?.image);
         canvasTexture?.dispose();
         this.userData.texture = createCanvasTexture(decodedImage);
+        textureReplaced = true;
       } else {
         if (canvasTexture.image === decodedImage) {
           return;
         }
-        closeDecodedImageResource(canvasTexture.image);
+        this.#closeResource(canvasTexture.image);
         canvasTexture.image = decodedImage;
         canvasTexture.needsUpdate = true;
       }
@@ -1200,38 +1319,60 @@ export class ImageRenderable extends Renderable<ImageUserData> {
         dataTexture.image.width !== decodedImage.width ||
         dataTexture.image.height !== decodedImage.height
       ) {
-        closeDecodedImageResource(dataTexture?.image);
+        this.#closeResource(dataTexture?.image);
         dataTexture?.dispose();
         dataTexture = createDataTexture(decodedImage);
         this.userData.texture = dataTexture;
+        textureReplaced = true;
       } else {
         dataTexture.image = decodedImage;
         dataTexture.needsUpdate = true;
       }
     }
-    this.#materialNeedsUpdate = true;
+    if (textureReplaced || this.userData.material == undefined) {
+      this.#materialNeedsUpdate = true;
+    }
   }
 
   #updateMaterial(): void {
+    let materialCreated = false;
     if (!this.userData.material) {
       this.#initMaterial();
       this.#meshNeedsUpdate = true;
+      materialCreated = true;
     }
     const material = this.userData.material!;
 
     const texture = this.userData.texture;
-    if (texture) {
-      material.uniforms.map = { value: texture };
+    if (texture && material.uniforms.map != undefined && material.uniforms.map.value !== texture) {
+      material.uniforms.map.value = texture;
     }
 
     tempColor = stringToRgba(tempColor, this.userData.settings.color);
     const transparent = tempColor.a < 1;
-    const color = new THREE.Color(tempColor.r, tempColor.g, tempColor.b);
+    const prevTransparent = material.transparent;
     const { brightness, contrast } = this.userData.settings;
-    material.uniforms.color = { value: color };
-    material.uniforms.brightness = { value: clampBrightness(brightness) };
-    material.uniforms.contrast = { value: clampContrast(contrast) };
-    material.uniforms.opacity = { value: tempColor.a };
+    const colorUniform = material.uniforms.color?.value as THREE.Color | undefined;
+    if (colorUniform instanceof THREE.Color) {
+      colorUniform.setRGB(tempColor.r, tempColor.g, tempColor.b);
+    } else {
+      material.uniforms.color = { value: new THREE.Color(tempColor.r, tempColor.g, tempColor.b) };
+    }
+    if (material.uniforms.brightness != undefined) {
+      material.uniforms.brightness.value = clampBrightness(brightness);
+    } else {
+      material.uniforms.brightness = { value: clampBrightness(brightness) };
+    }
+    if (material.uniforms.contrast != undefined) {
+      material.uniforms.contrast.value = clampContrast(contrast);
+    } else {
+      material.uniforms.contrast = { value: clampContrast(contrast) };
+    }
+    if (material.uniforms.opacity != undefined) {
+      material.uniforms.opacity.value = tempColor.a;
+    } else {
+      material.uniforms.opacity = { value: tempColor.a };
+    }
     material.opacity = tempColor.a;
     material.transparent = transparent;
     material.depthWrite = !transparent;
@@ -1243,7 +1384,10 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       material.depthTest = true;
     }
 
-    material.needsUpdate = true;
+    material.uniformsNeedUpdate = true;
+    if (materialCreated || prevTransparent !== transparent) {
+      material.needsUpdate = true;
+    }
   }
 
   #initMaterial(): void {

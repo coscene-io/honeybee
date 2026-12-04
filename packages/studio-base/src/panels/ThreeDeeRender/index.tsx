@@ -42,6 +42,10 @@ import {
   PlaybackDiagnosticsContext,
   type PanelDiagnostics,
 } from "@foxglove/studio-base/services/playbackDiagnostics";
+import {
+  SyncPresentationContext,
+  type SyncPresentationCoordinator,
+} from "@foxglove/studio-base/services/videoSync";
 import { SaveConfig } from "@foxglove/studio-base/types/panels";
 
 import { SceneExtensionConfig } from "./SceneExtensionConfig";
@@ -51,6 +55,8 @@ import { InterfaceMode } from "./types";
 
 type InitPanelArgs = {
   diagnostics?: PanelDiagnostics;
+  syncCoordinator?: SyncPresentationCoordinator;
+  panelId: string;
   crash: ReturnType<typeof useCrash>;
   forwardedAnalytics: ForwardedAnalytics;
   interfaceMode: InterfaceMode;
@@ -69,6 +75,8 @@ function initPanel(args: InitPanelArgs, context: BuiltinPanelExtensionContext) {
         <ForwardAnalyticsContextProvider forwardedAnalytics={forwardedAnalytics}>
           <ThreeDeeRender
             diagnostics={args.diagnostics}
+            syncCoordinator={args.syncCoordinator}
+            panelId={args.panelId}
             context={context}
             interfaceMode={interfaceMode}
             testOptions={testOptions}
@@ -99,6 +107,7 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
   const { interfaceMode, additionalToolbarIcons, segmentation } = props;
   const crash = useCrash();
   const session = useContext(PlaybackDiagnosticsContext);
+  const syncCoordinator = useContext(SyncPresentationContext);
   const { id: panelId } = usePanelContext();
   const diagnostics = useMemo(
     () => (session ? { session, panelId } : undefined),
@@ -128,6 +137,8 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
     () =>
       initPanel.bind(undefined, {
         diagnostics,
+        syncCoordinator,
+        panelId,
         crash,
         forwardedAnalytics,
         interfaceMode,
@@ -137,6 +148,8 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
       }),
     [
       diagnostics,
+      syncCoordinator,
+      panelId,
       crash,
       forwardedAnalytics,
       interfaceMode,

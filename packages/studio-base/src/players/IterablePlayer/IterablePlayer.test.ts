@@ -1581,4 +1581,152 @@ describe("IterablePlayer", () => {
 
     await closePromise;
   });
+
+  it("drives synchronized lookahead pumping, pre-emit seek backfill, Group Hold pause abort, and legacy fallback", async () => {
+    class VideoTestSource extends TestSource {
+      public override async initialize(): Promise<Initalization> {
+        const base = await super.initialize();
+        return {
+          ...base,
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 2, nsec: 0 },
+          topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo" }],
+        };
+      }
+
+      public override async getBackfillMessages(): Promise<MessageEvent[]> {
+        return [
+          {
+            topic: "/cam0",
+            schemaName: "foxglove.CompressedVideo",
+            receiveTime: { sec: 0, nsec: 0 },
+            sizeInBytes: 16,
+            message: {
+              timestamp: { sec: 0, nsec: 0 },
+              frame_id: "cam0",
+              format: "h264",
+              data: new Uint8Array([0, 0, 0, 1, 0x65]),
+            },
+          },
+        ];
+      }
+
+      public override async *messageIterator(): AsyncIterableIterator<Readonly<IteratorResult>> {
+        for (let i = 1; i <= 10; i++) {
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic: "/cam0",
+              schemaName: "foxglove.CompressedVideo",
+              receiveTime: { sec: 0, nsec: i * 100_000_000 },
+              sizeInBytes: 16,
+              message: {
+                timestamp: { sec: 0, nsec: i * 100_000_000 },
+                frame_id: "cam0",
+                format: "h264",
+                data: new Uint8Array([0, 0, 0, 1, 0x41]),
+              },
+            },
+          };
+        }
+      }
+    }
+
+    const source = new VideoTestSource();
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "sync-test",
+    });
+
+    const events: string[] = [];
+    let holdSecondTick = false;
+    let secondTickAborted = false;
+    let commitSeq = 10;
+    let bridgeActive = true;
+    const pushedLookaheadCounts: number[] = [];
+
+    player.setPlaybackSyncBridge({
+      isActive: () => bridgeActive,
+      getManagedVideoTopics: () => new Set(["/cam0"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 400,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      onDiscontinuity: (reason) => {
+        events.push(`discontinuity:${reason}`);
+        return events.length;
+      },
+      onSeekBackfill: (_epoch, _target, msgs) => {
+        events.push(`seekBackfill:${msgs.length}`);
+      },
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: ({ isPlaying }) => {
+        events.push(`playing:${String(isPlaying)}`);
+      },
+      pushLookaheadMessages: (args) => {
+        pushedLookaheadCounts.push(args.videoMessages.length);
+      },
+      preparePresentation: async (args) => {
+        if (holdSecondTick) {
+          return await new Promise((resolve) => {
+            args.signal.addEventListener(
+              "abort",
+              () => {
+                secondTickAborted = true;
+                resolve({ action: "aborted" });
+              },
+              { once: true },
+            );
+          });
+        }
+        holdSecondTick = true;
+        return {
+          action: "commit",
+          commitId: ++commitSeq,
+          targetTimeNs: args.proposedTargetTimeNs,
+          effectiveSpeed: args.targetSpeed,
+        };
+      },
+    });
+
+    const emittedCommitIds: Array<number | undefined> = [];
+    let stateCount = 0;
+    player.setListener(async (state) => {
+      stateCount++;
+      if (state.activeData?.presentationCommitId != undefined) {
+        emittedCommitIds.push(state.activeData.presentationCommitId);
+      }
+    });
+    player.setSubscriptions([{ topic: "/cam0" }]);
+    await waitFor(() => stateCount >= 4);
+
+    // Initial seek backfill called onDiscontinuity("seek") + onSeekBackfill BEFORE emitting seek state.
+    expect(events).toContain("discontinuity:seek");
+    expect(events.some((e) => e.startsWith("seekBackfill:"))).toBe(true);
+
+    // Start playback -> commit 11 emits with presentationCommitId, then tick 2 enters Group Hold and aborts cleanly on pause!
+    player.startPlayback();
+    await waitFor(() => emittedCommitIds.includes(11));
+    expect(pushedLookaheadCounts.some((c) => c > 0)).toBe(true);
+
+    // Wait briefly for tick 2 to enter Group Hold, then pausePlayback() aborts it immediately!
+    await new Promise((r) => setTimeout(r, 30));
+    player.pausePlayback();
+    await waitFor(() => secondTickAborted);
+    expect(secondTickAborted).toBe(true);
+
+    // Legacy fallback when bridge deactivates (feature flag off).
+    bridgeActive = false;
+    player.startPlayback();
+    await new Promise((r) => setTimeout(r, 30));
+    player.pausePlayback();
+
+    await player.close();
+  });
 });

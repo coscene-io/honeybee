@@ -7,6 +7,7 @@
 
 import {
   inspectVideoPacket,
+  type InspectVideoPacketResult,
   type PacketInspection,
 } from "@foxglove/den/video/h26x/inspectVideoPacket";
 import { type Time, toNanoSec } from "@foxglove/rostime";
@@ -301,10 +302,14 @@ export class VideoDiagnostics {
     addCoverage(this.topic(topic), start <= end ? start : end, end);
   }
 
-  public inspect(topicName: string, input: VideoInput, run: VideoRun): void {
+  public inspect(
+    topicName: string,
+    input: VideoInput,
+    run: VideoRun,
+  ): InspectVideoPacketResult | undefined {
     const { format, timestamp, data } = input.message;
     if (format !== "h264" && format !== "h265") {
-      return;
+      return undefined;
     }
     const topic = this.topic(topicName);
     topic.format = format;
@@ -395,5 +400,6 @@ export class VideoDiagnostics {
       run.useRecordClock = media == undefined;
     }
     run.previous = stamp;
+    return info;
   }
 }

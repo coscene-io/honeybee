@@ -1291,4 +1291,64 @@ describe("ImageMode compressed video seek replay", () => {
       ),
     ).toEqual([[keyframe.message.timestamp, delta.message.timestamp]]);
   });
+
+  it("bypasses legacy CompressedVideoController when managed by SyncPresentationCoordinator and displays stale HUD badge", async () => {
+    const renderer = makeRenderer();
+    const registerParticipant = jest.fn();
+    const unregisterParticipant = jest.fn();
+    const mockFrame = {
+      displayWidth: 320,
+      displayHeight: 240,
+      close: jest.fn(),
+    } as unknown as VideoFrame;
+    const onFrameClosed = jest.fn();
+    const keyframe = makeVideoMessage(0n, "key");
+    const cachedFrames = jest.fn(() => [keyframe]);
+    const claimCommitSlot = jest.fn(() => ({
+      status: "stale_source" as const,
+      frame: mockFrame,
+      frameSeq: 1,
+      event: keyframe,
+      receiveTimeNs: 0n,
+      mediaTimeNs: 0n,
+      skewMs: 152,
+      reason: "source_gap" as const,
+      streamEnded: false,
+      clearDisplay: false,
+      onFrameClosed,
+    }));
+
+    renderer.syncPanelId = "panel-sync-1";
+    renderer.activePresentationCommitId = 7;
+    renderer.syncCoordinator = {
+      getEpoch: () => 1,
+      isTopicManaged: jest.fn((topic: string) => topic === "/camera"),
+      registerParticipant,
+      unregisterParticipant,
+      claimCommitSlot,
+      isCommitActive: jest.fn(() => false),
+      cachedFrames,
+    } as unknown as IRenderer["syncCoordinator"];
+
+    const imageMode = new TestImageMode(renderer);
+    expect(registerParticipant).toHaveBeenCalledWith(
+      "panel-sync-1",
+      "/camera",
+      expect.objectContaining({ onDirectCommit: expect.any(Function) }),
+    );
+
+    const subscription = compressedVideoSubscription(imageMode);
+    await subscription.processQueue?.([], PLAYBACK_CONTEXT);
+
+    expect(claimCommitSlot).toHaveBeenCalledWith(7, "panel-sync-1", "/camera");
+    // Legacy setCompressedVideoFrames was NOT called — single ownership via TopicVideoTrack!
+    expect(imageMode.createdRenderables[0]!.setCompressedVideoFrameBatches).toHaveLength(0);
+    // Explicit non-blocking stale HUD badge was emitted!
+    expect(renderer.hud.getHUDItems().map((item) => item.id)).toContain("SYNC_STALE_SOURCE_NOTICE");
+    // Segmentation frames are delegated to SyncPresentationCoordinator's single VideoGopCache!
+    expect(imageMode.cachedSegmentationFrames()).toEqual([keyframe]);
+
+    imageMode.dispose();
+    expect(unregisterParticipant).toHaveBeenCalledWith("panel-sync-1", "/camera");
+  });
 });

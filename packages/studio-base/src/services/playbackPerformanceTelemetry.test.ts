@@ -311,4 +311,59 @@ describe("playback performance telemetry transport", () => {
       duration_ms: 100,
     });
   });
+
+  it("emits numeric-only playback_window aggregate telemetry for runs >= 5s and drops shorter runs", () => {
+    let now = 0;
+    const sink = jest.fn();
+    const metrics = new PlaybackPerformanceMetrics({
+      sampleRate: 1,
+      minPlaybackWindowMs: 5_000,
+      now: () => now,
+      random: () => 0,
+    });
+    const uninstall = metrics.installSink(sink);
+
+    // Run < 5s is ignored.
+    metrics.beginPlaybackWindow({ syncPipelineEnabled: true, targetSpeed: 5, videoPanelCount: 5 });
+    now = 3_000;
+    metrics.finishPlaybackWindow();
+    expect(sink).not.toHaveBeenCalled();
+
+    // Run >= 5s emits sanitized numeric-only playback_window payload.
+    metrics.beginPlaybackWindow({ syncPipelineEnabled: true, targetSpeed: 5, videoPanelCount: 5 });
+    metrics.recordPlaybackWindowCommit({
+      effectiveSpeed: 4.2,
+      videoPanelCount: 5,
+      skewMsValues: [12, 25, 33, 145],
+      staleSourceCount: 1,
+    });
+    metrics.recordPlaybackWindowGroupStall(320);
+    metrics.recordPlaybackWindowUnderrun();
+    metrics.recordPlaybackWindowDecoderError();
+    now = 9_500;
+    metrics.finishPlaybackWindow();
+
+    expect(sink).toHaveBeenCalledTimes(1);
+    const payload = sink.mock.calls[0]![0] as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      status: "playback_window",
+      sync_pipeline_enabled: 1,
+      target_speed_x100: 500,
+      effective_speed_x100: 420,
+      playback_wall_ms: 6_500,
+      video_panel_count: 5,
+      group_stall_250ms_count: 1,
+      group_stall_250ms_total_ms: 320,
+      max_group_stall_ms: 320,
+      camera_skew_max_ms: 145,
+      buffer_underrun_count: 1,
+      stale_source_count: 1,
+      decoder_error_count: 1,
+    });
+    expect(sanitizePlaybackPerformanceMetricData({ ...payload, topic: "/secret" })).toEqual(
+      payload,
+    );
+
+    uninstall();
+  });
 });

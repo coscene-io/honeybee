@@ -421,4 +421,106 @@ describe("TopicAliasingPlayer", () => {
       { topic: "/topic_2" },
     ]);
   });
+
+  it("expands video lookahead and backfill messages 1-to-many through setPlaybackSyncBridge and resets on alias change", async () => {
+    const fakePlayer = new FakePlayer();
+    let attachedBridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0];
+    Object.assign(fakePlayer, {
+      setPlaybackSyncBridge: jest.fn(
+        (bridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]) => {
+          attachedBridge = bridge;
+        },
+      ),
+    });
+
+    const mappers: TopicAliasFunctions = [
+      {
+        extensionId: "alias-ext",
+        aliasFunction: (opt) =>
+          opt.globalVariables["enableSecondAlias"] === true
+            ? [
+                { sourceTopicName: "/cam_raw", name: "/cam_a" },
+                { sourceTopicName: "/cam_raw", name: "/cam_b" },
+              ]
+            : [{ sourceTopicName: "/cam_raw", name: "/cam_a" }],
+      },
+    ];
+    const player = new TopicAliasingPlayer(fakePlayer);
+    player.setAliasFunctions(mappers);
+    player.setListener(async () => {});
+
+    const receivedLookahead: string[][] = [];
+    const receivedBackfill: string[][] = [];
+    const discontinuities: string[] = [];
+    player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam_a", "/cam_b"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 250,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      onDiscontinuity: (reason) => {
+        discontinuities.push(reason);
+        return discontinuities.length;
+      },
+      onSeekBackfill: (_epoch, _target, msgs) => {
+        receivedBackfill.push(msgs.map((m) => m.topic));
+      },
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      pushLookaheadMessages: (args) => {
+        receivedLookahead.push(args.videoMessages.map((m) => m.topic));
+      },
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: 1,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+
+    await fakePlayer.emit(
+      mockPlayerState(undefined, {
+        topics: [{ name: "/cam_raw", schemaName: "foxglove.CompressedVideo" }],
+      }),
+    );
+
+    expect(attachedBridge).toBeDefined();
+    // Inverse mapping asks underlying IterablePlayer for /cam_raw.
+    expect([...attachedBridge!.getManagedVideoTopics()]).toEqual(
+      expect.arrayContaining(["/cam_raw"]),
+    );
+
+    // Enable 1-to-many alias (/cam_raw -> /cam_a, /cam_b): notifies reset-iterator!
+    player.setGlobalVariables({ enableSecondAlias: true });
+    expect(discontinuities).toContain("reset-iterator");
+
+    const sampleEvent = {
+      topic: "/cam_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 0 },
+      sizeInBytes: 16,
+      message: {
+        timestamp: { sec: 1, nsec: 0 },
+        frame_id: "cam",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    };
+    attachedBridge!.pushLookaheadMessages({
+      epoch: 1,
+      videoMessages: [sampleEvent],
+      sourceWatermarkNs: 1_000_000_000n,
+      sourceExhausted: false,
+    });
+    attachedBridge!.onSeekBackfill(1, 1_000_000_000n, [sampleEvent]);
+
+    expect(receivedLookahead).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
+    expect(receivedBackfill).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
+  });
 });
