@@ -396,4 +396,41 @@ describe("FrameAxes unified @foxglove/three-text labels", () => {
       jest.useRealTimers();
     }
   });
+
+  it("skips throttled transform settings tree rebuilds in image mode even when coordinate frames exist", () => {
+    jest.useFakeTimers();
+    const renderer = new Renderer({
+      canvas,
+      config: createDefaultConfig(),
+      interfaceMode: "image",
+      fetchAsset,
+      sceneExtensionConfig: DEFAULT_SCENE_EXTENSION_CONFIG,
+      testOptions: {},
+    });
+    try {
+      renderer.addCoordinateFrame("camera_front");
+      renderer.setCurrentTime(1_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      const frameAxes = renderer.sceneExtensions.get(FrameAxes.extensionId) as FrameAxes;
+      const settingsNodesSpy = jest.spyOn(frameAxes, "settingsNodes");
+      const onSettingsTreeChange = jest.fn();
+      renderer.on("settingsTreeChange", onSettingsTreeChange);
+
+      renderer.setCurrentTime(2_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      renderer.setCurrentTime(3_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      expect(settingsNodesSpy).not.toHaveBeenCalled();
+      expect(onSettingsTreeChange).not.toHaveBeenCalled();
+    } finally {
+      renderer.dispose();
+      jest.useRealTimers();
+    }
+  });
 });

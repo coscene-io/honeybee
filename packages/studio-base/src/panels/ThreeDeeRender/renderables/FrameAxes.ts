@@ -339,7 +339,9 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
 
     // Update all the transforms settings nodes only when transforms exist and currentTime
     // changed, since only per-frame transform fields depend on currentTime.
+    // Skip in image mode where transform settings nodes are not actively displayed during playback.
     if (
+      this.renderer.interfaceMode !== "image" &&
       this.renderer.coordinateFrameList.length > 0 &&
       currentTime !== this.#lastSettingsTreeCurrentTime
     ) {

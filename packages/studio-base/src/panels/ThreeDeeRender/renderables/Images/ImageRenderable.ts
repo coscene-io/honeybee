@@ -241,6 +241,9 @@ export class ImageRenderable extends Renderable<ImageUserData> {
   #videoDecoderResetPromise: Promise<void> | undefined;
   #compressedVideoFrameEventsByReceiveTime = new Map<bigint, CompressedVideoFrameEvent>();
   readonly #frameClosedByResource = new WeakMap<object, () => void>();
+  readonly #closedResources = new WeakSet();
+  #textureWidth = 0;
+  #textureHeight = 0;
 
   #disposed = false;
 
@@ -346,6 +349,13 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     }
     // The middle vertex of the projection grid is the projected image center.
     const positions = mesh.geometry.getAttribute("position");
+    if (positions.count === 4) {
+      // Undistorted 1x1 planar quad: average opposite corners (0 and 3) for exact image center.
+      out.fromBufferAttribute(positions, 0);
+      tempLabelVec3.fromBufferAttribute(positions, 3);
+      out.add(tempLabelVec3).multiplyScalar(0.5);
+      return mesh.localToWorld(out);
+    }
     return mesh.localToWorld(out.fromBufferAttribute(positions, Math.floor(positions.count / 2)));
   }
 
@@ -656,6 +666,8 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       this.userData.texture.dispose();
       this.userData.texture = undefined;
     }
+    this.#textureWidth = 0;
+    this.#textureHeight = 0;
     if (this.userData.mesh != undefined) {
       this.userData.mesh.visible = false;
     }
@@ -829,6 +841,12 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     if (resource == undefined) {
       return;
     }
+    if (typeof resource === "object") {
+      if (this.#closedResources.has(resource)) {
+        return;
+      }
+      this.#closedResources.add(resource);
+    }
     closeDecodedImageResource(resource);
     if (typeof resource === "object") {
       const cb = this.#frameClosedByResource.get(resource);
@@ -838,6 +856,19 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       }
     }
   }
+
+  #handleVideoFrameTextureUpload = (): void => {
+    if (this.renderer.isPlaybackStopped()) {
+      return;
+    }
+    const frame = this.userData.texture?.image as unknown;
+    if (typeof VideoFrame !== "undefined" && frame instanceof VideoFrame) {
+      this.#closeResource(frame);
+      if (this.#decodedImage === frame) {
+        this.#decodedImage = undefined;
+      }
+    }
+  };
 
   #closeDecodedImageIfUnused(result: DecodedImageResource): void {
     if (result !== this.#decodedImage) {
@@ -1279,11 +1310,16 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       if (
         texture == undefined ||
         !(texture.image instanceof VideoFrame) ||
-        !videoFrameDimensionsEqual(decodedImage, texture.image)
+        this.#textureWidth !== decodedImage.displayWidth ||
+        this.#textureHeight !== decodedImage.displayHeight
       ) {
         this.#closeResource(texture?.image);
         texture?.dispose();
-        this.userData.texture = createVideoFrameTexture(decodedImage);
+        const videoTexture = createVideoFrameTexture(decodedImage);
+        videoTexture.onUpdate = this.#handleVideoFrameTextureUpload;
+        this.userData.texture = videoTexture;
+        this.#textureWidth = decodedImage.displayWidth;
+        this.#textureHeight = decodedImage.displayHeight;
         textureReplaced = true;
       } else {
         if (texture.image === decodedImage) {
@@ -1291,9 +1327,12 @@ export class ImageRenderable extends Renderable<ImageUserData> {
         }
         this.#closeResource(texture.image);
         texture.image = decodedImage;
+        texture.onUpdate = this.#handleVideoFrameTextureUpload;
         texture.needsUpdate = true;
       }
     } else if (decodedImage instanceof ImageBitmap) {
+      this.#textureWidth = decodedImage.width;
+      this.#textureHeight = decodedImage.height;
       const canvasTexture = this.userData.texture;
       if (
         canvasTexture == undefined ||
@@ -1481,6 +1520,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
 }
 
 let tempColor = { r: 0, g: 0, b: 0, a: 0 };
+const tempLabelVec3 = new THREE.Vector3();
 
 function imageMediaTime(image: AnyImage): bigint | undefined {
   const stamp = getTimestampFromImage(image);
@@ -1550,8 +1590,12 @@ function createGeometry(
   cameraModel: PinholeCameraModel,
   settings: ImageRenderableSettings,
 ): THREE.PlaneGeometry {
-  const WIDTH_SEGMENTS = 100;
-  const HEIGHT_SEGMENTS = 100;
+  // Undistorted planar images are mathematically exact on a 2-triangle (1x1) quad instead of
+  // 20,000 triangles (100x100), cutting vertex projection & GPU vertex work by ~2,550x.
+  const hasDistortion = cameraModel.D.some((coeff) => coeff !== 0);
+  const isPlanar = settings.planarProjectionFactor === 1;
+  const WIDTH_SEGMENTS = !hasDistortion && isPlanar ? 1 : 100;
+  const HEIGHT_SEGMENTS = !hasDistortion && isPlanar ? 1 : 100;
 
   const width = cameraModel.width;
   const height = cameraModel.height;
@@ -1603,9 +1647,6 @@ function createGeometry(
 
 const bitmapDimensionsEqual = (a?: ImageBitmap, b?: ImageBitmap) =>
   a?.width === b?.width && a?.height === b?.height;
-
-const videoFrameDimensionsEqual = (a?: VideoFrame, b?: VideoFrame) =>
-  a?.displayWidth === b?.displayWidth && a?.displayHeight === b?.displayHeight;
 
 const isVideoFrame = (
   value: ImageBitmap | ImageData | VideoFrame | undefined,

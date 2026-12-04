@@ -275,6 +275,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   #prevResolution = new THREE.Vector2();
   #pickingEnabled = false;
   #rendering = false;
+  #contextLost = false;
   #disposed = false;
   #animationFrame?: number;
   #cameraSyncError: undefined | string;
@@ -329,6 +330,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     if (!this.gl.capabilities.isWebGL2) {
       throw new Error("WebGL2 is not supported");
     }
+    canvas.addEventListener("webglcontextlost", this.#onWebGLContextLost);
+    canvas.addEventListener("webglcontextrestored", this.#onWebGLContextRestored);
     this.gl.toneMapping = THREE.NoToneMapping;
     this.gl.autoClear = false;
     this.gl.info.autoReset = false;
@@ -368,8 +371,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.#hemiLight = new THREE.HemisphereLight(0xffffff, 0xffffff, 0.5 * Math.PI);
     this.#hemiLight.layers.enableAll();
 
-    this.#scene.add(this.#dirLight);
-    this.#scene.add(this.#hemiLight);
+    // Pure uncalibrated Image panels only render an unlit ShaderMaterial quad + 2D annotations;
+    // skip attaching 3D lights until 3D overlays / calibration are active.
+    if (!(interfaceMode === "image" && config.imageMode.calibrationTopic == undefined)) {
+      this.#scene.add(this.#dirLight);
+      this.#scene.add(this.#hemiLight);
+    }
 
     this.input = new Input(canvas, () => this.cameraHandler.getActiveCamera());
     this.input.on("resize", (size) => {
@@ -461,6 +468,18 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     }
   };
 
+  #onWebGLContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.#contextLost = true;
+    log.warn("WebGL context lost");
+  };
+
+  #onWebGLContextRestored = (): void => {
+    this.#contextLost = false;
+    log.info("WebGL context restored");
+    this.queueAnimationFrame();
+  };
+
   #onDevicePixelRatioChange = () => {
     log.debug(`devicePixelRatio changed to ${window.devicePixelRatio}`);
     this.#resizeHandler(this.input.canvasSize);
@@ -487,6 +506,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     }
 
     document.removeEventListener("visibilitychange", this.#onVisibilityChange);
+    this.#canvas.removeEventListener("webglcontextlost", this.#onWebGLContextLost);
+    this.#canvas.removeEventListener("webglcontextrestored", this.#onWebGLContextRestored);
     log.warn(`Disposing renderer`);
     this.#devicePixelRatioMediaQuery?.removeEventListener("change", this.#onDevicePixelRatioChange);
     this.removeAllListeners();
@@ -852,6 +873,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   public disableImageOnlySubscriptionMode = (): void => {
     // .clear() will clean up remaining errors on topics
     this.settings.removeNodeValidator(this.#imageOnlyModeTopicSettingsValidator);
+    if (this.#dirLight.parent == undefined) {
+      this.#scene.add(this.#dirLight);
+    }
+    if (this.#hemiLight.parent == undefined) {
+      this.#scene.add(this.#hemiLight);
+    }
     this.clear({
       clearTransforms: true,
       resetAllFramesCursor: true,
@@ -1309,6 +1336,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   }
 
   #frameHandler = (currentTime: bigint): void => {
+    if (this.#contextLost) {
+      return;
+    }
     this.#updateFrameErrors();
     this.#updateFixedFrameId();
     this.#updateResolution();
@@ -1433,6 +1463,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   };
 
   #clickHandler = (cursorCoords: THREE.Vector2): void => {
+    if (this.#contextLost) {
+      return;
+    }
     if (!this.#pickingEnabled) {
       this.setSelectedRenderable(undefined);
       return;

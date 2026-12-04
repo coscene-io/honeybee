@@ -171,6 +171,7 @@ export class ImageMode
   #dragStartPanOffset = new THREE.Vector2();
   #dragStartMouseCoords = new THREE.Vector2();
   #hasModifiedView = false;
+  #lastFallbackCameraKey: { width: number; height: number; frameId: string } | undefined;
 
   #handleLanguageChanged = () => {
     this.updateSettingsTree();
@@ -778,8 +779,9 @@ export class ImageMode
       canDisplay: () => this.messageHandler.canDisplayImage(event),
       onDecoded: () => {
         if (this.#fallbackCameraModelActive()) {
-          this.#updateFallbackCameraModel(renderable);
-          this.#updateViewAndRenderables();
+          if (this.#updateFallbackCameraModel(renderable)) {
+            this.#updateViewAndRenderables();
+          }
         }
       },
       updateImageState: (committedEvent) => {
@@ -1048,6 +1050,7 @@ export class ImageMode
     const calibrationTopicChanged =
       config.calibrationTopic !== prevImageModeConfig.calibrationTopic;
     if (calibrationTopicChanged) {
+      this.#lastFallbackCameraKey = undefined;
       const changingToUnselectedCalibration = config.calibrationTopic == undefined;
       if (changingToUnselectedCalibration) {
         this.renderer.enableImageOnlySubscriptionMode();
@@ -1303,8 +1306,9 @@ export class ImageMode
       onDecoded: () => {
         options?.onDecoded?.();
         if (this.#fallbackCameraModelActive()) {
-          this.#updateFallbackCameraModel(renderable);
-          this.#updateViewAndRenderables();
+          if (this.#updateFallbackCameraModel(renderable)) {
+            this.#updateViewAndRenderables();
+          }
         }
       },
       updateImageState:
@@ -1354,6 +1358,7 @@ export class ImageMode
   #handleCameraInfoChange = (cameraInfo: CameraInfo): void => {
     // Store the last camera info on each topic, when processing an image message we'll look up
     // the camera info by the info topic configured for the image
+    this.#lastFallbackCameraKey = undefined;
     this.#updateCameraModel(cameraInfo);
     this.#updateViewAndRenderables();
   };
@@ -1393,8 +1398,9 @@ export class ImageMode
       () => {
         this.#annotations.updateFromMessageState(state);
         if (this.#fallbackCameraModelActive()) {
-          this.#updateFallbackCameraModel(renderable);
-          this.#updateViewAndRenderables();
+          if (this.#updateFallbackCameraModel(renderable)) {
+            this.#updateViewAndRenderables();
+          }
         }
       },
       messageEvent,
@@ -1403,25 +1409,37 @@ export class ImageMode
   }
 
   /** Creates a fallback camera model based off of the renderable with a decoded image and updates the camera.
-   * Will no-op if there is not a decodedImage on the renderable.
-   * Be sure to call `#updateViewAndRenderables` after calling this method to update the camera and renderable.
+   * Returns `true` when the camera model or renderable camera binding changed and requires `#updateViewAndRenderables()`.
    */
-  #updateFallbackCameraModel(renderable: ImageRenderable) {
+  #updateFallbackCameraModel(renderable: ImageRenderable): boolean {
     const decodedImage = renderable.getDecodedImage();
     const lastImageMessage = renderable.userData.image;
     // if we've already received an image, use it to create a fallback camera model
     // otherwise we would need to wait for the next image
-    if (decodedImage && lastImageMessage) {
-      const frameId = getFrameIdFromImage(lastImageMessage);
-      const { width, height } = getDecodedImageDimensions(decodedImage);
-      const cameraInfo = createFallbackCameraInfoForImage({
-        frameId,
-        height,
-        width,
-        focalLength: DEFAULT_FOCAL_LENGTH,
-      });
-      this.#updateCameraModel(cameraInfo);
+    if (!decodedImage || !lastImageMessage) {
+      return false;
     }
+    const frameId = getFrameIdFromImage(lastImageMessage);
+    const { width, height } = getDecodedImageDimensions(decodedImage);
+    if (
+      this.#cameraModel != undefined &&
+      this.#lastFallbackCameraKey != undefined &&
+      this.#lastFallbackCameraKey.width === width &&
+      this.#lastFallbackCameraKey.height === height &&
+      this.#lastFallbackCameraKey.frameId === frameId &&
+      renderable.userData.cameraModel === this.#cameraModel.model
+    ) {
+      return false;
+    }
+    const cameraInfo = createFallbackCameraInfoForImage({
+      frameId,
+      height,
+      width,
+      focalLength: DEFAULT_FOCAL_LENGTH,
+    });
+    this.#updateCameraModel(cameraInfo);
+    this.#lastFallbackCameraKey = { width, height, frameId };
+    return true;
   }
 
   #fallbackCameraModelActive = (): boolean => {
@@ -1431,6 +1449,7 @@ export class ImageMode
 
   #clearCameraModel = (): void => {
     this.#cameraModel = undefined;
+    this.#lastFallbackCameraKey = undefined;
     this.#camera.updateCamera(undefined);
     this.#camera.updateProjectionMatrix();
   };

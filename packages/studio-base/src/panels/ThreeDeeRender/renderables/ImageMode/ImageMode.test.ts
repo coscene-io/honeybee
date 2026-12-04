@@ -1486,4 +1486,98 @@ describe("ImageMode compressed video seek replay", () => {
       (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
     }
   });
+
+  it("skips redundant fallback camera projection recomputation on subsequent video frames with identical dimensions and frame_id", () => {
+    class LocalMockVideoFrame {
+      public readonly displayWidth: number;
+      public readonly displayHeight: number;
+      public readonly close = jest.fn();
+      public constructor(width: number, height: number) {
+        this.displayWidth = width;
+        this.displayHeight = height;
+      }
+    }
+    const originalVideoFrame = (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame;
+    (globalThis as unknown as { VideoFrame: typeof LocalMockVideoFrame }).VideoFrame =
+      LocalMockVideoFrame;
+
+    try {
+      const renderer = makeRenderer();
+      const animationFrame = jest.fn(() => {
+        (renderer as unknown as EventEmitter).emit("startFrame", renderer.currentTime, renderer);
+      });
+      (renderer as unknown as { animationFrame: () => void }).animationFrame = animationFrame;
+      let capturedDirectCommit:
+        | ((meta: { commitId: number; targetTimeNs: bigint; requiresDidSeek: boolean }) => void)
+        | undefined;
+      let commitActive = true;
+      const framesByCommit = new Map<number, LocalMockVideoFrame>([
+        [1, new LocalMockVideoFrame(1280, 720)],
+        [2, new LocalMockVideoFrame(1280, 720)],
+        [3, new LocalMockVideoFrame(1920, 1080)],
+      ]);
+
+      renderer.syncPanelId = "panel-fallback-cache";
+      renderer.syncCoordinator = {
+        getEpoch: () => 1,
+        isTopicManaged: jest.fn((topic: string) => topic === "/camera"),
+        registerParticipant: jest.fn(
+          (
+            _panelId: string,
+            _topic: string,
+            opts?: {
+              onDirectCommit?: (meta: {
+                commitId: number;
+                targetTimeNs: bigint;
+                requiresDidSeek: boolean;
+              }) => void;
+            },
+          ) => {
+            capturedDirectCommit = opts?.onDirectCommit;
+          },
+        ),
+        unregisterParticipant: jest.fn(),
+        claimCommitSlot: jest.fn((commitId: number) => ({
+          status: "ready" as const,
+          frame: framesByCommit.get(commitId) as unknown as VideoFrame,
+          event: makeVideoMessage(BigInt(commitId) * 1_000_000_000n, "key"),
+        })),
+        awaitCommitRender: jest.fn(
+          async (_commitId: number, _panelId: string, renderFn: () => void) => {
+            commitActive = false;
+            renderFn();
+          },
+        ),
+        isCommitActive: jest.fn(() => commitActive),
+        isCommitCancelled: jest.fn(() => false),
+        cachedFrames: jest.fn(() => []),
+      } as unknown as IRenderer["syncCoordinator"];
+
+      const imageMode = new TestImageMode(renderer);
+      const camera = imageMode.getActiveCamera() as unknown as { updateCamera: jest.Mock };
+      const updateCameraSpy = jest.spyOn(camera, "updateCamera");
+
+      // Commit 1 (1280x720): builds initial fallback camera model -> calls camera.updateCamera once
+      renderer.currentTime = 1_000_000_000n;
+      commitActive = true;
+      capturedDirectCommit?.({ commitId: 1, targetTimeNs: 1_000_000_000n, requiresDidSeek: false });
+      expect(updateCameraSpy).toHaveBeenCalledTimes(1);
+
+      // Commit 2 (identical 1280x720 & frame_id="camera"): skips fallback model rebuild & matrix inverse!
+      renderer.currentTime = 2_000_000_000n;
+      commitActive = true;
+      capturedDirectCommit?.({ commitId: 2, targetTimeNs: 2_000_000_000n, requiresDidSeek: false });
+      expect(updateCameraSpy).toHaveBeenCalledTimes(1);
+
+      // Commit 3 (resolution changes to 1920x1080): rebuilds fallback camera model cleanly!
+      renderer.currentTime = 3_000_000_000n;
+      commitActive = true;
+      capturedDirectCommit?.({ commitId: 3, targetTimeNs: 3_000_000_000n, requiresDidSeek: false });
+      expect(updateCameraSpy).toHaveBeenCalledTimes(2);
+
+      imageMode.dispose();
+    } finally {
+      (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+    }
+  });
 });

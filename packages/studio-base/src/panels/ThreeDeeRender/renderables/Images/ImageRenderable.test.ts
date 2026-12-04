@@ -1063,4 +1063,110 @@ describe("ImageRenderable error handling", () => {
     renderable.dispose();
     expect(closedLater).toHaveBeenCalledTimes(1);
   });
+
+  it("uses 2-triangle (1x1) plane geometry for undistorted planar images and 100x100 for distorted cameras", () => {
+    const undistortedModel = new PinholeCameraModel({
+      width: 640,
+      height: 480,
+      distortion_model: "plumb_bob",
+      D: [0, 0, 0, 0, 0],
+      K: [500, 0, 320, 0, 500, 240, 0, 0, 1],
+      R: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      P: [500, 0, 320, 0, 0, 500, 240, 0, 0, 0, 1, 0],
+      binning_x: 0,
+      binning_y: 0,
+      roi: { x_offset: 0, y_offset: 0, height: 0, width: 0, do_rectify: false },
+    });
+    const distortedModel = new PinholeCameraModel({
+      width: 640,
+      height: 480,
+      distortion_model: "plumb_bob",
+      D: [-0.25, 0.05, 0, 0, 0],
+      K: [500, 0, 320, 0, 500, 240, 0, 0, 1],
+      R: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      P: [500, 0, 320, 0, 0, 500, 240, 0, 0, 0, 1, 0],
+      binning_x: 0,
+      binning_y: 0,
+      roi: { x_offset: 0, y_offset: 0, height: 0, width: 0, do_rectify: false },
+    });
+
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, {
+      ...makeUserData(),
+      settings: { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS, visible: true, planarProjectionFactor: 1 },
+    });
+
+    renderable.setCameraModel(undistortedModel);
+    renderable.update();
+    expect(renderable.userData.geometry?.getAttribute("position").count).toBe(4);
+
+    renderable.setCameraModel(distortedModel);
+    renderable.update();
+    expect(renderable.userData.geometry?.getAttribute("position").count).toBe(101 * 101);
+
+    renderable.dispose();
+  });
+
+  it("closes uploaded VideoFrames via texture.onUpdate during active playback without double-closing or reallocating texture", () => {
+    const isStoppedSpy = jest.spyOn(mockRenderer, "isPlaybackStopped").mockReturnValue(false);
+
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, makeUserData());
+    const makeEvent = (sec: number): CompressedVideoFrameEvent => ({
+      topic: mockUserData.topic,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec, nsec: 0 },
+      sizeInBytes: 10,
+      message: {
+        timestamp: { sec, nsec: 0 },
+        frame_id: "camera",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    });
+
+    const vf1 = new MockVideoFrame(1280, 720);
+    const closed1 = jest.fn();
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf1 as unknown as VideoFrame,
+      event: makeEvent(1),
+      commitId: 1,
+      canCommitNow: () => true,
+      onFrameClosed: closed1,
+    });
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    const firstTexture = renderable.userData.texture!;
+    expect(firstTexture.onUpdate).toBeDefined();
+
+    // Simulate Three.js WebGLTextures post-upload callback while playing -> releases HW frame immediately!
+    firstTexture.onUpdate();
+    expect(vf1.close).toHaveBeenCalledTimes(1);
+    expect(closed1).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    // Next frame at identical 1280x720 reuses the same THREE.Texture (cached #textureWidth/#textureHeight)
+    // and NEVER double-closes vf1!
+    const vf2 = new MockVideoFrame(1280, 720);
+    const closed2 = jest.fn();
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf2 as unknown as VideoFrame,
+      event: makeEvent(2),
+      commitId: 2,
+      canCommitNow: () => true,
+      onFrameClosed: closed2,
+    });
+    emitter.emit("startFrame", 2_000_000_000n, mockRenderer);
+    expect(renderable.userData.texture).toBe(firstTexture);
+    expect(vf1.close).toHaveBeenCalledTimes(1);
+    expect(closed1).toHaveBeenCalledTimes(1);
+
+    // When paused (isPlaybackStopped === true), texture.onUpdate retains the VideoFrame for download/capture
+    isStoppedSpy.mockReturnValue(true);
+    firstTexture.onUpdate();
+    expect(vf2.close).not.toHaveBeenCalled();
+    expect(renderable.getDecodedImage()).toBe(vf2);
+
+    renderable.dispose();
+    expect(vf2.close).toHaveBeenCalledTimes(1);
+    expect(closed2).toHaveBeenCalledTimes(1);
+    isStoppedSpy.mockRestore();
+  });
 });
