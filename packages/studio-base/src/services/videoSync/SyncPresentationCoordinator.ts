@@ -694,7 +694,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     const commitNowMs = this.#now();
     const waitElapsedMs = Math.max(0, commitNowMs - waitStartMs);
-    if (waitElapsedMs >= 16) {
+    if (lastLaggingTopic != undefined && waitElapsedMs >= 16) {
       hadGroupHold = true;
       if (!recordedUnderrun) {
         recordedUnderrun = true;

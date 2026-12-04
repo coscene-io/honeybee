@@ -254,6 +254,23 @@ describe("videoSync pipeline", () => {
         speed,
       );
     });
+    it("keeps the requested speed when all current frames meet their target", () => {
+      const scheduler = new PresentationScheduler();
+      scheduler.setTargetSpeed(5);
+      // The main thread can deliver completions late even when the current group is ready.
+      for (let i = 0; i < 20; i++) {
+        scheduler.observeTick({
+          minReadySlots: i % 3,
+          minThroughputRatio: 3,
+          commitWallMs: 0,
+          hadGroupHold: false,
+          nowMs: i * 25,
+        });
+      }
+      expect(scheduler.getEffectiveSpeed()).toBe(5);
+      expect(scheduler.getDegradedReason()).toBeUndefined();
+    });
+
     it("computes adaptive effectiveMaxSkewMs and smoothly adapts 5x overload without oscillation", () => {
       expect(computeEffectiveMaxSkewMs(100, 30)).toBe(100);
       expect(computeEffectiveMaxSkewMs(100, 10)).toBe(250);
@@ -289,7 +306,7 @@ describe("videoSync pipeline", () => {
           minReadySlots: 1,
           minThroughputRatio: 3.0,
           commitWallMs: 10,
-          hadGroupHold: i < 2,
+          hadGroupHold: true,
           nowMs: 200 + i * 50,
         });
         speeds.push(scheduler.getEffectiveSpeed());

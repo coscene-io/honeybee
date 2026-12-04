@@ -15,7 +15,6 @@ const EWMA_ALPHA_DOWN = 0.25;
 const EWMA_ALPHA_UP = 0.08;
 const RECOVERY_HYSTERESIS_MS = 500;
 const CADENCE_RECOVERY_HYSTERESIS_MS = 1000;
-const LOW_BUFFER_TICKS_FOR_SLOWDOWN = 3;
 
 export function computeEffectiveMaxSkewMs(
   baseMaxSkewMs: number,
@@ -50,7 +49,6 @@ export class PresentationScheduler {
   #effectiveSpeed = 1.0;
   #degradedReason: PlaybackDegradedReason | undefined;
   #cadenceIndex = 0;
-  #consecutiveLowBufferTicks = 0;
   #healthyBufferSinceMs: number | undefined;
   #fastCommitSinceMs: number | undefined;
   readonly #lookaheadWallMs: number;
@@ -86,7 +84,6 @@ export class PresentationScheduler {
     this.#targetSpeed = safeSpeed;
     this.#effectiveSpeed = safeSpeed;
     this.#degradedReason = undefined;
-    this.#consecutiveLowBufferTicks = 0;
     this.#healthyBufferSinceMs = undefined;
     this.#fastCommitSinceMs = undefined;
     // Start high-speed playback at 60Hz cadence (fast machines stay 60Hz; constrained machines widen smoothly).
@@ -96,7 +93,6 @@ export class PresentationScheduler {
   public resetAdaptation(): void {
     this.#effectiveSpeed = this.#targetSpeed;
     this.#degradedReason = undefined;
-    this.#consecutiveLowBufferTicks = 0;
     this.#healthyBufferSinceMs = undefined;
     this.#fastCommitSinceMs = undefined;
     this.#cadenceIndex = 0;
@@ -168,23 +164,15 @@ export class PresentationScheduler {
     }
 
     // Stage 2: Asymmetric EWMA speed adaptation.
-    const lowBuffer = minReadySlots <= 1 || hadGroupHold;
-    const throughputLimited =
-      minThroughputRatio != undefined &&
-      Number.isFinite(minThroughputRatio) &&
-      minThroughputRatio > 0 &&
-      minThroughputRatio < this.#effectiveSpeed * 0.92;
-
-    if (lowBuffer) {
-      this.#consecutiveLowBufferTicks++;
+    // The estimated decode rate includes time spent delivering worker callbacks. A thin
+    // lookahead queue alone does not mean the current presentation missed its deadline.
+    if (minReadySlots <= 1 || hadGroupHold) {
       this.#healthyBufferSinceMs = undefined;
-    } else {
-      this.#consecutiveLowBufferTicks = 0;
     }
 
     const minSpeedFloor = Math.min(0.25, this.#targetSpeed);
     if (
-      (this.#consecutiveLowBufferTicks >= LOW_BUFFER_TICKS_FOR_SLOWDOWN || throughputLimited) &&
+      hadGroupHold &&
       minThroughputRatio != undefined &&
       Number.isFinite(minThroughputRatio) &&
       minThroughputRatio > 0
