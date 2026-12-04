@@ -225,6 +225,58 @@ describe("useStateToURLSynchronization", () => {
     jest.advanceTimersByTime(500);
     expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 5, nsec: 0 });
   });
+
+  it("preserves pending 500ms debounce and avoids redundant history.replaceState on PRESENT <-> BUFFERING transitions", () => {
+    jest.useFakeTimers();
+    window.history.replaceState(undefined, "", "http://localhost/");
+    let currentTime: { sec: number; nsec: number } | undefined = { sec: 1, nsec: 0 };
+    let presence = PlayerPresence.PRESENT;
+    const pipeline = setupMockPipeline(() => ({
+      playerState: {
+        activeData: currentTime == undefined ? undefined : { currentTime },
+        capabilities: ["playbackControl"],
+        presence,
+      },
+    }));
+
+    const replaceStateSpy = jest.spyOn(window.history, "replaceState");
+    const { rerender } = renderHook(useStateToURLSynchronization);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    replaceStateSpy.mockClear();
+
+    // Flipping PRESENT -> BUFFERING -> PRESENT when currentTime has not changed should not spam replaceState.
+    presence = PlayerPresence.BUFFERING;
+    rerender();
+    presence = PlayerPresence.PRESENT;
+    rerender();
+    expect(replaceStateSpy).not.toHaveBeenCalled();
+
+    // Flipping PRESENT -> BUFFERING -> PRESENT while a 500ms debounce is pending must preserve the timer.
+    currentTime = { sec: 2, nsec: 0 };
+    pipeline.emit();
+    jest.advanceTimersByTime(200);
+    presence = PlayerPresence.BUFFERING;
+    rerender();
+    jest.advanceTimersByTime(100);
+    presence = PlayerPresence.PRESENT;
+    rerender();
+    expect(replaceStateSpy).not.toHaveBeenCalled();
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 1, nsec: 0 });
+
+    jest.advanceTimersByTime(200);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 2, nsec: 0 });
+
+    // Dropping currentTime to undefined while canSeek stays true clears lastSyncedTime so the next
+    // defined timestamp syncs immediately.
+    replaceStateSpy.mockClear();
+    currentTime = undefined;
+    pipeline.emit();
+    currentTime = { sec: 10, nsec: 0 };
+    pipeline.emit();
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 10, nsec: 0 });
+  });
 });
 
 it("captures the latest position on a session boundary and does not erase it during teardown", () => {

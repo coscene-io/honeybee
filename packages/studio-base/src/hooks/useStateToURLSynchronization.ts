@@ -126,17 +126,27 @@ export function useStateToURLSynchronization(): void {
   useEffect(() => {
     const currentTime = getMessagePipeline().playerState.activeData?.currentTime;
     latestCurrentTimeRef.current = currentTime;
-    cancelPendingTimeSync();
     if (!canSyncUrlForCurrentSession()) {
+      cancelPendingTimeSync();
       return;
+    }
+    if (currentTime == undefined) {
+      lastSyncedTimeRef.current = undefined;
     }
     // Keep the launch seek time while authentication and player initialization are pending.
     if (canSeek && currentTime != undefined) {
-      lastSyncedTimeRef.current = currentTime;
-      updateUrl({ time: currentTime });
-    } else if (playerPresence === PlayerPresence.PRESENT && !canSeek) {
+      if (lastSyncedTimeRef.current == undefined) {
+        lastSyncedTimeRef.current = currentTime;
+        updateUrl({ time: currentTime });
+      }
+    } else if (!canSeek) {
+      cancelPendingTimeSync();
       lastSyncedTimeRef.current = undefined;
-      updateUrl({ time: undefined });
+      if (playerPresence === PlayerPresence.PRESENT) {
+        updateUrl({ time: undefined });
+      }
+    } else {
+      cancelPendingTimeSync();
     }
   }, [canSeek, cancelPendingTimeSync, getMessagePipeline, playerPresence]);
 
@@ -157,6 +167,7 @@ export function useStateToURLSynchronization(): void {
         return;
       }
       if (nextTime == undefined) {
+        lastSyncedTimeRef.current = undefined;
         cancelPendingTimeSync();
         return;
       }
@@ -167,6 +178,17 @@ export function useStateToURLSynchronization(): void {
       }
       scheduleTimeSync();
     });
+
+    if (lastObservedTime == undefined) {
+      lastSyncedTimeRef.current = undefined;
+    } else if (
+      latestRef.current.canSeek &&
+      canSyncUrlForCurrentSession() &&
+      lastSyncedTimeRef.current == undefined
+    ) {
+      lastSyncedTimeRef.current = lastObservedTime;
+      updateUrl({ time: lastObservedTime });
+    }
 
     return () => {
       unsubscribe();

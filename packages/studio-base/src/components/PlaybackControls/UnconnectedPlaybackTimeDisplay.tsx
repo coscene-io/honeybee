@@ -457,9 +457,12 @@ export function UnconnectedPlaybackTimeDisplay({
     if (!subscribeCurrentTime || !hasCurrentTime) {
       return undefined;
     }
-    return subscribeCurrentTime((nextTime) => {
+    const unsubscribe = subscribeCurrentTime((nextTime) => {
       syncInputValueToDisplayTime(nextTime, { force: false });
     });
+    // Close any gap between useLayoutEffect and async useEffect subscription setup.
+    syncInputValueToDisplayTime(undefined, { force: false });
+    return unsubscribe;
   }, [hasCurrentTime, subscribeCurrentTime, syncInputValueToDisplayTime]);
 
   useLayoutEffect(() => {

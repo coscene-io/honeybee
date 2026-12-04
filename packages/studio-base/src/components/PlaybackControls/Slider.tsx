@@ -150,13 +150,7 @@ function RenderSlider({
   }, [getMessagePipeline, previewSeconds, startTime, viewport]);
 
   useEffect(() => {
-    let lastCurrentTime = getMessagePipeline().playerState.activeData?.currentTime;
-    return subscribeMessagePipeline((ctx) => {
-      const nextCurrentTime = ctx.playerState.activeData?.currentTime;
-      if (nextCurrentTime === lastCurrentTime) {
-        return;
-      }
-      lastCurrentTime = nextCurrentTime;
+    const syncCurrentTime = (nextCurrentTime: Time | undefined) => {
       if (latestPreviewSecondsRef.current != undefined) {
         return;
       }
@@ -168,13 +162,29 @@ function RenderSlider({
       );
       const nextVisible = nextFraction != undefined;
       if (nextFraction != undefined && indicatorRef.current != undefined) {
-        indicatorRef.current.style.left = `${nextFraction * 100}%`;
+        const nextLeft = `${nextFraction * 100}%`;
+        if (indicatorRef.current.style.left !== nextLeft) {
+          indicatorRef.current.style.left = nextLeft;
+        }
       }
       if (nextVisible !== visibleRef.current) {
         visibleRef.current = nextVisible;
         setVisibilityTick((tick) => tick + 1);
       }
+    };
+
+    let lastCurrentTime = getMessagePipeline().playerState.activeData?.currentTime;
+    const unsubscribe = subscribeMessagePipeline((ctx) => {
+      const nextCurrentTime = ctx.playerState.activeData?.currentTime;
+      if (nextCurrentTime === lastCurrentTime) {
+        return;
+      }
+      lastCurrentTime = nextCurrentTime;
+      syncCurrentTime(nextCurrentTime);
     });
+    // Close any gap between useLayoutEffect and async useEffect subscription setup.
+    syncCurrentTime(lastCurrentTime);
+    return unsubscribe;
   }, [getMessagePipeline, subscribeMessagePipeline]);
 
   if (fraction == undefined) {
