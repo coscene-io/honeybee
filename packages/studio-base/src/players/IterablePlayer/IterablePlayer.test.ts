@@ -1967,7 +1967,11 @@ describe("inclusive final timestamp", () => {
       await waitFor(() => done);
       expect(received).toEqual([0, 1, 2, 3]);
       if (enabled) {
-        expect(syncState).toHaveBeenLastCalledWith({ isPlaying: false, speed: 1 });
+        expect(syncState).toHaveBeenLastCalledWith({
+          isPlaying: false,
+          speed: 1,
+          pausedAtTimeNs: 400n * 1_000_000n,
+        });
       }
     } finally {
       await player.close();

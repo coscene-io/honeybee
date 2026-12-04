@@ -918,10 +918,14 @@ describe("videoSync pipeline", () => {
         sourceExhausted: true,
       });
       const abandoned = await prepareAt(coordinator, 10);
-      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1 });
+      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1, pausedAtTimeNs: 0n });
       expect(coordinator.isCommitCancelled(abandoned)).toBe(true);
       coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
       const id = await prepareAt(coordinator, 60);
+      // A stop at the accepted playhead may reach the bridge before the panel listener.
+      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1, pausedAtTimeNs: 60n * MS });
+      coordinator.onPlayerStateDispatched(id);
+      expect(coordinator.getPendingCommitIdForPanel("p")).toBe(id);
       const slot = coordinator.claimCommitSlot(id, "p", "/cam");
       expect(slot).toMatchObject({
         status: "ready",

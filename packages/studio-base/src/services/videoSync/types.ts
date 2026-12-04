@@ -123,6 +123,13 @@ export type TrackRuntimeState =
 
 export type DiscontinuityReason = "seek" | "reset-iterator" | "repeat" | "close" | "pause-rewind";
 
+export type PlaybackSyncState = {
+  isPlaying: boolean;
+  speed: PlaybackSpeed;
+  /** Target already accepted by the player at the time of a stop. */
+  pausedAtTimeNs?: bigint;
+};
+
 export interface PlaybackSyncBridge {
   isActive(): boolean;
   getManagedVideoTopics(): ReadonlySet<string>;
@@ -135,7 +142,7 @@ export interface PlaybackSyncBridge {
     videoMessages: readonly MessageEvent<CompressedVideo>[],
   ): void;
   onSpeedChange(speed: PlaybackSpeed): { needsRewind: boolean };
-  onPlaybackStateChange(state: { isPlaying: boolean; speed: PlaybackSpeed }): void;
+  onPlaybackStateChange(state: PlaybackSyncState): void;
   /**
    * Select the next planned presentation target time `T_k` aligned with the tracks' retained
    * lookahead schedule so wall-clock jitter never lands on a non-retained intermediate P-frame.

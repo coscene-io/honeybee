@@ -24,6 +24,7 @@ import {
   type DiscontinuityReason,
   type LookaheadConfig,
   type PlaybackSyncBridge,
+  type PlaybackSyncState,
   type StreamVideoDecoderFactory,
   type SubscribeMessageRangeFn,
   type SyncCoordinatorConfig,
@@ -451,7 +452,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return { needsRewind };
   }
 
-  public onPlaybackStateChange(state: { isPlaying: boolean; speed: PlaybackSpeed }): void {
+  public onPlaybackStateChange(state: PlaybackSyncState): void {
     const { isPlaying, speed } = state;
     const wasPlaying = this.#isPlaying;
     this.#isPlaying = isPlaying;
@@ -469,7 +470,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       });
     } else if (!isPlaying && wasPlaying) {
       for (const commit of this.#pendingCommits.values()) {
-        if (!commit.dispatched) {
+        // The player may have accepted its last group before the panel listener receives it.
+        if (!commit.dispatched && commit.targetTimeNs !== state.pausedAtTimeNs) {
           this.#cancelCommit(commit);
         }
       }

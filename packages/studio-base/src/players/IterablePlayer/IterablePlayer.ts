@@ -363,6 +363,14 @@ export class IterablePlayer implements Player {
     }
   }
 
+  #notifySyncPaused(): void {
+    this.#syncBridge?.onPlaybackStateChange({
+      isPlaying: false,
+      speed: this.#speed,
+      pausedAtTimeNs: this.#currentTime == undefined ? undefined : toNanoSec(this.#currentTime),
+    });
+  }
+
   public pausePlayback(): void {
     if (!this.#isPlaying) {
       return;
@@ -376,7 +384,7 @@ export class IterablePlayer implements Player {
     this.#isPlaying = false;
     this.#untilTime = undefined;
     this.#lastRangeMillis = undefined;
-    this.#syncBridge?.onPlaybackStateChange({ isPlaying: false, speed: this.#speed });
+    this.#notifySyncPaused();
     if (this.#state === "play") {
       this.#setState("idle");
     } else {
@@ -1801,7 +1809,7 @@ export class IterablePlayer implements Player {
 
     if (this.#isPlaying) {
       this.#isPlaying = false;
-      this.#syncBridge?.onPlaybackStateChange({ isPlaying: false, speed: this.#speed });
+      this.#notifySyncPaused();
     }
     this.#presence = PlayerPresence.PRESENT;
 
