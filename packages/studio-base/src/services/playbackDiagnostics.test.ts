@@ -222,3 +222,64 @@ it("starts a new speed sample when a slow seek acknowledges its target before ba
   );
   expect(session.actualSpeed).toBe(1);
 });
+
+it("aggregates sync commit metrics, percentiles, live VideoFrame counts, and window hook cleanly", () => {
+  const session = new PlaybackDiagnostics();
+  session.syncPipelineEnabled = true;
+  session.targetSpeed = 5;
+  const unbind = session.bind("p0", "/cam0");
+
+  session.recordSyncCommit({
+    nowMs: 1000,
+    effectiveSpeed: 4.5,
+    degradedReason: "decode_throughput",
+    mediaTimeSpreadMs: 28,
+    panelSkews: [{ panelId: "p0", topic: "/cam0", skewMs: 22 }],
+  });
+  session.recordSyncCommit({
+    nowMs: 1033,
+    effectiveSpeed: 4.5,
+    degradedReason: "decode_throughput",
+    mediaTimeSpreadMs: 140,
+    panelSkews: [{ panelId: "p0", topic: "/cam0", skewMs: 140, staleSource: true }],
+  });
+  session.recordGroupStall(420);
+  session.recordBufferUnderrun("/cam0");
+  session.recordDecodeFromSubmit("/cam0", 12, 3);
+  session.recordBarrierTimeoutDrop();
+  session.updateLiveVideoFrames(4);
+  session.updateLiveVideoFrames(2);
+
+  const snapshot = session.getSyncMetricsSnapshot();
+  expect(snapshot.syncPipelineEnabled).toBe(true);
+  expect(snapshot.syncCommitCount).toBe(2);
+  expect(snapshot.effectiveSpeed).toBe(4.5);
+  expect(snapshot.degradedReason).toBe("decode_throughput");
+  expect(snapshot.groupStallOver250msCount).toBe(1);
+  expect(snapshot.groupStallOver250msTotalMs).toBe(420);
+  expect(snapshot.maxGroupStallMs).toBe(420);
+  expect(snapshot.bufferUnderrunCount).toBe(1);
+  expect(snapshot.staleSourceCount).toBe(1);
+  expect(snapshot.barrierTimeoutDrops).toBe(1);
+  expect(snapshot.liveVideoFramesCurrent).toBe(2);
+  expect(snapshot.liveVideoFramesMax).toBe(4);
+  expect(snapshot.cameraSkewMaxMs).toBe(140);
+  expect(snapshot.panels).toHaveLength(1);
+  expect(snapshot.panels[0]).toMatchObject({
+    panelId: "p0",
+    topic: "/cam0",
+    decodeMsFromSubmit: 12,
+    droppedNonPresentedCount: 3,
+    staleSourceCount: 1,
+    bufferUnderrunCount: 1,
+  });
+
+  if (typeof window !== "undefined") {
+    const metricsKey = "__HONEYBEE_PLAYBACK_METRICS__" as const;
+    const cleanup = session.installWindowMetricsHook();
+    expect(window[metricsKey]?.().syncCommitCount).toBe(2);
+    cleanup();
+    expect(window[metricsKey]).toBeUndefined();
+  }
+  unbind();
+});

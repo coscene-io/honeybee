@@ -14,6 +14,7 @@ import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 import {
   PlaybackDiagnosticsContext,
+  percentile,
   type PlaybackDiagnostics,
   type PanelStats,
 } from "@foxglove/studio-base/services/playbackDiagnostics";
@@ -329,11 +330,17 @@ function PanelSummary({
         {panel.panelId} · {t(`diagnostics.${panel.status}`)}
       </Typography>
       <div>
-        {t("diagnostics.decodeWait")} · {number(panel.decodeMs)} ms
+        {t("diagnostics.decodeWait")} · {number(panel.decodeMsFromSubmit ?? panel.decodeMs)} ms
       </div>
       <div>
         {t("diagnostics.frameLag")} · {number(session.frameLagMs(panel))} ms
       </div>
+      {panel.skewSamplesMs.length > 0 && (
+        <div>
+          {t("diagnostics.cameraSkew")} · {number(percentile(panel.skewSamplesMs, 0.95), 0)} /{" "}
+          {number(panel.maxSkewMs, 0)} ms
+        </div>
+      )}
       <div>
         {t("diagnostics.seek")} · {number(panel.samples.at(-1), 0)} /{" "}
         {number(sorted[Math.ceil(sorted.length * 0.95) - 1], 0)} ms
@@ -407,6 +414,31 @@ function Analysis({
             {t("diagnostics.buffering")} ·{" "}
             {t(session.buffering ? "diagnostics.yes" : "diagnostics.no")}
           </div>
+          {session.syncPipelineEnabled && (
+            <>
+              <div>
+                {t("diagnostics.effectiveSpeed")} · {number(session.effectiveSpeed)}×
+                {session.degradedReason != undefined ? ` (${session.degradedReason})` : ""}
+              </div>
+              <div>
+                {t("diagnostics.groupStalls")} · {session.groupStallOver250msCount} /{" "}
+                {number(session.maxGroupStallMs, 0)} ms
+              </div>
+              <div>
+                {t("diagnostics.cameraSkew")} ·{" "}
+                {number(session.getSyncMetricsSnapshot().cameraSkewP95Ms, 0)} /{" "}
+                {number(session.getSyncMetricsSnapshot().cameraSkewMaxMs, 0)} ms
+              </div>
+              <div>
+                {t("diagnostics.underruns")} · {session.bufferUnderrunCount} /{" "}
+                {session.staleSourceCount}
+              </div>
+              <div>
+                {t("diagnostics.liveVideoFrames")} · {session.liveVideoFramesCurrent} /{" "}
+                {session.liveVideoFramesMax}
+              </div>
+            </>
+          )}
           {slowest && (
             <div>
               {t("diagnostics.slowest")} · {slowest.topic} · {slowest.panelId} ·{" "}

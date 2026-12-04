@@ -5,10 +5,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { alpha } from "@mui/material";
 import { useLayoutEffect, useState } from "react";
 import type { RefObject } from "react";
-import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 import { useStore } from "zustand";
 
@@ -25,19 +23,8 @@ import { OVERLAY_COLORS } from "../overlayColors";
 import type { SegmentationRuntime } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 
-const useStyles = makeStyles()((theme) => ({
+const useStyles = makeStyles()(() => ({
   preview: { position: "absolute", zIndex: 4, pointerEvents: "none" },
-  status: {
-    position: "absolute",
-    left: theme.spacing(1.25),
-    bottom: theme.spacing(1.25),
-    zIndex: 4,
-    padding: theme.spacing(0.5, 1),
-    borderRadius: theme.shape.borderRadius,
-    backgroundColor: alpha(theme.palette.background.paper, 0.9),
-    color: theme.palette.text.primary,
-    pointerEvents: "none",
-  },
 }));
 
 function PreviewPolygons({
@@ -170,31 +157,19 @@ export function SegmentationPreview({
   /** This panel's renderer, from which the displayed image is read. */
   bridge: SegmentationPanelBridge;
 }): React.JSX.Element | undefined {
-  const { classes } = useStyles();
-  const { t } = useTranslation("segmentation");
   const open = useSegmentationSession((session) => session.open);
   const runtime = useSegmentationSession((session) => session.previewRuntime);
-  const loading = useSegmentationSession((session) => session.previewLoading);
-  if (open || topic == undefined) {
+  if (open || topic == undefined || !runtime) {
     return undefined;
   }
   return (
-    <>
-      {loading && (
-        <div className={classes.status} role="status">
-          {t("loadingExistingAnnotations")}
-        </div>
-      )}
-      {runtime && (
-        <PreviewPolygons
-          runtime={runtime}
-          topic={topic}
-          videoId={videoId}
-          panelId={panelId}
-          containerRef={containerRef}
-          bridge={bridge}
-        />
-      )}
-    </>
+    <PreviewPolygons
+      runtime={runtime}
+      topic={topic}
+      videoId={videoId}
+      panelId={panelId}
+      containerRef={containerRef}
+      bridge={bridge}
+    />
   );
 }

@@ -7,4 +7,5 @@
 
 export * from "./AnnexB";
 export * from "./Bitstream";
+export * from "./scanNalFast";
 export * from "./types";

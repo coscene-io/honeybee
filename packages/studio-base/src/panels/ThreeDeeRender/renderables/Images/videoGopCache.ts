@@ -5,15 +5,56 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+/* eslint-disable @coscene-io/prefer-hash-private -- SWC lowers #private to WeakMap lookups; TS private compiles to direct V8 IC slots on the 60Hz/16x video hot path. */
+
 import { H264, H265 } from "@foxglove/den/video";
 import { Time, compare, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
+import { KeyframeTimeIndex } from "@foxglove/studio-base/services/videoSync/KeyframeTimeIndex";
 import { hasIntegerTime } from "@foxglove/studio-base/util/time";
 
 const VIDEO_FORMATS = new Set(["h264", "h265"]);
 export const DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const MIN_VIDEO_GOP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC = 20_000;
+
+type PerformanceWithMemory = Performance & {
+  memory?: {
+    jsHeapSizeLimit?: number;
+    usedJSHeapSize?: number;
+  };
+};
+
+/**
+ * Compute a heap-aware per-track GOP cache byte budget:
+ * `clamp(16 MiB, min(64 MiB, 10% free JS heap), 64 MiB)` when `performance.memory` is exposed,
+ * falling back to `DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES` (64 MiB).
+ */
+export function computeVideoGopCacheMaxBytes(
+  perf: PerformanceWithMemory | undefined = typeof performance !== "undefined"
+    ? performance
+    : undefined,
+): number {
+  const limit = perf?.memory?.jsHeapSizeLimit;
+  const used = perf?.memory?.usedJSHeapSize;
+  if (
+    typeof limit !== "number" ||
+    !Number.isFinite(limit) ||
+    limit <= 0 ||
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    used < 0
+  ) {
+    return DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES;
+  }
+  const freeHeapBytes = Math.max(0, limit - used);
+  const tenPercentFree = Math.floor(freeHeapBytes * 0.1);
+  return Math.max(
+    MIN_VIDEO_GOP_CACHE_MAX_BYTES,
+    Math.min(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES, tenPercentFree),
+  );
+}
 
 type CompressedVideoLike = {
   timestamp: Time;
@@ -27,6 +68,7 @@ type CachedVideoFrame = {
   receiveTimeNs: bigint;
   publishTimeNs: bigint;
   isKeyframe: boolean;
+  mayNeedRewrite: boolean;
   byteLength: number;
   insertionOrder: number;
 };
@@ -41,7 +83,21 @@ export type VideoFrameInfo = {
   isKeyframe: boolean;
   mayNeedRewrite: boolean;
   byteLength: number;
+  nalFlags?: number;
+  hasBFrames?: boolean;
 };
+
+export type PreParsedVideoFrameInfo = {
+  isKeyframe: boolean;
+  mayNeedRewrite: boolean;
+  byteLength?: number;
+  nalFlags?: number;
+  hasBFrames?: boolean;
+};
+
+export type VideoFrameInfoLookup = (
+  msg: MessageEvent,
+) => VideoFrameInfo | PreParsedVideoFrameInfo | undefined;
 
 export function parseVideoFrameInfo(msg: MessageEvent): VideoFrameInfo | undefined {
   const message = msg.message as Partial<CompressedVideoLike> | undefined;
@@ -71,16 +127,18 @@ export function parseVideoFrameInfo(msg: MessageEvent): VideoFrameInfo | undefin
           byteLength: message.data.length,
         };
       }
-      case "h265":
+      case "h265": {
         if (!H265.IsAnnexB(message.data)) {
           return undefined;
         }
+        const h265Info = H265.GetFrameInfo(message.data);
         return {
           frame: message as CompressedVideoLike,
-          isKeyframe: H265.IsKeyframe(message.data),
-          mayNeedRewrite: false,
+          isKeyframe: h265Info.isKeyFrame,
+          mayNeedRewrite: h265Info.mayNeedRewrite,
           byteLength: message.data.length,
         };
+      }
       default:
         return undefined;
     }
@@ -122,57 +180,80 @@ export function sameVideoFrameMessage(left: MessageEvent, right: MessageEvent): 
 }
 
 export class VideoGopCache {
-  readonly #rangesByTopic = new Map<string, CachedVideoRange[]>();
+  private readonly rangesByTopic = new Map<string, CachedVideoRange[]>();
   /**
    * framesForTopic's last listing per topic. Every mutation drops them all, so a listing never
    * outlives (or keeps alive) frames the cache evicted.
    */
-  readonly #topicListings = new Map<string, MessageEvent[]>();
-  readonly #activeRangeByTopic = new Map<string, CachedVideoRange>();
-  readonly #topicsAwaitingPostSeekFrame = new Set<string>();
-  // Sorted keyframe receive times per topic. Kept independent of the frame LRU so it survives
-  // #pruneToBudget eviction: even after a region's frame data is evicted we still know where the
-  // keyframes are, so a later seek can read exactly [keyframe, target] instead of guessing windows.
-  readonly #keyframeReceiveTimesByTopic = new Map<string, bigint[]>();
-  readonly #maxBytes: number;
-  readonly #maxKeyframeIndexEntriesPerTopic: number;
-  #byteSize = 0;
-  #nextFrameInsertionOrder = 0;
-  #targetReceiveTimeNs = 0n;
+  private readonly topicListings = new Map<string, MessageEvent[]>();
+  private readonly activeRangeByTopic = new Map<string, CachedVideoRange>();
+  private readonly topicsAwaitingPostSeekFrame = new Set<string>();
+  // Sorted keyframe receive times per topic (GC-free BigInt64Array KeyframeTimeIndex).
+  // Kept independent of the frame LRU so it survives #pruneToBudget eviction: even after a
+  // region's frame data is evicted we still know where the keyframes are for exact seeks.
+  private readonly keyframeReceiveTimesByTopic = new Map<string, KeyframeTimeIndex>();
+  /** Per-cache parsed metadata for cached immutable MessageEvent wrappers (zero re-scan on lookup). */
+  private readonly frameMetaByMessage = new WeakMap<
+    MessageEvent,
+    { isKeyframe: boolean; mayNeedRewrite: boolean; nalFlags?: number; hasBFrames?: boolean }
+  >();
+  private readonly maxBytes: number;
+  private readonly maxKeyframeIndexEntriesPerTopic: number;
+  private totalByteSize = 0;
+  private nextFrameInsertionOrder = 0;
+  private targetReceiveTimeNs = 0n;
 
   public constructor(
     options: { maxBytes?: number; maxKeyframeIndexEntriesPerTopic?: number } = {},
   ) {
-    this.#maxBytes = options.maxBytes ?? DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES;
-    this.#maxKeyframeIndexEntriesPerTopic =
+    this.maxBytes = options.maxBytes ?? DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES;
+    this.maxKeyframeIndexEntriesPerTopic =
       options.maxKeyframeIndexEntriesPerTopic ?? DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC;
   }
 
-  public addFrame(msg: MessageEvent): boolean {
-    this.#changed();
-    const cachedFrame = cachedVideoFrame(msg, this.#nextFrameInsertionOrder);
+  /** Retrieve cached parse metadata for a MessageEvent previously added to this cache. */
+  public getFrameInfo(
+    msg: MessageEvent,
+  ):
+    | { isKeyframe: boolean; mayNeedRewrite: boolean; nalFlags?: number; hasBFrames?: boolean }
+    | undefined {
+    return this.frameMetaByMessage.get(msg);
+  }
+
+  public addFrame(
+    msg: MessageEvent,
+    preParsed?: VideoFrameInfo | PreParsedVideoFrameInfo,
+  ): boolean {
+    this.changed();
+    const cachedFrame = cachedVideoFrame(msg, this.nextFrameInsertionOrder, preParsed);
     if (cachedFrame == undefined) {
       return false;
     }
-    this.#nextFrameInsertionOrder++;
+    this.frameMetaByMessage.set(msg, {
+      isKeyframe: cachedFrame.isKeyframe,
+      mayNeedRewrite: cachedFrame.mayNeedRewrite,
+      nalFlags: preParsed?.nalFlags,
+      hasBFrames: preParsed?.hasBFrames,
+    });
+    this.nextFrameInsertionOrder++;
 
-    this.#targetReceiveTimeNs = cachedFrame.receiveTimeNs;
-    this.#recordKeyframe(cachedFrame);
+    this.targetReceiveTimeNs = cachedFrame.receiveTimeNs;
+    this.recordKeyframe(cachedFrame);
 
-    const ranges = this.#rangesByTopic.get(msg.topic) ?? [];
-    let range = this.#activeRangeByTopic.get(msg.topic);
+    const ranges = this.rangesByTopic.get(msg.topic) ?? [];
+    let range = this.activeRangeByTopic.get(msg.topic);
     range ??= ranges.find((entry) => entry.overlapsPublishTime(cachedFrame.publishTimeNs));
-    const isPostSeekFrame = this.#topicsAwaitingPostSeekFrame.delete(msg.topic);
+    const isPostSeekFrame = this.topicsAwaitingPostSeekFrame.delete(msg.topic);
     if (isPostSeekFrame && range != undefined) {
       // If the first post-seek frame lands inside an already-cached GOP, discard that range's
       // later frames before appending it. Otherwise a backward seek could produce
       // key...future...target in one physical decode batch.
-      this.#byteSize -= range.truncateAfterFrame(cachedFrame);
+      this.totalByteSize -= range.truncateAfterFrame(cachedFrame);
     }
     if (range == undefined || !ranges.includes(range)) {
       range = new CachedVideoRange();
       ranges.push(range);
-      this.#rangesByTopic.set(msg.topic, ranges);
+      this.rangesByTopic.set(msg.topic, ranges);
     }
 
     // A seek backfill can wrap the already-cached boundary frame in a new message/payload object.
@@ -183,42 +264,52 @@ export class VideoGopCache {
       previousFrame == undefined ||
       !sameVideoFrameMessage(previousFrame.messageEvent, msg)
     ) {
-      this.#byteSize += range.addFrame(cachedFrame);
+      this.totalByteSize += range.addFrame(cachedFrame);
     }
-    this.#activeRangeByTopic.set(msg.topic, range);
-    this.#mergeOverlappingRanges(msg.topic);
-    this.#pruneToBudget();
+    this.activeRangeByTopic.set(msg.topic, range);
+    this.mergeOverlappingRanges(msg.topic);
+    this.pruneToBudget();
     return true;
   }
 
   public addKnownKeyframeReceiveTime(topic: string, receiveTime: Time): void {
-    this.#recordKeyframeReceiveTime(topic, toNanoSec(receiveTime));
+    this.recordKeyframeReceiveTime(topic, toNanoSec(receiveTime));
   }
 
   public handleSeek(targetTime: Time): void {
-    this.#changed();
-    this.#targetReceiveTimeNs = toNanoSec(targetTime);
-    this.#topicsAwaitingPostSeekFrame.clear();
-    for (const topic of this.#rangesByTopic.keys()) {
-      this.#topicsAwaitingPostSeekFrame.add(topic);
+    this.changed();
+    this.targetReceiveTimeNs = toNanoSec(targetTime);
+    this.topicsAwaitingPostSeekFrame.clear();
+    for (const topic of this.rangesByTopic.keys()) {
+      this.topicsAwaitingPostSeekFrame.add(topic);
     }
-    this.#activeRangeByTopic.clear();
+    this.activeRangeByTopic.clear();
   }
 
-  public addFrameRange(messages: readonly MessageEvent[]): void {
-    this.#changed();
+  public addFrameRange(
+    messages: readonly MessageEvent[],
+    frameInfoLookup?: VideoFrameInfoLookup,
+  ): void {
+    this.changed();
     if (messages.length === 0) {
       return;
     }
 
     const framesByTopic = new Map<string, CachedVideoFrame[]>();
     for (const msg of messages) {
-      const frame = cachedVideoFrame(msg, this.#nextFrameInsertionOrder);
+      const preParsed = frameInfoLookup?.(msg);
+      const frame = cachedVideoFrame(msg, this.nextFrameInsertionOrder, preParsed);
       if (frame == undefined) {
         continue;
       }
-      this.#nextFrameInsertionOrder++;
-      this.#recordKeyframe(frame);
+      this.frameMetaByMessage.set(msg, {
+        isKeyframe: frame.isKeyframe,
+        mayNeedRewrite: frame.mayNeedRewrite,
+        nalFlags: preParsed?.nalFlags,
+        hasBFrames: preParsed?.hasBFrames,
+      });
+      this.nextFrameInsertionOrder++;
+      this.recordKeyframe(frame);
       const frames = framesByTopic.get(msg.topic) ?? [];
       frames.push(frame);
       framesByTopic.set(msg.topic, frames);
@@ -228,28 +319,31 @@ export class VideoGopCache {
       if (frames.length === 0) {
         continue;
       }
-      let ranges = this.#rangesByTopic.get(topic);
+      let ranges = this.rangesByTopic.get(topic);
       if (ranges == undefined) {
         ranges = [];
-        this.#rangesByTopic.set(topic, ranges);
+        this.rangesByTopic.set(topic, ranges);
       }
 
       const range = new CachedVideoRange();
-      this.#topicsAwaitingPostSeekFrame.delete(topic);
+      this.topicsAwaitingPostSeekFrame.delete(topic);
       for (const frame of frames) {
-        this.#byteSize += range.addFrame(frame);
+        this.totalByteSize += range.addFrame(frame);
       }
       ranges.push(range);
-      this.#activeRangeByTopic.set(topic, range);
-      this.#targetReceiveTimeNs = range.lastReceiveTime();
-      this.#mergeOverlappingRanges(topic);
-      this.#pruneToBudget();
+      this.activeRangeByTopic.set(topic, range);
+      this.targetReceiveTimeNs = range.lastReceiveTime();
+      this.mergeOverlappingRanges(topic);
+      this.pruneToBudget();
     }
   }
 
-  public addFrames(messages: readonly MessageEvent[]): void {
+  public addFrames(
+    messages: readonly MessageEvent[],
+    frameInfoLookup?: VideoFrameInfoLookup,
+  ): void {
     for (const msg of messages) {
-      this.addFrame(msg);
+      this.addFrame(msg, frameInfoLookup?.(msg));
     }
   }
 
@@ -260,11 +354,11 @@ export class VideoGopCache {
    * the cache has kept. The array is reused until the cache changes: callers must not mutate it.
    */
   public framesForTopic(topic: string): MessageEvent[] {
-    const listed = this.#topicListings.get(topic);
+    const listed = this.topicListings.get(topic);
     if (listed) {
       return listed;
     }
-    const ranges = this.#rangesByTopic.get(topic);
+    const ranges = this.rangesByTopic.get(topic);
     const frames =
       ranges == undefined || ranges.length === 0
         ? []
@@ -278,19 +372,19 @@ export class VideoGopCache {
                   : 0,
             )
             .map((frame) => frame.messageEvent);
-    this.#topicListings.set(topic, frames);
+    this.topicListings.set(topic, frames);
     return frames;
   }
 
-  #changed(): void {
-    if (this.#topicListings.size > 0) {
-      this.#topicListings.clear();
+  private changed(): void {
+    if (this.topicListings.size > 0) {
+      this.topicListings.clear();
     }
   }
 
   public framesForReceiveTime(topic: string, targetTime: Time): MessageEvent[] | undefined {
     const targetNs = toNanoSec(targetTime);
-    const ranges = this.#rangesByTopic.get(topic);
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined || ranges.length === 0) {
       return recordCacheLookup(undefined);
     }
@@ -308,9 +402,9 @@ export class VideoGopCache {
     topic: string,
     targetTime: Time,
   ): MessageEvent[] | undefined {
-    this.#changed();
+    this.changed();
     const targetNs = toNanoSec(targetTime);
-    const ranges = this.#rangesByTopic.get(topic);
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined || ranges.length === 0) {
       return recordCacheLookup(undefined);
     }
@@ -324,7 +418,7 @@ export class VideoGopCache {
     if (replayableFrames.length === 0) {
       return recordCacheLookup(undefined);
     }
-    this.#activeRangeByTopic.set(topic, range);
+    this.activeRangeByTopic.set(topic, range);
     return recordCacheLookup(replayableFrames);
   }
 
@@ -335,7 +429,7 @@ export class VideoGopCache {
   ): MessageEvent[] | undefined {
     const targetNs = toNanoSec(targetTime);
     const afterNs = afterTime != undefined ? toNanoSec(afterTime) : undefined;
-    const ranges = this.#rangesByTopic.get(topic);
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined || ranges.length === 0) {
       return recordCacheLookup(undefined);
     }
@@ -353,9 +447,9 @@ export class VideoGopCache {
     topic: string,
     targetTime: Time,
   ): MessageEvent[] | undefined {
-    this.#changed();
+    this.changed();
     const targetNs = toNanoSec(targetTime);
-    const ranges = this.#rangesByTopic.get(topic);
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined || ranges.length === 0) {
       return recordCacheLookup(undefined);
     }
@@ -369,75 +463,72 @@ export class VideoGopCache {
     if (replayableFrames.length === 0) {
       return recordCacheLookup(undefined);
     }
-    this.#activeRangeByTopic.set(topic, range);
+    this.activeRangeByTopic.set(topic, range);
     return recordCacheLookup(replayableFrames);
   }
 
   /**
    * Largest known keyframe receive time at or before `target`, or undefined if none is known.
-   * Backed by {@link #keyframeReceiveTimesByTopic}, which outlives frame eviction, so this can
+   * Backed by {@link KeyframeTimeIndex}, which outlives frame eviction, so this can
    * point a cold seek at the exact GOP start even when the frame data is no longer cached.
    */
   public nearestKeyframeReceiveTimeAtOrBefore(topic: string, target: Time): Time | undefined {
-    const times = this.#keyframeReceiveTimesByTopic.get(topic);
-    if (times == undefined || times.length === 0) {
+    const index = this.keyframeReceiveTimesByTopic.get(topic);
+    if (index == undefined || index.size() === 0) {
       return undefined;
     }
-    const found = largestAtOrBefore(times, toNanoSec(target));
+    const found = index.nearestAtOrBefore(toNanoSec(target));
     return found != undefined ? fromNanoSec(found) : undefined;
   }
 
   public clear(): void {
-    this.#changed();
-    this.#rangesByTopic.clear();
-    this.#activeRangeByTopic.clear();
-    this.#topicsAwaitingPostSeekFrame.clear();
-    this.#keyframeReceiveTimesByTopic.clear();
-    this.#byteSize = 0;
-    this.#nextFrameInsertionOrder = 0;
+    this.changed();
+    this.rangesByTopic.clear();
+    this.activeRangeByTopic.clear();
+    this.topicsAwaitingPostSeekFrame.clear();
+    this.keyframeReceiveTimesByTopic.clear();
+    this.totalByteSize = 0;
+    this.nextFrameInsertionOrder = 0;
   }
 
   public clearTopic(topic: string): void {
-    this.#changed();
-    this.#keyframeReceiveTimesByTopic.delete(topic);
-    this.#topicsAwaitingPostSeekFrame.delete(topic);
-    const ranges = this.#rangesByTopic.get(topic);
+    this.changed();
+    this.keyframeReceiveTimesByTopic.delete(topic);
+    this.topicsAwaitingPostSeekFrame.delete(topic);
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined) {
       return;
     }
     for (const range of ranges) {
-      this.#byteSize -= range.size;
+      this.totalByteSize -= range.size;
     }
-    this.#rangesByTopic.delete(topic);
-    this.#activeRangeByTopic.delete(topic);
+    this.rangesByTopic.delete(topic);
+    this.activeRangeByTopic.delete(topic);
   }
 
-  #recordKeyframe(frame: CachedVideoFrame): void {
+  private recordKeyframe(frame: CachedVideoFrame): void {
     if (!frame.isKeyframe) {
       return;
     }
-    this.#recordKeyframeReceiveTime(frame.messageEvent.topic, frame.receiveTimeNs);
+    this.recordKeyframeReceiveTime(frame.messageEvent.topic, frame.receiveTimeNs);
   }
 
-  #recordKeyframeReceiveTime(topic: string, receiveTimeNs: bigint): void {
-    let times = this.#keyframeReceiveTimesByTopic.get(topic);
-    if (times == undefined) {
-      times = [];
-      this.#keyframeReceiveTimesByTopic.set(topic, times);
+  private recordKeyframeReceiveTime(topic: string, receiveTimeNs: bigint): void {
+    let index = this.keyframeReceiveTimesByTopic.get(topic);
+    if (index == undefined) {
+      index = new KeyframeTimeIndex(this.maxKeyframeIndexEntriesPerTopic);
+      this.keyframeReceiveTimesByTopic.set(topic, index);
     }
-    sortedInsertUnique(times, receiveTimeNs);
-    if (times.length > this.#maxKeyframeIndexEntriesPerTopic) {
-      times.splice(0, times.length - this.#maxKeyframeIndexEntriesPerTopic);
-    }
+    index.add(receiveTimeNs);
   }
 
   public byteSize(): number {
-    return this.#byteSize;
+    return this.totalByteSize;
   }
 
-  #mergeOverlappingRanges(topic: string): void {
-    this.#changed();
-    const ranges = this.#rangesByTopic.get(topic);
+  private mergeOverlappingRanges(topic: string): void {
+    this.changed();
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined || ranges.length <= 1) {
       return;
     }
@@ -450,8 +541,8 @@ export class VideoGopCache {
       if (current.overlapsRange(next)) {
         current.merge(next);
         ranges.splice(i + 1, 1);
-        if (this.#activeRangeByTopic.get(topic) === next) {
-          this.#activeRangeByTopic.set(topic, current);
+        if (this.activeRangeByTopic.get(topic) === next) {
+          this.activeRangeByTopic.set(topic, current);
         }
         merged = true;
       } else {
@@ -459,50 +550,50 @@ export class VideoGopCache {
       }
     }
     if (merged) {
-      this.#recomputeByteSize();
+      this.recomputeByteSize();
     }
   }
 
-  #recomputeByteSize(): void {
+  private recomputeByteSize(): void {
     let byteSize = 0;
-    for (const ranges of this.#rangesByTopic.values()) {
+    for (const ranges of this.rangesByTopic.values()) {
       for (const range of ranges) {
         byteSize += range.size;
       }
     }
-    this.#byteSize = byteSize;
+    this.totalByteSize = byteSize;
   }
 
-  #pruneToBudget(): void {
-    this.#changed();
-    while (this.#byteSize > this.#maxBytes) {
-      const candidate = this.#rangeFurthestFromTarget();
+  private pruneToBudget(): void {
+    this.changed();
+    while (this.totalByteSize > this.maxBytes) {
+      const candidate = this.rangeFurthestFromTarget();
       if (candidate == undefined) {
         return;
       }
 
-      const removedBytes = candidate.range.trimFurthestFromReceiveTime(this.#targetReceiveTimeNs);
+      const removedBytes = candidate.range.trimFurthestFromReceiveTime(this.targetReceiveTimeNs);
       if (removedBytes > 0) {
-        this.#byteSize -= removedBytes;
+        this.totalByteSize -= removedBytes;
         if (candidate.range.isEmpty()) {
-          this.#removeRange(candidate.topic, candidate.range);
+          this.removeRange(candidate.topic, candidate.range);
         }
         continue;
       }
 
       const removedBytesForRange = candidate.range.size;
-      this.#byteSize -= removedBytesForRange;
-      this.#removeRange(candidate.topic, candidate.range);
+      this.totalByteSize -= removedBytesForRange;
+      this.removeRange(candidate.topic, candidate.range);
     }
   }
 
-  #rangeFurthestFromTarget(): { topic: string; range: CachedVideoRange } | undefined {
+  private rangeFurthestFromTarget(): { topic: string; range: CachedVideoRange } | undefined {
     let result: { topic: string; range: CachedVideoRange } | undefined;
     let resultDistance = -1n;
 
-    for (const [topic, ranges] of this.#rangesByTopic) {
+    for (const [topic, ranges] of this.rangesByTopic) {
       for (const range of ranges) {
-        const distance = range.distanceFromReceiveTime(this.#targetReceiveTimeNs);
+        const distance = range.distanceFromReceiveTime(this.targetReceiveTimeNs);
         if (result == undefined || distance > resultDistance) {
           result = { topic, range };
           resultDistance = distance;
@@ -513,9 +604,9 @@ export class VideoGopCache {
     return result;
   }
 
-  #removeRange(topic: string, range: CachedVideoRange): void {
-    this.#changed();
-    const ranges = this.#rangesByTopic.get(topic);
+  private removeRange(topic: string, range: CachedVideoRange): void {
+    this.changed();
+    const ranges = this.rangesByTopic.get(topic);
     if (ranges == undefined) {
       return;
     }
@@ -523,11 +614,11 @@ export class VideoGopCache {
     if (index >= 0) {
       ranges.splice(index, 1);
     }
-    if (this.#activeRangeByTopic.get(topic) === range) {
-      this.#activeRangeByTopic.delete(topic);
+    if (this.activeRangeByTopic.get(topic) === range) {
+      this.activeRangeByTopic.delete(topic);
     }
     if (ranges.length === 0) {
-      this.#rangesByTopic.delete(topic);
+      this.rangesByTopic.delete(topic);
     }
   }
 }
@@ -535,15 +626,15 @@ export class VideoGopCache {
 class CachedVideoRange {
   public readonly frames: CachedVideoFrame[] = [];
   public size = 0;
-  #minPublishTimeNs: bigint | undefined;
-  #maxPublishTimeNs: bigint | undefined;
-  #minReceiveTimeNs: bigint | undefined;
-  #maxReceiveTimeNs: bigint | undefined;
+  private minPublishTimeNs: bigint | undefined;
+  private maxPublishTimeNs: bigint | undefined;
+  private minReceiveTimeNs: bigint | undefined;
+  private maxReceiveTimeNs: bigint | undefined;
 
   public addFrame(frame: CachedVideoFrame): number {
     this.frames.push(frame);
     this.size += frame.byteLength;
-    this.#includeInBounds(frame);
+    this.includeInBounds(frame);
     return frame.byteLength;
   }
 
@@ -637,7 +728,7 @@ class CachedVideoRange {
       }
     }
     this.frames.reverse();
-    this.#recomputeSizeAndBounds();
+    this.recomputeSizeAndBounds();
   }
 
   public framesForReceiveTime(targetNs: bigint): MessageEvent[] {
@@ -683,7 +774,7 @@ class CachedVideoRange {
     const removed = this.frames.splice(targetIndex + 1);
     const removedBytes = sumByteLength(removed);
     this.size -= removedBytes;
-    this.#recomputeBounds();
+    this.recomputeBounds();
     return removedBytes;
   }
 
@@ -714,7 +805,7 @@ class CachedVideoRange {
 
     const removedBytes = sumByteLength(removed);
     this.size -= removedBytes;
-    this.#recomputeBounds();
+    this.recomputeBounds();
     return removedBytes;
   }
 
@@ -758,40 +849,40 @@ class CachedVideoRange {
   }
 
   public firstPublishTime(): bigint {
-    return this.#minPublishTimeNs ?? 0n;
+    return this.minPublishTimeNs ?? 0n;
   }
 
   public lastPublishTime(): bigint {
-    return this.#maxPublishTimeNs ?? 0n;
+    return this.maxPublishTimeNs ?? 0n;
   }
 
   public firstReceiveTime(): bigint {
-    return this.#minReceiveTimeNs ?? 0n;
+    return this.minReceiveTimeNs ?? 0n;
   }
 
   public lastReceiveTime(): bigint {
-    return this.#maxReceiveTimeNs ?? 0n;
+    return this.maxReceiveTimeNs ?? 0n;
   }
 
-  #includeInBounds(frame: CachedVideoFrame): void {
-    this.#minPublishTimeNs = minDefinedBigInt(this.#minPublishTimeNs, frame.publishTimeNs);
-    this.#maxPublishTimeNs = maxDefinedBigInt(this.#maxPublishTimeNs, frame.publishTimeNs);
-    this.#minReceiveTimeNs = minDefinedBigInt(this.#minReceiveTimeNs, frame.receiveTimeNs);
-    this.#maxReceiveTimeNs = maxDefinedBigInt(this.#maxReceiveTimeNs, frame.receiveTimeNs);
+  private includeInBounds(frame: CachedVideoFrame): void {
+    this.minPublishTimeNs = minDefinedBigInt(this.minPublishTimeNs, frame.publishTimeNs);
+    this.maxPublishTimeNs = maxDefinedBigInt(this.maxPublishTimeNs, frame.publishTimeNs);
+    this.minReceiveTimeNs = minDefinedBigInt(this.minReceiveTimeNs, frame.receiveTimeNs);
+    this.maxReceiveTimeNs = maxDefinedBigInt(this.maxReceiveTimeNs, frame.receiveTimeNs);
   }
 
-  #recomputeSizeAndBounds(): void {
+  private recomputeSizeAndBounds(): void {
     this.size = sumByteLength(this.frames);
-    this.#recomputeBounds();
+    this.recomputeBounds();
   }
 
-  #recomputeBounds(): void {
-    this.#minPublishTimeNs = undefined;
-    this.#maxPublishTimeNs = undefined;
-    this.#minReceiveTimeNs = undefined;
-    this.#maxReceiveTimeNs = undefined;
+  private recomputeBounds(): void {
+    this.minPublishTimeNs = undefined;
+    this.maxPublishTimeNs = undefined;
+    this.minReceiveTimeNs = undefined;
+    this.maxReceiveTimeNs = undefined;
     for (const frame of this.frames) {
-      this.#includeInBounds(frame);
+      this.includeInBounds(frame);
     }
   }
 }
@@ -918,43 +1009,6 @@ function compareRangesByPublishTime(a: CachedVideoRange, b: CachedVideoRange): n
   return 0;
 }
 
-/** Insert `value` into the ascending array `arr`, skipping it if already present. */
-function sortedInsertUnique(arr: bigint[], value: bigint): void {
-  let lo = 0;
-  let hi = arr.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const current = arr[mid]!;
-    if (current === value) {
-      return;
-    }
-    if (current < value) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  arr.splice(lo, 0, value);
-}
-
-/** Largest entry of the ascending array `arr` that is `<= value`, or undefined if none. */
-function largestAtOrBefore(arr: readonly bigint[], value: bigint): bigint | undefined {
-  let lo = 0;
-  let hi = arr.length;
-  let result: bigint | undefined;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const current = arr[mid]!;
-    if (current <= value) {
-      result = current;
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return result;
-}
-
 function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean): number {
   for (let i = items.length - 1; i >= 0; i--) {
     if (predicate(items[i]!)) {
@@ -972,8 +1026,42 @@ function sumByteLength(frames: readonly CachedVideoFrame[]): number {
   return frames.reduce((sum, frame) => sum + frame.byteLength, 0);
 }
 
-function cachedVideoFrame(msg: MessageEvent, insertionOrder: number): CachedVideoFrame | undefined {
-  const frameInfo = parseVideoFrameInfo(msg);
+function resolvePreParsedVideoFrameInfo(
+  msg: MessageEvent,
+  preParsed: VideoFrameInfo | PreParsedVideoFrameInfo,
+): VideoFrameInfo | undefined {
+  if ("frame" in preParsed) {
+    return preParsed;
+  }
+  const message = msg.message as Partial<CompressedVideoLike> | undefined;
+  if (
+    message == undefined ||
+    !hasIntegerTime(message.timestamp) ||
+    typeof message.frame_id !== "string" ||
+    typeof message.format !== "string" ||
+    !VIDEO_FORMATS.has(message.format) ||
+    (!(message.data instanceof Uint8Array) && !Array.isArray(message.data)) ||
+    message.data.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    frame: message as CompressedVideoLike,
+    isKeyframe: preParsed.isKeyframe,
+    mayNeedRewrite: preParsed.mayNeedRewrite,
+    byteLength: preParsed.byteLength ?? message.data.length,
+  };
+}
+
+function cachedVideoFrame(
+  msg: MessageEvent,
+  insertionOrder: number,
+  preParsed?: VideoFrameInfo | PreParsedVideoFrameInfo,
+): CachedVideoFrame | undefined {
+  const frameInfo =
+    preParsed != undefined
+      ? resolvePreParsedVideoFrameInfo(msg, preParsed)
+      : parseVideoFrameInfo(msg);
   if (frameInfo == undefined) {
     return undefined;
   }
@@ -982,6 +1070,7 @@ function cachedVideoFrame(msg: MessageEvent, insertionOrder: number): CachedVide
     receiveTimeNs: toNanoSec(msg.receiveTime),
     publishTimeNs: toNanoSec(frameInfo.frame.timestamp),
     isKeyframe: frameInfo.isKeyframe,
+    mayNeedRewrite: frameInfo.mayNeedRewrite,
     byteLength: frameInfo.byteLength,
     insertionOrder,
   };

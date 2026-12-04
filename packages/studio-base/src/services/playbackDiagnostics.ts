@@ -11,19 +11,32 @@ import { createStore } from "zustand/vanilla";
 
 import { toNanoSec } from "@foxglove/rostime";
 import type { PlayerState, PlayerStateActiveData } from "@foxglove/studio-base/players/types";
+import { RollingNumberRing } from "@foxglove/studio-base/services/videoSync/CircularQueue";
 
 import { VideoDiagnostics, type Interval } from "./videoDiagnostics";
 
 type PreviewEntry = { owner: object; range: Interval };
 type Seek = NonNullable<PlayerStateActiveData["acceptedSeek"]>;
 const SEEK_TIMEOUT_MS = 10000;
+const ROLLING_METRIC_LIMIT = 256;
+const GROUP_STALL_THRESHOLD_MS = 250;
+
+export type PlaybackDegradedReason = "decode_throughput" | "camera_stalled";
+
 export type PanelStats = {
   topic: string;
   panelId: string;
   active: boolean;
-  status: "idle" | "decoding" | "lookback" | "displayed" | "failed" | "waiting";
+  status:
+    "idle" | "decoding" | "lookback" | "displayed" | "failed" | "waiting" | "stale" | "recovering";
   displayedFrame?: { time: bigint; owner: object };
   decodeMs?: number;
+  decodeMsFromSubmit?: number;
+  skewSamplesMs: number[];
+  maxSkewMs: number;
+  staleSourceCount: number;
+  bufferUnderrunCount: number;
+  droppedNonPresentedCount: number;
   lastSuccessSequence?: number;
   lastAttemptSequence?: number;
   samples: number[];
@@ -32,6 +45,66 @@ export type PanelStats = {
   timeouts: number;
   pending?: { seek: Seek; expected?: bigint; media?: bigint };
 };
+
+export type SyncPanelMetricsSnapshot = Readonly<{
+  panelId: string;
+  topic: string;
+  status: PanelStats["status"];
+  decodeMsFromSubmit: number | undefined;
+  skewP50Ms: number | undefined;
+  skewP95Ms: number | undefined;
+  skewP99Ms: number | undefined;
+  skewMaxMs: number;
+  staleSourceCount: number;
+  bufferUnderrunCount: number;
+  droppedNonPresentedCount: number;
+}>;
+
+export type PlaybackSyncMetricsSnapshot = Readonly<{
+  syncPipelineEnabled: boolean;
+  targetSpeed: number | undefined;
+  actualSpeed: number | undefined;
+  effectiveSpeed: number | undefined;
+  degradedReason: PlaybackDegradedReason | undefined;
+  syncCommitCount: number;
+  commitGapP95Ms: number | undefined;
+  commitGapMaxMs: number | undefined;
+  groupStallOver250msCount: number;
+  groupStallOver250msTotalMs: number;
+  maxGroupStallMs: number;
+  bufferUnderrunCount: number;
+  staleSourceCount: number;
+  missingBeforeFirstCount: number;
+  decoderRecoveringCount: number;
+  causalViolationCount: number;
+  barrierTimeoutDrops: number;
+  liveVideoFramesCurrent: number;
+  liveVideoFramesMax: number;
+  mediaTimeSpreadP95Ms: number | undefined;
+  mediaTimeSpreadMaxMs: number | undefined;
+  cameraSkewP50Ms: number | undefined;
+  cameraSkewP95Ms: number | undefined;
+  cameraSkewP99Ms: number | undefined;
+  cameraSkewMaxMs: number;
+  panels: readonly SyncPanelMetricsSnapshot[];
+}>;
+
+export function percentile(values: readonly number[], p: number): number | undefined {
+  if (values.length === 0) {
+    return undefined;
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[index];
+}
+
+const WINDOW_METRICS_HOOK_KEY = "__HONEYBEE_PLAYBACK_METRICS__";
+
+declare global {
+  interface Window {
+    [WINDOW_METRICS_HOOK_KEY]?: () => PlaybackSyncMetricsSnapshot;
+  }
+}
 
 export class PlaybackDiagnostics extends VideoDiagnostics {
   public readonly id = _.uniqueId("playback-diagnostics-");
@@ -43,8 +116,29 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
   #currentTime?: bigint;
   public actualSpeed?: number;
   public targetSpeed?: number;
+  public effectiveSpeed?: number;
+  public degradedReason?: PlaybackDegradedReason;
+  public syncPipelineEnabled = false;
+  public syncCommitCount = 0;
+  public groupStallOver250msCount = 0;
+  public groupStallOver250msTotalMs = 0;
+  public maxGroupStallMs = 0;
+  public bufferUnderrunCount = 0;
+  public staleSourceCount = 0;
+  public missingBeforeFirstCount = 0;
+  public decoderRecoveringCount = 0;
+  public causalViolationCount = 0;
+  public barrierTimeoutDrops = 0;
+  public liveVideoFramesCurrent = 0;
+  public liveVideoFramesMax = 0;
   public mbps?: number;
   public buffering = false;
+  readonly #commitGapMsSamples = new RollingNumberRing(ROLLING_METRIC_LIMIT);
+  readonly #mediaTimeSpreadMsSamples = new RollingNumberRing(ROLLING_METRIC_LIMIT);
+  readonly #allCameraSkewSamplesMs = new RollingNumberRing(ROLLING_METRIC_LIMIT);
+  readonly #panelSkewWriteIdx = new WeakMap<PanelStats, number>();
+  #allCameraSkewMaxMs = 0;
+  #lastSyncCommitAtMs?: number;
   #sample?: { now: number; time: bigint; bytes: number; seekTime: number; playing: boolean };
   #seek?: Seek;
   #backfilling?: Seek;
@@ -62,6 +156,11 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
         topic,
         active: false,
         status: "idle",
+        skewSamplesMs: [],
+        maxSkewMs: 0,
+        staleSourceCount: 0,
+        bufferUnderrunCount: 0,
+        droppedNonPresentedCount: 0,
         samples: [],
         successes: 0,
         cancelled: 0,
@@ -175,6 +274,188 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
     return this.#currentTime != undefined && panel.displayedFrame != undefined
       ? Number(this.#currentTime - panel.displayedFrame.time) / 1e6
       : undefined;
+  }
+
+  public recordSyncCommit(args: {
+    nowMs?: number;
+    effectiveSpeed: number;
+    degradedReason?: PlaybackDegradedReason;
+    mediaTimeSpreadMs?: number;
+    panelSkews?: readonly {
+      panelId: string;
+      topic: string;
+      skewMs: number;
+      causalViolation?: boolean;
+      staleSource?: boolean;
+      missingBeforeFirst?: boolean;
+      recovering?: boolean;
+    }[];
+  }): void {
+    const nowMs = args.nowMs ?? performance.now();
+    this.syncCommitCount++;
+    this.effectiveSpeed = args.effectiveSpeed;
+    this.degradedReason = args.degradedReason;
+    if (this.#lastSyncCommitAtMs != undefined && nowMs >= this.#lastSyncCommitAtMs) {
+      this.#commitGapMsSamples.push(Math.max(0, nowMs - this.#lastSyncCommitAtMs));
+    }
+    this.#lastSyncCommitAtMs = nowMs;
+
+    if (args.mediaTimeSpreadMs != undefined) {
+      this.#mediaTimeSpreadMsSamples.push(Math.max(0, args.mediaTimeSpreadMs));
+    }
+
+    for (const entry of args.panelSkews ?? []) {
+      const panel = this.panel(entry.panelId, entry.topic);
+      if (entry.causalViolation === true) {
+        this.causalViolationCount++;
+      }
+      if (entry.staleSource === true) {
+        this.staleSourceCount++;
+        panel.staleSourceCount++;
+        panel.status = "stale";
+      }
+      if (entry.missingBeforeFirst === true) {
+        this.missingBeforeFirstCount++;
+      }
+      if (entry.recovering === true) {
+        this.decoderRecoveringCount++;
+        panel.status = "recovering";
+      }
+      if (Number.isFinite(entry.skewMs)) {
+        const clamped = Math.max(0, entry.skewMs);
+        if (panel.skewSamplesMs.length < ROLLING_METRIC_LIMIT) {
+          panel.skewSamplesMs.push(clamped);
+        } else {
+          const idx = this.#panelSkewWriteIdx.get(panel) ?? 0;
+          panel.skewSamplesMs[idx] = clamped;
+          this.#panelSkewWriteIdx.set(panel, (idx + 1) % ROLLING_METRIC_LIMIT);
+        }
+        if (clamped > panel.maxSkewMs) {
+          panel.maxSkewMs = clamped;
+        }
+        this.#allCameraSkewSamplesMs.push(clamped);
+        if (clamped > this.#allCameraSkewMaxMs) {
+          this.#allCameraSkewMaxMs = clamped;
+        }
+      }
+    }
+  }
+
+  public resetSyncCommitClock(): void {
+    this.#lastSyncCommitAtMs = undefined;
+  }
+
+  public recordGroupStall(durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) {
+      return;
+    }
+    if (durationMs > this.maxGroupStallMs) {
+      this.maxGroupStallMs = durationMs;
+    }
+    if (durationMs >= GROUP_STALL_THRESHOLD_MS) {
+      this.groupStallOver250msCount++;
+      this.groupStallOver250msTotalMs += durationMs;
+    }
+  }
+
+  public recordBufferUnderrun(topic?: string): void {
+    this.bufferUnderrunCount++;
+    if (topic != undefined) {
+      for (const panel of this.panels.values()) {
+        if (panel.active && panel.topic === topic) {
+          panel.bufferUnderrunCount++;
+        }
+      }
+    }
+  }
+
+  public recordDecodeFromSubmit(topic: string, decodeMs: number, droppedNonPresented = 0): void {
+    for (const panel of this.panels.values()) {
+      if (panel.active && panel.topic === topic) {
+        if (Number.isFinite(decodeMs) && decodeMs >= 0) {
+          panel.decodeMsFromSubmit = decodeMs;
+          panel.decodeMs = decodeMs;
+        }
+        if (droppedNonPresented > 0) {
+          panel.droppedNonPresentedCount += droppedNonPresented;
+        }
+      }
+    }
+  }
+
+  public recordBarrierTimeoutDrop(): void {
+    this.barrierTimeoutDrops++;
+  }
+
+  public updateLiveVideoFrames(currentCount: number): void {
+    const safe = Math.max(0, Math.trunc(currentCount));
+    this.liveVideoFramesCurrent = safe;
+    if (safe > this.liveVideoFramesMax) {
+      this.liveVideoFramesMax = safe;
+    }
+  }
+
+  public getSyncMetricsSnapshot(): PlaybackSyncMetricsSnapshot {
+    const panels: SyncPanelMetricsSnapshot[] = [];
+    for (const panel of this.panels.values()) {
+      if (!panel.active) {
+        continue;
+      }
+      panels.push({
+        panelId: panel.panelId,
+        topic: panel.topic,
+        status: panel.status,
+        decodeMsFromSubmit: panel.decodeMsFromSubmit,
+        skewP50Ms: percentile(panel.skewSamplesMs, 0.5),
+        skewP95Ms: percentile(panel.skewSamplesMs, 0.95),
+        skewP99Ms: percentile(panel.skewSamplesMs, 0.99),
+        skewMaxMs: panel.maxSkewMs,
+        staleSourceCount: panel.staleSourceCount,
+        bufferUnderrunCount: panel.bufferUnderrunCount,
+        droppedNonPresentedCount: panel.droppedNonPresentedCount,
+      });
+    }
+    return {
+      syncPipelineEnabled: this.syncPipelineEnabled,
+      targetSpeed: this.targetSpeed,
+      actualSpeed: this.actualSpeed,
+      effectiveSpeed: this.effectiveSpeed,
+      degradedReason: this.degradedReason,
+      syncCommitCount: this.syncCommitCount,
+      commitGapP95Ms: this.#commitGapMsSamples.percentile(0.95),
+      commitGapMaxMs: this.#commitGapMsSamples.max(),
+      groupStallOver250msCount: this.groupStallOver250msCount,
+      groupStallOver250msTotalMs: this.groupStallOver250msTotalMs,
+      maxGroupStallMs: this.maxGroupStallMs,
+      bufferUnderrunCount: this.bufferUnderrunCount,
+      staleSourceCount: this.staleSourceCount,
+      missingBeforeFirstCount: this.missingBeforeFirstCount,
+      decoderRecoveringCount: this.decoderRecoveringCount,
+      causalViolationCount: this.causalViolationCount,
+      barrierTimeoutDrops: this.barrierTimeoutDrops,
+      liveVideoFramesCurrent: this.liveVideoFramesCurrent,
+      liveVideoFramesMax: this.liveVideoFramesMax,
+      mediaTimeSpreadP95Ms: this.#mediaTimeSpreadMsSamples.percentile(0.95),
+      mediaTimeSpreadMaxMs: this.#mediaTimeSpreadMsSamples.max(),
+      cameraSkewP50Ms: this.#allCameraSkewSamplesMs.percentile(0.5),
+      cameraSkewP95Ms: this.#allCameraSkewSamplesMs.percentile(0.95),
+      cameraSkewP99Ms: this.#allCameraSkewSamplesMs.percentile(0.99),
+      cameraSkewMaxMs: this.#allCameraSkewMaxMs,
+      panels,
+    };
+  }
+
+  public installWindowMetricsHook(): () => void {
+    if (typeof window === "undefined") {
+      return () => {};
+    }
+    const getter = () => this.getSyncMetricsSnapshot();
+    window[WINDOW_METRICS_HOOK_KEY] = getter;
+    return () => {
+      if (window[WINDOW_METRICS_HOOK_KEY] === getter) {
+        delete window[WINDOW_METRICS_HOOK_KEY];
+      }
+    };
   }
 
   public displayed(

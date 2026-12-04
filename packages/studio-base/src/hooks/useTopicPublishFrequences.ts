@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 
 import { subtract as subtractTimes, areEqual, fromMillis, Time, toSec } from "@foxglove/rostime";
 import { Immutable } from "@foxglove/studio";
@@ -16,14 +16,15 @@ import {
 import { PlayerCapabilities, TopicStats } from "@foxglove/studio-base/players/types";
 
 const EMPTY_TOPIC_STATS = new Map<string, TopicStats>();
+const LIVE_UPDATE_INTERVAL_MS = 1_000;
 
 // Empirically this seems to strike a good balance between stable values
 // and reasonably quick reactions to change.
-function smoothValues(oldValue: undefined | number, newValue: number): number {
+export function smoothTopicFrequency(oldValue: undefined | number, newValue: number): number {
   return 0.7 * (oldValue ?? newValue) + 0.3 * newValue;
 }
 
-function calculateStaticItemFrequency(
+export function calculateStaticTopicFrequency(
   numMessages: number,
   firstMessageTime: undefined | Time,
   lastMessageTime: undefined | Time,
@@ -52,23 +53,27 @@ function calculateStaticItemFrequency(
   }
 }
 
-function calculateLiveItemFrequency(numMessages: number, duration: Time) {
+export function calculateLiveTopicFrequency(
+  numMessages: number,
+  duration: Time,
+): number | undefined {
   const durationSec = toSec(duration);
 
   return durationSec > 0 ? numMessages / durationSec : undefined;
 }
 
-const selectCurrentTime = ({ playerState }: MessagePipelineContext) =>
-  playerState.activeData?.currentTime;
+const selectHasCurrentTime = ({ playerState }: MessagePipelineContext) =>
+  playerState.activeData?.currentTime != undefined;
 const selectStartTime = ({ playerState }: MessagePipelineContext) =>
   playerState.activeData?.startTime;
 const selectEndTime = ({ playerState }: MessagePipelineContext) => playerState.activeData?.endTime;
 const selectTopicStats = (ctx: MessagePipelineContext) =>
   ctx.playerState.activeData?.topicStats ?? EMPTY_TOPIC_STATS;
-const selectPlayerCapabilities = (ctx: MessagePipelineContext) => ctx.playerState.capabilities;
+const selectPlayerIsStaticSource = (ctx: MessagePipelineContext) =>
+  ctx.playerState.capabilities.includes(PlayerCapabilities.playbackControl);
 const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
 
-type StatSample = {
+export type TopicFrequencyStatSample = {
   time: Time;
   count: number;
   frequency: undefined | number;
@@ -78,77 +83,105 @@ type FrequenciesByTopic = Record<string, undefined | number>;
 const EMPTY_FREQUENCIES: FrequenciesByTopic = {};
 
 /**
- * Encapsulates logic for directly updating topic stats DOM elements, bypassing
- * react for performance. To use this component mount it directly under your component
- * containing topics you want to update. Tag each topic stat field with data-topic
- * and data-topic-stat attributes.
- *
- * @property interval - the interval, in frames, between updates.
+ * Computes publish frequencies per topic.
+ * - For static playback sources, frequencies are derived once from `topicStats` + duration
+ *   without subscribing to `currentTime` (0 re-renders per playback frame).
+ * - For live sources, running-average updates are throttled to 1 Hz so consumers avoid
+ *   per-frame object churn and deep-equality recomputation.
  */
 export function useTopicPublishFrequencies(): Immutable<FrequenciesByTopic> {
-  const playerCurrentTime = useMessagePipeline(selectCurrentTime);
+  const hasCurrentTime = useMessagePipeline(selectHasCurrentTime);
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
   const topicStats = useMessagePipeline(selectTopicStats);
-  const playerCapabilities = useMessagePipeline(selectPlayerCapabilities);
+  const playerIsStaticSource = useMessagePipeline(selectPlayerIsStaticSource);
   const playerId = useMessagePipeline(selectPlayerId);
   const duration = useMemo(
     () => (endTime && startTime ? subtractTimes(endTime, startTime) : { sec: 0, nsec: 0 }),
     [endTime, startTime],
   );
 
-  const samplesByTopic = useMemo<Record<string, StatSample>>(() => ({}), [playerId]);
+  const samplesByTopic = useMemo<Record<string, TopicFrequencyStatSample>>(() => ({}), [playerId]);
 
-  const playerIsStaticSource = useMemo(
-    () => playerCapabilities.includes(PlayerCapabilities.playbackControl),
-    [playerCapabilities],
-  );
+  const liveThrottleRef = useRef<{
+    playerId: string;
+    lastSampleMs: number | undefined;
+    result: FrequenciesByTopic;
+  }>({
+    playerId,
+    lastSampleMs: undefined,
+    result: EMPTY_FREQUENCIES,
+  });
 
   const frequencies = useMemo(() => {
-    if (!playerCurrentTime) {
+    if (!hasCurrentTime) {
       return EMPTY_FREQUENCIES;
     }
-    const currentTime = fromMillis(Date.now());
 
-    const result: FrequenciesByTopic = {};
-    for (const [topic, stat] of topicStats) {
-      if (playerIsStaticSource) {
+    if (playerIsStaticSource) {
+      const result: FrequenciesByTopic = {};
+      for (const [topic, stat] of topicStats) {
         // For a static source we calculate frequency across all messages.
-        const frequency = calculateStaticItemFrequency(
+        result[topic] = calculateStaticTopicFrequency(
           stat.numMessages,
           stat.firstMessageTime,
           stat.lastMessageTime,
           duration,
         );
-        result[topic] = frequency;
+      }
+      return result;
+    }
+
+    const nowMs = Date.now();
+    if (liveThrottleRef.current.playerId !== playerId) {
+      liveThrottleRef.current = {
+        playerId,
+        lastSampleMs: undefined,
+        result: EMPTY_FREQUENCIES,
+      };
+    }
+
+    if (
+      liveThrottleRef.current.lastSampleMs != undefined &&
+      nowMs - liveThrottleRef.current.lastSampleMs < LIVE_UPDATE_INTERVAL_MS
+    ) {
+      return liveThrottleRef.current.result;
+    }
+
+    const currentTime = fromMillis(nowMs);
+    const result: FrequenciesByTopic = {};
+    for (const [topic, stat] of topicStats) {
+      // For a live source we calculate a running average of frequency.
+      const sample = samplesByTopic[topic];
+      if (sample == undefined) {
+        samplesByTopic[topic] = {
+          time: currentTime,
+          count: stat.numMessages,
+          frequency: undefined,
+        };
       } else {
-        // For a live source we calculate a running average of frequency.
-        const sample = samplesByTopic[topic];
-        if (sample == undefined) {
-          samplesByTopic[topic] = {
-            time: currentTime,
-            count: stat.numMessages,
-            frequency: undefined,
-          };
-        } else {
-          const messageDelta = stat.numMessages - sample.count;
-          if (messageDelta > 0) {
-            const timeDelta = subtractTimes(currentTime, sample.time);
-            const newFrequency = calculateLiveItemFrequency(messageDelta, timeDelta);
-            if (newFrequency != undefined) {
-              const smoothedFrequency = smoothValues(sample.frequency, newFrequency);
-              sample.frequency = smoothedFrequency;
-              sample.count = stat.numMessages;
-              sample.time = currentTime;
-            }
+        const messageDelta = stat.numMessages - sample.count;
+        if (messageDelta > 0) {
+          const timeDelta = subtractTimes(currentTime, sample.time);
+          const newFrequency = calculateLiveTopicFrequency(messageDelta, timeDelta);
+          if (newFrequency != undefined) {
+            const smoothedFrequency = smoothTopicFrequency(sample.frequency, newFrequency);
+            sample.frequency = smoothedFrequency;
+            sample.count = stat.numMessages;
+            sample.time = currentTime;
           }
-          result[topic] = sample.frequency;
         }
+        result[topic] = sample.frequency;
       }
     }
 
+    liveThrottleRef.current = {
+      playerId,
+      lastSampleMs: nowMs,
+      result,
+    };
     return result;
-  }, [playerCurrentTime, duration, playerIsStaticSource, samplesByTopic, topicStats]);
+  }, [hasCurrentTime, duration, playerId, playerIsStaticSource, samplesByTopic, topicStats]);
 
   return frequencies;
 }

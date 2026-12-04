@@ -6,12 +6,15 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { useTheme } from "@mui/material";
-import { useCallback, useEffect, useRef, useState, useLayoutEffect, useMemo } from "react";
+import { useCallback, useEffect, useRef, useState, useLayoutEffect } from "react";
 import { makeStyles } from "tss-react/mui";
 
+import type { Time } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
   useMessagePipeline,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 
 import {
@@ -71,7 +74,6 @@ const useStyles = makeStyles<{ cursor: string }>()((theme, props) => ({
   },
 }));
 
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 
 const DRAG_SEEK_INTERVAL_MS = 500;
@@ -84,6 +86,22 @@ type Scrub = {
   nextSeekAt: number;
 };
 
+function computeIndicatorFraction(
+  currentTime: Time | undefined,
+  startTime: Time | undefined,
+  viewport: TimelineViewport,
+  previewSeconds: number | undefined,
+): number | undefined {
+  const seconds =
+    previewSeconds ??
+    (currentTime && startTime ? timelineDurationSeconds(startTime, currentTime) : undefined);
+  const fraction = seconds == undefined ? undefined : timeToFraction(seconds, viewport);
+  if (fraction == undefined || fraction < 0 || fraction > 1) {
+    return undefined;
+  }
+  return fraction;
+}
+
 function RenderSlider({
   viewport,
   previewSeconds,
@@ -94,21 +112,80 @@ function RenderSlider({
   const theme = useTheme();
 
   const startTime = useMessagePipeline(selectStartTime);
-  const currentTime = useMessagePipeline(selectCurrentTime);
+  const getPresentedTime = usePresentedTimeGetter();
+  const subscribePresentedTime = usePresentedTimeSubscribe();
+  const indicatorRef = useRef<HTMLDivElement | ReactNull>(ReactNull);
+  const latestStartTimeRef = useRef(startTime);
+  latestStartTimeRef.current = startTime;
+  const latestViewportRef = useRef(viewport);
+  latestViewportRef.current = viewport;
+  const latestPreviewSecondsRef = useRef(previewSeconds);
+  latestPreviewSecondsRef.current = previewSeconds;
+  const [, setVisibilityTick] = useState(0);
 
-  const fraction = useMemo(() => {
-    const seconds =
-      previewSeconds ??
-      (currentTime && startTime ? timelineDurationSeconds(startTime, currentTime) : undefined);
-    return seconds == undefined ? undefined : timeToFraction(seconds, viewport);
-  }, [currentTime, startTime, viewport, previewSeconds]);
+  const fraction = computeIndicatorFraction(
+    getPresentedTime(),
+    startTime,
+    viewport,
+    previewSeconds,
+  );
+  const visibleRef = useRef(fraction != undefined);
+  visibleRef.current = fraction != undefined;
 
-  if (fraction == undefined || fraction < 0 || fraction > 1) {
+  useLayoutEffect(() => {
+    const nextFraction = computeIndicatorFraction(
+      getPresentedTime(),
+      startTime,
+      viewport,
+      previewSeconds,
+    );
+    const nextVisible = nextFraction != undefined;
+    if (nextFraction != undefined && indicatorRef.current != undefined) {
+      indicatorRef.current.style.left = `${nextFraction * 100}%`;
+    }
+    if (nextVisible !== visibleRef.current) {
+      visibleRef.current = nextVisible;
+      setVisibilityTick((tick) => tick + 1);
+    }
+  }, [getPresentedTime, previewSeconds, startTime, viewport]);
+
+  useEffect(() => {
+    const syncCurrentTime = (nextCurrentTime: Time | undefined) => {
+      if (latestPreviewSecondsRef.current != undefined) {
+        return;
+      }
+      const nextFraction = computeIndicatorFraction(
+        nextCurrentTime,
+        latestStartTimeRef.current,
+        latestViewportRef.current,
+        undefined,
+      );
+      const nextVisible = nextFraction != undefined;
+      if (nextFraction != undefined && indicatorRef.current != undefined) {
+        const nextLeft = `${nextFraction * 100}%`;
+        if (indicatorRef.current.style.left !== nextLeft) {
+          indicatorRef.current.style.left = nextLeft;
+        }
+      }
+      if (nextVisible !== visibleRef.current) {
+        visibleRef.current = nextVisible;
+        setVisibilityTick((tick) => tick + 1);
+      }
+    };
+
+    const unsubscribe = subscribePresentedTime(syncCurrentTime);
+    // Close any gap between useLayoutEffect and async useEffect subscription setup.
+    syncCurrentTime(getPresentedTime());
+    return unsubscribe;
+  }, [getPresentedTime, subscribePresentedTime]);
+
+  if (fraction == undefined) {
     return ReactNull;
   }
 
   return (
     <TimelinePositionIndicator
+      ref={indicatorRef}
       color={theme.palette.error.main}
       dataTestId="playback-current-time-indicator"
       fillOpacity={0.85}

@@ -259,7 +259,6 @@ export type SegmentationSessionState = {
   runtime: SegmentationRuntime | undefined;
   /** Read-only annotations for the open recording. Editing still uses `runtime`. */
   previewRuntime: SegmentationRuntime | undefined;
-  previewLoading: boolean;
   /** Exact displayed frame per Image panel for the read-only overview. */
   previewFrames: Record<string, string | undefined>;
   open: boolean;
@@ -287,7 +286,6 @@ export function createSegmentationSession(): SegmentationSession {
   return createStore<SegmentationSessionState>(() => ({
     runtime: undefined,
     previewRuntime: undefined,
-    previewLoading: false,
     previewFrames: {},
     open: false,
     panelId: undefined,

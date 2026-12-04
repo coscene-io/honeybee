@@ -14,6 +14,7 @@ import { fromNanoSec } from "@foxglove/rostime";
 import type { Progress, SubscribeMessageRange } from "@foxglove/studio-base/players/types";
 
 import { reloadWithSearch } from "../reloadWithSearch";
+import type { SegmentationService } from "../service";
 import { SegmentationImageEntry } from "./SegmentationImageEntry";
 import { enterSegmentation, recordEntryActions } from "../testing/entryActions";
 import {
@@ -24,7 +25,7 @@ import {
   testSources,
   type TestImage,
 } from "../testing/host";
-import { setMockControls } from "../testing/mockService";
+import { createMockSegmentationService, setMockControls } from "../testing/mockService";
 import { focusedImageUrl, focusedSurface } from "../testing/session";
 import { allowSlowRunner } from "../testing/slowRunner";
 
@@ -100,7 +101,7 @@ jest.mock("@foxglove/studio-base/context/Workspace/useWorkspaceActions", () => (
 }));
 
 let sequence = 0;
-function fixture(frames: "recorded" | "none" = "recorded") {
+function fixture(frames: "recorded" | "none" = "recorded", service?: SegmentationService) {
   const containerRef = createRef<HTMLDivElement>();
   pipeline.playerState.urlState.parameters.url = `fixture-${++sequence}.mp4`;
   // Three recorded frames with uneven gaps; message times identify each frame.
@@ -121,6 +122,7 @@ function fixture(frames: "recorded" | "none" = "recorded") {
     <div ref={containerRef}>
       <canvas width={8} height={4} />
       <SegmentationImageEntry
+        service={service}
         onActionsChange={recordEntryActions}
         containerRef={containerRef}
         bridge={bridge}
@@ -182,6 +184,57 @@ beforeEach(() => {
     sourceReady: true,
   });
   jest.clearAllMocks();
+});
+
+it("skips frame enumeration and geometry in empty preview windows and still opens the editor", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = createMockSegmentationService({
+    document: {
+      record: { id: "source", name: "test" },
+      videos: [],
+      frames: [],
+      classes: [],
+      instances: [],
+      annotations: {},
+      annotationSummaries: {},
+    },
+    controls: { delayMs: 0 },
+  });
+  const check = jest.fn(async () => false);
+  service.previewWindowMayHaveAnnotations = check;
+  const geometry = jest.spyOn(service, "loadFrameWindow");
+  const list = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
+    ({ onNewRangeIterator }) => {
+      void onNewRangeIterator(
+        (async function* () {
+          yield [];
+        })(),
+      );
+      return () => {};
+    },
+  );
+  pipeline.subscribeMessageRange = list;
+  pipeline.playerState.activeData.endTime = fromNanoSec(30_000_000_000n);
+  const f = fixture("recorded", service);
+  await waitFor(() => {
+    expect(testHost().session.getState().previewRuntime).toBeDefined();
+  });
+
+  pipeline.playerState.activeData.currentTime = fromNanoSec(15_000_000_000n);
+  f.rerender(f.view());
+  await waitFor(() => {
+    expect(check).toHaveBeenCalledWith(expect.any(String), 10, 20);
+  });
+  expect(list).not.toHaveBeenCalled();
+  expect(geometry).not.toHaveBeenCalled();
+
+  pipeline.playerState.activeData.currentTime = fromNanoSec(99_999_999n);
+  f.rerender(f.view());
+  const runtime = await open();
+  await waitFor(() => {
+    expect(runtime.store.getState().currentFrameId).toBeDefined();
+  });
+  expect(geometry).toHaveBeenCalled();
 });
 
 it("uses the sparse presentation index and actual decoded first/last frame, without a duration+1 phantom", async () => {
@@ -491,8 +544,10 @@ it("fences a different video file inside the same record and topic", async () =>
   const first = runtime.store.getState().currentFrameId;
   pipeline.playerState.urlState.parameters.url = "https://example.com/b.mp4";
   f.rerender(f.view());
-  f.setImage(900_000_000n);
-  f.event();
+  await act(async () => {
+    f.setImage(900_000_000n);
+    f.event();
+  });
   expect(testHost().session.getState().open).toBe(false);
   expect(runtime.store.getState().currentFrameId).toBe(first);
 });

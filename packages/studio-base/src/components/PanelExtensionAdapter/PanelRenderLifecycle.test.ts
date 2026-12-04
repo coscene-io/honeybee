@@ -33,7 +33,6 @@ function setup() {
   };
   const releases: jest.Mock[] = [];
   const onError = jest.fn();
-  const onSlowRender = jest.fn();
   const lifecycle = new PanelRenderLifecycle({
     getInput: () => input,
     pauseFrame: () => {
@@ -42,7 +41,6 @@ function setup() {
       return release;
     },
     onError,
-    onSlowRender,
   });
   const renders: { state: Immutable<RenderState>; done: () => void }[] = [];
   const render: NonNullable<PanelExtensionContext["onRender"]> = (state, done) => {
@@ -54,7 +52,6 @@ function setup() {
     renders,
     render,
     onError,
-    onSlowRender,
     update(next: Partial<BuilderRenderStateInput>) {
       input = { ...input, ...next };
       lifecycle.requestRender();
@@ -118,16 +115,14 @@ it("releases a replaced handler without allowing its late done to release the ne
   expect(view.releases[1]).toHaveBeenCalledTimes(1);
 });
 
-it("clears the busy indicator even when pending inputs have not changed", async () => {
+it("does not deliver the same inputs again after a busy frame completes", async () => {
   const view = setup();
   view.lifecycle.setRenderFunction(view.render);
   view.lifecycle.start();
   await Promise.resolve();
   view.lifecycle.requestRender();
-  expect(view.onSlowRender).toHaveBeenLastCalledWith("busy");
   view.renders[0]!.done();
   await Promise.resolve();
-  expect(view.onSlowRender).toHaveBeenLastCalledWith("idle");
   expect(view.renders).toHaveLength(1);
 });
 

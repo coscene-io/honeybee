@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: Copyright (C) 2022-2024 Shanghai coScene Information Technology Co., Ltd.<hi@coscene.io>
+// SPDX-License-Identifier: MPL-2.0
+
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/
+
+import { HardwareDecoderBroker } from "./HardwareDecoderBroker";
+
+describe("HardwareDecoderBroker", () => {
+  it("enforces HW cap and assigns software fallback once saturated", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 2 });
+
+    expect(broker.acquireHint("/cam0", "h264", "visible")).toBe("prefer-hardware");
+    expect(broker.acquireHint("/cam1", "h264", "visible")).toBe("prefer-hardware");
+    // 3rd visible camera exceeds cap=2 -> falls back to software
+    expect(broker.acquireHint("/cam2", "h264", "visible")).toBe("prefer-software");
+    expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 1 });
+
+    // Releasing a HW topic frees a slot for /cam2
+    broker.release("/cam0");
+    expect(broker.acquireHint("/cam2", "h264", "visible")).toBe("prefer-hardware");
+    expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 0 });
+  });
+
+  it("prioritizes hero > visible > thumbnail > hidden and preempts lower-priority H.264 sessions", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 2 });
+
+    expect(broker.acquireHint("/thumb0", "h264", "thumbnail")).toBe("prefer-hardware");
+    expect(broker.acquireHint("/thumb1", "h264", "thumbnail")).toBe("prefer-hardware");
+    // Hidden topics never consume HW slots
+    expect(broker.acquireHint("/hidden0", "h264", "hidden")).toBe("prefer-software");
+
+    // Hero preempts one thumbnail slot
+    expect(broker.acquireHint("/hero", "h264", "hero")).toBe("prefer-hardware");
+    expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 2 });
+
+    // Transitioning an HW holder to hidden releases its HW slot immediately
+    broker.updatePriority("/hero", "hidden");
+    expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 2, swActive: 3 });
+  });
+
+  it("honors explicit H.264 userOverride while keeping HEVC on prefer-hardware", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 4 });
+
+    expect(broker.acquireHint("/cam_sw", "h264", "hero", "prefer-software")).toBe(
+      "prefer-software",
+    );
+    expect(broker.acquireHint("/cam_np", "h264", "visible", "no-preference")).toBe("no-preference");
+    expect(broker.acquireHint("/cam_hevc", "h265", "visible", "no-preference")).toBe(
+      "prefer-hardware",
+    );
+    expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 4, swActive: 1 });
+  });
+
+  it("decrements hwCap on reportQuotaExceeded and returns appropriate fallback per codec", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 4 });
+
+    expect(broker.acquireHint("/cam0", "h264", "visible")).toBe("prefer-hardware");
+    expect(broker.acquireHint("/cam1", "h264", "visible")).toBe("prefer-hardware");
+    expect(broker.acquireHint("/hevc0", "h265", "visible")).toBe("prefer-hardware");
+
+    // H.264 quota exceeded -> cap drops to min(4-1, 3-1) = 2, topic downgraded to prefer-software
+    expect(broker.reportQuotaExceeded("/cam1")).toBe("prefer-software");
+    expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 1 });
+    // Subsequent re-acquire remembers quota downgrade
+    expect(broker.acquireHint("/cam1", "h264", "hero")).toBe("prefer-software");
+
+    // HEVC quota exceeded -> falls back to no-preference (omit prefer-hardware)
+    expect(broker.reportQuotaExceeded("/hevc0")).toBe("no-preference");
+    expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 2 });
+  });
+});

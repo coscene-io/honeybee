@@ -353,4 +353,139 @@ describe("H264", () => {
     expect(H264.RewriteForLowLatencyDecoding(rewritten!)).toBeUndefined();
     expect(H264.RewriteForLowLatencyDecoding(SAMPLE_SPS_IDR_FRAME)).toBeUndefined();
   });
+
+  it("GetFrameInfo scans past a non-IDR slice to detect trailing SPS or IDR NALUs", () => {
+    const multiSliceWithTrailingIdr = new Uint8Array([
+      0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x00, 0x01, 0x65, 0x88,
+    ]);
+    expect(H264.GetFrameInfo(multiSliceWithTrailingIdr)).toEqual({
+      isKeyFrame: true,
+      mayNeedRewrite: true,
+    });
+
+    const multiSliceWithTrailingSps = new Uint8Array([
+      0x00,
+      0x00,
+      0x01,
+      0x41,
+      0x9a,
+      ...SAMPLE_SPS_FRAME,
+    ]);
+    expect(H264.GetFrameInfo(multiSliceWithTrailingSps)).toEqual({
+      isKeyFrame: false,
+      mayNeedRewrite: true,
+    });
+  });
+
+  it("caches SPS analysis safely across mutated buffers, sliced views, caller mutations, and LRU eviction", () => {
+    // 1. Caller mutating returned rewritten frame must not corrupt the cached SPS bytes.
+    const first = H264.RewriteForLowLatencyDecoding(SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME);
+    expect(first).toBeDefined();
+    const expectedSnapshot = first!.slice();
+    first!.fill(0xff);
+
+    const second = H264.RewriteForLowLatencyDecoding(SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME);
+    expect(second).toEqual(expectedSnapshot);
+
+    // 2. Reusing/mutating the same input Uint8Array buffer must reflect the new bytes.
+    const mutableBuf = new Uint8Array(256);
+    const spsData = H264.GetFirstNALUOfType(SAMPLE_SPS_FRAME, H264NaluType.SPS)!;
+    const spsReorder0 = new SPS(spsData);
+    spsReorder0.max_num_reorder_frames = 0;
+    const raw0 = new Uint8Array(256);
+    const writer0 = new BitstreamWriter(raw0);
+    spsReorder0.writeToBitstream(writer0);
+    writer0.finish();
+    const frame0Bytes = raw0.subarray(0, writer0.bytesWritten());
+
+    mutableBuf.set([0x00, 0x00, 0x01], 0);
+    mutableBuf.set(frame0Bytes, 3);
+    const view0 = mutableBuf.subarray(0, 3 + frame0Bytes.length);
+    expect(H264.HasBFrames(view0)).toBe(false);
+
+    const spsReorder2 = new SPS(spsData);
+    spsReorder2.max_num_reorder_frames = 2;
+    const raw2 = new Uint8Array(256);
+    const writer2 = new BitstreamWriter(raw2);
+    spsReorder2.writeToBitstream(writer2);
+    writer2.finish();
+    const frame2Bytes = raw2.subarray(0, writer2.bytesWritten());
+
+    mutableBuf.set([0x00, 0x00, 0x01], 0);
+    mutableBuf.set(frame2Bytes, 3);
+    const view2 = mutableBuf.subarray(0, 3 + frame2Bytes.length);
+    expect(H264.HasBFrames(view2)).toBe(true);
+
+    // 3. Sliced view with non-zero byteOffset matches un-sliced frame.
+    const padded = new Uint8Array(10 + SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME.length + 5);
+    padded.set(SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME, 10);
+    const sliced = padded.subarray(10, 10 + SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME.length);
+    expect(H264.RewriteForLowLatencyDecoding(sliced)).toEqual(expectedSnapshot);
+
+    // 4. LRU eviction (>16 distinct SPS entries) stays accurate and bounded.
+    for (let id = 0; id < 20; id++) {
+      const spsVariant = new SPS(spsData);
+      spsVariant.seq_parameter_set_id = id;
+      spsVariant.max_num_reorder_frames = id % 2 === 0 ? 0 : 1;
+      const out = new Uint8Array(256);
+      const writer = new BitstreamWriter(out);
+      spsVariant.writeToBitstream(writer);
+      writer.finish();
+      const variantFrame = new Uint8Array([
+        0x00,
+        0x00,
+        0x01,
+        ...out.subarray(0, writer.bytesWritten()),
+      ]);
+      expect(H264.HasBFrames(variantFrame)).toBe(id % 2 === 1);
+    }
+    // Re-querying an evicted entry still produces exact rewritten bytes.
+    expect(H264.RewriteForLowLatencyDecoding(SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME)).toEqual(
+      expectedSnapshot,
+    );
+  });
+
+  it("skips low-latency SPS rewrite when SPS declares B-frame reordering and returns exact-sized buffers when rewriting", () => {
+    // 1. SPS declaring max_num_reorder_frames = 2 MUST NOT be rewritten to 0.
+    const spsData = H264.GetFirstNALUOfType(SAMPLE_SPS_FRAME, H264NaluType.SPS)!;
+    const bFrameSps = new SPS(spsData);
+    bFrameSps.vui_parameters_present_flag = 1;
+    bFrameSps.bitstream_restriction_flag = 1;
+    bFrameSps.max_num_reorder_frames = 2;
+    bFrameSps.max_dec_frame_buffering = 4;
+    const rawSps = new Uint8Array(256);
+    const writer = new BitstreamWriter(rawSps);
+    bFrameSps.writeToBitstream(writer);
+    writer.finish();
+    const bFrameKey = new Uint8Array([
+      0x00,
+      0x00,
+      0x01,
+      ...rawSps.subarray(0, writer.bytesWritten()),
+      0x00,
+      0x00,
+      0x01,
+      0x65,
+      0x88,
+    ]);
+    expect(H264.HasBFrames(bFrameKey)).toBe(true);
+    expect(H264.RewriteForLowLatencyDecoding(bFrameKey)).toBeUndefined();
+
+    // 2. Single-SPS rewrite returns exact-sized Uint8Array (zero-copy transferable).
+    const rewritten = H264.RewriteForLowLatencyDecoding(SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME);
+    expect(rewritten).toBeDefined();
+    expect(rewritten!.byteOffset).toBe(0);
+    expect(rewritten!.byteLength).toBe(rewritten!.buffer.byteLength);
+
+    // 3. Duplicate-SPS rewrite removes duplicate and still returns exact-sized Uint8Array.
+    const duplicateSpsFrame = new Uint8Array([
+      ...SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME.subarray(0, 10),
+      ...SAMPLE_NON_LOW_LATENCY_SPS_IDR_FRAME,
+    ]);
+    const rewrittenDup = H264.RewriteForLowLatencyDecoding(duplicateSpsFrame);
+    expect(rewrittenDup).toBeDefined();
+    expect(rewrittenDup!.byteOffset).toBe(0);
+    expect(rewrittenDup!.byteLength).toBe(rewrittenDup!.buffer.byteLength);
+    expect(rewrittenDup).toEqual(rewritten);
+  });
 });

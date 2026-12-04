@@ -13,7 +13,10 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
+  useSyncExternalStore,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { DeepPartial } from "ts-essentials";
 
@@ -36,14 +39,22 @@ import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopic
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
 import { reportError } from "@foxglove/studio-base/reportError";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
-import type { SegmentationPanelBridge } from "@foxglove/studio-base/segmentation/imageSource";
+import type {
+  SegmentationMaskOverlaySource,
+  SegmentationPanelBridge,
+} from "@foxglove/studio-base/segmentation/imageSource";
 import { SegmentationHostContext } from "@foxglove/studio-base/segmentation/segmentationHostContext";
 import {
   PlaybackDiagnosticsContext,
   type PanelDiagnostics,
 } from "@foxglove/studio-base/services/playbackDiagnostics";
+import {
+  SyncPresentationContext,
+  type SyncPresentationCoordinator,
+} from "@foxglove/studio-base/services/videoSync";
 import { SaveConfig } from "@foxglove/studio-base/types/panels";
 
+import { FastImagePanel } from "./FastImagePanel";
 import { SceneExtensionConfig } from "./SceneExtensionConfig";
 import { ThreeDeeRender } from "./ThreeDeeRender";
 import { TOPIC_MESSAGE_FREQUENCIES_EXTENSION_DATA_KEY } from "./topicMessageFrequencies";
@@ -51,6 +62,8 @@ import { InterfaceMode } from "./types";
 
 type InitPanelArgs = {
   diagnostics?: PanelDiagnostics;
+  syncCoordinator?: SyncPresentationCoordinator;
+  panelId: string;
   crash: ReturnType<typeof useCrash>;
   forwardedAnalytics: ForwardedAnalytics;
   interfaceMode: InterfaceMode;
@@ -69,6 +82,8 @@ function initPanel(args: InitPanelArgs, context: BuiltinPanelExtensionContext) {
         <ForwardAnalyticsContextProvider forwardedAnalytics={forwardedAnalytics}>
           <ThreeDeeRender
             diagnostics={args.diagnostics}
+            syncCoordinator={args.syncCoordinator}
+            panelId={args.panelId}
             context={context}
             interfaceMode={interfaceMode}
             testOptions={testOptions}
@@ -99,6 +114,7 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
   const { interfaceMode, additionalToolbarIcons, segmentation } = props;
   const crash = useCrash();
   const session = useContext(PlaybackDiagnosticsContext);
+  const syncCoordinator = useContext(SyncPresentationContext);
   const { id: panelId } = usePanelContext();
   const diagnostics = useMemo(
     () => (session ? { session, panelId } : undefined),
@@ -128,6 +144,8 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
     () =>
       initPanel.bind(undefined, {
         diagnostics,
+        syncCoordinator,
+        panelId,
         crash,
         forwardedAnalytics,
         interfaceMode,
@@ -137,6 +155,8 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
       }),
     [
       diagnostics,
+      syncCoordinator,
+      panelId,
       crash,
       forwardedAnalytics,
       interfaceMode,
@@ -159,26 +179,170 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
   );
 }
 
-function ImagePanelAdapter(props: Props) {
+/**
+ * Determines whether an Image panel must escalate to the full Tier-3 WebGL ThreeDeeRender
+ * pipeline. By default (plain images, calibrated 2D images, 2D annotations, brightness/contrast),
+ * Image panels mount the zero-React, zero-per-panel-WebGL `FastImagePanel`.
+ */
+export function shouldUseThreeDeeRenderer(args: {
+  config: Record<string, unknown>;
+  customSceneExtensions?: DeepPartial<SceneExtensionConfig>;
+  hasActiveSegmentationMaskOverlay: boolean;
+}): boolean {
+  const { config, customSceneExtensions, hasActiveSegmentationMaskOverlay } = args;
+  if (customSceneExtensions != undefined) {
+    return true;
+  }
+  if (hasActiveSegmentationMaskOverlay) {
+    return true;
+  }
+  const scene = config.scene as { enableStats?: boolean } | undefined;
+  if (scene?.enableStats === true) {
+    return true;
+  }
+  const imageMode = config.imageMode as { calibrationTopic?: string } | undefined;
+  if (imageMode?.calibrationTopic != undefined) {
+    const topics = config.topics as Record<string, { visible?: boolean } | undefined> | undefined;
+    const hasVisible3DTopic =
+      topics != undefined && Object.values(topics).some((topicCfg) => topicCfg?.visible === true);
+    const layers = config.layers as Record<string, unknown> | undefined;
+    const hasCustomLayers = layers != undefined && Object.keys(layers).length > 0;
+    if (hasVisible3DTopic || hasCustomLayers) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function TierThreeImageAdapterContent(
+  props: Props & {
+    additionalToolbarIcons?: ReactNode;
+    segmentation?: SegmentationPanelBridge;
+  },
+) {
   const topicMessageFrequencies = useTopicPublishFrequencies();
   const extensionData = useMemo(
     () => ({ [TOPIC_MESSAGE_FREQUENCIES_EXTENSION_DATA_KEY]: topicMessageFrequencies }),
     [topicMessageFrequencies],
   );
+  return (
+    <ThreeDeeRenderAdapterContent {...props} interfaceMode="image" extensionData={extensionData} />
+  );
+}
+
+function hasActiveMaskOverlayForTopic(
+  source: SegmentationMaskOverlaySource | undefined,
+  topic: string | undefined,
+  lastKnownMaskLogTimeNsRef: RefObject<string | undefined>,
+): boolean {
+  if (source == undefined || topic == undefined) {
+    lastKnownMaskLogTimeNsRef.current = undefined;
+    return false;
+  }
+  // O(1) hit on the previously observed masked frame (avoids scanning on every brush stroke).
+  const cachedLogTimeNs = lastKnownMaskLogTimeNsRef.current;
+  if (cachedLogTimeNs != undefined && source.frame(topic, cachedLogTimeNs) != undefined) {
+    return true;
+  }
+  if (source.frame(topic, "0") != undefined) {
+    lastKnownMaskLogTimeNsRef.current = "0";
+    return true;
+  }
+  // O(1) probe on the first frame before scanning further.
+  const firstFrame = source.upcoming(topic, "-1", {
+    minFrames: 1,
+    maxFrames: 1,
+    horizonNs: 0n,
+  });
+  if (firstFrame.length > 0) {
+    lastKnownMaskLogTimeNsRef.current = firstFrame[0]!.logTimeNs;
+    return true;
+  }
+  const upcoming = source.upcoming(topic, "-1", {
+    minFrames: 1_000_000,
+    maxFrames: 1_000_000,
+    horizonNs: 0n,
+  });
+  if (upcoming.length > 0) {
+    lastKnownMaskLogTimeNsRef.current = upcoming[0]!.logTimeNs;
+    return true;
+  }
+  lastKnownMaskLogTimeNsRef.current = undefined;
+  return false;
+}
+
+function ImagePanelContent(
+  props: Props & {
+    additionalToolbarIcons?: ReactNode;
+    segmentation?: SegmentationPanelBridge;
+  },
+) {
+  const { injectedFeatures } = useAppContext();
+  const customSceneExtensions = useMemo(() => {
+    if (injectedFeatures == undefined) {
+      return undefined;
+    }
+    return injectedFeatures.availableFeatures[INJECTED_FEATURE_KEYS.customSceneExtensions]
+      ?.customSceneExtensions;
+  }, [injectedFeatures]);
+
+  const segmentation = props.segmentation;
+  const imageTopic = (props.config.imageMode as { imageTopic?: string } | undefined)?.imageTopic;
+  const lastKnownMaskLogTimeNsRef = useRef<string | undefined>(undefined);
+  const prevTopicForMaskCacheRef = useRef<string | undefined>(imageTopic);
+  if (prevTopicForMaskCacheRef.current !== imageTopic) {
+    prevTopicForMaskCacheRef.current = imageTopic;
+    lastKnownMaskLogTimeNsRef.current = undefined;
+  }
+  const subscribeMaskOverlay = useCallback(
+    (onStoreChange: () => void) => segmentation?.maskOverlay.subscribe(onStoreChange) ?? (() => {}),
+    [segmentation],
+  );
+  const getHasActiveMaskOverlay = useCallback(
+    () =>
+      hasActiveMaskOverlayForTopic(
+        segmentation?.maskOverlay.get(),
+        imageTopic,
+        lastKnownMaskLogTimeNsRef,
+      ),
+    [imageTopic, segmentation],
+  );
+  const hasActiveMaskOverlay = useSyncExternalStore(
+    subscribeMaskOverlay,
+    getHasActiveMaskOverlay,
+    () => false,
+  );
+
+  const escalateToThreeDee = shouldUseThreeDeeRenderer({
+    config: props.config,
+    customSceneExtensions,
+    hasActiveSegmentationMaskOverlay: hasActiveMaskOverlay,
+  });
+
+  if (escalateToThreeDee) {
+    return <TierThreeImageAdapterContent {...props} />;
+  }
+
+  return (
+    <FastImagePanel
+      config={props.config}
+      saveConfig={props.saveConfig}
+      onDownloadImage={props.onDownloadImage}
+      additionalToolbarIcons={props.additionalToolbarIcons}
+      segmentation={segmentation}
+    />
+  );
+}
+
+function ImagePanelAdapter(props: Props) {
   // Segmentation is behind a rollout flag and needs a cloud record. Otherwise the Image
   // panel is exactly the plain one: no editor, no per-frame events, no AnnotationService calls.
   const segmentation = useSegmentationEnabled();
 
   if (!segmentation) {
-    return (
-      <ThreeDeeRenderAdapterContent
-        {...props}
-        interfaceMode="image"
-        extensionData={extensionData}
-      />
-    );
+    return <ImagePanelContent {...props} />;
   }
-  return <SegmentationImagePanel {...props} extensionData={extensionData} />;
+  return <SegmentationImagePanel {...props} />;
 }
 
 // The editor is loaded only when it is used (flag on and a cloud record open), so other Image
@@ -204,15 +368,14 @@ const SegmentationImagePanelAdapter = lazy<ImageAdapter>(async () => {
   }
 });
 
-function SegmentationImagePanel(props: Props & { extensionData: Record<string, unknown> }) {
+function SegmentationImagePanel(props: Props) {
   // The workspace's extension provides the host once the editor's core has loaded.
   const host = useContext(SegmentationHostContext);
   const imageTopic = (props.config.imageMode as { imageTopic?: string } | undefined)?.imageTopic;
   const renderPanel = useCallback<RenderImagePanel>(
     ({ additionalToolbarIcons, segmentation }) => (
-      <ThreeDeeRenderAdapterContent
+      <ImagePanelContent
         {...props}
-        interfaceMode="image"
         additionalToolbarIcons={additionalToolbarIcons}
         segmentation={segmentation}
       />

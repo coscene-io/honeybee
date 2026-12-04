@@ -6,7 +6,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 
 import { CoreDataContext } from "@foxglove/studio-base/context/CoreDataContext";
 import { SEGMENTATION_FEATURE_FLAG } from "@foxglove/studio-base/segmentation/featureFlag";
@@ -14,7 +14,7 @@ import { createSegmentationHost } from "@foxglove/studio-base/segmentation/segme
 import { SegmentationHostContext } from "@foxglove/studio-base/segmentation/segmentationHostContext";
 import { createCoreDataSourceStore } from "@foxglove/studio-base/segmentation/testing/coreDataSource";
 
-import { ImagePanel } from "./index";
+import { ImagePanel, shouldUseThreeDeeRenderer } from "./index";
 
 jest.mock("./ThreeDeeRender", () => ({ ThreeDeeRender: () => ReactNull }));
 jest.mock("./SceneExtensionConfig", () => ({}));
@@ -22,6 +22,14 @@ jest.mock("@foxglove/studio-base/components/PanelExtensionAdapter/mountPanel", (
   mountPanel: jest.fn(),
 }));
 const mockAdapterProps = jest.fn();
+const mockFastImagePanelProps = jest.fn();
+
+jest.mock("./FastImagePanel", () => ({
+  FastImagePanel: (props: Record<string, unknown>) => {
+    mockFastImagePanelProps(props);
+    return <div data-testid="image-renderer" />;
+  },
+}));
 
 jest.mock("@foxglove/studio-base/components/Panel", () => ({
   __esModule: true,
@@ -33,7 +41,7 @@ jest.mock("@foxglove/studio-base/components/PanelContext", () => ({
 jest.mock("@foxglove/studio-base/components/PanelExtensionAdapter", () => ({
   PanelExtensionAdapter: (props: Record<string, unknown>) => {
     mockAdapterProps(props);
-    return <div data-testid="image-renderer" />;
+    return <div data-testid="three-dee-image-renderer" />;
   },
 }));
 jest.mock("@foxglove/studio-base/hooks/useTopicPublishFrequences", () => ({
@@ -65,7 +73,8 @@ const Image = ImagePanel as unknown as (props: {
 function renderOnSource(
   source?: Parameters<typeof createCoreDataSourceStore>[0],
   hostStatus: "available" | "loading" = "available",
-): void {
+  config: Record<string, unknown> = { imageMode: { imageTopic: "/camera" } },
+): { host: ReturnType<typeof createSegmentationHost> | undefined } {
   // The workspace extension supplies the host once the flag is on; here the test does.
   const host =
     hostStatus === "available" && window.cosConfig ? createSegmentationHost() : undefined;
@@ -73,15 +82,18 @@ function renderOnSource(
   render(
     <CoreDataContext.Provider value={core}>
       <SegmentationHostContext.Provider value={host}>
-        <Image config={{ imageMode: { imageTopic: "/camera" } }} saveConfig={jest.fn()} />
+        <Image config={config} saveConfig={jest.fn()} />
       </SegmentationHostContext.Provider>
     </CoreDataContext.Provider>,
   );
+  return { host };
 }
 
 describe("Image panel rollout gate", () => {
   afterEach(() => {
     window.cosConfig = undefined;
+    mockAdapterProps.mockClear();
+    mockFastImagePanelProps.mockClear();
   });
 
   it("stays the plain Image panel while the flag is off", () => {
@@ -89,7 +101,7 @@ describe("Image panel rollout gate", () => {
     expect(screen.getByTestId("image-renderer")).toBeTruthy();
     expect(screen.queryByTestId("segmentation-entry")).toBeNull();
     expect(screen.queryByTestId("segmentation-panel-overlay")).toBeNull();
-    const props = mockAdapterProps.mock.calls.at(-1)![0] as Record<string, unknown>;
+    const props = mockFastImagePanelProps.mock.calls.at(-1)![0] as Record<string, unknown>;
     expect(props.additionalToolbarIcons).toBeUndefined();
   });
 
@@ -111,7 +123,7 @@ describe("Image panel rollout gate", () => {
     expect(screen.queryByTestId("segmentation-entry")).toBeNull();
     expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
     expect(screen.getByTestId("segmentation-panel-overlay")).toBeTruthy();
-    const props = mockAdapterProps.mock.calls.at(-1)![0] as Record<string, unknown>;
+    const props = mockFastImagePanelProps.mock.calls.at(-1)![0] as Record<string, unknown>;
     expect(props.additionalToolbarIcons).toBeDefined();
   });
 
@@ -125,5 +137,93 @@ describe("Image panel rollout gate", () => {
     });
     expect(screen.getByTestId("image-renderer")).toBeTruthy();
     expect(screen.queryByTestId("segmentation-entry")).toBeNull();
+  });
+
+  it("escalates dynamically to Tier-3 ThreeDeeRender when segmentation maskOverlay becomes active", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const { host } = renderOnSource();
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    expect(screen.getByTestId("image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+
+    act(() => {
+      host!.maskOverlay.set({
+        frame: () => undefined,
+        upcoming: (topic) =>
+          topic === "/camera"
+            ? [
+                {
+                  id: 1,
+                  topic: "/camera",
+                  logTimeNs: "1000",
+                  width: 64,
+                  height: 64,
+                  instanceIds: ["inst-1"],
+                  counts: ["0"],
+                },
+              ]
+            : [],
+      });
+    });
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("image-renderer")).toBeNull();
+
+    act(() => {
+      host!.maskOverlay.set(undefined);
+    });
+    expect(screen.getByTestId("image-renderer")).toBeTruthy();
+  });
+
+  it("evaluates shouldUseThreeDeeRenderer escalation rules accurately", () => {
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0", calibrationTopic: "/cam0/info" } },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: {
+          imageMode: { imageTopic: "/cam0", calibrationTopic: "/cam0/info" },
+          topics: { "/lidar": { visible: true } },
+        },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: {
+          imageMode: { imageTopic: "/cam0", calibrationTopic: "/cam0/info" },
+          layers: { grid1: { layerId: "foxglove.Grid" } },
+        },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0" }, scene: { enableStats: true } },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0" } },
+        customSceneExtensions: {},
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0" } },
+        hasActiveSegmentationMaskOverlay: true,
+      }),
+    ).toBe(true);
   });
 });
