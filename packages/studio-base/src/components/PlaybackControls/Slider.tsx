@@ -12,6 +12,7 @@ import { makeStyles } from "tss-react/mui";
 import type { Time } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
+  selectPresentedTime,
   useMessagePipeline,
   useMessagePipelineGetter,
   useMessagePipelineSubscribe,
@@ -124,7 +125,7 @@ function RenderSlider({
   const [, setVisibilityTick] = useState(0);
 
   const fraction = computeIndicatorFraction(
-    getMessagePipeline().playerState.activeData?.currentTime,
+    selectPresentedTime(getMessagePipeline()),
     startTime,
     viewport,
     previewSeconds,
@@ -134,7 +135,7 @@ function RenderSlider({
 
   useLayoutEffect(() => {
     const nextFraction = computeIndicatorFraction(
-      getMessagePipeline().playerState.activeData?.currentTime,
+      selectPresentedTime(getMessagePipeline()),
       startTime,
       viewport,
       previewSeconds,
@@ -173,9 +174,9 @@ function RenderSlider({
       }
     };
 
-    let lastCurrentTime = getMessagePipeline().playerState.activeData?.currentTime;
+    let lastCurrentTime = selectPresentedTime(getMessagePipeline());
     const unsubscribe = subscribeMessagePipeline((ctx) => {
-      const nextCurrentTime = ctx.playerState.activeData?.currentTime;
+      const nextCurrentTime = selectPresentedTime(ctx);
       if (nextCurrentTime === lastCurrentTime) {
         return;
       }

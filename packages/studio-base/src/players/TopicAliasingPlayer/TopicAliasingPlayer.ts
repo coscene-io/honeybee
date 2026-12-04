@@ -59,7 +59,6 @@ export class TopicAliasingPlayer implements Player {
   #stateProcessor: IStateProcessor = new NoopStateProcessor();
 
   #lastPlayerState?: PlayerState;
-  #syncBridge?: PlaybackSyncBridge;
 
   // We only want to be emitting one state at a time however we also queue emits from global
   // variable updates which can happen at a different time to new state from the wrapped player. The
@@ -95,7 +94,6 @@ export class TopicAliasingPlayer implements Player {
 
   public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
     if (bridge == undefined) {
-      this.#syncBridge = undefined;
       this.#player.setPlaybackSyncBridge?.(undefined);
       return false;
     }
@@ -147,9 +145,7 @@ export class TopicAliasingPlayer implements Player {
       },
       preparePresentation: async (args) => await bridge.preparePresentation(args),
     };
-    const attached = this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
-    this.#syncBridge = attached ? bridge : undefined;
-    return attached;
+    return this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
   }
 
   public async close(): Promise<void> {
@@ -252,7 +248,6 @@ export class TopicAliasingPlayer implements Player {
     // If we have a new processor we might also have new subscriptions for downstream
     if (shouldReprocess) {
       this.#resetSubscriptions();
-      this.#syncBridge?.onDiscontinuity("reset-iterator");
     }
 
     // Re-process the last player state if the processor has changed since we might have new downstream topics
@@ -298,7 +293,6 @@ export class TopicAliasingPlayer implements Player {
         if (this.#stateProcessor !== stateProcessor) {
           this.#stateProcessor = stateProcessor;
           this.#resetSubscriptions();
-          this.#syncBridge?.onDiscontinuity("reset-iterator");
         }
       }
 

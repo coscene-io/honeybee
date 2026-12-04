@@ -45,6 +45,7 @@ import { createMessagePipelineStore, defaultPlayerState } from "./store";
 import type { MessagePipelineContext } from "./types";
 
 export type { MessagePipelineContext };
+export { selectPresentedTime } from "./types";
 
 const EMPTY_GLOBAL_VARIABLES: GlobalVariables = Object.freeze({});
 

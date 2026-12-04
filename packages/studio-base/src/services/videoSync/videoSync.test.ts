@@ -232,6 +232,28 @@ describe("videoSync pipeline", () => {
   });
 
   describe("PresentationScheduler", () => {
+    it("accounts for fractional wall-clock steps at 5x", () => {
+      const coordinator = new SyncPresentationCoordinator();
+      let cursor = 0n;
+      for (let i = 0; i < 100; i++) {
+        cursor = coordinator.planNextTarget({
+          fromTimeNs: cursor,
+          untilTimeNs: 20_000n * MS,
+          elapsedWallMs: 18,
+          targetSpeed: 5,
+        });
+      }
+      expect(Math.abs(Number(cursor / MS) - 9000)).toBeLessThan(84);
+      coordinator.dispose();
+    });
+
+    it.each([0.01, 0.02, 0.05, 0.1, 0.2])("preserves %sx at the normal commit cadence", (speed) => {
+      const scheduler = new PresentationScheduler();
+      scheduler.setTargetSpeed(speed);
+      expect(scheduler.computeMediaStepMs() / scheduler.getTargetCommitIntervalMs()).toBeCloseTo(
+        speed,
+      );
+    });
     it("computes adaptive effectiveMaxSkewMs and smoothly adapts 5x overload without oscillation", () => {
       expect(computeEffectiveMaxSkewMs(100, 30)).toBe(100);
       expect(computeEffectiveMaxSkewMs(100, 10)).toBe(250);
@@ -630,6 +652,42 @@ describe("videoSync pipeline", () => {
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
 
+    it("only replays a corrupt source frame once even when replay assigns new sequence numbers", async () => {
+      const decoder = new MockStreamDecoder();
+      const coordinator = new SyncPresentationCoordinator({ decoderFactory: () => decoder });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p", "/cam");
+      await flushMicrotasks();
+      const epoch = coordinator.onDiscontinuity("reset-iterator", 0n);
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: [makeH264Event("/cam", 0, "key")],
+        sourceWatermarkNs: 1n,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks();
+      const fail = async () => {
+        const batch = decoder.submittedBatches.at(-1)!;
+        decoder.send({
+          type: "decoder-error",
+          epoch: batch.epoch,
+          frameSeq: batch.chunks[0]!.frameSeq,
+          message: "invalid keyframe",
+        });
+        await flushMicrotasks(16);
+      };
+      try {
+        await fail();
+        const replayCount = decoder.submittedBatches.length;
+        expect(replayCount).toBe(2);
+        await fail();
+        expect(decoder.submittedBatches).toHaveLength(replayCount);
+      } finally {
+        coordinator.dispose();
+        (console.warn as jest.Mock).mockClear();
+      }
+    });
+
     it("automatically recovers from QuotaExceededError (codec-reclaimed) via warm GOP cache", async () => {
       const nowMs = 1000;
       let decoder!: MockStreamDecoder;
@@ -783,15 +841,56 @@ describe("videoSync pipeline", () => {
   });
 
   describe("Scenario 4: Commit barrier, multi-panel clone, seek-while-playing, regression, hidden-tab fallback, & feature flag", () => {
+    it("delivers the displayed camera to a second panel opened while paused", async () => {
+      const decoder = new MockStreamDecoder();
+      const coordinator = new SyncPresentationCoordinator({ decoderFactory: () => decoder });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("first", "/cam");
+      await flushMicrotasks();
+      const epoch = coordinator.onDiscontinuity("reset-iterator", 0n);
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: [makeH264Event("/cam", 0, "key")],
+        sourceWatermarkNs: 10n * MS,
+        sourceExhausted: false,
+      });
+      const first = await coordinator.preparePresentation({
+        epoch,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 10n * MS,
+        untilTimeNs: 20n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(first.action).toBe("commit");
+      if (first.action !== "commit") {
+        throw new Error("missing initial commit");
+      }
+      closeSlotIfNeeded(coordinator.claimCommitSlot(first.commitId, "first", "/cam"));
+      const received = jest.fn();
+      coordinator.registerParticipant("second", "/cam", {
+        onDirectCommit: ({ commitId }) => {
+          const frame = coordinator.claimCommitSlot(commitId, "second", "/cam");
+          received(frame?.status === "ready" && frame.frame != undefined);
+          closeSlotIfNeeded(frame);
+        },
+      });
+      await flushMicrotasks(32);
+      expect(received).toHaveBeenCalledWith(true);
+      coordinator.dispose();
+    });
+
     it("shares 1 worker across 2 panels, flushes atomically in 1 rAF, prunes dropouts, and cleans unclaimed frames on 50ms timeout", async () => {
       const nowMs = 1000;
       const createdDecoders: MockStreamDecoder[] = [];
       const rafCallbacks: Array<() => void> = [];
       let nextRafId = 1;
 
+      const presented = jest.fn();
       const diagnostics = new PlaybackDiagnostics();
       const coordinator = new SyncPresentationCoordinator({
         diagnostics,
+        onPresented: presented,
         now: () => nowMs,
         decoderFactory: () => {
           const dec = new MockStreamDecoder(() => nowMs);
@@ -841,7 +940,7 @@ describe("videoSync pipeline", () => {
       expect(coordinator.getPendingCommitIdForPanel("p1")).toBe(res.commitId);
       expect(coordinator.getPendingCommitIdForPanel("p2")).toBe(res.commitId);
 
-      // Both panels claim independent VideoFrames (cloned for p1, transferred for p2).
+      // Both panels claim independent VideoFrames (sharing the same decoded surface).
       const s1 = coordinator.claimCommitSlot(res.commitId, "p1", "/cam0")!;
       const s2 = coordinator.claimCommitSlot(res.commitId, "p2", "/cam0")!;
       expect(s1.status).toBe("ready");
@@ -862,18 +961,20 @@ describe("videoSync pipeline", () => {
       // Both staged -> ONE shared rAF scheduled!
       expect(rafCallbacks.length).toBe(1);
       expect(drawOrder).toEqual([]);
+      expect(presented).not.toHaveBeenCalled();
 
       // Fire the single shared rAF -> both panels draw synchronously back-to-back!
       rafCallbacks.shift()!();
       await Promise.all([p1Done, p2Done]);
       expect(drawOrder).toEqual(["p1", "p2"]);
+      expect(presented).toHaveBeenCalledWith(10n * MS);
       expect(coordinator.isCommitSettled(res.commitId)).toBe(true);
       expect(coordinator.getPendingCommitIdForPanel("p1")).toBeUndefined();
 
       closeSlotIfNeeded(s1);
       closeSlotIfNeeded(s2);
 
-      // Test 50ms barrier timeout when p2 never stages: p1 flushes and p2's unclaimed frame closes!
+      // Test 50ms barrier timeout when p2 never stages: the entire commit is cancelled and neither panel draws.
       coordinator.pushLookaheadMessages({
         epoch,
         videoMessages: [makeH264Event("/cam0", 33, "delta")],
@@ -903,7 +1004,9 @@ describe("videoSync pipeline", () => {
           rafCallbacks.shift()!();
         }
         await waitP1;
-        expect(p1Drawn).toBe(true);
+        expect(p1Drawn).toBe(false);
+        expect(presented).toHaveBeenCalledTimes(1);
+        expect(coordinator.isCommitCancelled(res2.commitId)).toBe(true);
         expect(diagnostics.barrierTimeoutDrops).toBe(1);
         closeSlotIfNeeded(p1Slot);
       }

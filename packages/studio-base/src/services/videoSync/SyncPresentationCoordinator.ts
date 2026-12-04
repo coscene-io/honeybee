@@ -78,6 +78,7 @@ type PausedSeekState = {
 
 export type SyncPresentationCoordinatorOptions = {
   config?: Partial<SyncCoordinatorConfig>;
+  onPresented?: (timeNs: bigint) => void;
   diagnostics?: PlaybackDiagnostics;
   startTimeNs?: () => bigint | undefined;
   subscribeMessageRange?: SubscribeMessageRangeFn;
@@ -97,6 +98,7 @@ export type SyncPresentationCoordinatorOptions = {
  */
 export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   #config: SyncCoordinatorConfig;
+  readonly #onPresented?: (timeNs: bigint) => void;
   readonly #diagnostics?: PlaybackDiagnostics;
   readonly #startTimeNs?: () => bigint | undefined;
   readonly #subscribeMessageRange?: SubscribeMessageRangeFn;
@@ -126,6 +128,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   #lastKnownTimeNs: bigint | undefined;
   #pausedSeek: PausedSeekState | undefined;
   #plannedTargetsNs: bigint[] = [];
+  #targetRemainderNs = 0n;
 
   readonly #pendingCommits = new Map<number, PendingCommit>();
   readonly #cancelledCommitIds = new Set<number>();
@@ -139,6 +142,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       ...DEFAULT_SYNC_COORDINATOR_CONFIG,
       ...options.config,
     };
+    this.#onPresented = options.onPresented;
     this.#diagnostics = options.diagnostics;
     this.#startTimeNs = options.startTimeNs;
     this.#subscribeMessageRange = options.subscribeMessageRange;
@@ -283,18 +287,24 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     panelsForTopic.add(panelId);
 
-    if (this.isTopicManaged(topic) && !this.#tracks.has(topic)) {
-      const track = this.#createTrack(topic);
+    if (this.isTopicManaged(topic)) {
+      const track = this.#tracks.get(topic) ?? this.#createTrack(topic);
       // If a panel joins while paused at a known timestamp, immediately recover that frame via seek.
       if (!this.#isPlaying && this.#lastKnownTimeNs != undefined) {
-        track.onDiscontinuity(this.#epoch, "seek", this.#lastKnownTimeNs);
-        track.onSeekBackfill(this.#epoch, this.#lastKnownTimeNs, []);
         this.#pausedSeek = {
           epoch: this.#epoch,
           targetTimeNs: this.#lastKnownTimeNs,
           source: "late-join",
           committed: false,
         };
+        const previousFrame = track.getLastCommittedEvent();
+        track.onDiscontinuity(this.#epoch, "seek", this.#lastKnownTimeNs);
+        track.onSeekBackfill(
+          this.#epoch,
+          this.#lastKnownTimeNs,
+          previousFrame == undefined ? [] : [previousFrame],
+        );
+        this.#tryCommitPausedSeek();
       }
     }
   }
@@ -377,6 +387,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     this.#pausedSeek = undefined;
     this.#plannedTargetsNs = [];
+    this.#targetRemainderNs = 0n;
     this.#panelLastFrameSeq.clear();
     this.#cancelAllPendingCommits();
     this.#diagnostics?.resetSyncCommitClock();
@@ -414,6 +425,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     const prevSpeed = this.#scheduler.getTargetSpeed();
     this.#scheduler.setTargetSpeed(speed);
     this.#plannedTargetsNs = [];
+    this.#targetRemainderNs = 0n;
     this.#diagnostics?.resetSyncCommitClock();
 
     // If slowing down after high-speed playback where intermediate frames were submitted with
@@ -443,6 +455,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.#scheduler.setTargetSpeed(speed);
     }
     if (isPlaying && !wasPlaying) {
+      this.#targetRemainderNs = 0n;
       this.#pausedSeek = undefined;
       this.#diagnostics?.resetSyncCommitClock();
       playbackPerformanceMetrics.beginPlaybackWindow({
@@ -469,6 +482,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     if (targetSpeed !== this.#scheduler.getTargetSpeed()) {
       this.#scheduler.setTargetSpeed(targetSpeed);
       this.#plannedTargetsNs = [];
+      this.#targetRemainderNs = 0n;
     }
 
     // Keep any already-planned targets strictly ahead of `fromTimeNs` so we snap to pre-decoded
@@ -489,7 +503,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     const effectiveSpeed = this.#scheduler.getEffectiveSpeed();
     const safeElapsedMs = Number.isFinite(elapsedWallMs) ? Math.max(0, elapsedWallMs) : 0;
     const rangeMs = Math.min(safeElapsedMs * effectiveSpeed, 300);
-    const desiredRaw = fromTimeNs + BigInt(Math.max(1, Math.round(rangeMs * 1e6)));
+    const desiredRaw =
+      fromTimeNs + BigInt(Math.max(1, Math.round(rangeMs * 1e6))) + this.#targetRemainderNs;
     const desiredNs = desiredRaw <= untilTimeNs ? desiredRaw : untilTimeNs;
 
     // Normally commit T_1; if wall time lagged past T_2, jump cleanly to the highest already-planned T_k <= desiredNs.
@@ -501,6 +516,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         break;
       }
     }
+    // Carry fractional steps across ticks; rounding 18 ms down to a 16.7 ms target
+    // on every tick permanently undershoots the requested speed even with ready frames.
+    const remainder = desiredNs - chosen;
+    this.#targetRemainderNs =
+      remainder > stepNs ? stepNs : remainder < -stepNs ? -stepNs : remainder;
     return chosen;
   }
 
@@ -765,7 +785,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       commit.barrierTimer = undefined;
       if (!commit.settled) {
         this.#diagnostics?.recordBarrierTimeoutDrop();
-        this.#scheduleSharedFlush(commit);
+        this.#cancelCommit(commit);
       }
     }, this.#config.commitStageBarrierTimeoutMs);
   }
@@ -868,7 +888,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           commit.barrierTimer = undefined;
           if (!commit.settled) {
             this.#diagnostics?.recordBarrierTimeoutDrop();
-            this.#scheduleSharedFlush(commit);
+            this.#cancelCommit(commit);
           }
         }, this.#config.commitStageBarrierTimeoutMs);
       }
@@ -924,6 +944,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.#disposed = true;
     this.#pausedSeek = undefined;
     this.#plannedTargetsNs = [];
+    this.#targetRemainderNs = 0n;
     this.#cancelAllPendingCommits();
     for (const track of this.#tracks.values()) {
       track.dispose();
@@ -1090,9 +1111,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     hadGroupHold: boolean;
   }): number {
     const { targetTimeNs, untilTimeNs, epoch, nowMs, commitWallMs, hadGroupHold } = args;
-    // Ensure any previous stale unsettled commit is flushed cleanly before allocating the next one.
+    // Never draw a partial group when a newer target supersedes it.
     if (this.#pendingCommits.size > 0) {
-      this.#settleAllPendingCommits();
+      this.#cancelAllPendingCommits();
     }
 
     const commitId = ++this.#nextCommitId;
@@ -1272,8 +1293,6 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
 
     const run = () => {
-      commit.flushRafId = undefined;
-      commit.flushTimer = undefined;
       this.#flushCommit(commit);
     };
 
@@ -1340,6 +1359,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         entry.resolve();
       }
     }
+    this.#onPresented?.(commit.targetTimeNs);
   }
 
   #cancelCommit(commit: PendingCommit): void {
@@ -1347,6 +1367,12 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
     commit.settled = true;
+    this.#panelLastFrameSeq.clear();
+    if (commit.dispatched) {
+      for (const track of this.#tracks.values()) {
+        track.discardUnpresentedFrame();
+      }
+    }
     this.#cancelledCommitIds.add(commit.commitId);
     if (this.#cancelledCommitIds.size > 64) {
       const oldest = this.#cancelledCommitIds.values().next().value;
@@ -1393,13 +1419,6 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   #cancelAllPendingCommits(): void {
     for (const commit of [...this.#pendingCommits.values()]) {
       this.#cancelCommit(commit);
-    }
-    this.#latestDispatchedCommitId = undefined;
-  }
-
-  #settleAllPendingCommits(): void {
-    for (const commit of [...this.#pendingCommits.values()]) {
-      this.#flushCommit(commit);
     }
     this.#latestDispatchedCommitId = undefined;
   }

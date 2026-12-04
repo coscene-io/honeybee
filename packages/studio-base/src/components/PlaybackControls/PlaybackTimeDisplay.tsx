@@ -20,6 +20,7 @@ import { Time } from "@foxglove/rostime";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import {
   MessagePipelineContext,
+  selectPresentedTime,
   useMessagePipeline,
   useMessagePipelineGetter,
   useMessagePipelineSubscribe,
@@ -38,8 +39,7 @@ type Props = {
 const selectIsPlaying = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.isPlaying;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
-const selectHasCurrentTime = (ctx: MessagePipelineContext) =>
-  ctx.playerState.activeData?.currentTime != undefined;
+const selectHasCurrentTime = (ctx: MessagePipelineContext) => selectPresentedTime(ctx) != undefined;
 const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
 
 function PlaybackTimeDisplay(props: Props): React.JSX.Element {
@@ -55,15 +55,15 @@ function PlaybackTimeDisplay(props: Props): React.JSX.Element {
   const appTimeFormat = usePlaybackTimeFormat();
 
   const getCurrentTime = useCallback(
-    () => getMessagePipeline().playerState.activeData?.currentTime,
+    () => selectPresentedTime(getMessagePipeline()),
     [getMessagePipeline],
   );
 
   const subscribeCurrentTime = useCallback(
     (listener: (time: Time | undefined) => void) => {
-      let lastTime = getMessagePipeline().playerState.activeData?.currentTime;
+      let lastTime = selectPresentedTime(getMessagePipeline());
       return subscribeMessagePipeline((ctx) => {
-        const nextTime = ctx.playerState.activeData?.currentTime;
+        const nextTime = selectPresentedTime(ctx);
         if (nextTime !== lastTime) {
           lastTime = nextTime;
           listener(nextTime);

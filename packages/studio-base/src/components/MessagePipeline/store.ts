@@ -13,7 +13,7 @@ import { createStore } from "zustand";
 
 import { Condvar } from "@foxglove/den/async";
 import Log from "@foxglove/log";
-import { toNanoSec } from "@foxglove/rostime";
+import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import type { Immutable, MessageEvent } from "@foxglove/studio";
 import {
   makeSubscriptionMemoizer,
@@ -131,6 +131,9 @@ export function createMessagePipelineStore({
       const coordinator = new SyncPresentationCoordinator({
         config: getSyncConfig?.(),
         diagnostics,
+        onPresented: (timeNs) => {
+          set((state) => ({ public: { ...state.public, presentedTime: fromNanoSec(timeNs) } }));
+        },
         startTimeNs: () => {
           const startTime = get().public.playerState.activeData?.startTime;
           return startTime != undefined ? toNanoSec(startTime) : undefined;
@@ -187,6 +190,7 @@ export function createMessagePipelineStore({
             public: {
               ...prev.public,
               playerState: defaultPlayerState(),
+              presentedTime: undefined,
               messageEventsBySubscriberId: new Map(),
               subscriptions: [],
               sortedTopics: [],
@@ -533,6 +537,10 @@ function updatePlayerStateAction(
   const newPublicState = {
     ...prevState.public,
     playerState: action.playerState,
+    presentedTime:
+      prevState.syncCoordinator?.isActive() === true && action.playerState.activeData != undefined
+        ? (prevState.public.presentedTime ?? prevState.public.playerState.activeData?.currentTime)
+        : undefined,
     messageEventsBySubscriberId: messagesBySubscriberId,
   };
   const topics = action.playerState.activeData?.topics;

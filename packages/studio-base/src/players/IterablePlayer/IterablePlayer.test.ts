@@ -23,6 +23,7 @@ import {
   PlayerPresence,
   PlayerState,
 } from "@foxglove/studio-base/players/types";
+import { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
 import {
@@ -1870,5 +1871,81 @@ describe("IterablePlayer", () => {
     expect(pushedReceiveMs).toEqual([110, 150, 220, 300]);
 
     await player.close();
+  });
+});
+
+describe("inclusive final timestamp", () => {
+  it.each([false, true])("passes all three final messages with sync=%s", async (enabled) => {
+    class EndSource extends TestSource {
+      public override async initialize() {
+        const base = await super.initialize();
+        return {
+          ...base,
+          topics: [{ name: "/cam", schemaName: "example" }],
+          end: { sec: 0, nsec: 400_000_000 },
+        };
+      }
+      public override async *messageIterator(
+        args: MessageIteratorArgs,
+      ): AsyncIterableIterator<Readonly<IteratorResult>> {
+        for (const [id, time] of [
+          [0, 150],
+          [1, 400],
+          [2, 400],
+          [3, 400],
+        ] as const) {
+          const t = { sec: 0, nsec: time * 1_000_000 };
+          if (args.start != undefined && compare(t, args.start) < 0) {
+            continue;
+          }
+          if (args.end != undefined && compare(t, args.end) > 0) {
+            continue;
+          }
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic: "/cam",
+              schemaName: "example",
+              receiveTime: t,
+              sizeInBytes: 8,
+              message: { id },
+            },
+          };
+        }
+      }
+    }
+    const player = new IterablePlayer({
+      source: new EndSource(),
+      enablePreload: false,
+      sourceId: "test",
+    });
+    const coordinator = new SyncPresentationCoordinator();
+    const received: number[] = [];
+    if (enabled) {
+      // Exercise the synchronized iterator without a browser video decoder.
+      jest.spyOn(coordinator, "isActive").mockReturnValue(true);
+      player.setPlaybackSyncBridge(coordinator);
+    }
+    let states = 0;
+    let done = false;
+    player.setListener(async (s) => {
+      states++;
+      for (const m of s.activeData?.messages ?? []) {
+        received.push((m.message as { id: number }).id);
+      }
+      if (s.activeData?.currentTime.nsec === 400_000_000 && !s.activeData.isPlaying) {
+        done = true;
+      }
+    });
+    player.setSubscriptions([{ topic: "/cam" }]);
+    try {
+      await waitFor(() => states >= 4);
+      player.startPlayback();
+      await waitFor(() => done);
+      expect(received).toEqual([0, 1, 2, 3]);
+    } finally {
+      await player.close();
+      coordinator.dispose();
+    }
   });
 });

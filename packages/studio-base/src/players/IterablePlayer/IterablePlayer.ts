@@ -1461,7 +1461,8 @@ export class IterablePlayer implements Player {
         isStillSameTick() &&
         this.#lookaheadQueue.length === 0 &&
         (pendingIndex < pendingResults.length ||
-          (!this.#sourceExhausted && (phase1WatermarkNs == undefined || phase1WatermarkNs < endNs)))
+          (!this.#sourceExhausted &&
+            (phase1WatermarkNs == undefined || phase1WatermarkNs <= endNs)))
       ) {
         if (pendingIndex === pendingResults.length && this.#lastStamp != undefined) {
           updatePhase1Watermark(toNanoSec(this.#lastStamp));
@@ -1615,7 +1616,7 @@ export class IterablePlayer implements Player {
         isDrainActive() &&
         !this.#sourceExhausted &&
         tickIterator != undefined &&
-        (batchWatermarkNs == undefined || batchWatermarkNs < decodeHorizonNs) &&
+        (batchWatermarkNs == undefined || batchWatermarkNs <= decodeHorizonNs) &&
         this.#lookaheadQueue.length + batchAll.length < lookaheadCfg.maxLookaheadMsgs &&
         this.#lookaheadBytes + batchBytes < lookaheadCfg.maxLookaheadBytes &&
         this.#bufferImpl.hasBufferedResult()
@@ -1761,9 +1762,12 @@ export class IterablePlayer implements Player {
       return;
     }
 
-    // Record #lastTickMillis AFTER preparePresentation so Group Hold wait time does NOT inflate
-    // the next tick's elapsedWallMs into a catch-up leap!
-    this.#lastTickMillis = performance.now();
+    // Include normal preparation work in the playback clock, but never accumulate a
+    // long Group Hold as catch-up debt on the next tick.
+    this.#lastTickMillis = Math.max(
+      tickStartMs,
+      performance.now() - lookaheadCfg.targetCommitIntervalMs,
+    );
     this.#presence = PlayerPresence.PRESENT;
     this.#currentTime = fromNanoSec(presentationResult.targetTimeNs);
     this.#messages = msgEvents;

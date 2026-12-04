@@ -422,7 +422,7 @@ describe("TopicAliasingPlayer", () => {
     ]);
   });
 
-  it("expands video lookahead and backfill messages 1-to-many through setPlaybackSyncBridge and resets on alias change", async () => {
+  it("expands video lookahead and backfill messages 1-to-many through setPlaybackSyncBridge without advancing the player-owned epoch", async () => {
     const fakePlayer = new FakePlayer();
     let attachedBridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0];
     Object.assign(fakePlayer, {
@@ -502,9 +502,9 @@ describe("TopicAliasingPlayer", () => {
       expect.arrayContaining(["/cam_raw"]),
     );
 
-    // Enable 1-to-many alias (/cam_raw -> /cam_a, /cam_b): notifies reset-iterator!
+    // Aliasing an unsubscribed topic must not invalidate the epoch owned by the player.
     player.setGlobalVariables({ enableSecondAlias: true });
-    expect(discontinuities).toContain("reset-iterator");
+    expect(discontinuities).toEqual([]);
 
     const sampleEvent = {
       topic: "/cam_raw",

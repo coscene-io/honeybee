@@ -33,6 +33,7 @@ import HoverableIconButton from "@foxglove/studio-base/components/HoverableIconB
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
+  selectPresentedTime,
   useMessagePipeline,
   useMessagePipelineGetter,
   useMessagePipelineSubscribe,
@@ -248,8 +249,7 @@ const useStyles = makeStyles()((theme) => ({
 const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
-const selectHasCurrentTime = (ctx: MessagePipelineContext) =>
-  ctx.playerState.activeData?.currentTime != undefined;
+const selectHasCurrentTime = (ctx: MessagePipelineContext) => selectPresentedTime(ctx) != undefined;
 const selectPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 const selectEnableList = (store: CoreDataStore) => store.getEnableList();
 const selectProject = (store: CoreDataStore) => store.project;
@@ -613,9 +613,9 @@ export default function Scrubber(props: Props): React.JSX.Element {
       return undefined;
     }
 
-    let lastCurrentTime = getMessagePipeline().playerState.activeData?.currentTime;
+    let lastCurrentTime = selectPresentedTime(getMessagePipeline());
     return subscribeMessagePipeline((ctx) => {
-      const nextTime = ctx.playerState.activeData?.currentTime;
+      const nextTime = selectPresentedTime(ctx);
       if (nextTime === lastCurrentTime) {
         return;
       }
@@ -965,7 +965,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
 
   const getZoomAnchorSec = useCallback((): number | undefined => {
     const start = latestStartTime.current;
-    const current = getMessagePipeline().playerState.activeData?.currentTime;
+    const current = selectPresentedTime(getMessagePipeline());
     if (start == undefined || current == undefined) {
       return undefined;
     }

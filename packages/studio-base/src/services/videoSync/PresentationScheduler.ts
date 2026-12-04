@@ -9,7 +9,6 @@ import type { PlaybackDegradedReason } from "@foxglove/studio-base/services/play
 
 const CADENCE_STEPS_MS = [1000 / 60, 1000 / 30, 50] as const;
 const MAX_MEDIA_STEP_MS = 250;
-const MIN_MEDIA_STEP_MS = 8;
 const MIN_LOOKAHEAD_MEDIA_MS = 150;
 const MAX_LOOKAHEAD_MEDIA_MS = 1500;
 const EWMA_ALPHA_DOWN = 0.25;
@@ -107,7 +106,7 @@ export class PresentationScheduler {
   public computeMediaStepMs(speedOverride?: number): number {
     const speed = speedOverride ?? this.#effectiveSpeed;
     const raw = this.getTargetCommitIntervalMs() * speed;
-    return Math.max(MIN_MEDIA_STEP_MS, Math.min(MAX_MEDIA_STEP_MS, raw));
+    return Math.min(MAX_MEDIA_STEP_MS, raw);
   }
 
   /** Compute lookahead media horizon W_media clamped to [150ms, 1500ms]. */

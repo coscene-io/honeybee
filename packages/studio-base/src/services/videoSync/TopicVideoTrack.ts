@@ -192,7 +192,7 @@ export class TopicVideoTrack {
 
   #recoveringReason: string | undefined;
   #fatalError: string | undefined;
-  #lastErrorFrameSeq: number | undefined;
+  #lastErrorFrame: MessageEvent<CompressedVideo> | undefined;
 
   #diagnosticRun = new VideoRun();
   #lastInspectedReceiveTimeNs: bigint | undefined;
@@ -230,6 +230,10 @@ export class TopicVideoTrack {
 
   public getInflightCount(): number {
     return this.#inflight.size;
+  }
+
+  public getLastCommittedEvent(): MessageEvent<CompressedVideo> | undefined {
+    return this.#lastCommitted?.event;
   }
 
   public getLastCommittedFrameSeq(): number | undefined {
@@ -369,7 +373,7 @@ export class TopicVideoTrack {
     this.#sourceExhausted = false;
     this.#recoveringReason = undefined;
     this.#fatalError = undefined;
-    this.#lastErrorFrameSeq = undefined;
+    this.#lastErrorFrame = undefined;
     this.#throughputSamples.length = 0;
 
     if (reason === "seek" && targetTimeNs != undefined) {
@@ -613,7 +617,7 @@ export class TopicVideoTrack {
 
   /**
    * Build per-panel TopicPresentationSlot objects for an atomic commit at `targetTimeNs`.
-   * Zero-copy VideoFrame transfer for 1 panel; VideoFrame.clone() for >1 panels viewing the same topic.
+   * Independent VideoFrame handles share the underlying decoded surface.
    */
   public commitForPanels(args: {
     targetTimeNs: bigint;
@@ -730,6 +734,15 @@ export class TopicVideoTrack {
     this.#pumpToWorker();
 
     return result;
+  }
+
+  /** A transferred candidate was discarded before it reached the panel. If a later
+   * target needs the same source frame, allow normal GOP recovery to supply it. */
+  public discardUnpresentedFrame(): void {
+    if (this.#lastCommitted != undefined && !this.#ring.hasFrameSeq(this.#lastCommitted.frameSeq)) {
+      this.#nonRetainedSubmitted.add(this.#lastCommitted.frameSeq);
+      this.#lastCommitted = undefined;
+    }
   }
 
   public dispose(): void {
@@ -1287,8 +1300,12 @@ export class TopicVideoTrack {
 
     const failedRecord =
       this.#inflight.get(frameSeq) ?? this.#knownFrames.find((item) => item.frameSeq === frameSeq);
-    const sameCorruptRetry = kind === "decoder-error" && this.#lastErrorFrameSeq === frameSeq;
-    this.#lastErrorFrameSeq = frameSeq;
+    const sameCorruptRetry =
+      kind === "decoder-error" &&
+      failedRecord != undefined &&
+      this.#lastErrorFrame != undefined &&
+      sameVideoFrameMessage(this.#lastErrorFrame, failedRecord.event);
+    this.#lastErrorFrame = kind === "decoder-error" ? failedRecord?.event : undefined;
 
     this.#state = "ERROR_RECOVERING";
     this.#recoveringReason = kind;
