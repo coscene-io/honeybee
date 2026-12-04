@@ -121,7 +121,9 @@ export type TimelineToolbarProps = {
 };
 
 /** Measure this strip, rather than the window: open sidebars also consume toolbar space. */
-export function TimelineToolbar(props: TimelineToolbarProps): React.JSX.Element {
+export const TimelineToolbar = React.memo(function TimelineToolbar(
+  props: TimelineToolbarProps,
+): React.JSX.Element {
   const { onHeightChange } = props;
   const { width, height, ref } = useResizeDetector<HTMLDivElement>({
     observerOptions: { box: "border-box" },
@@ -233,4 +235,4 @@ export function TimelineToolbar(props: TimelineToolbarProps): React.JSX.Element 
       </Popover>
     </>
   );
-}
+});

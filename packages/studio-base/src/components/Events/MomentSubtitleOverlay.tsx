@@ -160,6 +160,8 @@ const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeDat
 const selectEvents = (store: EventsStore) => store.events;
 const selectMomentSubtitle = (store: WorkspaceContextStore) =>
   store.playbackControls.momentSubtitle;
+const selectMomentSubtitleEnabled = (store: WorkspaceContextStore) =>
+  store.playbackControls.momentSubtitle.enabled;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -204,6 +206,14 @@ function isDefaultPosition(position: undefined | MomentSubtitlePosition): boolea
 }
 
 export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
+  const enabled = useWorkspaceStore(selectMomentSubtitleEnabled);
+  if (!enabled) {
+    return ReactNull;
+  }
+  return <ActiveMomentSubtitleOverlay />;
+}
+
+function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
   const { classes, cx } = useStyles();
   const { t } = useTranslation("general");
   const subtitle = useWorkspaceStore(selectMomentSubtitle);

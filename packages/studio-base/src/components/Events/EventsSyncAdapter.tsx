@@ -189,12 +189,15 @@ const selectRecord = (store: CoreDataStore) => store.record;
 const selectRollingEditEnabled = (store: WorkspaceContextStore) =>
   store.playbackControls.rollingEditEnabled;
 
-function LoopedEventPlaybackSync(): ReactNull {
+function ActiveLoopedEventPlaybackSync({
+  loopedEvent,
+}: {
+  loopedEvent: NonNullable<ReturnType<typeof selectLoopedEvent>>;
+}): ReactNull {
   const currentTime = useMessagePipeline(selectCurrentTime);
   const lastSeekTime = useMessagePipeline(selectLastSeekTime);
   const presence = useMessagePipeline(selectPresence);
   const seek = useMessagePipeline(selectSeek);
-  const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
   const setLoopedEvent = useTimelineInteractionState(selectSetLoopedEvent);
   const previousSeekTime = useRef(lastSeekTime);
 
@@ -208,7 +211,7 @@ function LoopedEventPlaybackSync(): ReactNull {
     const hasSeeked = previousSeekTime.current !== lastSeekTime;
     previousSeekTime.current = lastSeekTime;
 
-    if (loopedEvent != undefined && currentTime != undefined && seek != undefined) {
+    if (currentTime != undefined && seek != undefined) {
       if (!isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
         // Playback can overshoot the boundary at high speed; only a seek exits the loop.
         if (hasSeeked) {
@@ -221,6 +224,14 @@ function LoopedEventPlaybackSync(): ReactNull {
   }, [currentTime, lastSeekTime, presence, loopedEvent, seek, setLoopedEvent]);
 
   return ReactNull;
+}
+
+function LoopedEventPlaybackSync(): React.JSX.Element | ReactNull {
+  const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
+  if (loopedEvent == undefined) {
+    return ReactNull;
+  }
+  return <ActiveLoopedEventPlaybackSync loopedEvent={loopedEvent} />;
 }
 
 /**

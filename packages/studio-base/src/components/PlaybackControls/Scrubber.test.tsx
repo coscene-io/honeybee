@@ -1204,3 +1204,36 @@ it("hides and restores a project track without seeking or removing its source Mo
   expect(mockEventsOverlayProps!.trackLayout!.items).toHaveLength(2);
   expect(seek).not.toHaveBeenCalled();
 });
+
+it("advances playback indicator without re-rendering Scrubber toolbar during unzoomed playback", () => {
+  let pipelineStore: MockPipelineStore | undefined;
+  render(
+    <Wrapper eventEnabled>
+      <MessagePipelineStoreProbe
+        onStore={(store) => {
+          pipelineStore = store;
+        }}
+      />
+      <Scrubber onSeek={jest.fn()} />
+    </Wrapper>,
+  );
+
+  expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("10%");
+  const initialToolbarRenders = mockShortcutsHelpButtonRenderCount;
+
+  act(() => {
+    dispatchMockPipelineProps(pipelineStore!, {
+      startTime: { sec: 0, nsec: 0 },
+      endTime: { sec: 10, nsec: 0 },
+      currentTime: { sec: 3, nsec: 0 },
+    });
+    dispatchMockPipelineProps(pipelineStore!, {
+      startTime: { sec: 0, nsec: 0 },
+      endTime: { sec: 10, nsec: 0 },
+      currentTime: { sec: 7, nsec: 0 },
+    });
+  });
+
+  expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("70%");
+  expect(mockShortcutsHelpButtonRenderCount).toBe(initialToolbarRenders);
+});

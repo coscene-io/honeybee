@@ -34,6 +34,8 @@ import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { DiagnosticPreview } from "@foxglove/studio-base/components/PlaybackDiagnostics/DiagnosticPreview";
 import Stack from "@foxglove/studio-base/components/Stack";
@@ -246,7 +248,8 @@ const useStyles = makeStyles()((theme) => ({
 const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
+const selectHasCurrentTime = (ctx: MessagePipelineContext) =>
+  ctx.playerState.activeData?.currentTime != undefined;
 const selectPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 const selectEnableList = (store: CoreDataStore) => store.getEnableList();
 const selectProject = (store: CoreDataStore) => store.project;
@@ -477,7 +480,9 @@ export default function Scrubber(props: Props): React.JSX.Element {
   const playerId = useMessagePipeline(selectPlayerId);
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
-  const currentTime = useMessagePipeline(selectCurrentTime);
+  const hasCurrentTime = useMessagePipeline(selectHasCurrentTime);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const presence = useMessagePipeline(selectPresence);
   const enableList = useCoreData(selectEnableList);
   const project = useCoreData(selectProject);
@@ -587,6 +592,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
   }, [defaultViewport, eventToFocus, focusEvent, setEventToFocus, startTime, visibleEvents]);
 
   const resolvedViewport = viewport ?? defaultViewport;
+  const isZoomed = resolvedViewport != undefined && isViewportZoomed(resolvedViewport);
   const latestViewport = useLatest(resolvedViewport);
   const scrubberRef = useRef<HTMLDivElement | ReactNull>(ReactNull);
   const timelineContentRef = useRef<HTMLDivElement | ReactNull>(ReactNull);
@@ -600,38 +606,58 @@ export default function Scrubber(props: Props): React.JSX.Element {
   // window, page the window so the playhead lands back at its left edge. For forward
   // playback this means the playhead sweeps across the window, and the moment it crosses
   // the right edge the window jumps forward ~one width and the playhead reappears at the
-  // start. Only runs on currentTime changes, so panning/zooming while paused is untouched.
+  // start. Subscribed only while zoomed and only fires on currentTime changes, so unzoomed
+  // playback triggers zero Scrubber re-renders and panning/zooming while paused is untouched.
   useEffect(() => {
-    const currentViewport = latestViewport.current;
-    const start = latestStartTime.current;
-    if (currentViewport == undefined || start == undefined || currentTime == undefined) {
-      return;
-    }
-    // When fully zoomed out the playhead is always visible, so there is nothing to follow.
-    if (!isViewportZoomed(currentViewport)) {
-      return;
+    if (!isZoomed) {
+      return undefined;
     }
 
-    const playheadSec = timelineDurationSeconds(start, currentTime);
-    if (
-      playheadSec >= currentViewport.visibleStartSec &&
-      playheadSec <= currentViewport.visibleEndSec
-    ) {
-      return;
-    }
+    let lastCurrentTime = getMessagePipeline().playerState.activeData?.currentTime;
+    return subscribeMessagePipeline((ctx) => {
+      const nextTime = ctx.playerState.activeData?.currentTime;
+      if (nextTime === lastCurrentTime) {
+        return;
+      }
+      lastCurrentTime = nextTime;
 
-    const visibleDuration = currentViewport.visibleEndSec - currentViewport.visibleStartSec;
-    const nextViewport = clampTimelineViewport({
-      ...currentViewport,
-      visibleStartSec: playheadSec,
-      visibleEndSec: playheadSec + visibleDuration,
+      const currentViewport = latestViewport.current;
+      const start = latestStartTime.current;
+      if (currentViewport == undefined || start == undefined || nextTime == undefined) {
+        return;
+      }
+      if (!isViewportZoomed(currentViewport)) {
+        return;
+      }
+
+      const playheadSec = timelineDurationSeconds(start, nextTime);
+      if (
+        playheadSec >= currentViewport.visibleStartSec &&
+        playheadSec <= currentViewport.visibleEndSec
+      ) {
+        return;
+      }
+
+      const visibleDuration = currentViewport.visibleEndSec - currentViewport.visibleStartSec;
+      const nextViewport = clampTimelineViewport({
+        ...currentViewport,
+        visibleStartSec: playheadSec,
+        visibleEndSec: playheadSec + visibleDuration,
+      });
+
+      setViewport((oldViewport) => {
+        const sourceViewport = oldViewport ?? currentViewport;
+        return viewportEquals(sourceViewport, nextViewport) ? sourceViewport : nextViewport;
+      });
     });
-
-    setViewport((oldViewport) => {
-      const sourceViewport = oldViewport ?? currentViewport;
-      return viewportEquals(sourceViewport, nextViewport) ? sourceViewport : nextViewport;
-    });
-  }, [currentTime, latestViewport, latestStartTime, setViewport]);
+  }, [
+    getMessagePipeline,
+    isZoomed,
+    latestStartTime,
+    latestViewport,
+    setViewport,
+    subscribeMessagePipeline,
+  ]);
 
   const onChange = useCallback(
     (playbackSeconds: number) => {
@@ -937,23 +963,23 @@ export default function Scrubber(props: Props): React.JSX.Element {
     [resolvedViewport],
   );
 
-  const zoomAnchorSec = useMemo(() => {
-    if (startTime == undefined || currentTime == undefined) {
+  const getZoomAnchorSec = useCallback((): number | undefined => {
+    const start = latestStartTime.current;
+    const current = getMessagePipeline().playerState.activeData?.currentTime;
+    if (start == undefined || current == undefined) {
       return undefined;
     }
 
-    return timelineDurationSeconds(startTime, currentTime);
-  }, [currentTime, startTime]);
+    return timelineDurationSeconds(start, current);
+  }, [getMessagePipeline, latestStartTime]);
 
   const disableZoomControls =
-    zoomPercent == undefined ||
-    zoomAnchorSec == undefined ||
-    startTime == undefined ||
-    endTime == undefined;
+    zoomPercent == undefined || !hasCurrentTime || startTime == undefined || endTime == undefined;
 
   const onZoomSliderChange = useCallback(
     (_event: Event, value: number | number[]): void => {
       const currentViewport = latestViewport.current;
+      const zoomAnchorSec = getZoomAnchorSec();
       if (!isTimelineZoomEnabled() || currentViewport == undefined || zoomAnchorSec == undefined) {
         return;
       }
@@ -973,7 +999,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
         return viewportEquals(sourceViewport, nextViewport) ? sourceViewport : nextViewport;
       });
     },
-    [latestViewport, setViewport, zoomAnchorSec],
+    [getZoomAnchorSec, latestViewport, setViewport],
   );
 
   // After a mouse drag on the zoom slider, MUI releases focus to <body>, which sits outside the
@@ -1014,8 +1040,6 @@ export default function Scrubber(props: Props): React.JSX.Element {
   );
 
   // Keyboard zoom: Ctrl/Cmd +/- zoom in/out (anchored at the playhead), Shift+Z resets to fit.
-  const zoomAnchorSecRef = useLatest(zoomAnchorSec);
-
   const zoomTimelineByKey = useCallback(
     (direction: "in" | "out"): void => {
       setViewport((oldViewport) => {
@@ -1024,14 +1048,13 @@ export default function Scrubber(props: Props): React.JSX.Element {
           return oldViewport;
         }
         const anchorSec =
-          zoomAnchorSecRef.current ??
-          (sourceViewport.visibleStartSec + sourceViewport.visibleEndSec) / 2;
+          getZoomAnchorSec() ?? (sourceViewport.visibleStartSec + sourceViewport.visibleEndSec) / 2;
         const deltaY = direction === "in" ? -ZOOM_KEY_WHEEL_DELTA : ZOOM_KEY_WHEEL_DELTA;
         const nextViewport = zoomViewportAtTime(sourceViewport, anchorSec, deltaY);
         return viewportEquals(sourceViewport, nextViewport) ? sourceViewport : nextViewport;
       });
     },
-    [latestViewport, setViewport, zoomAnchorSecRef],
+    [getZoomAnchorSec, latestViewport, setViewport],
   );
 
   // Reset the timeline zoom back to the full recording range.
@@ -1056,8 +1079,6 @@ export default function Scrubber(props: Props): React.JSX.Element {
     },
     [latestViewport, setViewport],
   );
-
-  const isZoomed = resolvedViewport != undefined && isViewportZoomed(resolvedViewport);
 
   // Zoom shortcuts only respond when focus is on the timeline scrubber, so they don't fire
   // globally (Ctrl/Cmd +/- otherwise also fights the browser's own zoom elsewhere).

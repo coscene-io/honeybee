@@ -5,8 +5,6 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import JSZip from "jszip";
-
 import Log from "@foxglove/log";
 import { ExtensionLoader } from "@foxglove/studio-base/services/ExtensionLoader";
 import { IExtensionStorage } from "@foxglove/studio-base/services/IExtensionStorage";
@@ -72,6 +70,7 @@ export class IdbExtensionLoader implements ExtensionLoader {
     log.debug("Loading extension", id);
 
     const extension = await this.#storage.get(id);
+    const { default: JSZip } = await import("jszip");
     const zip = new JSZip();
 
     if (extension?.content == undefined) {
@@ -91,6 +90,7 @@ export class IdbExtensionLoader implements ExtensionLoader {
   public async installExtension(coeFileData: Uint8Array): Promise<ExtensionInfo> {
     log.debug("Installing extension");
 
+    const { default: JSZip } = await import("jszip");
     const zip = new JSZip();
     const content = await zip.loadAsync(coeFileData);
 

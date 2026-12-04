@@ -129,6 +129,7 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
   #activeCandidates: LabelVisibilityCandidate[] = [];
   #activeCandidateRenderables: FrameAxisRenderable[] = [];
   #lastLabelVisibility = new Map<string, boolean>();
+  #lastSettingsTreeCurrentTime: bigint | undefined;
 
   public constructor(
     renderer: IRenderer,
@@ -174,6 +175,7 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
     this.renderer.off("configApplied", this.#handleConfigApplied);
     // Cancel the throttled function to prevent memory leaks
     this.#throttledUpdateSettingsTree.cancel();
+    this.#lastSettingsTreeCurrentTime = undefined;
     this.#lineMaterial.dispose();
     this.#linePickingMaterial.dispose();
     this.#lastLabelVisibility.clear();
@@ -186,6 +188,7 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
   }
 
   public override settingsNodes(): SettingsTreeEntry[] {
+    this.#lastSettingsTreeCurrentTime = this.renderer.currentTime;
     const config = this.renderer.config;
     const configTransforms = config.transforms;
     const handler = this.handleSettingsAction;
@@ -334,10 +337,14 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
     // Keep the material's `resolution` uniform in sync with the actual canvas size
     this.#lineMaterial.resolution = this.renderer.input.canvasSize;
 
-    // Update all the transforms settings nodes each frame since they contain
-    // fields that change when currentTime changes
-    this.#throttledUpdateSettingsTree();
-    // this.updateSettingsTree();
+    // Update all the transforms settings nodes only when transforms exist and currentTime
+    // changed, since only per-frame transform fields depend on currentTime.
+    if (
+      this.renderer.coordinateFrameList.length > 0 &&
+      currentTime !== this.#lastSettingsTreeCurrentTime
+    ) {
+      this.#throttledUpdateSettingsTree();
+    }
 
     super.startFrame(currentTime, renderFrameId, fixedFrameId);
 
@@ -557,6 +564,7 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
   };
 
   #handleConfigApplied = (): void => {
+    this.#lastSettingsTreeCurrentTime = undefined;
     const transformsConfig = this.renderer.config.scene.transforms;
     const scaleInvariant = transformsConfig?.scaleInvariantLabels ?? DEFAULT_SCALE_INVARIANT_LABELS;
     const labelSize = transformsConfig?.labelSize;
@@ -589,6 +597,7 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
   }
 
   public override handleSettingsAction = (action: SettingsTreeAction): void => {
+    this.#lastSettingsTreeCurrentTime = undefined;
     const path = action.payload.path;
 
     // eslint-disable-next-line @coscene-io/no-boolean-parameters
@@ -676,6 +685,7 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
   }
 
   #handleTransformTreeUpdated = (): void => {
+    this.#lastSettingsTreeCurrentTime = undefined;
     for (const frameId of this.renderer.transformTree.frames().keys()) {
       this.#addFrameAxis(frameId);
     }
