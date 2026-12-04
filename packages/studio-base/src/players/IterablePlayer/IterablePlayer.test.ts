@@ -1642,6 +1642,12 @@ describe("IterablePlayer", () => {
 
     const events: string[] = [];
     let holdSecondTick = false;
+    let secondTargetPlanned = false;
+    let secondPresentationStarted = false;
+    let finishFirstRender: (() => void) | undefined;
+    const firstRender = new Promise<void>((resolve) => {
+      finishFirstRender = resolve;
+    });
     let secondTickAborted = false;
     let commitSeq = 10;
     let bridgeActive = true;
@@ -1671,6 +1677,7 @@ describe("IterablePlayer", () => {
         events.push(`playing:${String(isPlaying)}`);
       },
       planNextTarget: ({ fromTimeNs, untilTimeNs, elapsedWallMs, targetSpeed }) => {
+        secondTargetPlanned ||= holdSecondTick;
         const next = fromTimeNs + BigInt(Math.round(elapsedWallMs * targetSpeed * 1e6));
         return next <= untilTimeNs ? next : untilTimeNs;
       },
@@ -1679,6 +1686,7 @@ describe("IterablePlayer", () => {
       },
       preparePresentation: async (args) => {
         if (holdSecondTick) {
+          secondPresentationStarted = true;
           return await new Promise((resolve) => {
             args.signal.addEventListener(
               "abort",
@@ -1707,6 +1715,9 @@ describe("IterablePlayer", () => {
       stateCount++;
       if (state.activeData?.presentationCommitId != undefined) {
         emittedCommitIds.push(state.activeData.presentationCommitId);
+        if (state.activeData.presentationCommitId === 11) {
+          await firstRender;
+        }
       }
     });
     player.setSubscriptions([{ topic: "/cam0" }]);
@@ -1721,8 +1732,15 @@ describe("IterablePlayer", () => {
     await waitFor(() => emittedCommitIds.includes(11));
     expect(pushedLookaheadCounts.some((c) => c > 0)).toBe(true);
 
-    // Wait briefly for tick 2 to enter Group Hold, then pausePlayback() aborts it immediately!
-    await new Promise((r) => setTimeout(r, 30));
+    // Decode lookahead may proceed, but the next presentation must not cancel the group
+    // the listener is still drawing. Release the listener even if the assertion fails.
+    await waitFor(() => secondTargetPlanned);
+    try {
+      expect(secondPresentationStarted).toBe(false);
+    } finally {
+      finishFirstRender?.();
+    }
+    await waitFor(() => secondPresentationStarted);
     player.pausePlayback();
     await waitFor(() => secondTickAborted);
     expect(secondTickAborted).toBe(true);

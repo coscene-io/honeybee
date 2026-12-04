@@ -1705,6 +1705,11 @@ export class IterablePlayer implements Player {
       }
     };
 
+    // Preparing a new presentation supersedes the previous commit. Let the listener
+    // finish drawing that group first; its lookahead has already been submitted above.
+    while (isStillSameTick() && this.#queueEmitState.currentPromise != undefined) {
+      await this.#queueEmitState.currentPromise;
+    }
     if (!isStillSameTick()) {
       preserveAlreadyPushedOnAbort();
       return;
