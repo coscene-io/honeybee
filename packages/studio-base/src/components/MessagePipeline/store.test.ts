@@ -5,6 +5,9 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import FakePlayer from "@foxglove/studio-base/components/MessagePipeline/FakePlayer";
+import { TopicAliasingPlayer } from "@foxglove/studio-base/players/TopicAliasingPlayer/TopicAliasingPlayer";
+import UserScriptPlayer from "@foxglove/studio-base/players/UserScriptPlayer";
 import type { Player, SubscribeMessageRangeArgs } from "@foxglove/studio-base/players/types";
 import type { IUrdfStorage } from "@foxglove/studio-base/services/IUrdfStorage";
 import type { S3FileService } from "@foxglove/studio-base/services/S3FileService";
@@ -150,5 +153,76 @@ describe("MessagePipeline store", () => {
 
     expect(close).toHaveBeenCalledTimes(1);
     expect(reOpen).not.toHaveBeenCalled();
+  });
+
+  it("keeps SyncPresentationCoordinator detached for live players wrapped in TopicAliasingPlayer + UserScriptPlayer (Bug 1)", () => {
+    const livePlayer = new FakePlayer();
+    const aliasedLive = new TopicAliasingPlayer(livePlayer);
+    const wrappedLive = new UserScriptPlayer(aliasedLive, {
+      setUserScriptDiagnostics: jest.fn(),
+      addUserScriptLogs: jest.fn(),
+      setUserScriptRosLib: jest.fn(),
+      setUserScriptTypesLib: jest.fn(),
+    });
+
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: wrappedLive,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const coordinator = store.getState().syncCoordinator!;
+    expect(coordinator).toBeDefined();
+    // Coordinator must stay detached until a real playback player attaches the bridge.
+    expect(coordinator.isTopicManaged("/cam0")).toBe(false);
+    expect(wrappedLive.setPlaybackSyncBridge(coordinator)).toBe(false);
+    expect(coordinator.isTopicManaged("/cam0")).toBe(false);
+
+    // reset() must also keep live-wrapped players detached so legacy CompressedVideoController runs.
+    store.getState().reset();
+    const resetCoordinator = store.getState().syncCoordinator!;
+    expect(resetCoordinator.isTopicManaged("/cam0")).toBe(false);
+    resetCoordinator.dispose();
+  });
+
+  it("attaches SyncPresentationCoordinator across wrappers when underlying player supports setPlaybackSyncBridge (Bug 1)", () => {
+    const playbackPlayer = new FakePlayer();
+    let attachedBridgeCount = 0;
+    Object.assign(playbackPlayer, {
+      setPlaybackSyncBridge: jest.fn((bridge: unknown) => {
+        if (bridge != undefined) {
+          attachedBridgeCount++;
+          return true;
+        }
+        return false;
+      }),
+    });
+
+    const wrappedPlayback = new UserScriptPlayer(new TopicAliasingPlayer(playbackPlayer), {
+      setUserScriptDiagnostics: jest.fn(),
+      addUserScriptLogs: jest.fn(),
+      setUserScriptRosLib: jest.fn(),
+      setUserScriptTypesLib: jest.fn(),
+    });
+
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: wrappedPlayback,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const coordinator = store.getState().syncCoordinator!;
+    expect(wrappedPlayback.setPlaybackSyncBridge(coordinator)).toBe(true);
+    coordinator.setAttachedToPlayer("attached");
+    expect(coordinator.isTopicManaged("/cam0")).toBe(true);
+
+    // reset() re-attaches cleanly to the underlying playback player.
+    store.getState().reset();
+    const resetCoordinator = store.getState().syncCoordinator!;
+    expect(attachedBridgeCount).toBe(2);
+    expect(resetCoordinator.isTopicManaged("/cam0")).toBe(true);
+    resetCoordinator.dispose();
   });
 });

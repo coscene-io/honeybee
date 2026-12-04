@@ -467,13 +467,12 @@ export default class UserScriptPlayer implements Player {
     this.#globalVariables = globalVariables;
   }
 
-  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): void {
-    this.#syncBridge = bridge;
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
     if (bridge == undefined) {
+      this.#syncBridge = undefined;
       this.#player.setPlaybackSyncBridge?.(undefined);
-      return;
+      return false;
     }
-    bridge.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
     const wrappedBridge: PlaybackSyncBridge = {
       isActive: () => bridge.isActive(),
       getManagedVideoTopics: () => {
@@ -501,12 +500,18 @@ export default class UserScriptPlayer implements Player {
       onPlaybackStateChange: (state) => {
         bridge.onPlaybackStateChange(state);
       },
+      planNextTarget: (args) => bridge.planNextTarget(args),
       pushLookaheadMessages: (args) => {
         bridge.pushLookaheadMessages(args);
       },
       preparePresentation: async (args) => await bridge.preparePresentation(args),
     };
-    this.#player.setPlaybackSyncBridge?.(wrappedBridge);
+    const attached = this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
+    this.#syncBridge = attached ? bridge : undefined;
+    if (attached) {
+      bridge.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
+    }
+    return attached;
   }
 
   // Called when userScript state is updated (i.e. scripts are saved)

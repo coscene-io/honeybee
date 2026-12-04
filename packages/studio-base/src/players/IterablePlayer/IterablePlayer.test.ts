@@ -1646,7 +1646,7 @@ describe("IterablePlayer", () => {
     let bridgeActive = true;
     const pushedLookaheadCounts: number[] = [];
 
-    player.setPlaybackSyncBridge({
+    const attached = player.setPlaybackSyncBridge({
       isActive: () => bridgeActive,
       getManagedVideoTopics: () => new Set(["/cam0"]),
       getLookaheadConfig: () => ({
@@ -1668,6 +1668,10 @@ describe("IterablePlayer", () => {
       onSpeedChange: () => ({ needsRewind: false }),
       onPlaybackStateChange: ({ isPlaying }) => {
         events.push(`playing:${String(isPlaying)}`);
+      },
+      planNextTarget: ({ fromTimeNs, untilTimeNs, elapsedWallMs, targetSpeed }) => {
+        const next = fromTimeNs + BigInt(Math.round(elapsedWallMs * targetSpeed * 1e6));
+        return next <= untilTimeNs ? next : untilTimeNs;
       },
       pushLookaheadMessages: (args) => {
         pushedLookaheadCounts.push(args.videoMessages.length);
@@ -1694,6 +1698,7 @@ describe("IterablePlayer", () => {
         };
       },
     });
+    expect(attached).toBe(true);
 
     const emittedCommitIds: Array<number | undefined> = [];
     let stateCount = 0;
@@ -1726,6 +1731,143 @@ describe("IterablePlayer", () => {
     player.startPlayback();
     await new Promise((r) => setTimeout(r, 30));
     player.pausePlayback();
+
+    await player.close();
+  });
+
+  it("preserves unpushed Phase-1 video frames on mid-tick pause and prevents overlapping iterator.next() drains (Bug 6)", async () => {
+    let gateSecondFrame: (() => void) | undefined;
+    const secondFrameGate = new Promise<void>((resolve) => {
+      gateSecondFrame = resolve;
+    });
+    let enteredSecondFrameWait = false;
+    let planNextTargetCalls = 0;
+    let overlappingNextCalls = 0;
+    let inNext = false;
+
+    class GatedVideoTestSource extends TestSource {
+      public override async initialize(): Promise<Initalization> {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 0, nsec: 400_000_000 },
+          topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo" }],
+          topicStats: new Map(),
+          profile: undefined,
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      }
+
+      public override async *messageIterator(): AsyncIterableIterator<Readonly<IteratorResult>> {
+        // Yield 4 video frames AFTER initial seek-backfill time (~99ms): 110ms, 150ms, 220ms, 300ms.
+        // Gate at frame 1 (150ms) so Phase-1 reads 110ms then blocks awaiting 150ms!
+        const timesMs = [110, 150, 220, 300];
+        for (let i = 0; i < timesMs.length; i++) {
+          if (inNext) {
+            overlappingNextCalls++;
+          }
+          inNext = true;
+          try {
+            if (i === 1 && !enteredSecondFrameWait) {
+              enteredSecondFrameWait = true;
+              await secondFrameGate;
+            }
+            const tMs = timesMs[i]!;
+            yield {
+              type: "message-event",
+              msgEvent: {
+                topic: "/cam0",
+                schemaName: "foxglove.CompressedVideo",
+                receiveTime: { sec: 0, nsec: tMs * 1_000_000 },
+                sizeInBytes: 16,
+                message: {
+                  timestamp: { sec: 0, nsec: tMs * 1_000_000 },
+                  frame_id: "cam0",
+                  format: "h264",
+                  data: new Uint8Array([0, 0, 0, 1, i === 0 ? 0x65 : 0x41]),
+                },
+              },
+            };
+          } finally {
+            inNext = false;
+          }
+        }
+      }
+    }
+
+    const source = new GatedVideoTestSource();
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "sync-bug6-test",
+    });
+
+    const pushedReceiveMs: number[] = [];
+    let commitSeq = 0;
+    let epoch = 0;
+    player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam0"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 400,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      onDiscontinuity: () => ++epoch,
+      onSeekBackfill: () => {},
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      planNextTarget: ({ fromTimeNs, untilTimeNs }) => {
+        planNextTargetCalls++;
+        // Jump 100ms per tick so frame 0 (110ms) & frame 1 (150ms) are both inside Phase-1!
+        const next = fromTimeNs + 100_000_000n;
+        return next <= untilTimeNs ? next : untilTimeNs;
+      },
+      pushLookaheadMessages: ({ videoMessages }) => {
+        for (const msg of videoMessages) {
+          pushedReceiveMs.push(Math.round(msg.receiveTime.nsec / 1_000_000));
+        }
+      },
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: ++commitSeq,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+
+    let stateCount = 0;
+    player.setListener(async () => {
+      stateCount++;
+    });
+    player.setSubscriptions([{ topic: "/cam0" }]);
+    await waitFor(() => stateCount >= 4);
+
+    // Start playback -> wait until #tickSynchronized enters Phase-1 (reads 110ms, blocks on 150ms)!
+    player.startPlayback();
+    await waitFor(() => planNextTargetCalls >= 1 && enteredSecondFrameWait);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Pause RIGHT IN THE MIDDLE of Phase-1 before pushLookaheadMessages ran!
+    player.pausePlayback();
+    gateSecondFrame?.();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Nothing should have been pushed during the aborted Phase-1 tick!
+    expect(pushedReceiveMs).toEqual([]);
+
+    // Resume playback -> unpushed Phase-1 frames (110ms and 150ms) MUST be preserved and pushed in order!
+    player.startPlayback();
+    await waitFor(() => pushedReceiveMs.includes(300));
+
+    expect(overlappingNextCalls).toBe(0);
+    // Every frame read during the aborted Phase-1 was preserved and delivered to syncBridge in order!
+    expect(pushedReceiveMs).toEqual([110, 150, 220, 300]);
 
     await player.close();
   });

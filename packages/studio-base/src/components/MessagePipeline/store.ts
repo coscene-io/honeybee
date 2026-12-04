@@ -127,7 +127,6 @@ export function createMessagePipelineStore({
   return createStore((set, get) => {
     const createSyncCoordinator = (
       diagnostics: PlaybackDiagnostics,
-      player?: Player,
     ): SyncPresentationCoordinator => {
       const coordinator = new SyncPresentationCoordinator({
         config: getSyncConfig?.(),
@@ -139,14 +138,15 @@ export function createMessagePipelineStore({
         subscribeMessageRange: (args) => get().public.subscribeMessageRange?.(args),
         acquireKeyframeSearchLock,
       });
-      coordinator.setAttachedToPlayer(
-        player?.setPlaybackSyncBridge != undefined ? "attached" : "detached",
-      );
+      // Stay detached until player.setPlaybackSyncBridge(coordinator) confirms an underlying
+      // playback player actually attached the bridge (live players wrapped in UserScriptPlayer /
+      // TopicAliasingPlayer return false so they fall back to CompressedVideoController).
+      coordinator.setAttachedToPlayer("detached");
       return coordinator;
     };
 
     const initialDiagnostics = new PlaybackDiagnostics();
-    const initialSyncCoordinator = createSyncCoordinator(initialDiagnostics, initialPlayer);
+    const initialSyncCoordinator = createSyncCoordinator(initialDiagnostics);
 
     return {
       player: initialPlayer,
@@ -169,10 +169,9 @@ export function createMessagePipelineStore({
         set((prev) => {
           prev.syncCoordinator?.dispose();
           const nextDiagnostics = new PlaybackDiagnostics();
-          const nextSyncCoordinator = createSyncCoordinator(nextDiagnostics, prev.player);
-          if (prev.player?.setPlaybackSyncBridge != undefined) {
-            prev.player.setPlaybackSyncBridge(nextSyncCoordinator);
-          }
+          const nextSyncCoordinator = createSyncCoordinator(nextDiagnostics);
+          const attached = prev.player?.setPlaybackSyncBridge?.(nextSyncCoordinator) === true;
+          nextSyncCoordinator.setAttachedToPlayer(attached ? "attached" : "detached");
           return {
             ...prev,
             diagnostics: nextDiagnostics,

@@ -136,6 +136,16 @@ export interface PlaybackSyncBridge {
   ): void;
   onSpeedChange(speed: PlaybackSpeed): { needsRewind: boolean };
   onPlaybackStateChange(state: { isPlaying: boolean; speed: PlaybackSpeed }): void;
+  /**
+   * Select the next planned presentation target time `T_k` aligned with the tracks' retained
+   * lookahead schedule so wall-clock jitter never lands on a non-retained intermediate P-frame.
+   */
+  planNextTarget(args: {
+    fromTimeNs: bigint;
+    untilTimeNs: bigint;
+    elapsedWallMs: number;
+    targetSpeed: PlaybackSpeed;
+  }): bigint;
   pushLookaheadMessages(args: {
     epoch: number;
     videoMessages: readonly MessageEvent<CompressedVideo>[];

@@ -1327,6 +1327,7 @@ describe("ImageMode compressed video seek replay", () => {
       unregisterParticipant,
       claimCommitSlot,
       isCommitActive: jest.fn(() => false),
+      isCommitCancelled: jest.fn(() => false),
       cachedFrames,
     } as unknown as IRenderer["syncCoordinator"];
 
@@ -1343,12 +1344,146 @@ describe("ImageMode compressed video seek replay", () => {
     expect(claimCommitSlot).toHaveBeenCalledWith(7, "panel-sync-1", "/camera");
     // Legacy setCompressedVideoFrames was NOT called — single ownership via TopicVideoTrack!
     expect(imageMode.createdRenderables[0]!.setCompressedVideoFrameBatches).toHaveLength(0);
-    // Explicit non-blocking stale HUD badge was emitted!
-    expect(renderer.hud.getHUDItems().map((item) => item.id)).toContain("SYNC_STALE_SOURCE_NOTICE");
+    // Explicit non-blocking stale HUD badge was emitted with interpolated lagMs (Bug 8)!
+    const staleHud = renderer.hud
+      .getHUDItems()
+      .find((item) => item.id === "SYNC_STALE_SOURCE_NOTICE");
+    expect(staleHud).toBeDefined();
+    expect(staleHud!.getMessage()).toContain("152");
+    expect(staleHud!.getMessage()).not.toContain("{{lagMs}}");
     // Segmentation frames are delegated to SyncPresentationCoordinator's single VideoGopCache!
     expect(imageMode.cachedSegmentationFrames()).toEqual([keyframe]);
 
+    // Also verify decoder_stalled HUD badge interpolates stallDurationMs into {{lagMs}} (Bug 8).
+    renderer.activePresentationCommitId = 8;
+    claimCommitSlot.mockReturnValueOnce({
+      status: "decoder_stalled",
+      stallDurationMs: 840,
+    } as unknown as ReturnType<typeof claimCommitSlot>);
+    await subscription.processQueue?.([], PLAYBACK_CONTEXT);
+    const stalledHud = renderer.hud.getHUDItems().find((item) => item.id === "SYNC_STALLED_NOTICE");
+    expect(stalledHud).toBeDefined();
+    expect(stalledHud!.getMessage()).toContain("840");
+    expect(stalledHud!.getMessage()).not.toContain("{{lagMs}}");
+
     imageMode.dispose();
     expect(unregisterParticipant).toHaveBeenCalledWith("panel-sync-1", "/camera");
+  });
+
+  it("defers paused forward-seek direct commit until after didSeek updates currentTime and clears messageHandler (Bug 5)", async () => {
+    const originalVideoFrame = (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame;
+    class LocalMockVideoFrame {
+      public readonly displayWidth = 320;
+      public readonly displayHeight = 240;
+      public readonly close = jest.fn();
+    }
+    (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = LocalMockVideoFrame;
+
+    try {
+      const messageHandler = new FakeMessageHandler();
+      nextMessageHandler = messageHandler;
+      const renderer = makeRenderer();
+      renderer.currentTime = 5_000_000_000n;
+      const animationFrame = jest.fn(() => {
+        (renderer as unknown as EventEmitter).emit("startFrame", renderer.currentTime, renderer);
+      });
+      (renderer as unknown as { animationFrame: () => void }).animationFrame = animationFrame;
+
+      const seekFrame = new LocalMockVideoFrame() as unknown as VideoFrame;
+      const seekEvent = makeVideoMessage(10_000_000_000n, "key");
+      const onFrameClosed = jest.fn();
+
+      let currentEpoch = 1;
+      let commitActive = true;
+      let capturedDirectCommit:
+        | ((meta: { commitId: number; targetTimeNs: bigint; requiresDidSeek: boolean }) => void)
+        | undefined;
+      const claimCommitSlot = jest.fn(() => ({
+        status: "ready" as const,
+        frame: seekFrame,
+        frameSeq: 42,
+        event: seekEvent,
+        receiveTimeNs: 10_000_000_000n,
+        mediaTimeNs: 10_000_000_000n,
+        skewMs: 0,
+        onFrameClosed,
+      }));
+      const awaitCommitRender = jest.fn(
+        async (_commitId: number, _panelId: string, renderFn: () => void) => {
+          commitActive = false;
+          renderFn();
+        },
+      );
+
+      renderer.syncPanelId = "panel-seek-1";
+      renderer.activePresentationCommitId = undefined;
+      renderer.syncCoordinator = {
+        getEpoch: () => currentEpoch,
+        isTopicManaged: jest.fn((topic: string) => topic === "/camera"),
+        registerParticipant: jest.fn(
+          (
+            _panelId: string,
+            _topic: string,
+            opts?: {
+              onDirectCommit?: (meta: {
+                commitId: number;
+                targetTimeNs: bigint;
+                requiresDidSeek: boolean;
+              }) => void;
+            },
+          ) => {
+            capturedDirectCommit = opts?.onDirectCommit;
+          },
+        ),
+        unregisterParticipant: jest.fn(),
+        claimCommitSlot,
+        awaitCommitRender,
+        isCommitActive: jest.fn(() => commitActive),
+        isCommitCancelled: jest.fn(() => false),
+        cachedFrames: jest.fn(() => []),
+      } as unknown as IRenderer["syncCoordinator"];
+
+      const imageMode = new TestImageMode(renderer);
+      const subscription = compressedVideoSubscription(imageMode);
+
+      // Step 1: Forward paused seek (5s -> 10s). Coordinator bumps epoch to 2 and warm GOP decodes
+      // BEFORE React delivers didSeek + updated renderer.currentTime (still 5s!).
+      currentEpoch = 2;
+      capturedDirectCommit?.({
+        commitId: 99,
+        targetTimeNs: 10_000_000_000n,
+        requiresDidSeek: true,
+      });
+
+      // Slot MUST NOT be claimed prematurely while renderer.currentTime is still 5s!
+      expect(claimCommitSlot).not.toHaveBeenCalled();
+      expect((seekFrame as unknown as LocalMockVideoFrame).close).not.toHaveBeenCalled();
+
+      // Step 2: React delivers didSeek at 10s in Renderer.processMessageEvents order:
+      // setCurrentTime(10s) -> removeAllRenderables({ reason: "seek" }) -> handleSeek() -> processQueue()
+      renderer.currentTime = 10_000_000_000n;
+      imageMode.removeAllRenderables({ reason: "seek" });
+      imageMode.handleSeek();
+      await subscription.processQueue?.([], SEEK_CONTEXT);
+
+      expect(claimCommitSlot).toHaveBeenCalledTimes(1);
+      expect(claimCommitSlot).toHaveBeenCalledWith(99, "panel-seek-1", "/camera");
+      expect(awaitCommitRender).toHaveBeenCalledWith(99, "panel-seek-1", expect.any(Function));
+      // Frame survived didSeek & committed cleanly onto the renderable at 10s!
+      const renderable = imageMode.currentImageRenderable()!;
+      expect(renderable.getDecodedImage()).toBe(seekFrame);
+      expect((seekFrame as unknown as LocalMockVideoFrame).close).not.toHaveBeenCalled();
+      // messageHandler.updateImageState ran AFTER messageHandler.clear() so state is not wiped!
+      expect(messageHandler.clear).toHaveBeenCalledTimes(1);
+      expect(messageHandler.updateImageState).toHaveBeenCalledTimes(1);
+      const clearOrder = (messageHandler.clear as jest.Mock).mock.invocationCallOrder[0]!;
+      const updateOrder = (messageHandler.updateImageState as jest.Mock).mock
+        .invocationCallOrder[0]!;
+      expect(updateOrder).toBeGreaterThan(clearOrder);
+
+      imageMode.dispose();
+    } finally {
+      (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+    }
   });
 });

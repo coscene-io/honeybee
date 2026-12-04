@@ -145,8 +145,11 @@ export interface Player {
   setPlaybackSpeed?(speedFraction: PlaybackSpeed): void;
   setGlobalVariables(globalVariables: GlobalVariables): void;
   getMetadata?: () => ReadonlyArray<Readonly<Metadata>>;
-  /** Optional hook for synchronized multi-camera lookahead playback coordination. */
-  setPlaybackSyncBridge?(bridge?: PlaybackSyncBridge): void;
+  /**
+   * Optional hook for synchronized multi-camera lookahead playback coordination.
+   * Returns true iff an underlying playback player actually attached the bridge.
+   */
+  setPlaybackSyncBridge?(bridge?: PlaybackSyncBridge): boolean;
 }
 
 export enum PlayerPresence {

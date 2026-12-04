@@ -120,6 +120,7 @@ export type TopicVideoTrackOptions = {
   topic: string;
   config: SyncCoordinatorConfig;
   tracker: LiveVideoFrameTracker;
+  initialCoordinatorEpoch?: number;
   diagnostics?: PlaybackDiagnostics;
   startTimeNs?: () => bigint | undefined;
   subscribeMessageRange?: SubscribeMessageRangeFn;
@@ -214,6 +215,7 @@ export class TopicVideoTrack {
     this.#now = options.now ?? (() => performance.now());
     this.#onStateChange = options.onStateChange;
     this.#ring = new DecodedSlotRing(this.#config.lookaheadSlots, this.#tracker);
+    this.#coordinatorEpoch = options.initialCoordinatorEpoch ?? 0;
     this.#lastProgressAtMs = this.#now();
     this.#initDecoder();
   }
@@ -303,14 +305,15 @@ export class TopicVideoTrack {
   public countReadyPlannedSlots(plannedTargetsNs: readonly bigint[]): number {
     let count = 0;
     for (const targetNs of plannedTargetsNs) {
+      const sourceReached =
+        this.#sourceExhausted ||
+        (this.#sourceWatermarkNs != undefined && this.#sourceWatermarkNs >= targetNs);
+      if (!sourceReached) {
+        continue;
+      }
       const latest = this.#findLatestKnownAtOrBefore(targetNs);
       if (latest == undefined) {
-        if (
-          this.#sourceExhausted ||
-          (this.#sourceWatermarkNs != undefined && this.#sourceWatermarkNs >= targetNs)
-        ) {
-          count++;
-        }
+        count++;
         continue;
       }
       if (
@@ -579,10 +582,11 @@ export class TopicVideoTrack {
         this.#needsKeyframe = true;
         return { ready: true, status: "waiting_keyframe" };
       }
+      this.#pumpToWorker();
       return {
         ready: false,
         reason: "decoding",
-        waitingFrameSeq: this.#knownFrames.at(-1)?.frameSeq,
+        waitingFrameSeq: this.#findLatestKnownAtOrBefore(targetTimeNs)?.frameSeq,
         submittedAtMs: nowMs,
         stallDurationMs: 0,
       };
@@ -1386,7 +1390,7 @@ export class TopicVideoTrack {
     }
 
     const chunks: StreamVideoChunkInput[] = [];
-    const records: TrackChunkRecord[] = [];
+    const replayedRecords: TrackChunkRecord[] = [];
     for (let i = 0; i < gop.length; i++) {
       const event = gop[i] as MessageEvent<CompressedVideo>;
       const info = this.#cache.getFrameInfo(event) ?? parseVideoFrameInfo(event);
@@ -1402,7 +1406,7 @@ export class TopicVideoTrack {
         isKeyframe: info.isKeyframe,
         mayNeedRewrite: info.mayNeedRewrite,
       };
-      records.push(record);
+      replayedRecords.push(record);
       const isLast = i === gop.length - 1;
       chunks.push({
         frame: normalized.message,
@@ -1415,18 +1419,48 @@ export class TopicVideoTrack {
         },
       });
     }
-    if (chunks.length === 0) {
+    if (chunks.length === 0 || replayedRecords.length === 0) {
       return false;
+    }
+
+    // Preserve any already-ingested future lookahead frames strictly after the replayed GOP in
+    // chronological order, re-sequencing them with monotonic frameSeqs and re-queuing them into
+    // #pendingQueue so the warm decoder seamlessly continues decoding after replay!
+    const lastReplayedReceiveNs = replayedRecords[replayedRecords.length - 1]!.receiveTimeNs;
+    const futureExisting = this.#knownFrames
+      .filter((item) => item.receiveTimeNs > lastReplayedReceiveNs)
+      .sort((a, b) =>
+        a.receiveTimeNs < b.receiveTimeNs ? -1 : a.receiveTimeNs > b.receiveTimeNs ? 1 : 0,
+      );
+    const futureRecords: TrackChunkRecord[] = [];
+    for (const item of futureExisting) {
+      const prev = futureRecords.at(-1);
+      if (prev != undefined && sameVideoFrameMessage(prev.event, item.event)) {
+        continue;
+      }
+      futureRecords.push({
+        ...item,
+        frameSeq: this.#nextFrameSeq++,
+      });
     }
 
     const nowMs = this.#now();
     this.#needsKeyframe = false;
     this.#lastProgressAtMs = nowMs;
     this.#busyStartAtMs = nowMs;
-    for (let i = 0; i < records.length; i++) {
-      const record = records[i]!;
+    this.#nonRetainedSubmitted.clear();
+    this.#knownFrames = [...replayedRecords, ...futureRecords];
+    if (this.#knownFrames.length > MAX_KNOWN_FRAMES) {
+      this.#knownFrames.splice(0, this.#knownFrames.length - MAX_KNOWN_FRAMES);
+    }
+    this.#pendingQueue = [...futureRecords];
+
+    for (let i = 0; i < replayedRecords.length; i++) {
+      const record = replayedRecords[i]!;
       const retainOutput = chunks[i]!.retainOutput;
-      this.#knownFrames.push(record);
+      if (!retainOutput) {
+        this.#nonRetainedSubmitted.add(record.frameSeq);
+      }
       this.#inflight.set(record.frameSeq, {
         ...record,
         epoch: expectedTrackEpoch,
@@ -1444,7 +1478,7 @@ export class TopicVideoTrack {
         if (!this.#disposed && expectedTrackEpoch === this.#trackEpoch) {
           this.#handleDecoderFailure(
             expectedTrackEpoch,
-            records[0]!.frameSeq,
+            replayedRecords[0]!.frameSeq,
             error instanceof Error ? error.message : String(error),
             "decoder-error",
           );

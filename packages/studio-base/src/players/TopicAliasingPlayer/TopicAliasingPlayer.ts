@@ -93,11 +93,11 @@ export class TopicAliasingPlayer implements Player {
     this.#skipAliasing = aliasFunctions.length === 0;
   }
 
-  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): void {
-    this.#syncBridge = bridge;
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
     if (bridge == undefined) {
+      this.#syncBridge = undefined;
       this.#player.setPlaybackSyncBridge?.(undefined);
-      return;
+      return false;
     }
 
     const expandVideoMessages = (
@@ -138,6 +138,7 @@ export class TopicAliasingPlayer implements Player {
       onPlaybackStateChange: (state) => {
         bridge.onPlaybackStateChange(state);
       },
+      planNextTarget: (args) => bridge.planNextTarget(args),
       pushLookaheadMessages: (args) => {
         bridge.pushLookaheadMessages({
           ...args,
@@ -146,7 +147,9 @@ export class TopicAliasingPlayer implements Player {
       },
       preparePresentation: async (args) => await bridge.preparePresentation(args),
     };
-    this.#player.setPlaybackSyncBridge?.(wrappedBridge);
+    const attached = this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
+    this.#syncBridge = attached ? bridge : undefined;
+    return attached;
   }
 
   public async close(): Promise<void> {

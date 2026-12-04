@@ -944,7 +944,7 @@ describe("videoSync pipeline", () => {
       });
       coordinator.setAttachedToPlayer("attached");
       coordinator.registerParticipant("p0", "/cam0", {
-        onDirectCommit: (commitId) => {
+        onDirectCommit: ({ commitId }) => {
           directCommits.push(commitId);
           const slot = coordinator.claimCommitSlot(commitId, "p0", "/cam0");
           closeSlotIfNeeded(slot);
@@ -1025,6 +1025,578 @@ describe("videoSync pipeline", () => {
 
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("initializes late-created tracks with current coordinator epoch and recreates tracks on live re-enable / un-exclude (Bug 2)", async () => {
+      const nowMs = 1000;
+      const decoders: MockStreamDecoder[] = [];
+      const coordinator = new SyncPresentationCoordinator({
+        now: () => nowMs,
+        decoderFactory: () => {
+          const d = new MockStreamDecoder(() => nowMs);
+          decoders.push(d);
+          return d;
+        },
+      });
+      coordinator.setAttachedToPlayer("attached");
+
+      // Discontinuity bumps coordinator epoch BEFORE any participant registers (common on initial seek)!
+      const epoch1 = coordinator.onDiscontinuity("seek", 100n * MS);
+      expect(epoch1).toBeGreaterThanOrEqual(1);
+
+      coordinator.registerParticipant("p0", "/cam0");
+      await flushMicrotasks();
+
+      // Push lookahead at epoch1 — track MUST NOT drop messages due to stale #coordinatorEpoch === 0!
+      coordinator.pushLookaheadMessages({
+        epoch: epoch1,
+        videoMessages: [
+          makeH264Event("/cam0", 66, "key"),
+          makeH264Event("/cam0", 99, "delta"),
+          makeH264Event("/cam0", 133, "delta"),
+        ],
+        sourceWatermarkNs: 150n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(12);
+
+      const res1 = await coordinator.preparePresentation({
+        epoch: epoch1,
+        fromTimeNs: 100n * MS,
+        proposedTargetTimeNs: 133n * MS,
+        untilTimeNs: 500n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(res1.action).toBe("commit");
+      if (res1.action === "commit") {
+        const slot = coordinator.claimCommitSlot(res1.commitId, "p0", "/cam0")!;
+        expect(slot.status).toBe("ready");
+        if (slot.status === "ready") {
+          expect(slot.receiveTimeNs).toBe(133n * MS);
+        }
+        closeSlotIfNeeded(slot);
+      }
+
+      // Live disable -> re-enable recreates track at current epoch and keeps decoding!
+      coordinator.updateConfig({ enabled: false });
+      expect(coordinator.isTopicManaged("/cam0")).toBe(false);
+      coordinator.updateConfig({ enabled: true });
+      expect(coordinator.isTopicManaged("/cam0")).toBe(true);
+      await flushMicrotasks();
+
+      coordinator.pushLookaheadMessages({
+        epoch: epoch1,
+        videoMessages: [makeH264Event("/cam0", 200, "key"), makeH264Event("/cam0", 233, "delta")],
+        sourceWatermarkNs: 250n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(12);
+
+      const res2 = await coordinator.preparePresentation({
+        epoch: epoch1,
+        fromTimeNs: 200n * MS,
+        proposedTargetTimeNs: 233n * MS,
+        untilTimeNs: 500n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(res2.action).toBe("commit");
+      if (res2.action === "commit") {
+        const slot = coordinator.claimCommitSlot(res2.commitId, "p0", "/cam0")!;
+        expect(slot.status).toBe("ready");
+        if (slot.status === "ready") {
+          expect(slot.receiveTimeNs).toBe(233n * MS);
+        }
+        closeSlotIfNeeded(slot);
+      }
+
+      // Live exclude -> un-exclude also recreates track cleanly at current epoch!
+      coordinator.setExcludedTopics(["/cam0"]);
+      expect(coordinator.isTopicManaged("/cam0")).toBe(false);
+      coordinator.setExcludedTopics([]);
+      expect(coordinator.isTopicManaged("/cam0")).toBe(true);
+      await flushMicrotasks();
+
+      coordinator.pushLookaheadMessages({
+        epoch: epoch1,
+        videoMessages: [makeH264Event("/cam0", 300, "key")],
+        sourceWatermarkNs: 320n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(12);
+      const res3 = await coordinator.preparePresentation({
+        epoch: epoch1,
+        fromTimeNs: 300n * MS,
+        proposedTargetTimeNs: 300n * MS,
+        untilTimeNs: 500n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(res3.action).toBe("commit");
+      if (res3.action === "commit") {
+        const slot = coordinator.claimCommitSlot(res3.commitId, "p0", "/cam0")!;
+        expect(slot.status).toBe("ready");
+        closeSlotIfNeeded(slot);
+      }
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("snaps 5x ticks to planned targets via planNextTarget without GOP replay storms under wall-clock jitter (Bug 3)", async () => {
+      let nowMs = 1000;
+      let decoder!: MockStreamDecoder;
+      const coordinator = new SyncPresentationCoordinator({
+        now: () => nowMs,
+        decoderFactory: () => {
+          decoder = new MockStreamDecoder(() => nowMs);
+          return decoder;
+        },
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0");
+      await flushMicrotasks();
+
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+      const epoch = coordinator.getEpoch();
+      const untilTimeNs = 1500n * MS;
+
+      // Feed 30fps H.264 stream (0..1500ms, keyframe every 500ms).
+      const stream: MessageEvent<CompressedVideo>[] = [];
+      for (let t = 0; t <= 1500; t += 33) {
+        stream.push(makeH264Event("/cam0", t, t % 495 === 0 ? "key" : "delta"));
+      }
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: stream,
+        sourceWatermarkNs: untilTimeNs,
+        sourceExhausted: true,
+      });
+      await flushMicrotasks(16);
+
+      // Simulate 8 consecutive 5x ticks with realistic jittery elapsedWallMs values!
+      const jitterMs = [12, 28, 19, 45, 15, 22, 17, 25];
+      let fromTimeNs = 0n;
+      for (const elapsedWallMs of jitterMs) {
+        nowMs += elapsedWallMs;
+        const proposedTargetTimeNs = coordinator.planNextTarget({
+          fromTimeNs,
+          untilTimeNs,
+          elapsedWallMs,
+          targetSpeed: 5,
+        });
+        const res = await coordinator.preparePresentation({
+          epoch,
+          fromTimeNs,
+          proposedTargetTimeNs,
+          untilTimeNs,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        expect(res.action).toBe("commit");
+        if (res.action === "commit") {
+          const slot = coordinator.claimCommitSlot(res.commitId, "p0", "/cam0")!;
+          expect(slot.status).toBe("ready");
+          closeSlotIfNeeded(slot);
+          fromTimeNs = res.targetTimeNs;
+        }
+      }
+
+      // ZERO decoder resets / ZERO GOP replay storms across all jittery 5x ticks!
+      expect(decoder.resetEpochs).toHaveLength(0);
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("preserves and re-queues future lookahead frames chronologically after warm GOP replay on speed-down (Bug 4)", async () => {
+      const nowMs = 1000;
+      let decoder!: MockStreamDecoder;
+      const coordinator = new SyncPresentationCoordinator({
+        now: () => nowMs,
+        decoderFactory: () => {
+          decoder = new MockStreamDecoder(() => nowMs);
+          return decoder;
+        },
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0");
+      await flushMicrotasks();
+
+      // Start at 5x and establish 5x planned targets [0, ~83, ~167] FIRST via tick 0, THEN feed
+      // future frames [33, 66, 99, 132, 165, 198] so 33ms is genuinely submitted with
+      // retainOutput=false while 99..198ms are already ingested into #knownFrames!
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+      const epoch = coordinator.getEpoch();
+      const untilTimeNs = 500n * MS;
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: [makeH264Event("/cam0", 0, "key")],
+        sourceWatermarkNs: 10n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(12);
+
+      // Tick 0 at 5x commits 0ms and sets plannedTargets = [83.5ms, 167ms, 250.5ms] on tracks.
+      const firstTick = await coordinator.preparePresentation({
+        epoch,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 0n,
+        untilTimeNs,
+        targetSpeed: 5,
+        signal: new AbortController().signal,
+      });
+      expect(firstTick.action).toBe("commit");
+      if (firstTick.action === "commit") {
+        closeSlotIfNeeded(coordinator.claimCommitSlot(firstTick.commitId, "p0", "/cam0"));
+      }
+      await flushMicrotasks(12);
+
+      // Now push lookahead frames while 5x plannedTargets = [83.5ms, 167ms, 250.5ms]:
+      // 33ms is NOT the latest frame <= 83.5ms (66ms is!) -> 33ms is submitted with retainOutput=false!
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: [
+          makeH264Event("/cam0", 33, "delta"),
+          makeH264Event("/cam0", 66, "delta"),
+          makeH264Event("/cam0", 99, "delta"),
+          makeH264Event("/cam0", 132, "delta"),
+          makeH264Event("/cam0", 165, "delta"),
+          makeH264Event("/cam0", 198, "delta"),
+        ],
+        sourceWatermarkNs: 220n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(16);
+
+      // Step down to 1x and target 33ms (which was previously non-retained during 5x lookahead!).
+      coordinator.onSpeedChange(1);
+      const replayTick = await coordinator.preparePresentation({
+        epoch,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 33n * MS,
+        untilTimeNs,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(replayTick.action).toBe("commit");
+      if (replayTick.action === "commit") {
+        const slot = coordinator.claimCommitSlot(replayTick.commitId, "p0", "/cam0")!;
+        expect(slot.status).toBe("ready");
+        if (slot.status === "ready") {
+          expect(slot.receiveTimeNs).toBe(33n * MS);
+        }
+        closeSlotIfNeeded(slot);
+      }
+      expect(decoder.resetEpochs.length).toBeGreaterThanOrEqual(1);
+
+      // Now advance through ALL subsequent future frames (66, 99, 132, 165, 198) WITHOUT re-pushing them!
+      // Bug 4 previously corrupted #knownFrames order & stranded these frames so playback deadlocked.
+      for (const nextMs of [66, 99, 132, 165, 198]) {
+        const res = await coordinator.preparePresentation({
+          epoch,
+          fromTimeNs: BigInt(nextMs - 33) * MS,
+          proposedTargetTimeNs: BigInt(nextMs) * MS,
+          untilTimeNs,
+          targetSpeed: 1,
+          signal: new AbortController().signal,
+        });
+        expect(res.action).toBe("commit");
+        if (res.action === "commit") {
+          const slot = coordinator.claimCommitSlot(res.commitId, "p0", "/cam0")!;
+          expect(slot.status).toBe("ready");
+          if (slot.status === "ready") {
+            expect(slot.receiveTimeNs).toBe(BigInt(nextMs) * MS);
+          }
+          closeSlotIfNeeded(slot);
+        }
+      }
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("cancels pending commits without invoking render callbacks on seek, disable, or dispose (Bug 7)", async () => {
+      const nowMs = 1000;
+      const rafCallbacks: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        now: () => nowMs,
+        decoderFactory: () => new MockStreamDecoder(() => nowMs),
+        scheduleRaf: (cb) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        },
+        cancelRaf: () => {},
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0");
+      coordinator.registerParticipant("p1", "/cam0");
+      await flushMicrotasks();
+
+      const epoch0 = coordinator.getEpoch();
+      coordinator.pushLookaheadMessages({
+        epoch: epoch0,
+        videoMessages: [makeH264Event("/cam0", 0, "key")],
+        sourceWatermarkNs: 50n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(12);
+
+      // Build commit, stage p0 (p1 remains unclaimed & unstaged), then seek BEFORE rAF fires!
+      const res = await coordinator.preparePresentation({
+        epoch: epoch0,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 0n,
+        untilTimeNs: 500n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(res.action).toBe("commit");
+      if (res.action !== "commit") {
+        throw new Error("expected commit");
+      }
+
+      const p0Slot = coordinator.claimCommitSlot(res.commitId, "p0", "/cam0");
+      const renderFn = jest.fn();
+      const waitPromise = coordinator.awaitCommitRender(res.commitId, "p0", renderFn);
+
+      // Discontinuity cancels pending commit BEFORE rAF executes!
+      coordinator.onDiscontinuity("seek", 200n * MS);
+      await waitPromise;
+
+      expect(coordinator.isCommitCancelled(res.commitId)).toBe(true);
+      expect(renderFn).not.toHaveBeenCalled();
+
+      // Any late call to awaitCommitRender for the cancelled commit must ALSO skip renderFn!
+      const lateRenderFn = jest.fn();
+      await coordinator.awaitCommitRender(res.commitId, "p1", lateRenderFn);
+      expect(lateRenderFn).not.toHaveBeenCalled();
+
+      // Unclaimed p1 frame was deterministically closed; closing p0's claimed slot brings live count to 0!
+      closeSlotIfNeeded(p0Slot);
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+
+      // Also verify updateConfig({ enabled: false }) cancels pending commits without rendering.
+      const epoch1 = coordinator.getEpoch();
+      coordinator.onSeekBackfill(epoch1, 200n * MS, [makeH264Event("/cam0", 200, "key")]);
+      await flushMicrotasks(12);
+      const res2 = await coordinator.preparePresentation({
+        epoch: epoch1,
+        fromTimeNs: 200n * MS,
+        proposedTargetTimeNs: 200n * MS,
+        untilTimeNs: 500n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(res2.action).toBe("commit");
+      if (res2.action === "commit") {
+        const renderFn2 = jest.fn();
+        const wait2 = coordinator.awaitCommitRender(res2.commitId, "p0", renderFn2);
+        coordinator.updateConfig({ enabled: false });
+        await wait2;
+        expect(coordinator.isCommitCancelled(res2.commitId)).toBe(true);
+        expect(renderFn2).not.toHaveBeenCalled();
+      }
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("computes mediaTimeSpreadMs from mediaTimeNs excluding cleared stale slots and counts only strictly-future upcoming slots (Bug 9)", async () => {
+      const nowMs = 1000;
+      const diagnostics = new PlaybackDiagnostics();
+      const coordinator = new SyncPresentationCoordinator({
+        now: () => nowMs,
+        diagnostics,
+        decoderFactory: () => new MockStreamDecoder(() => nowMs),
+        config: {
+          baseMaxSkewMs: 50,
+          skewPolicy: "clear_on_stale",
+        },
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0");
+      coordinator.registerParticipant("p1", "/cam1");
+      coordinator.registerParticipant("p2", "/cam2");
+      await flushMicrotasks();
+
+      const epoch = coordinator.getEpoch();
+      // /cam0: receiveTime=100ms, mediaTime=100ms
+      // /cam1: receiveTime=100ms, mediaTime=55ms  (receiveTime spread = 0ms, mediaTime spread = 45ms!)
+      // /cam2: receiveTime=0ms,   mediaTime=0ms   (stale: skew=100ms > 50ms -> clearDisplay=true -> excluded!)
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: [
+          makeH264Event("/cam0", 100, "key", 100),
+          makeH264Event("/cam1", 100, "key", 55),
+          makeH264Event("/cam2", 0, "key", 0),
+        ],
+        sourceWatermarkNs: 120n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(12);
+
+      const res = await coordinator.preparePresentation({
+        epoch,
+        fromTimeNs: 100n * MS,
+        proposedTargetTimeNs: 100n * MS,
+        untilTimeNs: 500n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      expect(res.action).toBe("commit");
+      if (res.action === "commit") {
+        const s0 = coordinator.claimCommitSlot(res.commitId, "p0", "/cam0")!;
+        const s1 = coordinator.claimCommitSlot(res.commitId, "p1", "/cam1")!;
+        const s2 = coordinator.claimCommitSlot(res.commitId, "p2", "/cam2")!;
+        expect(s0.status).toBe("ready");
+        expect(s1.status).toBe("ready");
+        expect(s2.status).toBe("stale_source");
+        if (s2.status === "stale_source") {
+          expect(s2.clearDisplay).toBe(true);
+        }
+        closeSlotIfNeeded(s0);
+        closeSlotIfNeeded(s1);
+        closeSlotIfNeeded(s2);
+      }
+
+      // mediaTimeSpreadMs MUST reflect mediaTimeNs spread (45ms), NOT receiveTimeNs spread (0ms)
+      // and NOT include the cleared stale /cam2 slot (which would have inflated it to 100ms)!
+      const syncMetrics = diagnostics.getSyncMetricsSnapshot();
+      expect(syncMetrics.mediaTimeSpreadMaxMs).toBeCloseTo(45, 1);
+      expect(syncMetrics.mediaTimeSpreadP95Ms).toBeCloseTo(45, 1);
+
+      // Verify upcomingTargets excludes already-committed targetTimeNs:
+      // 1) Widen cadence from 16.7ms -> 33.3ms via a 30ms slow commit at 5x.
+      // 2) Run fast commits (<14ms) over >500ms with ONLY T_0 + 1 future slot decoded (T_1).
+      //    If T_0 were falsely counted as an upcoming slot, minReadySlots would be 2 and cadence
+      //    would recover to 16.7ms; with Bug 9 fixed, minReadySlots is 1 (< 2) so cadence stays 33.3ms!
+      // 3) Once 2 genuinely-future slots (T_1 + T_2) are decoded over >500ms, cadence recovers to 16.7ms!
+      let now2 = 1000;
+      let decoder2!: MockStreamDecoder;
+      const coordinator2 = new SyncPresentationCoordinator({
+        now: () => now2,
+        decoderFactory: () => {
+          decoder2 = new MockStreamDecoder(() => now2);
+          return decoder2;
+        },
+      });
+      coordinator2.setAttachedToPlayer("attached");
+      coordinator2.registerParticipant("p0", "/cam0");
+      await flushMicrotasks();
+      coordinator2.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+      const ep2 = coordinator2.getEpoch();
+
+      // Step 1: Hold frame 0 for 30ms wall time so commitWallMs=30 > 16.67*1.25 widens cadence to 33.3ms!
+      decoder2.holdOutput = true;
+      coordinator2.pushLookaheadMessages({
+        epoch: ep2,
+        videoMessages: [makeH264Event("/cam0", 0, "key")],
+        sourceWatermarkNs: 10n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks(8);
+      const slowTickPromise = coordinator2.preparePresentation({
+        epoch: ep2,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 0n,
+        untilTimeNs: 5000n * MS,
+        targetSpeed: 5,
+        signal: new AbortController().signal,
+      });
+      await flushMicrotasks(8);
+      now2 += 30;
+      decoder2.holdOutput = false;
+      decoder2.flushHeld();
+      const slowTick = await slowTickPromise;
+      expect(slowTick.action).toBe("commit");
+      if (slowTick.action === "commit") {
+        closeSlotIfNeeded(coordinator2.claimCommitSlot(slowTick.commitId, "p0", "/cam0"));
+      }
+      expect(coordinator2.getLookaheadConfig().targetCommitIntervalMs).toBeGreaterThan(30);
+
+      // Step 2: Run 2 fast commits separated by 1100ms (> CADENCE_RECOVERY_HYSTERESIS_MS = 1000ms),
+      // feeding a monotonic stream whose sourceWatermarkNs covers T_0 and T_1 ONLY (strictly < T_2).
+      // Cadence recovery requires minReadySlots >= 2 strictly > T_0!
+      const widenedStepMs = Math.ceil(coordinator2.getLookaheadConfig().targetCommitIntervalMs * 5);
+      let pushedUpToMs = 0;
+      const pushMonotonicUpTo = (horizonMs: number) => {
+        const batch: MessageEvent<CompressedVideo>[] = [];
+        while (pushedUpToMs + 33 <= horizonMs) {
+          pushedUpToMs += 33;
+          batch.push(makeH264Event("/cam0", pushedUpToMs, "key"));
+        }
+        coordinator2.pushLookaheadMessages({
+          epoch: ep2,
+          videoMessages: batch,
+          sourceWatermarkNs: BigInt(horizonMs) * MS,
+          sourceExhausted: false,
+        });
+      };
+
+      let cursor2Ns = 0n;
+      for (const wallDelta of [100, 1100]) {
+        now2 += wallDelta;
+        const nextTargetNs = coordinator2.planNextTarget({
+          fromTimeNs: cursor2Ns,
+          untilTimeNs: 5000n * MS,
+          elapsedWallMs: 34,
+          targetSpeed: 5,
+        });
+        const targetMs = Math.ceil(Number(nextTargetNs) / 1e6);
+        // Advance watermark to cover T_0 and T_1 ONLY (strictly < T_2!).
+        pushMonotonicUpTo(targetMs + widenedStepMs + 10);
+        await flushMicrotasks(12);
+        const fastTick = await coordinator2.preparePresentation({
+          epoch: ep2,
+          fromTimeNs: cursor2Ns,
+          proposedTargetTimeNs: nextTargetNs,
+          untilTimeNs: 5000n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        expect(fastTick.action).toBe("commit");
+        if (fastTick.action === "commit") {
+          closeSlotIfNeeded(coordinator2.claimCommitSlot(fastTick.commitId, "p0", "/cam0"));
+          cursor2Ns = fastTick.targetTimeNs;
+        }
+      }
+      // Still 33.3ms because only 1 strictly-future slot existed (targetTimeNs was NOT double-counted)!
+      expect(coordinator2.getLookaheadConfig().targetCommitIntervalMs).toBeGreaterThan(30);
+
+      // Step 3: Now feed monotonic lookahead covering 2 strictly-future slots (T_1 and T_2) over >1000ms
+      // -> cadence recovers cleanly back to 16.7ms!
+      for (const wallDelta of [100, 1100]) {
+        now2 += wallDelta;
+        const nextTargetNs = coordinator2.planNextTarget({
+          fromTimeNs: cursor2Ns,
+          untilTimeNs: 5000n * MS,
+          elapsedWallMs: 34,
+          targetSpeed: 5,
+        });
+        const targetMs = Math.ceil(Number(nextTargetNs) / 1e6);
+        pushMonotonicUpTo(targetMs + widenedStepMs * 2 + 20);
+        await flushMicrotasks(12);
+        const fastTick = await coordinator2.preparePresentation({
+          epoch: ep2,
+          fromTimeNs: cursor2Ns,
+          proposedTargetTimeNs: nextTargetNs,
+          untilTimeNs: 5000n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        expect(fastTick.action).toBe("commit");
+        if (fastTick.action === "commit") {
+          closeSlotIfNeeded(coordinator2.claimCommitSlot(fastTick.commitId, "p0", "/cam0"));
+          cursor2Ns = fastTick.targetTimeNs;
+        }
+      }
+      expect(coordinator2.getLookaheadConfig().targetCommitIntervalMs).toBeLessThan(20);
+
+      coordinator.dispose();
+      coordinator2.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      expect(coordinator2.getLiveVideoFramesCurrent()).toBe(0);
     });
   });
 });

@@ -34,12 +34,23 @@ const log = Logger.getLogger(__filename);
 
 const STALLED_PANEL_DEGRADE_THRESHOLD_MS = 100;
 
+export type DirectCommitMeta = {
+  commitId: number;
+  targetTimeNs: bigint;
+  /**
+   * True when triggered by an IterablePlayer seek whose didSeek PlayerState may still be in flight
+   * to the panel; panels that have not yet processed didSeek for this epoch defer staging until
+   * their didSeek tick updates renderer.currentTime and clears pre-seek state.
+   */
+  requiresDidSeek: boolean;
+};
+
 export type ParticipantRegistrationOptions = {
   /**
    * Optional direct-commit callback invoked when a paused seek / initial load completes
    * asynchronously after PlayerState was already emitted.
    */
-  onDirectCommit?: (commitId: number) => void;
+  onDirectCommit?: (meta: DirectCommitMeta) => void;
 };
 
 type PendingCommit = {
@@ -61,6 +72,7 @@ type PendingCommit = {
 type PausedSeekState = {
   epoch: number;
   targetTimeNs: bigint;
+  source: "seek" | "late-join";
   committed: boolean;
 };
 
@@ -101,7 +113,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   readonly #tracks = new Map<string, TopicVideoTrack>();
   readonly #topicSubscribers = new Map<string, Set<string>>();
   readonly #panelTopics = new Map<string, Set<string>>();
-  readonly #panelDirectCallbacks = new Map<string, (commitId: number) => void>();
+  readonly #panelDirectCallbacks = new Map<string, (meta: DirectCommitMeta) => void>();
   /** `${panelId}\0${topic}` -> last presented frameSeq on that panel */
   readonly #panelLastFrameSeq = new Map<string, number>();
 
@@ -113,8 +125,10 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   #isPlaying = false;
   #lastKnownTimeNs: bigint | undefined;
   #pausedSeek: PausedSeekState | undefined;
+  #plannedTargetsNs: bigint[] = [];
 
   readonly #pendingCommits = new Map<number, PendingCommit>();
+  readonly #cancelledCommitIds = new Set<number>();
   #latestDispatchedCommitId: number | undefined;
   readonly #waiters = new Set<() => void>();
 
@@ -179,6 +193,14 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     if (this.#diagnostics != undefined) {
       this.#diagnostics.syncPipelineEnabled = this.#config.enabled && attached;
     }
+    if (attached && this.#config.enabled) {
+      this.#ensureTracksForSubscribers();
+    } else if (!attached) {
+      this.#cancelAllPendingCommits();
+      for (const topic of [...this.#tracks.keys()]) {
+        this.#disposeTrack(topic);
+      }
+    }
   }
 
   public setExcludedTopics(topics: Iterable<string>): void {
@@ -190,6 +212,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         this.#disposeTrack(topic);
       }
     }
+    // Recreate tracks for any previously-excluded topic that still has active subscribers.
+    this.#ensureTracksForSubscribers();
   }
 
   public updateConfig(partial: Partial<SyncCoordinatorConfig>): void {
@@ -205,10 +229,12 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       track.updateConfig(this.#config);
     }
     if (prevEnabled && !this.#config.enabled) {
-      this.#settleAllPendingCommits();
+      this.#cancelAllPendingCommits();
       for (const topic of [...this.#tracks.keys()]) {
         this.#disposeTrack(topic);
       }
+    } else if (!prevEnabled && this.#config.enabled) {
+      this.#ensureTracksForSubscribers();
     }
   }
 
@@ -266,6 +292,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         this.#pausedSeek = {
           epoch: this.#epoch,
           targetTimeNs: this.#lastKnownTimeNs,
+          source: "late-join",
           committed: false,
         };
       }
@@ -349,8 +376,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.#lastKnownTimeNs = targetTimeNs;
     }
     this.#pausedSeek = undefined;
+    this.#plannedTargetsNs = [];
     this.#panelLastFrameSeq.clear();
-    this.#settleAllPendingCommits();
+    this.#cancelAllPendingCommits();
     this.#diagnostics?.resetSyncCommitClock();
     if (reason === "seek" || reason === "repeat" || reason === "reset-iterator") {
       this.#scheduler.resetAdaptation();
@@ -373,7 +401,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     this.#lastKnownTimeNs = targetTimeNs;
     if (!this.#isPlaying && this.#tracks.size > 0) {
-      this.#pausedSeek = { epoch, targetTimeNs, committed: false };
+      this.#pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
     }
     for (const track of this.#tracks.values()) {
       track.onSeekBackfill(epoch, targetTimeNs, videoMessages);
@@ -385,6 +413,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   public onSpeedChange(speed: PlaybackSpeed): { needsRewind: boolean } {
     const prevSpeed = this.#scheduler.getTargetSpeed();
     this.#scheduler.setTargetSpeed(speed);
+    this.#plannedTargetsNs = [];
     this.#diagnostics?.resetSyncCommitClock();
 
     // If slowing down after high-speed playback where intermediate frames were submitted with
@@ -425,6 +454,54 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.#diagnostics?.resetSyncCommitClock();
       playbackPerformanceMetrics.finishPlaybackWindow();
     }
+  }
+
+  public planNextTarget(args: {
+    fromTimeNs: bigint;
+    untilTimeNs: bigint;
+    elapsedWallMs: number;
+    targetSpeed: PlaybackSpeed;
+  }): bigint {
+    const { fromTimeNs, untilTimeNs, elapsedWallMs, targetSpeed } = args;
+    if (fromTimeNs >= untilTimeNs) {
+      return untilTimeNs;
+    }
+    if (targetSpeed !== this.#scheduler.getTargetSpeed()) {
+      this.#scheduler.setTargetSpeed(targetSpeed);
+      this.#plannedTargetsNs = [];
+    }
+
+    // Keep any already-planned targets strictly ahead of `fromTimeNs` so we snap to pre-decoded
+    // ring slots instead of landing on non-retained intermediate P-frames.
+    let planned = this.#plannedTargetsNs.filter((t) => t > fromTimeNs && t <= untilTimeNs);
+    const stepNs = BigInt(Math.max(1, Math.round(this.#scheduler.computeMediaStepMs() * 1e6)));
+    if (planned.length === 0) {
+      const first = fromTimeNs + stepNs <= untilTimeNs ? fromTimeNs + stepNs : untilTimeNs;
+      planned = this.#scheduler.planTargets(first, untilTimeNs);
+    } else {
+      planned = this.#extendPlannedTargets(planned, untilTimeNs, stepNs);
+    }
+    this.#plannedTargetsNs = planned;
+    for (const track of this.#tracks.values()) {
+      track.setPlannedTargets(planned);
+    }
+
+    const effectiveSpeed = this.#scheduler.getEffectiveSpeed();
+    const safeElapsedMs = Number.isFinite(elapsedWallMs) ? Math.max(0, elapsedWallMs) : 0;
+    const rangeMs = Math.min(safeElapsedMs * effectiveSpeed, 300);
+    const desiredRaw = fromTimeNs + BigInt(Math.max(1, Math.round(rangeMs * 1e6)));
+    const desiredNs = desiredRaw <= untilTimeNs ? desiredRaw : untilTimeNs;
+
+    // Normally commit T_1; if wall time lagged past T_2, jump cleanly to the highest already-planned T_k <= desiredNs.
+    let chosen = planned[0]!;
+    for (let i = 1; i < planned.length; i++) {
+      if (planned[i]! <= desiredNs) {
+        chosen = planned[i]!;
+      } else {
+        break;
+      }
+    }
+    return chosen;
   }
 
   public pushLookaheadMessages(args: {
@@ -504,8 +581,15 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.#scheduler.setTargetSpeed(targetSpeed);
     }
 
-    // Plan shared target slots [T_1 .. T_K] and push them to every track immediately.
-    const plannedTargets = this.#scheduler.planTargets(targetTimeNs, untilTimeNs);
+    // Align planned targets [T_1 .. T_K] with any already-retained future slots so we never
+    // invalidate already-decoded lookahead frames in DecodedSlotRing!
+    const stepNs = BigInt(Math.max(1, Math.round(this.#scheduler.computeMediaStepMs() * 1e6)));
+    const preserved = this.#plannedTargetsNs.filter((t) => t >= targetTimeNs && t <= untilTimeNs);
+    const plannedTargets =
+      preserved.length > 0 && preserved[0] === targetTimeNs
+        ? this.#extendPlannedTargets(preserved, untilTimeNs, stepNs)
+        : this.#scheduler.planTargets(targetTimeNs, untilTimeNs);
+    this.#plannedTargetsNs = plannedTargets;
     for (const track of this.#tracks.values()) {
       track.setPlannedTargets(plannedTargets);
     }
@@ -514,6 +598,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     let hadGroupHold = false;
     let recordedUnderrun = false;
     let bufferingNotified = false;
+    let lastLaggingTopic: string | undefined;
     const isStillCurrent = (): boolean =>
       !this.#disposed && !signal.aborted && epoch === this.#epoch;
 
@@ -545,6 +630,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         if (allReady) {
           break;
         }
+        lastLaggingTopic = laggingTopic;
 
         if (
           this.#config.stallPolicy === "degrade_stalled_panel" &&
@@ -587,7 +673,16 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
 
     const commitNowMs = this.#now();
-    const holdDurationMs = hadGroupHold ? Math.max(0, commitNowMs - waitStartMs) : 0;
+    const waitElapsedMs = Math.max(0, commitNowMs - waitStartMs);
+    if (waitElapsedMs >= 16) {
+      hadGroupHold = true;
+      if (!recordedUnderrun) {
+        recordedUnderrun = true;
+        this.#diagnostics?.recordBufferUnderrun(lastLaggingTopic);
+        playbackPerformanceMetrics.recordPlaybackWindowUnderrun();
+      }
+    }
+    const holdDurationMs = hadGroupHold ? waitElapsedMs : 0;
     if (hadGroupHold && holdDurationMs > 0) {
       this.#diagnostics?.recordGroupStall(holdDurationMs);
       playbackPerformanceMetrics.recordPlaybackWindowGroupStall(holdDurationMs);
@@ -595,17 +690,31 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     const commitId = this.#buildAtomicCommit({
       targetTimeNs,
+      untilTimeNs,
       epoch,
       nowMs: commitNowMs,
       commitWallMs: holdDurationMs,
       hadGroupHold,
     });
 
-    // Immediately advance planned targets to the next window so lookahead decoding overlaps render!
+    // Advance planned targets strictly past `targetTimeNs`, preserving already-planned future
+    // slots [T_2, T_3, ...] so lookahead decoding overlaps render with 0 wasted GOP replays!
     const nextStepNs = BigInt(Math.max(1, Math.round(this.#scheduler.computeMediaStepMs() * 1e6)));
-    const nextStartNs = targetTimeNs + nextStepNs;
-    if (nextStartNs <= untilTimeNs) {
-      const nextPlanned = this.#scheduler.planTargets(nextStartNs, untilTimeNs);
+    const remainingFuture = this.#plannedTargetsNs.filter(
+      (t) => t > targetTimeNs && t <= untilTimeNs,
+    );
+    let nextPlanned: bigint[];
+    if (remainingFuture.length > 0) {
+      nextPlanned = this.#extendPlannedTargets(remainingFuture, untilTimeNs, nextStepNs);
+    } else if (targetTimeNs < untilTimeNs) {
+      const nextStartNs =
+        targetTimeNs + nextStepNs <= untilTimeNs ? targetTimeNs + nextStepNs : untilTimeNs;
+      nextPlanned = this.#scheduler.planTargets(nextStartNs, untilTimeNs);
+    } else {
+      nextPlanned = [];
+    }
+    this.#plannedTargetsNs = nextPlanned;
+    if (nextPlanned.length > 0) {
       for (const track of this.#tracks.values()) {
         track.setPlannedTargets(nextPlanned);
       }
@@ -687,6 +796,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return commit != undefined && !commit.settled;
   }
 
+  /** Returns true iff `commitId` was cancelled by a discontinuity, disable, or dispose (must NOT paint). */
+  public isCommitCancelled(commitId: number): boolean {
+    return this.#cancelledCommitIds.has(commitId);
+  }
+
   /**
    * Transfer ownership of a pre-decoded TopicPresentationSlot from a pending commit to the panel.
    * Each slot can be claimed at most once; unclaimed slots are deterministically closed on settle.
@@ -728,6 +842,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     panelId: string,
     renderFn: () => void,
   ): Promise<void> {
+    if (this.#cancelledCommitIds.has(commitId)) {
+      return;
+    }
     const commit = this.#pendingCommits.get(commitId);
     if (commit == undefined || commit.settled || !commit.expectedParticipants.has(panelId)) {
       renderFn();
@@ -744,6 +861,16 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
       if (commit.stagedCallbacks.size >= commit.expectedParticipants.size) {
         this.#scheduleSharedFlush(commit);
+      } else {
+        // For paused seeks waiting on didSeek, start the 50ms peer barrier timer once the first
+        // panel stages so peer panels cannot stall forever without prematurely dropping fast seeks.
+        commit.barrierTimer ??= setTimeout(() => {
+          commit.barrierTimer = undefined;
+          if (!commit.settled) {
+            this.#diagnostics?.recordBarrierTimeoutDrop();
+            this.#scheduleSharedFlush(commit);
+          }
+        }, this.#config.commitStageBarrierTimeoutMs);
       }
     });
   }
@@ -796,7 +923,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     this.#disposed = true;
     this.#pausedSeek = undefined;
-    this.#settleAllPendingCommits();
+    this.#plannedTargetsNs = [];
+    this.#cancelAllPendingCommits();
     for (const track of this.#tracks.values()) {
       track.dispose();
     }
@@ -815,6 +943,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       topic,
       config: this.#config,
       tracker: this.#tracker,
+      initialCoordinatorEpoch: this.#epoch,
       diagnostics: this.#diagnostics,
       startTimeNs: this.#startTimeNs,
       subscribeMessageRange: this.#subscribeMessageRange,
@@ -826,8 +955,55 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         this.#tryCommitPausedSeek();
       },
     });
+    if (this.#plannedTargetsNs.length > 0) {
+      track.setPlannedTargets(this.#plannedTargetsNs);
+    }
     this.#tracks.set(topic, track);
     return track;
+  }
+
+  #ensureTracksForSubscribers(): void {
+    if (this.#disposed || !this.#config.enabled || !this.#attachedToPlayer) {
+      return;
+    }
+    let createdWhilePaused = false;
+    for (const [topic, subscribers] of this.#topicSubscribers.entries()) {
+      if (subscribers.size === 0 || !this.isTopicManaged(topic) || this.#tracks.has(topic)) {
+        continue;
+      }
+      const track = this.#createTrack(topic);
+      if (!this.#isPlaying && this.#lastKnownTimeNs != undefined) {
+        track.onDiscontinuity(this.#epoch, "seek", this.#lastKnownTimeNs);
+        track.onSeekBackfill(this.#epoch, this.#lastKnownTimeNs, []);
+        createdWhilePaused = true;
+      }
+    }
+    if (createdWhilePaused && this.#lastKnownTimeNs != undefined) {
+      this.#pausedSeek = {
+        epoch: this.#epoch,
+        targetTimeNs: this.#lastKnownTimeNs,
+        source: "late-join",
+        committed: false,
+      };
+    }
+  }
+
+  #extendPlannedTargets(
+    existing: readonly bigint[],
+    untilTimeNs: bigint,
+    stepNs: bigint,
+  ): bigint[] {
+    const targets = [...existing];
+    const slotCount = this.#scheduler.getLookaheadSlots();
+    while (targets.length < slotCount) {
+      const last = targets[targets.length - 1]!;
+      if (last >= untilTimeNs) {
+        break;
+      }
+      const next = last + stepNs <= untilTimeNs ? last + stepNs : untilTimeNs;
+      targets.push(next);
+    }
+    return targets;
   }
 
   #disposeTrack(topic: string): void {
@@ -867,6 +1043,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     seek.committed = true;
     const commitId = this.#buildAtomicCommit({
       targetTimeNs: seek.targetTimeNs,
+      untilTimeNs: seek.targetTimeNs,
       epoch: seek.epoch,
       nowMs,
       commitWallMs: 0,
@@ -877,14 +1054,22 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
 
-    this.onPlayerStateDispatched(commitId);
+    const requiresDidSeek = seek.source === "seek";
+    if (requiresDidSeek) {
+      // Do not start the 50ms barrier timer until the first panel stages after receiving didSeek,
+      // so fast warm-cache decodes are never dropped before React delivers renderer.currentTime.
+      commit.dispatched = true;
+      this.#latestDispatchedCommitId = commitId;
+    } else {
+      this.onPlayerStateDispatched(commitId);
+    }
 
     // Notify participating panels directly so paused seeks paint atomically in one shared rAF!
     for (const panelId of [...commit.expectedParticipants]) {
       const cb = this.#panelDirectCallbacks.get(panelId);
       if (cb != undefined) {
         try {
-          cb(commitId);
+          cb({ commitId, targetTimeNs: seek.targetTimeNs, requiresDidSeek });
         } catch (error) {
           log.error(`Direct seek commit callback failed for panel ${panelId}:`, error);
           this.abortParticipantCommit(panelId, commitId);
@@ -898,12 +1083,13 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
   #buildAtomicCommit(args: {
     targetTimeNs: bigint;
+    untilTimeNs: bigint;
     epoch: number;
     nowMs: number;
     commitWallMs: number;
     hadGroupHold: boolean;
   }): number {
-    const { targetTimeNs, epoch, nowMs, commitWallMs, hadGroupHold } = args;
+    const { targetTimeNs, untilTimeNs, epoch, nowMs, commitWallMs, hadGroupHold } = args;
     // Ensure any previous stale unsettled commit is flushed cleanly before allocating the next one.
     if (this.#pendingCommits.size > 0) {
       this.#settleAllPendingCommits();
@@ -924,8 +1110,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }> = [];
     const skewMsValues: number[] = [];
     let staleCount = 0;
-    let minReceiveNs: bigint | undefined;
-    let maxReceiveNs: bigint | undefined;
+    let minMediaNs: bigint | undefined;
+    let maxMediaNs: bigint | undefined;
 
     for (const [topic, track] of this.#tracks.entries()) {
       const subscriberSet = this.#topicSubscribers.get(topic);
@@ -961,15 +1147,18 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         if (slot.status === "ready" || slot.status === "stale_source") {
           const causalViolation = slot.receiveTimeNs > targetTimeNs;
           const isStale = slot.status === "stale_source";
+          const isCleared = isStale && slot.clearDisplay;
           if (isStale) {
             staleCount++;
           }
           skewMsValues.push(slot.skewMs);
-          if (minReceiveNs == undefined || slot.receiveTimeNs < minReceiveNs) {
-            minReceiveNs = slot.receiveTimeNs;
-          }
-          if (maxReceiveNs == undefined || slot.receiveTimeNs > maxReceiveNs) {
-            maxReceiveNs = slot.receiveTimeNs;
+          if (!isCleared) {
+            if (minMediaNs == undefined || slot.mediaTimeNs < minMediaNs) {
+              minMediaNs = slot.mediaTimeNs;
+            }
+            if (maxMediaNs == undefined || slot.mediaTimeNs > maxMediaNs) {
+              maxMediaNs = slot.mediaTimeNs;
+            }
           }
           panelSkews.push({
             panelId,
@@ -996,18 +1185,33 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       }
     }
 
-    // Observe per-track lookahead readiness + hardware decode throughput for PresentationScheduler.
+    // Observe UPCOMING lookahead readiness (strictly > targetTimeNs) + hardware decode throughput.
+    const nextStepNs = BigInt(Math.max(1, Math.round(this.#scheduler.computeMediaStepMs() * 1e6)));
+    const futurePlanned = this.#plannedTargetsNs.filter(
+      (t) => t > targetTimeNs && t <= untilTimeNs,
+    );
+    const upcomingTargets =
+      futurePlanned.length > 0
+        ? this.#extendPlannedTargets(futurePlanned, untilTimeNs, nextStepNs)
+        : targetTimeNs < untilTimeNs
+          ? this.#scheduler.planTargets(
+              targetTimeNs + nextStepNs <= untilTimeNs ? targetTimeNs + nextStepNs : untilTimeNs,
+              untilTimeNs,
+            )
+          : [];
+
     let minReadySlots = Number.POSITIVE_INFINITY;
     let minThroughputRatio: number | undefined;
-    const nextTargets = this.#scheduler.planTargets(targetTimeNs, targetTimeNs + 2_000_000_000n);
-    for (const track of this.#tracks.values()) {
-      const ready = track.countReadyPlannedSlots(nextTargets);
-      if (ready < minReadySlots) {
-        minReadySlots = ready;
-      }
-      const ratio = track.getDecodeThroughputRatio(nowMs);
-      if (ratio != undefined && (minThroughputRatio == undefined || ratio < minThroughputRatio)) {
-        minThroughputRatio = ratio;
+    if (upcomingTargets.length > 0) {
+      for (const track of this.#tracks.values()) {
+        const ready = track.countReadyPlannedSlots(upcomingTargets);
+        if (ready < minReadySlots) {
+          minReadySlots = ready;
+        }
+        const ratio = track.getDecodeThroughputRatio(nowMs);
+        if (ratio != undefined && (minThroughputRatio == undefined || ratio < minThroughputRatio)) {
+          minThroughputRatio = ratio;
+        }
       }
     }
     if (!Number.isFinite(minReadySlots)) {
@@ -1023,8 +1227,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     });
 
     const mediaTimeSpreadMs =
-      minReceiveNs != undefined && maxReceiveNs != undefined
-        ? Number(maxReceiveNs - minReceiveNs) / 1e6
+      minMediaNs != undefined && maxMediaNs != undefined
+        ? Number(maxMediaNs - minMediaNs) / 1e6
         : undefined;
 
     this.#diagnostics?.recordSyncCommit({
@@ -1136,6 +1340,61 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         entry.resolve();
       }
     }
+  }
+
+  #cancelCommit(commit: PendingCommit): void {
+    if (commit.settled) {
+      return;
+    }
+    commit.settled = true;
+    this.#cancelledCommitIds.add(commit.commitId);
+    if (this.#cancelledCommitIds.size > 64) {
+      const oldest = this.#cancelledCommitIds.values().next().value;
+      if (oldest != undefined) {
+        this.#cancelledCommitIds.delete(oldest);
+      }
+    }
+    if (commit.barrierTimer != undefined) {
+      clearTimeout(commit.barrierTimer);
+      commit.barrierTimer = undefined;
+    }
+    if (commit.flushTimer != undefined) {
+      clearTimeout(commit.flushTimer);
+      commit.flushTimer = undefined;
+    }
+    if (commit.flushRafId != undefined) {
+      const cancel =
+        this.#cancelRaf ??
+        (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : undefined);
+      cancel?.(commit.flushRafId);
+      commit.flushRafId = undefined;
+    }
+    this.#pendingCommits.delete(commit.commitId);
+    if (this.#latestDispatchedCommitId === commit.commitId) {
+      this.#latestDispatchedCommitId = undefined;
+    }
+
+    // Close all unclaimed VideoFrames immediately without painting stale frames.
+    for (const panelSlots of commit.slotsByPanel.values()) {
+      for (const slot of panelSlots.values()) {
+        closeSlotFrameIfPresent(slot);
+      }
+    }
+    commit.slotsByPanel.clear();
+
+    // Unblock waiting panel promises WITHOUT invoking entry.render()!
+    const staged = [...commit.stagedCallbacks.values()];
+    commit.stagedCallbacks.clear();
+    for (const entry of staged) {
+      entry.resolve();
+    }
+  }
+
+  #cancelAllPendingCommits(): void {
+    for (const commit of [...this.#pendingCommits.values()]) {
+      this.#cancelCommit(commit);
+    }
+    this.#latestDispatchedCommitId = undefined;
   }
 
   #settleAllPendingCommits(): void {

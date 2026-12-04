@@ -1006,4 +1006,61 @@ describe("ImageRenderable error handling", () => {
     // Dispose does not double-close vf2!
     expect(closed2).toHaveBeenCalledTimes(1);
   });
+
+  it("drops and closes pre-decoded VideoFrames without painting when isRequestCurrent returns false (Bug 7)", () => {
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, {
+      ...mockUserData,
+    });
+    const makeEvent = (sec: number): CompressedVideoFrameEvent => ({
+      topic: mockUserData.topic,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec, nsec: 0 },
+      sizeInBytes: 10,
+      message: {
+        timestamp: { sec, nsec: 0 },
+        frame_id: "camera",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    });
+
+    // Case 1: Already cancelled when stagePreDecodedVideoFrame is called.
+    const vfAlreadyCancelled = new MockVideoFrame(640, 480);
+    const closedAlready = jest.fn();
+    renderable.stagePreDecodedVideoFrame({
+      frame: vfAlreadyCancelled as unknown as VideoFrame,
+      event: makeEvent(1),
+      commitId: 10,
+      canCommitNow: () => true,
+      isRequestCurrent: () => false,
+      onFrameClosed: closedAlready,
+    });
+    expect(vfAlreadyCancelled.close).toHaveBeenCalledTimes(1);
+    expect(closedAlready).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    // Case 2: Valid when staged, then cancelled before startFrame commits!
+    const vfCancelledBeforeCommit = new MockVideoFrame(640, 480);
+    const closedLater = jest.fn();
+    let requestCurrent = true;
+    renderable.stagePreDecodedVideoFrame({
+      frame: vfCancelledBeforeCommit as unknown as VideoFrame,
+      event: makeEvent(2),
+      commitId: 11,
+      canCommitNow: () => true,
+      isRequestCurrent: () => requestCurrent,
+      onFrameClosed: closedLater,
+    });
+    expect(vfCancelledBeforeCommit.close).not.toHaveBeenCalled();
+
+    // Cancel commit (e.g. seek/disable/dispose happened before rAF) -> startFrame MUST drop & close!
+    requestCurrent = false;
+    emitter.emit("startFrame", 2_000_000_000n, mockRenderer);
+    expect(vfCancelledBeforeCommit.close).toHaveBeenCalledTimes(1);
+    expect(closedLater).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    renderable.dispose();
+    expect(closedLater).toHaveBeenCalledTimes(1);
+  });
 });

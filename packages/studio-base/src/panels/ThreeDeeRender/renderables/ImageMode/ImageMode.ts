@@ -98,6 +98,7 @@ import type {
 import { AppEvent } from "@foxglove/studio-base/services/IAnalytics";
 import {
   closeVideoFrameSafe,
+  type DirectCommitMeta,
   type TopicPresentationSlot,
 } from "@foxglove/studio-base/services/videoSync";
 import { downloadFiles } from "@foxglove/studio-base/util/download";
@@ -160,7 +161,8 @@ export class ImageMode
   #compressedVideoTopic: string | undefined;
   #compressedVideoController: CompressedVideoController | undefined;
   #syncRegisteredTopic: string | undefined;
-  #lastStagedSyncEpoch: number | undefined;
+  #observedSeekEpoch: number | undefined;
+  #deferredDirectCommit: { commitId: number; epoch: number } | undefined;
   #synchronize: boolean;
   #directlyDisplayedSeekImages = new WeakSet<AnyImage>();
 
@@ -445,19 +447,14 @@ export class ImageMode
   }
 
   public override handleSeek(): void {
-    const topic = this.#compressedVideoTopic;
-    if (topic != undefined && this.#isTopicManagedBySync(topic)) {
-      const coordinator = this.renderer.syncCoordinator!;
-      if (this.#lastStagedSyncEpoch !== coordinator.getEpoch()) {
-        this.#blockSegmentationCaptureOfCurrentImage();
-        this.#segmentationCapture = undefined;
-        this.imageRenderable?.invalidateImage();
-      }
-      return;
-    }
     this.#blockSegmentationCaptureOfCurrentImage();
     this.#segmentationCapture = undefined;
     this.imageRenderable?.invalidateImage();
+    const topic = this.#compressedVideoTopic;
+    if (topic != undefined && this.#isTopicManagedBySync(topic)) {
+      this.#observedSeekEpoch = this.renderer.syncCoordinator!.getEpoch();
+      return;
+    }
     if (topic == undefined) {
       return;
     }
@@ -465,25 +462,17 @@ export class ImageMode
   }
 
   public override removeAllRenderables(options: RemoveAllRenderablesOptions = {}): void {
-    const topic = this.#compressedVideoTopic;
-    const alreadyStagedCurrentSeek =
-      options.reason === "seek" &&
-      topic != undefined &&
-      this.#isTopicManagedBySync(topic) &&
-      this.#lastStagedSyncEpoch === this.renderer.syncCoordinator?.getEpoch();
-    if (!alreadyStagedCurrentSeek) {
-      this.#blockSegmentationCaptureOfCurrentImage();
-      this.#segmentationCapture = undefined;
-      // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
-      // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
-      // so the old image will continue displaying until the new one has been decoded.
-      if (this.#removeImageTimeout == undefined) {
-        this.#removeImageTimeout = setTimeout(() => {
-          this.#removeImageTimeout = undefined;
-          this.#removeImageRenderable();
-          this.renderer.queueAnimationFrame();
-        }, REMOVE_IMAGE_TIMEOUT_MS);
-      }
+    this.#blockSegmentationCaptureOfCurrentImage();
+    this.#segmentationCapture = undefined;
+    // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
+    // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
+    // so the old image will continue displaying until the new one has been decoded.
+    if (this.#removeImageTimeout == undefined) {
+      this.#removeImageTimeout = setTimeout(() => {
+        this.#removeImageTimeout = undefined;
+        this.#removeImageRenderable();
+        this.renderer.queueAnimationFrame();
+      }, REMOVE_IMAGE_TIMEOUT_MS);
     }
     // A seek immediately replaces this recovery in handleSeek, which must acquire
     // the new playback lock before releasing the previous one.
@@ -620,7 +609,8 @@ export class ImageMode
     }
     const registeredTopic = this.#syncRegisteredTopic;
     this.#syncRegisteredTopic = undefined;
-    this.#lastStagedSyncEpoch = undefined;
+    this.#observedSeekEpoch = undefined;
+    this.#deferredDirectCommit = undefined;
     this.#clearSyncHudItems();
     const panelId = this.renderer.syncPanelId;
     if (panelId != undefined) {
@@ -634,24 +624,26 @@ export class ImageMode
     this.hud.removeHUDItem(SYNC_STALLED_HUD_ID);
   }
 
-  #handleDirectSyncCommit = (commitId: number): void => {
+  #handleDirectSyncCommit = (meta: DirectCommitMeta): void => {
     const coordinator = this.renderer.syncCoordinator;
     const panelId = this.renderer.syncPanelId;
     const topic = this.#compressedVideoTopic;
     if (coordinator == undefined || panelId == undefined || topic == undefined) {
       return;
     }
-    const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
-    if (slot != undefined) {
-      if (this.#lastStagedSyncEpoch !== coordinator.getEpoch()) {
-        this.#blockSegmentationCaptureOfCurrentImage();
-        this.#segmentationCapture = undefined;
-        this.imageRenderable?.invalidateImage();
-        this.#lastStagedSyncEpoch = coordinator.getEpoch();
-      }
-      this.#applySyncPresentationSlot(topic, commitId, slot);
+    const currentEpoch = coordinator.getEpoch();
+    // On a paused seek whose warm GOP decoded before React delivered didSeek + updated
+    // renderer.currentTime, defer staging until #processCompressedVideoQueue runs after didSeek!
+    if (meta.requiresDidSeek && this.#observedSeekEpoch !== currentEpoch) {
+      this.#deferredDirectCommit = { commitId: meta.commitId, epoch: currentEpoch };
+      return;
     }
-    void coordinator.awaitCommitRender(commitId, panelId, () => {
+    this.#deferredDirectCommit = undefined;
+    const slot = coordinator.claimCommitSlot(meta.commitId, panelId, topic);
+    if (slot != undefined) {
+      this.#applySyncPresentationSlot(topic, meta.commitId, slot);
+    }
+    void coordinator.awaitCommitRender(meta.commitId, panelId, () => {
       this.renderer.animationFrame();
     });
   };
@@ -685,15 +677,15 @@ export class ImageMode
         this.hud.removeHUDItem(SYNC_STALLED_HUD_ID);
         this.hud.removeHUDItem(WAITING_FOR_IMAGES_EMPTY_HUD_ID);
         this.hud.removeHUDItem(WAITING_FOR_IMAGES_NOTICE_ID);
-        const delayMs = Math.round(slot.skewMs);
+        const lagMs = Math.round(slot.skewMs);
         this.hud.displayIfTrue(true, {
           id: SYNC_STALE_SOURCE_HUD_ID,
           displayType: "notice",
           group: IMAGE_MODE_HUD_GROUP_ID,
           getMessage: () =>
             slot.streamEnded
-              ? t("threeDee:streamEndedFrame", { delayMs })
-              : t("threeDee:staleSourceFrame", { delayMs }),
+              ? t("threeDee:streamEndedFrame", { lagMs })
+              : t("threeDee:staleSourceFrame", { lagMs }),
         });
         if (slot.clearDisplay) {
           if (slot.frame != undefined) {
@@ -740,11 +732,12 @@ export class ImageMode
       case "decoder_stalled": {
         this.hud.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
         this.hud.removeHUDItem(SYNC_RECOVERING_HUD_ID);
+        const lagMs = Math.round(slot.stallDurationMs);
         this.hud.displayIfTrue(true, {
           id: SYNC_STALLED_HUD_ID,
           displayType: "notice",
           group: IMAGE_MODE_HUD_GROUP_ID,
-          getMessage: () => t("threeDee:decoderStalled"),
+          getMessage: () => t("threeDee:decoderStalled", { lagMs }),
         });
         break;
       }
@@ -780,6 +773,8 @@ export class ImageMode
       event,
       commitId,
       canCommitNow: () => (coordinator != undefined ? !coordinator.isCommitActive(commitId) : true),
+      isRequestCurrent: () =>
+        coordinator != undefined ? !coordinator.isCommitCancelled(commitId) : true,
       canDisplay: () => this.messageHandler.canDisplayImage(event),
       onDecoded: () => {
         if (this.#fallbackCameraModelActive()) {
@@ -1162,12 +1157,25 @@ export class ImageMode
       this.#updateSyncTopicRegistration();
       const coordinator = this.renderer.syncCoordinator!;
       const panelId = this.renderer.syncPanelId!;
-      const commitId = this.renderer.activePresentationCommitId;
+      const activeCommitId = this.renderer.activePresentationCommitId;
+      const deferred =
+        this.#deferredDirectCommit?.epoch === coordinator.getEpoch()
+          ? this.#deferredDirectCommit
+          : undefined;
+      this.#deferredDirectCommit = undefined;
+
+      const commitId = activeCommitId ?? deferred?.commitId;
       if (commitId != undefined) {
         const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
         if (slot != undefined) {
-          this.#lastStagedSyncEpoch = coordinator.getEpoch();
           this.#applySyncPresentationSlot(topic, commitId, slot);
+        }
+        // If ThreeDeeRender did not own this commitId via activePresentationCommitId (e.g., direct
+        // paused-seek delivery), join the coordinator's shared rAF barrier here after didSeek ran.
+        if (activeCommitId == undefined && deferred != undefined) {
+          await coordinator.awaitCommitRender(commitId, panelId, () => {
+            this.renderer.animationFrame();
+          });
         }
       }
       await imageWork;

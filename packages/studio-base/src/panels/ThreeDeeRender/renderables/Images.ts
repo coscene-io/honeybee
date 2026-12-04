@@ -20,6 +20,7 @@ import {
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
 import {
   closeVideoFrameSafe,
+  type DirectCommitMeta,
   type TopicPresentationSlot,
 } from "@foxglove/studio-base/services/videoSync";
 
@@ -99,7 +100,8 @@ export class Images extends SceneExtension<ImageRenderable> {
   #cameraInfoByTopic = new Map<string, CameraInfo>();
   #compressedVideoControllers = new Map<string, CompressedVideoController>();
   #syncRegisteredTopics = new Set<string>();
-  #lastStagedSyncEpochByTopic = new Map<string, number>();
+  #observedSeekEpoch: number | undefined;
+  #deferredDirectCommit: { commitId: number; epoch: number } | undefined;
 
   #diagnosticBindings = new Map<string, () => void>();
 
@@ -148,10 +150,8 @@ export class Images extends SceneExtension<ImageRenderable> {
   public override handleSeek(): void {
     for (const topic of this.#visibleTopics(COMPRESSED_VIDEO_DATATYPES)) {
       if (this.#isTopicManagedBySync(topic)) {
-        const coordinator = this.renderer.syncCoordinator!;
-        if (this.#lastStagedSyncEpochByTopic.get(topic) !== coordinator.getEpoch()) {
-          this.renderables.get(topic)?.invalidateImage();
-        }
+        this.#observedSeekEpoch = this.renderer.syncCoordinator!.getEpoch();
+        this.renderables.get(topic)?.invalidateImage();
         continue;
       }
       this.#compressedVideoControllerForTopic(topic).handleSeek();
@@ -437,15 +437,25 @@ export class Images extends SceneExtension<ImageRenderable> {
     this.#updateSyncRegistrations();
     const coordinator = this.renderer.syncCoordinator;
     const panelId = this.renderer.syncPanelId;
-    const commitId = this.renderer.activePresentationCommitId;
+    const activeCommitId = this.renderer.activePresentationCommitId;
+    const deferred =
+      coordinator != undefined && this.#deferredDirectCommit?.epoch === coordinator.getEpoch()
+        ? this.#deferredDirectCommit
+        : undefined;
+    this.#deferredDirectCommit = undefined;
+    const commitId = activeCommitId ?? deferred?.commitId;
 
     if (coordinator != undefined && panelId != undefined && commitId != undefined) {
       for (const topic of this.#syncRegisteredTopics) {
         const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
         if (slot != undefined) {
-          this.#lastStagedSyncEpochByTopic.set(topic, coordinator.getEpoch());
           this.#applySyncPresentationSlot(topic, commitId, slot);
         }
+      }
+      if (activeCommitId == undefined && deferred != undefined) {
+        await coordinator.awaitCommitRender(commitId, panelId, () => {
+          this.renderer.animationFrame();
+        });
       }
     }
 
@@ -512,7 +522,6 @@ export class Images extends SceneExtension<ImageRenderable> {
     for (const topic of [...this.#syncRegisteredTopics]) {
       if (!desired.has(topic)) {
         this.#syncRegisteredTopics.delete(topic);
-        this.#lastStagedSyncEpochByTopic.delete(topic);
         if (panelId != undefined) {
           coordinator?.unregisterParticipant(panelId, topic);
         }
@@ -543,26 +552,29 @@ export class Images extends SceneExtension<ImageRenderable> {
       }
     }
     this.#syncRegisteredTopics.clear();
-    this.#lastStagedSyncEpochByTopic.clear();
+    this.#observedSeekEpoch = undefined;
+    this.#deferredDirectCommit = undefined;
   }
 
-  #handleDirectSyncCommit = (commitId: number): void => {
+  #handleDirectSyncCommit = (meta: DirectCommitMeta): void => {
     const coordinator = this.renderer.syncCoordinator;
     const panelId = this.renderer.syncPanelId;
     if (coordinator == undefined || panelId == undefined) {
       return;
     }
+    const currentEpoch = coordinator.getEpoch();
+    if (meta.requiresDidSeek && this.#observedSeekEpoch !== currentEpoch) {
+      this.#deferredDirectCommit = { commitId: meta.commitId, epoch: currentEpoch };
+      return;
+    }
+    this.#deferredDirectCommit = undefined;
     for (const topic of this.#syncRegisteredTopics) {
-      const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
+      const slot = coordinator.claimCommitSlot(meta.commitId, panelId, topic);
       if (slot != undefined) {
-        if (this.#lastStagedSyncEpochByTopic.get(topic) !== coordinator.getEpoch()) {
-          this.renderables.get(topic)?.invalidateImage();
-          this.#lastStagedSyncEpochByTopic.set(topic, coordinator.getEpoch());
-        }
-        this.#applySyncPresentationSlot(topic, commitId, slot);
+        this.#applySyncPresentationSlot(topic, meta.commitId, slot);
       }
     }
-    void coordinator.awaitCommitRender(commitId, panelId, () => {
+    void coordinator.awaitCommitRender(meta.commitId, panelId, () => {
       this.renderer.animationFrame();
     });
   };
@@ -581,6 +593,8 @@ export class Images extends SceneExtension<ImageRenderable> {
             commitId,
             canCommitNow: () =>
               coordinator != undefined ? !coordinator.isCommitActive(commitId) : true,
+            isRequestCurrent: () =>
+              coordinator != undefined ? !coordinator.isCommitCancelled(commitId) : true,
             onFrameClosed: slot.onFrameClosed,
           });
         }
@@ -603,6 +617,8 @@ export class Images extends SceneExtension<ImageRenderable> {
             commitId,
             canCommitNow: () =>
               coordinator != undefined ? !coordinator.isCommitActive(commitId) : true,
+            isRequestCurrent: () =>
+              coordinator != undefined ? !coordinator.isCommitCancelled(commitId) : true,
             onFrameClosed: slot.onFrameClosed,
           });
         }

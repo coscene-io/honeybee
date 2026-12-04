@@ -429,6 +429,7 @@ describe("TopicAliasingPlayer", () => {
       setPlaybackSyncBridge: jest.fn(
         (bridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]) => {
           attachedBridge = bridge;
+          return bridge != undefined;
         },
       ),
     });
@@ -452,7 +453,7 @@ describe("TopicAliasingPlayer", () => {
     const receivedLookahead: string[][] = [];
     const receivedBackfill: string[][] = [];
     const discontinuities: string[] = [];
-    player.setPlaybackSyncBridge({
+    const attached = player.setPlaybackSyncBridge({
       isActive: () => true,
       getManagedVideoTopics: () => new Set(["/cam_a", "/cam_b"]),
       getLookaheadConfig: () => ({
@@ -473,6 +474,10 @@ describe("TopicAliasingPlayer", () => {
       },
       onSpeedChange: () => ({ needsRewind: false }),
       onPlaybackStateChange: () => {},
+      planNextTarget: ({ fromTimeNs, untilTimeNs, elapsedWallMs, targetSpeed }) => {
+        const next = fromTimeNs + BigInt(Math.round(elapsedWallMs * targetSpeed * 1e6));
+        return next <= untilTimeNs ? next : untilTimeNs;
+      },
       pushLookaheadMessages: (args) => {
         receivedLookahead.push(args.videoMessages.map((m) => m.topic));
       },
@@ -483,6 +488,7 @@ describe("TopicAliasingPlayer", () => {
         effectiveSpeed: args.targetSpeed,
       }),
     });
+    expect(attached).toBe(true);
 
     await fakePlayer.emit(
       mockPlayerState(undefined, {
@@ -522,5 +528,36 @@ describe("TopicAliasingPlayer", () => {
 
     expect(receivedLookahead).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
     expect(receivedBackfill).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
+  });
+
+  it("returns false from setPlaybackSyncBridge when underlying live player does not implement it (Bug 1)", () => {
+    const livePlayer = new FakePlayer();
+    const player = new TopicAliasingPlayer(livePlayer);
+    const attached = player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam0"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 250,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      onDiscontinuity: () => 1,
+      onSeekBackfill: () => {},
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      planNextTarget: ({ untilTimeNs }) => untilTimeNs,
+      pushLookaheadMessages: () => {},
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: 1,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+    expect(attached).toBe(false);
   });
 });

@@ -270,12 +270,8 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
 
     const coordinator = store.getState().syncCoordinator;
     if (coordinator != undefined) {
-      if (player.setPlaybackSyncBridge != undefined) {
-        coordinator.setAttachedToPlayer("attached");
-        player.setPlaybackSyncBridge(coordinator);
-      } else {
-        coordinator.setAttachedToPlayer("detached");
-      }
+      const attached = player.setPlaybackSyncBridge?.(coordinator) === true;
+      coordinator.setAttachedToPlayer(attached ? "attached" : "detached");
     }
 
     const { listener, cleanupListener } = createPlayerListener({

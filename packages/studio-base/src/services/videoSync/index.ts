@@ -20,6 +20,7 @@ export {
 export {
   SyncPresentationContext,
   SyncPresentationCoordinator,
+  type DirectCommitMeta,
   type ParticipantRegistrationOptions,
   type SyncPresentationCoordinatorOptions,
 } from "./SyncPresentationCoordinator";

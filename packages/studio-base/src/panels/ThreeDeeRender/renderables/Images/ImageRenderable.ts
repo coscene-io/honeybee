@@ -134,6 +134,7 @@ export type StagePreDecodedVideoFrameArgs = {
   event: CompressedVideoFrameEvent;
   commitId: number;
   canCommitNow: () => boolean;
+  isRequestCurrent?: () => boolean;
   canDisplay?: () => boolean;
   onDecoded?: () => void;
   updateImageState?: (event: CompressedVideoFrameEvent) => void;
@@ -604,6 +605,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       event,
       commitId,
       canCommitNow,
+      isRequestCurrent,
       canDisplay,
       onDecoded,
       updateImageState,
@@ -614,7 +616,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       this.#frameClosedByResource.set(frame, onFrameClosed);
     }
 
-    if (this.#disposed) {
+    if (this.#disposed || isRequestCurrent?.() === false) {
       this.#closeResource(frame);
       return;
     }
@@ -629,6 +631,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       result: frame,
       decodedFrame: event,
       event,
+      isRequestCurrent,
       canCommitNow,
       canDisplay,
       onDecoded: () => {
