@@ -11,6 +11,7 @@ import { createStore } from "zustand/vanilla";
 
 import { toNanoSec } from "@foxglove/rostime";
 import type { PlayerState, PlayerStateActiveData } from "@foxglove/studio-base/players/types";
+import { RollingNumberRing } from "@foxglove/studio-base/services/videoSync/CircularQueue";
 
 import { VideoDiagnostics, type Interval } from "./videoDiagnostics";
 
@@ -88,16 +89,6 @@ export type PlaybackSyncMetricsSnapshot = Readonly<{
   panels: readonly SyncPanelMetricsSnapshot[];
 }>;
 
-function pushBounded(samples: number[], value: number): void {
-  if (!Number.isFinite(value)) {
-    return;
-  }
-  samples.push(Math.max(0, value));
-  if (samples.length > ROLLING_METRIC_LIMIT) {
-    samples.shift();
-  }
-}
-
 export function percentile(values: readonly number[], p: number): number | undefined {
   if (values.length === 0) {
     return undefined;
@@ -142,9 +133,10 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
   public liveVideoFramesMax = 0;
   public mbps?: number;
   public buffering = false;
-  readonly #commitGapMsSamples: number[] = [];
-  readonly #mediaTimeSpreadMsSamples: number[] = [];
-  readonly #allCameraSkewSamplesMs: number[] = [];
+  readonly #commitGapMsSamples = new RollingNumberRing(ROLLING_METRIC_LIMIT);
+  readonly #mediaTimeSpreadMsSamples = new RollingNumberRing(ROLLING_METRIC_LIMIT);
+  readonly #allCameraSkewSamplesMs = new RollingNumberRing(ROLLING_METRIC_LIMIT);
+  readonly #panelSkewWriteIdx = new WeakMap<PanelStats, number>();
   #allCameraSkewMaxMs = 0;
   #lastSyncCommitAtMs?: number;
   #sample?: { now: number; time: bigint; bytes: number; seekTime: number; playing: boolean };
@@ -304,12 +296,12 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
     this.effectiveSpeed = args.effectiveSpeed;
     this.degradedReason = args.degradedReason;
     if (this.#lastSyncCommitAtMs != undefined && nowMs >= this.#lastSyncCommitAtMs) {
-      pushBounded(this.#commitGapMsSamples, nowMs - this.#lastSyncCommitAtMs);
+      this.#commitGapMsSamples.push(Math.max(0, nowMs - this.#lastSyncCommitAtMs));
     }
     this.#lastSyncCommitAtMs = nowMs;
 
     if (args.mediaTimeSpreadMs != undefined) {
-      pushBounded(this.#mediaTimeSpreadMsSamples, args.mediaTimeSpreadMs);
+      this.#mediaTimeSpreadMsSamples.push(Math.max(0, args.mediaTimeSpreadMs));
     }
 
     for (const entry of args.panelSkews ?? []) {
@@ -331,11 +323,17 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
       }
       if (Number.isFinite(entry.skewMs)) {
         const clamped = Math.max(0, entry.skewMs);
-        pushBounded(panel.skewSamplesMs, clamped);
+        if (panel.skewSamplesMs.length < ROLLING_METRIC_LIMIT) {
+          panel.skewSamplesMs.push(clamped);
+        } else {
+          const idx = this.#panelSkewWriteIdx.get(panel) ?? 0;
+          panel.skewSamplesMs[idx] = clamped;
+          this.#panelSkewWriteIdx.set(panel, (idx + 1) % ROLLING_METRIC_LIMIT);
+        }
         if (clamped > panel.maxSkewMs) {
           panel.maxSkewMs = clamped;
         }
-        pushBounded(this.#allCameraSkewSamplesMs, clamped);
+        this.#allCameraSkewSamplesMs.push(clamped);
         if (clamped > this.#allCameraSkewMaxMs) {
           this.#allCameraSkewMaxMs = clamped;
         }
@@ -424,9 +422,8 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
       effectiveSpeed: this.effectiveSpeed,
       degradedReason: this.degradedReason,
       syncCommitCount: this.syncCommitCount,
-      commitGapP95Ms: percentile(this.#commitGapMsSamples, 0.95),
-      commitGapMaxMs:
-        this.#commitGapMsSamples.length > 0 ? Math.max(...this.#commitGapMsSamples) : undefined,
+      commitGapP95Ms: this.#commitGapMsSamples.percentile(0.95),
+      commitGapMaxMs: this.#commitGapMsSamples.max(),
       groupStallOver250msCount: this.groupStallOver250msCount,
       groupStallOver250msTotalMs: this.groupStallOver250msTotalMs,
       maxGroupStallMs: this.maxGroupStallMs,
@@ -438,14 +435,11 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
       barrierTimeoutDrops: this.barrierTimeoutDrops,
       liveVideoFramesCurrent: this.liveVideoFramesCurrent,
       liveVideoFramesMax: this.liveVideoFramesMax,
-      mediaTimeSpreadP95Ms: percentile(this.#mediaTimeSpreadMsSamples, 0.95),
-      mediaTimeSpreadMaxMs:
-        this.#mediaTimeSpreadMsSamples.length > 0
-          ? Math.max(...this.#mediaTimeSpreadMsSamples)
-          : undefined,
-      cameraSkewP50Ms: percentile(this.#allCameraSkewSamplesMs, 0.5),
-      cameraSkewP95Ms: percentile(this.#allCameraSkewSamplesMs, 0.95),
-      cameraSkewP99Ms: percentile(this.#allCameraSkewSamplesMs, 0.99),
+      mediaTimeSpreadP95Ms: this.#mediaTimeSpreadMsSamples.percentile(0.95),
+      mediaTimeSpreadMaxMs: this.#mediaTimeSpreadMsSamples.max(),
+      cameraSkewP50Ms: this.#allCameraSkewSamplesMs.percentile(0.5),
+      cameraSkewP95Ms: this.#allCameraSkewSamplesMs.percentile(0.95),
+      cameraSkewP99Ms: this.#allCameraSkewSamplesMs.percentile(0.99),
       cameraSkewMaxMs: this.#allCameraSkewMaxMs,
       panels,
     };

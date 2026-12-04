@@ -20,14 +20,76 @@ export type SubscribeMessageRangeFn = (args: {
   onNewRangeIterator: (batchIterator: AsyncIterable<readonly MessageEvent[]>) => Promise<void>;
 }) => (() => void) | undefined;
 
+export type MultiTopicRangeReaderFn = (args: {
+  topics: readonly string[];
+  start: Time;
+  end: Time;
+  abortSignal: AbortSignal;
+}) => Promise<MessageEvent[] | undefined>;
+
 export type AcquireKeyframeSearchLockFn = () => () => void;
 
 export type SkewPolicy = "mark_stale" | "clear_on_stale";
 export type StallPolicy = "hold_group" | "degrade_stalled_panel";
+export type HighSpeedDecodePolicy = "adaptive" | "strict";
+
+export type ParticipantViewportState = Readonly<{
+  /** False when offscreen (IntersectionObserver), inactive Tab (TabVisibilityContext), 0x0 collapsed, or document hidden. */
+  visible: boolean;
+  cssWidth: number;
+  cssHeight: number;
+  dpr: number;
+  isHero?: boolean;
+}>;
+
+export type DirectCommitMeta = {
+  commitId: number;
+  targetTimeNs: bigint;
+  /**
+   * True when triggered by an IterablePlayer seek whose didSeek PlayerState may still be in flight
+   * to the panel; panels that have not yet processed didSeek for this epoch defer staging until
+   * their didSeek tick updates renderer.currentTime and clears pre-seek state.
+   */
+  requiresDidSeek: boolean;
+};
+
+export type ImperativeCommitPayload = Readonly<{
+  commitId: number;
+  epoch: number;
+  targetTimeNs: bigint;
+  isPlaying: boolean;
+  slots: ReadonlyMap<string, TopicPresentationSlot>;
+  /**
+   * True: slot.frame is BORROWED synchronously for onImperativeCommit; participant MUST NOT call frame.close().
+   * Coordinator closes borrowed frames immediately after all imperative callbacks return when isPlaying===true
+   * (0 .clone() across multi-panel sharing, 0 pinned HW surfaces during playback).
+   */
+  borrowedFrames: true;
+}>;
+
+export type ParticipantRegistrationOptions = {
+  /** Default "three-dee" (100% backward-compatible for Tier-3 / 3D panels & existing tests). */
+  mode?: "imperative" | "three-dee";
+  onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
+  onDirectCommit?: (meta: DirectCommitMeta) => void;
+  initialViewport?: ParticipantViewportState;
+};
+
+export type PausedFrameCloneResult = {
+  frame: VideoFrame;
+  event: MessageEvent<CompressedVideo>;
+  onFrameClosed: () => void;
+};
+
+export type FullResSnapshotResult = {
+  frame: VideoFrame;
+  event?: MessageEvent<CompressedVideo>;
+  onFrameClosed?: () => void;
+};
 
 export type SyncCoordinatorConfig = {
   enabled: boolean;
-  /** Number of pre-decoded presentation slots kept in each track's DecodedSlotRing (clamped 2..4). */
+  /** Number of pre-decoded presentation slots kept in each track's DecodedSlotRing (clamped 1..4). */
   lookaheadSlots: number;
   /** Target wall-clock lookahead horizon in ms (multiplied by effectiveSpeed, clamped 150..1500ms). */
   lookaheadWallMs: number;
@@ -51,6 +113,7 @@ export type SyncCoordinatorConfig = {
   hiddenTabCommitFallbackMs: number;
   stallPolicy: StallPolicy;
   skewPolicy: SkewPolicy;
+  highSpeedDecodePolicy?: HighSpeedDecodePolicy;
   h264HardwareAcceleration?: HardwareAcceleration;
 };
 
@@ -135,6 +198,7 @@ export interface PlaybackSyncBridge {
   getManagedVideoTopics(): ReadonlySet<string>;
   getLookaheadConfig(): LookaheadConfig;
   setExcludedTopics?(topics: ReadonlySet<string>): void;
+  setMultiTopicRangeReader?(reader: MultiTopicRangeReaderFn | undefined): void;
   onDiscontinuity(reason: DiscontinuityReason, targetTimeNs?: bigint): number;
   onSeekBackfill(
     epoch: number,

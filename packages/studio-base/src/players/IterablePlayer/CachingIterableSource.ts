@@ -99,10 +99,51 @@ type MessageSizeEstimates = {
   persistedSizeInBytes: number;
 };
 
+const FAST_BINARY_SCHEMAS = new Set([
+  "foxglove.CompressedVideo",
+  "foxglove.CompressedImage",
+  "sensor_msgs/CompressedImage",
+  "sensor_msgs/msg/CompressedImage",
+]);
+
 function estimateMessageSizes(message: MessageEvent): MessageSizeEstimates {
+  const payload = message.message;
+  if (payload instanceof Uint8Array) {
+    const memorySizeInBytes = Math.max(
+      finiteNonNegativeSize(message.sizeInBytes) ?? 0,
+      payload.byteLength + 64,
+    );
+    return {
+      memorySizeInBytes,
+      persistedSizeInBytes: Math.min(
+        Number.MAX_SAFE_INTEGER,
+        memorySizeInBytes + PERSISTED_MESSAGE_INDEX_OVERHEAD_BYTES,
+      ),
+    };
+  }
+  if (
+    payload != undefined &&
+    typeof payload === "object" &&
+    FAST_BINARY_SCHEMAS.has(message.schemaName)
+  ) {
+    const data = (payload as { data?: unknown }).data;
+    if (data instanceof Uint8Array) {
+      const memorySizeInBytes = Math.max(
+        finiteNonNegativeSize(message.sizeInBytes) ?? 0,
+        data.byteLength + 128,
+      );
+      return {
+        memorySizeInBytes,
+        persistedSizeInBytes: Math.min(
+          Number.MAX_SAFE_INTEGER,
+          memorySizeInBytes + PERSISTED_MESSAGE_INDEX_OVERHEAD_BYTES,
+        ),
+      };
+    }
+  }
   const memorySizeInBytes = Math.max(
     finiteNonNegativeSize(message.sizeInBytes) ?? 0,
-    safeEstimateObjectSize(message.message) ?? 0,
+    safeEstimateObjectSize(payload) ?? 0,
   );
   return {
     memorySizeInBytes,
@@ -340,6 +381,74 @@ class CachingIterableSource<MessageType = unknown>
 
   public getCacheSize(): number {
     return this.#totalSizeBytes;
+  }
+
+  /**
+   * Synchronously serve a time-range query directly from in-memory cache blocks when all requested
+   * topics are cached (without field slicing) and contiguous blocks cover `[start, end]`.
+   * Allows cold keyframe lookbacks to complete in <0.1ms without hitting the underlying source.
+   */
+  public readCachedRange(args: { topics: ReadonlySet<string>; start: Time; end: Time }): {
+    complete: boolean;
+    messages: MessageEvent<MessageType>[];
+  } {
+    if (
+      !this.#initResult ||
+      args.topics.size === 0 ||
+      compare(args.start, args.end) > 0 ||
+      this.#cache.length === 0
+    ) {
+      return { complete: false, messages: [] };
+    }
+    for (const topic of args.topics) {
+      const sub = this.#cachedTopics.get(topic);
+      if (sub == undefined || sub.fields != undefined) {
+        return { complete: false, messages: [] };
+      }
+    }
+
+    const startNs = toNanoSec(args.start);
+    const endNs = toNanoSec(args.end);
+    const firstBlockIdx = this.#cache.findIndex(
+      (block) => compare(block.start, args.start) <= 0 && compare(block.end, args.start) >= 0,
+    );
+    if (firstBlockIdx < 0) {
+      return { complete: false, messages: [] };
+    }
+
+    const messages: MessageEvent<MessageType>[] = [];
+    let prevEnd: Time | undefined;
+    const now = Date.now();
+    for (let blockIdx = firstBlockIdx; blockIdx < this.#cache.length; blockIdx++) {
+      const block = this.#cache[blockIdx]!;
+      if (prevEnd != undefined && compare(add(prevEnd, { sec: 0, nsec: 1 }), block.start) !== 0) {
+        return { complete: false, messages: [] };
+      }
+      block.lastAccess = now;
+      const itemStartIdx =
+        blockIdx === firstBlockIdx
+          ? CachingIterableSource.#FindStartCacheItemIndex(block.items, startNs)
+          : 0;
+      for (let i = itemStartIdx; i < block.items.length; i++) {
+        const entry = block.items[i]!;
+        if (entry[0] > endNs) {
+          return { complete: true, messages };
+        }
+        if (entry[0] < startNs) {
+          continue;
+        }
+        const iterResult = entry[1];
+        if (iterResult.type === "message-event" && args.topics.has(iterResult.msgEvent.topic)) {
+          messages.push(iterResult.msgEvent);
+        }
+      }
+      if (compare(block.end, args.end) >= 0) {
+        return { complete: true, messages };
+      }
+      prevEnd = block.end;
+    }
+
+    return { complete: false, messages: [] };
   }
 
   async #resetForTopicsIfNeeded(topics: TopicSelection): Promise<number> {

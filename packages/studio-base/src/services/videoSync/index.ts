@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+export { CircularQueue, RollingNumberRing } from "./CircularQueue";
 export {
   DecodedSlotRing,
   MAX_DECODED_SLOTS_PER_TRACK,
@@ -12,6 +13,7 @@ export {
   type CheckedOutFrame,
   type DecodedSlotEntry,
 } from "./DecodedSlotRing";
+export { KeyframeTimeIndex } from "./KeyframeTimeIndex";
 export {
   PresentationScheduler,
   computeEffectiveMaxSkewMs,
@@ -20,13 +22,13 @@ export {
 export {
   SyncPresentationContext,
   SyncPresentationCoordinator,
-  type DirectCommitMeta,
-  type ParticipantRegistrationOptions,
   type SyncPresentationCoordinatorOptions,
 } from "./SyncPresentationCoordinator";
 export {
   TopicVideoTrack,
+  type CoalescedRangeRequestFn,
   type TopicVideoTrackOptions,
+  type TrackCommitResult,
   type TrackTargetEvaluation,
 } from "./TopicVideoTrack";
 export {
@@ -34,9 +36,18 @@ export {
   LiveVideoFrameTracker,
   closeVideoFrameSafe,
   type AcquireKeyframeSearchLockFn,
+  type DirectCommitMeta,
   type DiscontinuityReason,
+  type FullResSnapshotResult,
+  type HighSpeedDecodePolicy,
+  type ImperativeCommitPayload,
   type LookaheadConfig,
+  type MultiTopicRangeReaderFn,
+  type ParticipantRegistrationOptions,
+  type ParticipantViewportState,
+  type PausedFrameCloneResult,
   type PlaybackSyncBridge,
+  type PlaybackSyncState,
   type SkewPolicy,
   type StallPolicy,
   type StreamVideoDecoderAdapter,

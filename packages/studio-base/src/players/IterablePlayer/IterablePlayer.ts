@@ -46,7 +46,11 @@ import {
   TopicSelection,
   TopicStats,
 } from "@foxglove/studio-base/players/types";
-import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
+import { CircularQueue } from "@foxglove/studio-base/services/videoSync/CircularQueue";
+import type {
+  MultiTopicRangeReaderFn,
+  PlaybackSyncBridge,
+} from "@foxglove/studio-base/services/videoSync/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import delay from "@foxglove/studio-base/util/delay";
 
@@ -221,7 +225,7 @@ export class IterablePlayer implements Player {
   #syncBridge?: PlaybackSyncBridge;
   #syncEpoch = 0;
   #presentationCommitId?: number;
-  #lookaheadQueue: MessageEvent[] = [];
+  #lookaheadQueue = new CircularQueue<MessageEvent>(64);
   #lookaheadBytes = 0;
   #sourceWatermarkNs?: bigint;
   #sourceExhausted = false;
@@ -313,10 +317,12 @@ export class IterablePlayer implements Player {
     if (this.#syncBridge === bridge) {
       return bridge != undefined;
     }
+    this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
     this.#syncBridge = bridge;
     this.#presentationCommitId = undefined;
     this.#clearLookaheadBuffer();
     if (bridge != undefined) {
+      bridge.setMultiTopicRangeReader?.(this.#multiTopicRangeReader);
       this.#syncEpoch = bridge.onDiscontinuity(
         "reset-iterator",
         this.#currentTime != undefined ? toNanoSec(this.#currentTime) : undefined,
@@ -325,6 +331,132 @@ export class IterablePlayer implements Player {
       return true;
     }
     return false;
+  }
+
+  readonly #activeCoalescedRangePromises = new Set<Promise<unknown>>();
+  #wakeSeekCoalescedWait?: () => void;
+
+  readonly #multiTopicRangeReader: MultiTopicRangeReaderFn = async (args) => {
+    if (this.#closePromise != undefined || args.topics.length === 0) {
+      return undefined;
+    }
+    if (args.abortSignal.aborted) {
+      return undefined;
+    }
+    const topicSet = new Set(args.topics);
+    // Cache-first fast path: <0.1ms synchronous hit when CachingIterableSource already covers [start, end].
+    const cached = this.#bufferImpl.readCachedRange({
+      topics: topicSet,
+      start: args.start,
+      end: args.end,
+    });
+    if (cached.complete) {
+      return cached.messages;
+    }
+
+    const source = this.#messageRangeSource;
+    if (source == undefined) {
+      return undefined;
+    }
+
+    const readPromise = this.#readMultiTopicRangeFromSource(source, topicSet, args);
+    this.#activeCoalescedRangePromises.add(readPromise);
+    try {
+      return await readPromise;
+    } finally {
+      this.#activeCoalescedRangePromises.delete(readPromise);
+    }
+  };
+
+  async #readMultiTopicRangeFromSource(
+    source: IDeserializedIterableSource,
+    topicSet: ReadonlySet<string>,
+    args: Parameters<MultiTopicRangeReaderFn>[0],
+  ): Promise<MessageEvent[] | undefined> {
+    const topicSelection: TopicSelection = new Map();
+    for (const topic of topicSet) {
+      topicSelection.set(topic, { topic });
+    }
+
+    let iterator: AsyncIterableIterator<Readonly<IteratorResult>> | undefined;
+    let iteratorReturnPromise: Promise<void> | undefined;
+    const returnIterator = async (): Promise<void> => {
+      if (iteratorReturnPromise != undefined) {
+        await iteratorReturnPromise;
+        return;
+      }
+      const currentIterator = iterator;
+      if (currentIterator?.return == undefined) {
+        return;
+      }
+      iteratorReturnPromise = Promise.resolve()
+        .then(async () => {
+          await currentIterator.return?.();
+        })
+        .catch((err: unknown) => {
+          log.warn(`Failed to close coalesced range iterator: ${String(err)}`);
+        });
+      await iteratorReturnPromise;
+    };
+
+    const rangeAbort = new AbortController();
+    const onExternalAbort = () => {
+      rangeAbort.abort();
+    };
+    args.abortSignal.addEventListener("abort", onExternalAbort, { once: true });
+
+    const activeRange: ActiveMessageRange = {
+      cancel: async () => {
+        rangeAbort.abort();
+        await returnIterator();
+        this.#activeMessageRanges.delete(activeRange);
+      },
+    };
+    this.#activeMessageRanges.add(activeRange);
+
+    const isRangeAborted = () => rangeAbort.signal.aborted;
+
+    const out: MessageEvent[] = [];
+    try {
+      iterator = source.messageIterator({
+        topics: topicSelection,
+        start: args.start,
+        end: args.end,
+        consumptionType: "full",
+        abortSignal: rangeAbort.signal,
+      });
+      for (;;) {
+        if (isRangeAborted()) {
+          return undefined;
+        }
+        const next = await iterator.next();
+        if (next.done === true) {
+          break;
+        }
+        if (isRangeAborted()) {
+          return undefined;
+        }
+        const result = next.value;
+        if (result.type === "message-event" && topicSet.has(result.msgEvent.topic)) {
+          if (
+            compare(result.msgEvent.receiveTime, args.start) >= 0 &&
+            compare(result.msgEvent.receiveTime, args.end) <= 0
+          ) {
+            out.push(result.msgEvent);
+          }
+        }
+      }
+      return isRangeAborted() ? undefined : out;
+    } catch (err) {
+      if (!isRangeAborted()) {
+        log.warn(`Coalesced multi-topic range read failed: ${String(err)}`);
+      }
+      return undefined;
+    } finally {
+      args.abortSignal.removeEventListener("abort", onExternalAbort);
+      await returnIterator();
+      this.#activeMessageRanges.delete(activeRange);
+    }
   }
 
   public startPlayback(): void {
@@ -349,6 +481,7 @@ export class IterablePlayer implements Player {
 
     this.#metricsCollector.play(this.#speed);
     this.#isPlaying = true;
+    this.#wakeSeekCoalescedWait?.();
     this.#syncBridge?.onPlaybackStateChange({ isPlaying: true, speed: this.#speed });
 
     // A resume can arrive before the paused tick finishes. Replace its pending idle transition
@@ -392,6 +525,7 @@ export class IterablePlayer implements Player {
   public setPlaybackSpeed(speed: PlaybackSpeed): void {
     this.#lastRangeMillis = undefined;
     this.#speed = speed;
+    this.#bufferImpl.setPlaybackSpeed(speed);
     this.#metricsCollector.setSpeed(speed);
     this.#syncBridge?.onSpeedChange(speed);
 
@@ -500,6 +634,40 @@ export class IterablePlayer implements Player {
     const source = this.#messageRangeSource;
     if (source == undefined || this.#closePromise != undefined) {
       return undefined;
+    }
+
+    // Cache-first fast path: serve contiguous already-loaded ranges synchronously from memory.
+    if (args.timeRange != undefined && args.payload?.fields == undefined) {
+      const cached = this.#bufferImpl.readCachedRange({
+        topics: new Set([args.topic]),
+        start: args.timeRange.start,
+        end: args.timeRange.end,
+      });
+      if (cached.complete) {
+        let cancelled = false;
+        const isCancelled = () => cancelled;
+        const cachedIterator = (async function* (): AsyncIterableIterator<readonly MessageEvent[]> {
+          if (isCancelled() || cached.messages.length === 0) {
+            return;
+          }
+          for (let i = 0; i < cached.messages.length; i += MESSAGE_RANGE_BATCH_SIZE) {
+            if (isCancelled()) {
+              return;
+            }
+            yield cached.messages.slice(i, i + MESSAGE_RANGE_BATCH_SIZE);
+          }
+        })();
+        try {
+          void Promise.resolve(args.onNewRangeIterator(cachedIterator)).catch((err: unknown) => {
+            log.warn(`Cached message range subscription failed: ${String(err)}`);
+          });
+        } catch (err) {
+          log.warn(`Cached message range subscription failed: ${String(err)}`);
+        }
+        return () => {
+          cancelled = true;
+        };
+      }
     }
 
     const abortController = new AbortController();
@@ -651,6 +819,7 @@ export class IterablePlayer implements Player {
     }
     log.debug(`Set next state: ${newState}`);
     this.#nextState = newState;
+    this.#wakeSeekCoalescedWait?.();
     this.#abort?.abort();
     this.#abort = undefined;
     this.#tickAbort?.abort();
@@ -692,6 +861,7 @@ export class IterablePlayer implements Player {
           log.debug("Ending playback iterator because next state is not IDLE or PLAY");
           this.#abortPlaybackIterator();
           await this.#playbackIterator.return?.();
+          await this.#bufferImpl.stopProducer();
           this.#playbackIterator = undefined;
           this.#playbackIteratorTopics = undefined;
         }
@@ -1054,6 +1224,43 @@ export class IterablePlayer implements Player {
       }
 
       this.#queueEmitState();
+
+      // Give coalesced cold keyframe lookbacks exclusive MCAP worker / HTTP Range bandwidth before
+      // launching the 10s forward read-ahead producer (eliminates 3s worker/cache thrashing!).
+      const shouldWaitForCoalesced = (): boolean =>
+        this.#activeCoalescedRangePromises.size > 0 &&
+        !this.#isPlaying &&
+        this.#nextState == undefined &&
+        this.#closePromise == undefined;
+      if (!this.#isPlaying && this.#syncBridge?.isActive() === true) {
+        await Promise.resolve();
+        await Promise.resolve();
+        while (shouldWaitForCoalesced()) {
+          const pendingRanges = [...this.#activeCoalescedRangePromises];
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) {
+                return;
+              }
+              done = true;
+              if (this.#wakeSeekCoalescedWait === finish) {
+                this.#wakeSeekCoalescedWait = undefined;
+              }
+              abortSignal.removeEventListener("abort", finish);
+              resolve();
+            };
+            this.#wakeSeekCoalescedWait = finish;
+            abortSignal.addEventListener("abort", finish, { once: true });
+            void Promise.all(pendingRanges).then(finish, finish);
+          });
+        }
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, @typescript-eslint/strict-boolean-expressions
+        if (this.#nextState) {
+          return;
+        }
+      }
+
       await this.#resetPlaybackIterator();
       // Only transition to idle/play if no external action (e.g. setSubscriptions,
       // seekPlayback) has set a nextState during resetPlaybackIterator's async work.
@@ -1164,11 +1371,14 @@ export class IterablePlayer implements Player {
 
     // If sync pipeline just deactivated while lookahead messages were buffered, fold them back
     // into pendingPlaybackResults so zero messages are lost on live feature-flag toggle.
-    if (this.#lookaheadQueue.length > 0) {
-      const preserved: IteratorResult[] = this.#lookaheadQueue.map((msgEvent) => ({
-        type: "message-event",
-        msgEvent,
-      }));
+    if (this.#lookaheadQueue.size() > 0) {
+      const preserved: IteratorResult[] = [];
+      for (const msgEvent of this.#lookaheadQueue) {
+        preserved.push({
+          type: "message-event",
+          msgEvent,
+        });
+      }
       const existing = this.#pendingPlaybackResults;
       if (existing != undefined) {
         preserved.push(...existing.results.slice(existing.index));
@@ -1328,7 +1538,7 @@ export class IterablePlayer implements Player {
   }
 
   #clearLookaheadBuffer(): void {
-    this.#lookaheadQueue = [];
+    this.#lookaheadQueue.clear();
     this.#lookaheadBytes = 0;
     this.#sourceWatermarkNs = undefined;
     this.#sourceExhausted = false;
@@ -1393,18 +1603,14 @@ export class IterablePlayer implements Player {
 
     // Drain any pre-buffered lookahead messages with receiveTime <= end (already pushed to syncBridge).
     const lookaheadMsgEvents: MessageEvent[] = [];
-    let consumedLookahead = 0;
-    while (
-      consumedLookahead < this.#lookaheadQueue.length &&
-      compare(this.#lookaheadQueue[consumedLookahead]!.receiveTime, end) <= 0
-    ) {
-      const msg = this.#lookaheadQueue[consumedLookahead]!;
-      lookaheadMsgEvents.push(msg);
-      this.#lookaheadBytes = Math.max(0, this.#lookaheadBytes - msg.sizeInBytes);
-      consumedLookahead++;
-    }
-    if (consumedLookahead > 0) {
-      this.#lookaheadQueue.splice(0, consumedLookahead);
+    while (this.#lookaheadQueue.size() > 0) {
+      const front = this.#lookaheadQueue.peek()!;
+      if (compare(front.receiveTime, end) > 0) {
+        break;
+      }
+      this.#lookaheadQueue.shift();
+      lookaheadMsgEvents.push(front);
+      this.#lookaheadBytes = Math.max(0, this.#lookaheadBytes - front.sizeInBytes);
     }
 
     const freshPhase1MsgEvents: MessageEvent[] = [];
@@ -1456,7 +1662,7 @@ export class IterablePlayer implements Player {
     try {
       while (
         isStillSameTick() &&
-        this.#lookaheadQueue.length === 0 &&
+        this.#lookaheadQueue.size() === 0 &&
         (pendingIndex < pendingResults.length ||
           (!this.#sourceExhausted &&
             (phase1WatermarkNs == undefined || phase1WatermarkNs <= endNs)))
@@ -1473,6 +1679,43 @@ export class IterablePlayer implements Player {
         }
 
         const fromPending = pendingIndex < pendingResults.length;
+        if (!fromPending && this.#bufferImpl.hasBufferedResult()) {
+          // Fast synchronous batch drain when BufferedIterableSource already has cached messages <= end.
+          const batch = this.#bufferImpl.drainBatch(end, 512);
+          if (batch.length > 0) {
+            let hitStampEnd = false;
+            for (const iterResult of batch) {
+              if (iterResult.type === "problem") {
+                this.#problemManager.addProblem(
+                  `connid-${iterResult.connectionId}`,
+                  iterResult.problem,
+                );
+                continue;
+              }
+              if (iterResult.type === "stamp") {
+                const stampNs = toNanoSec(iterResult.stamp);
+                updatePhase1Watermark(stampNs);
+                if (compare(iterResult.stamp, end) >= 0) {
+                  this.#lastStamp = iterResult.stamp;
+                  hitStampEnd = true;
+                  break;
+                }
+                continue;
+              }
+              const msgEvent = iterResult.msgEvent;
+              updatePhase1Watermark(toNanoSec(msgEvent.receiveTime));
+              if (managedTopics.has(msgEvent.topic)) {
+                newlyReadVideoMsgs.push(msgEvent as MessageEvent<CompressedVideo>);
+              }
+              freshPhase1MsgEvents.push(msgEvent);
+            }
+            if (hitStampEnd) {
+              break;
+            }
+            continue;
+          }
+        }
+
         const result = fromPending
           ? { done: false as const, value: pendingResults[pendingIndex++]! }
           : await tickIterator.next();
@@ -1539,7 +1782,7 @@ export class IterablePlayer implements Player {
           for (const msg of lookaheadMsgEvents) {
             this.#lookaheadBytes += msg.sizeInBytes;
           }
-          this.#lookaheadQueue.unshift(...lookaheadMsgEvents);
+          this.#lookaheadQueue.unshiftMany(lookaheadMsgEvents);
         }
         const unpushed: IteratorResult[] = [
           ...freshPhase1MsgEvents.map((msgEvent): IteratorResult => ({
@@ -1592,10 +1835,12 @@ export class IterablePlayer implements Player {
           : [...lookaheadMsgEvents, ...freshPhase1MsgEvents];
 
     // Phase 2: Serialized, cancellable opportunistic non-blocking drain of (end..decodeHorizonNs]
-    // ONLY while cached in BufferedIterableSource. Every awaited .next() re-validates tick/epoch/iterator!
+    // Drains #pendingPlaybackResults FIRST (preserving strict chronological order across pause/resume),
+    // then synchronously batch-drains already-buffered items from BufferedIterableSource.
     let drainStopped = false;
     let activeDrain: Promise<void> | undefined;
     const isDrainActive = (): boolean => !drainStopped && isStillSameTick();
+    const decodeHorizonTime = fromNanoSec(decodeHorizonNs);
 
     const runOpportunisticDrain = async (): Promise<void> => {
       const batchAll: MessageEvent[] = [];
@@ -1609,36 +1854,15 @@ export class IterablePlayer implements Player {
         }
       };
 
-      while (
-        isDrainActive() &&
-        !this.#sourceExhausted &&
-        tickIterator != undefined &&
-        (batchWatermarkNs == undefined || batchWatermarkNs <= decodeHorizonNs) &&
-        this.#lookaheadQueue.length + batchAll.length < lookaheadCfg.maxLookaheadMsgs &&
-        this.#lookaheadBytes + batchBytes < lookaheadCfg.maxLookaheadBytes &&
-        this.#bufferImpl.hasBufferedResult()
-      ) {
-        const result = await tickIterator.next();
-        if (!isDrainActive()) {
-          if (result.done !== true && canPreserveForResume()) {
-            prependPendingResults([result.value]);
-          }
-          break;
-        }
-        if (result.done === true) {
-          batchExhausted = true;
-          updateBatchWatermark(toNanoSec(this.#end!));
-          break;
-        }
-        const iterResult = result.value;
+      const consumeIterResult = (iterResult: Readonly<IteratorResult>): void => {
         if (iterResult.type === "problem") {
           this.#problemManager.addProblem(`connid-${iterResult.connectionId}`, iterResult.problem);
-          continue;
+          return;
         }
         if (iterResult.type === "stamp") {
           updateBatchWatermark(toNanoSec(iterResult.stamp));
           this.#lastStamp = iterResult.stamp;
-          continue;
+          return;
         }
         const msgEvent = iterResult.msgEvent;
         updateBatchWatermark(toNanoSec(msgEvent.receiveTime));
@@ -1647,6 +1871,74 @@ export class IterablePlayer implements Player {
         if (managedTopics.has(msgEvent.topic)) {
           batchVideo.push(msgEvent as MessageEvent<CompressedVideo>);
         }
+      };
+
+      // Step 2a (Codex #11 fix): Always drain retained #pendingPlaybackResults BEFORE reading newer
+      // buffered results from BufferedIterableSource / tickIterator so order is never inverted.
+      while (
+        isDrainActive() &&
+        this.#pendingPlaybackResults != undefined &&
+        (batchWatermarkNs == undefined || batchWatermarkNs <= decodeHorizonNs) &&
+        this.#lookaheadQueue.size() + batchAll.length < lookaheadCfg.maxLookaheadMsgs &&
+        this.#lookaheadBytes + batchBytes < lookaheadCfg.maxLookaheadBytes
+      ) {
+        const pending = this.#pendingPlaybackResults;
+        if (pending.index >= pending.results.length) {
+          this.#pendingPlaybackResults = undefined;
+          break;
+        }
+        const item = pending.results[pending.index]!;
+        if (
+          item.type === "message-event" &&
+          toNanoSec(item.msgEvent.receiveTime) > decodeHorizonNs
+        ) {
+          break;
+        }
+        pending.index++;
+        if (pending.index >= pending.results.length) {
+          this.#pendingPlaybackResults = undefined;
+        }
+        consumeIterResult(item);
+      }
+
+      // Step 2b: Synchronous batch drain from BufferedIterableSource (0 async generator hops).
+      while (
+        isDrainActive() &&
+        !this.#sourceExhausted &&
+        this.#pendingPlaybackResults == undefined &&
+        tickIterator != undefined &&
+        (batchWatermarkNs == undefined || batchWatermarkNs <= decodeHorizonNs) &&
+        this.#lookaheadQueue.size() + batchAll.length < lookaheadCfg.maxLookaheadMsgs &&
+        this.#lookaheadBytes + batchBytes < lookaheadCfg.maxLookaheadBytes &&
+        this.#bufferImpl.hasBufferedResult()
+      ) {
+        const remainingMsgs =
+          lookaheadCfg.maxLookaheadMsgs - (this.#lookaheadQueue.size() + batchAll.length);
+        const remainingBytes = lookaheadCfg.maxLookaheadBytes - (this.#lookaheadBytes + batchBytes);
+        const batch = this.#bufferImpl.drainBatch(
+          decodeHorizonTime,
+          Math.min(512, remainingMsgs),
+          remainingBytes,
+        );
+        if (batch.length === 0) {
+          // Next buffered item is strictly > decodeHorizonNs -> horizon reached without over-reading!
+          updateBatchWatermark(decodeHorizonNs + 1n);
+          break;
+        }
+        for (const iterResult of batch) {
+          consumeIterResult(iterResult);
+        }
+      }
+
+      if (
+        isDrainActive() &&
+        !this.#sourceExhausted &&
+        this.#pendingPlaybackResults == undefined &&
+        this.#bufferImpl.isProducerDone() &&
+        !this.#bufferImpl.hasBufferedResult()
+      ) {
+        batchExhausted = true;
+        updateBatchWatermark(toNanoSec(this.#end!));
       }
 
       if (batchAll.length === 0 && !batchExhausted) {
@@ -1665,7 +1957,7 @@ export class IterablePlayer implements Player {
           sourceExhausted: this.#sourceExhausted,
         });
         if (batchAll.length > 0) {
-          this.#lookaheadQueue.push(...batchAll);
+          this.#lookaheadQueue.pushMany(batchAll);
           this.#lookaheadBytes += batchBytes;
         }
       } else if (batchAll.length > 0 && canPreserveForResume()) {
@@ -1698,7 +1990,7 @@ export class IterablePlayer implements Player {
         for (const msg of msgEvents) {
           this.#lookaheadBytes += msg.sizeInBytes;
         }
-        this.#lookaheadQueue.unshift(...msgEvents);
+        this.#lookaheadQueue.unshiftMany(msgEvents);
       }
     };
 
@@ -1959,6 +2251,7 @@ export class IterablePlayer implements Player {
     this.#clearLookaheadBuffer();
     this.#tickAbort?.abort();
     this.#tickAbort = undefined;
+    this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
     this.#syncBridge?.onDiscontinuity("close");
     this.#abortPlaybackIterator();
 
