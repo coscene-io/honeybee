@@ -80,9 +80,6 @@ const MIN_MEM_CACHE_BLOCK_SIZE_NS = 0.1e9;
 // less flexible, so we may want to move away from a single-level block structure in the future.
 const MAX_BLOCKS = 100;
 
-// Amount to seek into the data source from the start when loading the player. The purpose of this
-// is to provide some initial data to subscribers.
-export const SEEK_ON_START_NS = BigInt(99 * 1e6);
 const MESSAGE_RANGE_BATCH_SIZE = 512;
 
 const MEMORY_INFO_BUFFERED_MSGS = "Buffered messages";
@@ -970,22 +967,14 @@ export class IterablePlayer implements Player {
     }
   }
 
-  // Read a small amount of data from the data source with the hope of producing a message or two.
-  // Without an initial read, the user would be looking at a blank layout since no messages have yet
-  // been delivered.
-  // in initial state, we need a snapshot request to get tf message and map
+  // Load the opening snapshot at the recording start unless the caller requested a seek.
+  // Moving ahead here could put the forward iterator past the first video keyframe.
   async #stateStartPlay() {
     if (!this.#start || !this.#end) {
       throw new Error("Invariant: start and end must be set");
     }
-
-    // if this.#seekTarget !== start time && this.#seekTarget !== undefined, the seekPlayback function will take care of backfilling messages.
-    if (this.#seekTarget == undefined) {
-      this.#seekTarget = add(this.#start, fromNanoSec(SEEK_ON_START_NS));
-    }
-
+    this.#seekTarget ??= this.#start;
     this.#setState("seek-backfill");
-    return;
   }
 
   // Process a seek request. The seek is performed by requesting a getBackfillMessages from the source.

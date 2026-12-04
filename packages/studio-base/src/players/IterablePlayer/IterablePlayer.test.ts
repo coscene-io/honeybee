@@ -33,12 +33,7 @@ import {
   IteratorResult,
   MessageIteratorArgs,
 } from "./IIterableSource";
-import { IterablePlayer, SEEK_ON_START_NS } from "./IterablePlayer";
-
-// The fraction of the data source that has been loaded into the cache after the initial seek.
-// After initialization, the forward iterator starts at (SEEK_ON_START_NS + 1ns) from source start.
-// CachingIterableSource normalizes this to [0, 1] over the total source duration (1s for TestSource).
-const INITIAL_LOADED_FRACTION_START = Number(SEEK_ON_START_NS + 1n) / 1e9;
+import { IterablePlayer } from "./IterablePlayer";
 
 async function getPlaybackSpillSessions(): Promise<CacheSessionMetadata[]> {
   const db = await IDB.openDB(PLAYBACK_MESSAGE_CACHE_DB_NAME);
@@ -201,20 +196,11 @@ describe("IterablePlayer", () => {
         ...baseState,
         presence: PlayerPresence.PRESENT,
       },
-      // initial play
+      // Opening snapshot and idle both stay at the recording start.
+      { ...baseState, presence: PlayerPresence.PRESENT },
       {
         ...baseState,
         presence: PlayerPresence.PRESENT,
-        activeData: {
-          ...baseState.activeData,
-          currentTime: { sec: 0, nsec: 99000000 },
-        },
-      },
-      // idle
-      {
-        ...baseState,
-        presence: PlayerPresence.PRESENT,
-        activeData: { ...baseState.activeData, currentTime: { sec: 0, nsec: 99000000 } },
         progress: {
           fullyLoadedFractionRanges: [{ start: 0, end: 0 }],
           messageCache: undefined,
@@ -224,6 +210,64 @@ describe("IterablePlayer", () => {
 
     void player.close();
     await player.isClosed;
+  });
+
+  it("starts at the recording epoch and delivers the opening keyframe before its delta", async () => {
+    const start = { sec: 1_785_286_491, nsec: 167_074_979 };
+    const key = {
+      topic: "/cam",
+      schemaName: "foxglove.CompressedVideo",
+      sizeInBytes: 5,
+      receiveTime: { sec: start.sec, nsec: 211_000_000 },
+      message: { format: "h264", data: new Uint8Array([0, 0, 0, 1, 0x65]) },
+    };
+    const delta = {
+      ...key,
+      receiveTime: { sec: start.sec, nsec: 245_000_000 },
+      message: { format: "h264", data: new Uint8Array([0, 0, 0, 1, 0x41]) },
+    };
+    class CameraSource extends TestSource {
+      public override async initialize() {
+        return { ...(await super.initialize()), start, end: { sec: start.sec + 1, nsec: 0 } };
+      }
+      public override async *messageIterator(
+        args: MessageIteratorArgs,
+      ): AsyncIterableIterator<IteratorResult> {
+        for (const msgEvent of [key, delta]) {
+          if (compare(msgEvent.receiveTime, args.start ?? start) >= 0) {
+            yield { type: "message-event", msgEvent };
+          }
+        }
+      }
+    }
+    const source = new CameraSource();
+    const snapshot = jest.spyOn(source, "getBackfillMessages");
+    const player = new IterablePlayer({ source, sourceId: "camera", enablePreload: false });
+    const received: MessageEvent[] = [];
+    let ready = false;
+    player.setSubscriptions([{ topic: "/cam" }]);
+    player.setListener(async (state) => {
+      const data = state.activeData;
+      if (data) {
+        received.push(...data.messages);
+        ready ||=
+          state.progress.fullyLoadedFractionRanges != undefined &&
+          compare(data.currentTime, start) === 0;
+      }
+    });
+    try {
+      await waitFor(() => ready);
+      expect(snapshot).toHaveBeenCalledWith(expect.objectContaining({ time: start }));
+      expect(received).toEqual([]);
+      player.startPlayback();
+      await waitFor(() => received.length >= 2);
+      expect(received).toMatchObject([
+        { receiveTime: key.receiveTime, message: key.message },
+        { receiveTime: delta.receiveTime, message: delta.message },
+      ]);
+    } finally {
+      await player.close();
+    }
   });
 
   it("returns one close promise that waits for source termination", async () => {
@@ -413,14 +457,9 @@ describe("IterablePlayer", () => {
     };
 
     // starts a seek backfill
-    player.seekPlayback({ sec: 0, nsec: 0 });
+    player.seekPlayback({ sec: 0, nsec: 2 });
 
     const playerStates = await store.done;
-
-    // After seeking to {sec:0, nsec:1}, the forward iterator starts at nsec:2.
-    // CachingIterableSource creates a block from nsec:2 to nsec:99000000 which
-    // merges with the existing initialization block, covering [2ns, 1s].
-    const seekLoadedFractionStart = 2 / 1e9;
 
     const baseState: PlayerStateWithoutPlayerId = {
       activeData: {
@@ -444,7 +483,7 @@ describe("IterablePlayer", () => {
       profile: undefined,
       presence: PlayerPresence.PRESENT,
       progress: {
-        fullyLoadedFractionRanges: [{ start: seekLoadedFractionStart, end: 1 }],
+        fullyLoadedFractionRanges: [{ start: 0, end: 1 }],
         messageCache: undefined,
       },
       urlState: {
@@ -473,7 +512,7 @@ describe("IterablePlayer", () => {
       // resetPlaybackIterator runs. So progress still has the value from
       // the previous idle state (after initialization).
       progress: {
-        fullyLoadedFractionRanges: [{ start: INITIAL_LOADED_FRACTION_START, end: 1 }],
+        fullyLoadedFractionRanges: [{ start: 0, end: 1 }],
         messageCache: undefined,
       },
     };
@@ -516,7 +555,7 @@ describe("IterablePlayer", () => {
     };
 
     // starts a seek backfill
-    player.seekPlayback({ sec: 0, nsec: 0 });
+    player.seekPlayback({ sec: 0, nsec: 1 });
 
     const playerStates = await store.done;
 
@@ -525,8 +564,8 @@ describe("IterablePlayer", () => {
     // previous idle state (after initialization).
     const seekCompleteState: PlayerStateWithoutPlayerId = {
       activeData: {
-        acceptedSeek: { sequence: 1, started: expect.any(Number), target: { sec: 0, nsec: 0 } },
-        currentTime: { sec: 0, nsec: 0 },
+        acceptedSeek: { sequence: 1, started: expect.any(Number), target: { sec: 0, nsec: 1 } },
+        currentTime: { sec: 0, nsec: 1 },
         startTime: { sec: 0, nsec: 0 },
         endTime: { sec: 1, nsec: 0 },
         datatypes: new Map(),
@@ -545,7 +584,7 @@ describe("IterablePlayer", () => {
       profile: undefined,
       presence: PlayerPresence.PRESENT,
       progress: {
-        fullyLoadedFractionRanges: [{ start: INITIAL_LOADED_FRACTION_START, end: 1 }],
+        fullyLoadedFractionRanges: [{ start: 0, end: 1 }],
         messageCache: undefined,
       },
       urlState: {
@@ -565,22 +604,11 @@ describe("IterablePlayer", () => {
       },
     };
 
-    // After seeking to {sec:0, nsec:0} (equal to source start), the forward
-    // iterator starts at the source start. CachingIterableSource creates a block
-    // from nsec:0 which merges with the existing block, covering the full range.
-    const idleState: PlayerStateWithoutPlayerId = {
-      ...seekCompleteState,
-      progress: {
-        fullyLoadedFractionRanges: [{ start: 0, end: 1 }],
-        messageCache: undefined,
-      },
-    };
-
     // The state order:
     // 1. buffering state (seekAckTimeout fires after 100ms)
     // 2. seek complete (backfill returns after 1000ms)
     // 3. idle (after resetPlaybackIterator)
-    expect(playerStates).toEqual([bufferingState, seekCompleteState, idleState]);
+    expect(playerStates).toEqual([bufferingState, seekCompleteState, seekCompleteState]);
 
     void player.close();
     await player.isClosed;
@@ -626,7 +654,7 @@ describe("IterablePlayer", () => {
       if (
         state.presence === PlayerPresence.PRESENT &&
         state.activeData?.isPlaying === false &&
-        compare(state.activeData.currentTime, { sec: 0, nsec: 99000000 }) === 0
+        compare(state.activeData.currentTime, { sec: 0, nsec: 0 }) === 0
       ) {
         initialized = true;
       }
@@ -1050,7 +1078,7 @@ describe("IterablePlayer", () => {
     });
     await store.done;
 
-    player.seekPlayback({ sec: 0, nsec: 0 });
+    player.seekPlayback({ sec: 0, nsec: 1 });
     player.setPlaybackSpeed(1);
 
     // // Replace the message iterator to produce 1 message (for the first tick), and then
@@ -1114,7 +1142,7 @@ describe("IterablePlayer", () => {
     expect(messageIteratorSpy.mock.calls).toEqual([
       [
         expect.objectContaining({
-          start: { sec: 0, nsec: 99000001 },
+          start: { sec: 0, nsec: 0 },
           end: { sec: 1, nsec: 0 },
           topics: mockTopicSelection("foo"),
           consumptionType: "partial",
@@ -1123,7 +1151,7 @@ describe("IterablePlayer", () => {
       ],
       [
         expect.objectContaining({
-          start: { sec: 0, nsec: 99000001 },
+          start: { sec: 0, nsec: 0 },
           end: { sec: 1, nsec: 0 },
           topics: mockTopicSelection("foo", "bar"),
           consumptionType: "partial",
@@ -1161,7 +1189,7 @@ describe("IterablePlayer", () => {
     expect(messageIteratorSpy.mock.calls).toEqual([
       [
         expect.objectContaining({
-          start: { sec: 0, nsec: 99000001 },
+          start: { sec: 0, nsec: 0 },
           end: { sec: 1, nsec: 0 },
           topics: mockTopicSelection("foo"),
           consumptionType: "partial",
@@ -1209,14 +1237,13 @@ describe("IterablePlayer", () => {
       await store.add(state);
     });
 
-    // Wait for initial states to finish. This includes the play-start state which will advance the
-    // current time (even though we are not subscribed to anything yet)
+    // The default clock stays at the start even without subscriptions.
     let lastState = (await store.done).pop();
     expect(lastState).toMatchObject({
       activeData: {
         isPlaying: false,
         messages: [],
-        currentTime: { sec: 0, nsec: 99000000 },
+        currentTime: { sec: 0, nsec: 0 },
       },
     });
 
@@ -1228,11 +1255,14 @@ describe("IterablePlayer", () => {
       activeData: {
         isPlaying: false,
         messages: [],
-        currentTime: { sec: 0, nsec: 99000000 },
+        currentTime: { sec: 0, nsec: 0 },
       },
     });
 
-    // Seek back to the start
+    // Move away before testing an explicit seek back to the start.
+    store.reset(2);
+    player.seekPlayback(fromSec(0.5));
+    await store.done;
     store.reset(2);
     player.seekPlayback({ sec: 0, nsec: 0 });
     lastState = (await store.done).pop();
@@ -1783,7 +1813,7 @@ describe("IterablePlayer", () => {
       }
 
       public override async *messageIterator(): AsyncIterableIterator<Readonly<IteratorResult>> {
-        // Yield 4 video frames AFTER initial seek-backfill time (~99ms): 110ms, 150ms, 220ms, 300ms.
+        // Four video frames after the recording start.
         // Gate at frame 1 (150ms) so Phase-1 reads 110ms then blocks awaiting 150ms!
         const timesMs = [110, 150, 220, 300];
         for (let i = 0; i < timesMs.length; i++) {
@@ -1847,8 +1877,8 @@ describe("IterablePlayer", () => {
       onPlaybackStateChange: () => {},
       planNextTarget: ({ fromTimeNs, untilTimeNs }) => {
         planNextTargetCalls++;
-        // Jump 100ms per tick so frame 0 (110ms) & frame 1 (150ms) are both inside Phase-1!
-        const next = fromTimeNs + 100_000_000n;
+        // The first tick includes the 110 ms and 150 ms frames.
+        const next = fromTimeNs + 200_000_000n;
         return next <= untilTimeNs ? next : untilTimeNs;
       },
       pushLookaheadMessages: ({ videoMessages }) => {
