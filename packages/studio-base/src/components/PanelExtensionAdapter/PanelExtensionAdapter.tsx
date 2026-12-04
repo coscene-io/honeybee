@@ -7,7 +7,7 @@
 
 import { useTheme } from "@mui/material";
 import { produce } from "immer";
-import type { CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLatest } from "react-use";
 import { v4 as uuid } from "uuid";
@@ -199,7 +199,6 @@ function PanelExtensionAdapter(
 
   const sessionRef = useRef<PanelSession | undefined>(undefined);
 
-  const [slowRender, setSlowRender] = useState(false);
   const [, setDefaultPanelTitle] = useDefaultPanelTitle();
 
   const { globalVariables, setGlobalVariables } = useGlobalVariables();
@@ -668,7 +667,6 @@ function PanelExtensionAdapter(
       return;
     }
 
-    setSlowRender(false);
     setError(undefined);
     const panelElement = document.createElement("div");
     panelElement.style.width = "100%";
@@ -696,11 +694,6 @@ function PanelExtensionAdapter(
         onError: (err) => {
           if (sessionRef.current === session) {
             setError(err instanceof Error ? err : new Error(String(err)));
-          }
-        },
-        onSlowRender: (slow) => {
-          if (session.active && sessionRef.current === session) {
-            setSlowRender(slow === "busy");
           }
         },
       }),
@@ -794,13 +787,6 @@ function PanelExtensionAdapter(
     sessionRef.current?.lifecycle.requestRender();
   });
 
-  const style: CSSProperties = {};
-  if (slowRender) {
-    style.borderColor = "orange";
-    style.borderWidth = "1px";
-    style.borderStyle = "solid";
-  }
-
   if (error) {
     throw error;
   }
@@ -815,7 +801,6 @@ function PanelExtensionAdapter(
         overflow: "hidden",
         width: "100%",
         zIndex: 0,
-        ...style,
       }}
     >
       <PanelToolbar additionalIcons={additionalToolbarIcons} />
