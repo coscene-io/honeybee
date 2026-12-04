@@ -178,6 +178,7 @@ export class TopicVideoTrack {
   #needsKeyframe = true;
   #cacheNeedsKeyframe = false;
   #lastInputPublishTimeNs: bigint | undefined;
+  #afterTimestampReset: MessageEvent<CompressedVideo>[] = [];
   #lastCommitted: TrackChunkRecord | undefined;
   #lastCompletedFrameSeq = 0;
   #lastProgressAtMs = 0;
@@ -226,6 +227,12 @@ export class TopicVideoTrack {
 
   public getRingSize(): number {
     return this.#ring.getSize();
+  }
+
+  public getDecoderHangDeadlineMs(): number | undefined {
+    return this.#inflight.size > 0
+      ? this.#lastProgressAtMs + this.#config.hardDecoderHangMs
+      : undefined;
   }
 
   public getInflightCount(): number {
@@ -308,7 +315,12 @@ export class TopicVideoTrack {
   /** Number of upcoming planned targets currently satisfied by DecodedSlotRing or already committed. */
   public countReadyPlannedSlots(plannedTargetsNs: readonly bigint[]): number {
     let count = 0;
+    const resetAt = this.#afterTimestampReset[0]?.receiveTime;
+    const resetNs = resetAt == undefined ? undefined : toNanoSec(resetAt);
     for (const targetNs of plannedTargetsNs) {
+      if (resetNs != undefined && targetNs >= resetNs) {
+        continue;
+      }
       const sourceReached =
         this.#sourceExhausted ||
         (this.#sourceWatermarkNs != undefined && this.#sourceWatermarkNs >= targetNs);
@@ -350,6 +362,10 @@ export class TopicVideoTrack {
     if (this.#disposed) {
       return;
     }
+    const resetFrame =
+      reason === "reset-iterator" && targetTimeNs != undefined
+        ? this.#findLatestKnownAtOrBefore(targetTimeNs)?.event
+        : undefined;
     this.#coordinatorEpoch = coordinatorEpoch;
     this.#cancelActiveLookback();
 
@@ -367,6 +383,7 @@ export class TopicVideoTrack {
     this.#lastCompletedFrameSeq = 0;
     this.#lastCompletedMediaNs = undefined;
     this.#lastInputPublishTimeNs = undefined;
+    this.#afterTimestampReset = [];
     this.#lastInspectedReceiveTimeNs = undefined;
     this.#diagnosticRun = new VideoRun();
     this.#sourceWatermarkNs = undefined;
@@ -395,11 +412,15 @@ export class TopicVideoTrack {
       this.#state = "IDLE";
       this.#seekTargetNs = undefined;
       this.#needsKeyframe = true;
-      if (reason === "pause-rewind" && targetTimeNs != undefined) {
+      if ((reason === "pause-rewind" || resetFrame != undefined) && targetTimeNs != undefined) {
         this.#seekTargetNs = targetTimeNs;
         this.#state = "SEEK_RECOVERING";
         this.#seekGeneration++;
-        void this.#recoverSeek(this.#seekGeneration, targetTimeNs, []);
+        void this.#recoverSeek(
+          this.#seekGeneration,
+          targetTimeNs,
+          resetFrame == undefined ? [] : [resetFrame],
+        );
       }
     }
   }
@@ -488,6 +509,37 @@ export class TopicVideoTrack {
         reason: "seek_recovering",
         stallDurationMs: Math.max(0, nowMs - this.#lastProgressAtMs),
       };
+    }
+
+    // Lookahead may already include a camera restart. Keep the previous decoder and
+    // its frames usable until the presentation target reaches the new segment.
+    while (
+      this.#afterTimestampReset.length > 0 &&
+      toNanoSec(this.#afterTimestampReset[0]!.receiveTime) <= targetTimeNs
+    ) {
+      const next = this.#afterTimestampReset;
+      this.#afterTimestampReset = [];
+      const first = normalizeInputEvent(next[0]!);
+      if (this.#lastInputPublishTimeNs != undefined) {
+        this.#diagnostics?.decoderReset(
+          this.topic,
+          toNanoSec(first.receiveTime),
+          this.#lastInputPublishTimeNs,
+          toNanoSec(first.message.timestamp),
+        );
+      }
+      this.#bumpTrackEpochAndResetDecoder();
+      this.#cache.clearTopic(this.topic);
+      this.#knownFrames = [];
+      this.#pendingQueue = [];
+      this.#nonRetainedSubmitted.clear();
+      this.#needsKeyframe = true;
+      this.#cacheNeedsKeyframe = false;
+      this.#lastCommitted = undefined;
+      this.#lastCompletedMediaNs = undefined;
+      this.#lastInputPublishTimeNs = undefined;
+      this.#ingestContinuousMessages(next);
+      this.#pumpToWorker();
     }
 
     // Detect terminal single-track hang (>= hardDecoderHangMs with zero decoder progress while inflight).
@@ -581,7 +633,7 @@ export class TopicVideoTrack {
     if (this.#nonRetainedSubmitted.has(latest.frameSeq)) {
       this.#nonRetainedSubmitted.delete(latest.frameSeq);
       this.#bumpTrackEpochAndResetDecoder();
-      const recovered = this.#replayWarmGopAt(targetTimeNs, this.#trackEpoch);
+      const recovered = this.#replayWarmGopAt(latest.receiveTimeNs, this.#trackEpoch);
       if (!recovered) {
         this.#needsKeyframe = true;
         return { ready: true, status: "waiting_keyframe" };
@@ -751,6 +803,7 @@ export class TopicVideoTrack {
     }
     this.#disposed = true;
     this.#state = "DISPOSED";
+    this.#afterTimestampReset = [];
     this.#cancelActiveLookback();
     this.#releaseSeekLock();
     this.#ring.clear();
@@ -823,18 +876,30 @@ export class TopicVideoTrack {
   }
 
   #ingestContinuousMessages(rawMessages: readonly MessageEvent<CompressedVideo>[]): void {
-    const normalizedInputs: VideoInputEvent[] = [];
-    for (const raw of rawMessages) {
+    if (this.#afterTimestampReset.length > 0) {
+      for (const raw of rawMessages) {
+        this.#afterTimestampReset.push(raw);
+      }
+      return;
+    }
+    const frames: VideoInputEvent[] = [];
+    for (const [index, raw] of rawMessages.entries()) {
       if (raw.topic !== this.topic) {
         continue;
       }
       const normalized = normalizeInputEvent(raw);
+      const publishNs = toNanoSec(normalized.message.timestamp);
+      if (this.#lastInputPublishTimeNs != undefined && publishNs < this.#lastInputPublishTimeNs) {
+        this.#afterTimestampReset = rawMessages.slice(index);
+        break;
+      }
+      this.#lastInputPublishTimeNs = publishNs;
       if (!hasIntegerTime(raw.message.timestamp)) {
         this.#incompleteSources.set(normalized, raw);
       }
-      normalizedInputs.push(normalized);
+      frames.push(normalized);
     }
-    if (normalizedInputs.length === 0) {
+    if (frames.length === 0) {
       return;
     }
 
@@ -865,7 +930,7 @@ export class TopicVideoTrack {
 
     // Monotonic forward VideoDiagnostics.inspect() (single-pass NAL scan reused for cache + worker).
     const diagnostics = this.#diagnostics;
-    const lastReceiveTime = toNanoSec(normalizedInputs[normalizedInputs.length - 1]!.receiveTime);
+    const lastReceiveTime = toNanoSec(frames[frames.length - 1]!.receiveTime);
     const run = diagnostics?.claimRun(
       this.topic,
       this,
@@ -874,7 +939,7 @@ export class TopicVideoTrack {
     );
     if (diagnostics != undefined && run != undefined) {
       this.#diagnosticRun = run;
-      for (const frame of normalizedInputs) {
+      for (const frame of frames) {
         const receiveNs = toNanoSec(frame.receiveTime);
         if (
           this.#lastInspectedReceiveTimeNs != undefined &&
@@ -900,40 +965,6 @@ export class TopicVideoTrack {
           preParsed.set(frame, false);
         }
       }
-    }
-
-    // Publish-timestamp regression detection (preserve exact Honeybee semantics!).
-    let frames = normalizedInputs;
-    let epochStart = 0;
-    let regressed = false;
-    for (let i = 0; i < frames.length; i++) {
-      const pubNs = toNanoSec(frames[i]!.message.timestamp);
-      if (this.#lastInputPublishTimeNs != undefined && pubNs < this.#lastInputPublishTimeNs) {
-        const receiveNs = toNanoSec(frames[i]!.receiveTime);
-        diagnostics?.decoderReset(this.topic, receiveNs, this.#lastInputPublishTimeNs, pubNs);
-        epochStart = i;
-        regressed = true;
-      }
-      this.#lastInputPublishTimeNs = pubNs;
-    }
-
-    if (regressed) {
-      const preservedPubNs = this.#lastInputPublishTimeNs;
-      const preservedRun = this.#diagnosticRun;
-      const preservedInspectNs = this.#lastInspectedReceiveTimeNs;
-      this.#bumpTrackEpochAndResetDecoder();
-      this.#cache.clearTopic(this.topic);
-      this.#knownFrames = [];
-      this.#pendingQueue = [];
-      this.#nonRetainedSubmitted.clear();
-      this.#needsKeyframe = true;
-      this.#cacheNeedsKeyframe = false;
-      this.#lastCommitted = undefined;
-      this.#lastCompletedMediaNs = undefined;
-      this.#diagnosticRun = preservedRun;
-      this.#lastInspectedReceiveTimeNs = preservedInspectNs;
-      this.#lastInputPublishTimeNs = preservedPubNs;
-      frames = frames.slice(epochStart);
     }
 
     // Update VideoGopCache without re-scanning NAL units.
@@ -1374,7 +1405,8 @@ export class TopicVideoTrack {
         if (this.#disposed || this.#trackEpoch !== nextEpoch) {
           return;
         }
-        const recovered = this.#replayWarmGopAt(targetTimeNs, nextEpoch);
+        const sourceNs = this.#findLatestKnownAtOrBefore(targetTimeNs)?.receiveTimeNs;
+        const recovered = this.#replayWarmGopAt(sourceNs ?? targetTimeNs, nextEpoch);
         if (!recovered) {
           this.#needsKeyframe = true;
         }

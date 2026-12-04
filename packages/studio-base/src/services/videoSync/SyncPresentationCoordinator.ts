@@ -15,7 +15,7 @@ import type { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbac
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 
 import { PresentationScheduler } from "./PresentationScheduler";
-import { TopicVideoTrack, type TrackTargetEvaluation } from "./TopicVideoTrack";
+import { TopicVideoTrack } from "./TopicVideoTrack";
 import {
   DEFAULT_SYNC_COORDINATOR_CONFIG,
   LiveVideoFrameTracker,
@@ -74,6 +74,7 @@ type PausedSeekState = {
   targetTimeNs: bigint;
   source: "seek" | "late-join";
   committed: boolean;
+  recoveringTopics?: Set<string>;
 };
 
 export type SyncPresentationCoordinatorOptions = {
@@ -127,6 +128,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   #isPlaying = false;
   #lastKnownTimeNs: bigint | undefined;
   #pausedSeek: PausedSeekState | undefined;
+  #pausedSeekTimer?: ReturnType<typeof setTimeout>;
   #plannedTargetsNs: bigint[] = [];
   #targetRemainderNs = 0n;
 
@@ -200,6 +202,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     if (attached && this.#config.enabled) {
       this.#ensureTracksForSubscribers();
     } else if (!attached) {
+      this.#clearPausedSeek();
       this.#cancelAllPendingCommits();
       for (const topic of [...this.#tracks.keys()]) {
         this.#disposeTrack(topic);
@@ -233,6 +236,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       track.updateConfig(this.#config);
     }
     if (prevEnabled && !this.#config.enabled) {
+      this.#clearPausedSeek();
       this.#cancelAllPendingCommits();
       for (const topic of [...this.#tracks.keys()]) {
         this.#disposeTrack(topic);
@@ -385,7 +389,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     if (targetTimeNs != undefined) {
       this.#lastKnownTimeNs = targetTimeNs;
     }
-    this.#pausedSeek = undefined;
+    this.#clearPausedSeek();
     this.#plannedTargetsNs = [];
     this.#targetRemainderNs = 0n;
     this.#panelLastFrameSeq.clear();
@@ -456,7 +460,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     if (isPlaying && !wasPlaying) {
       this.#targetRemainderNs = 0n;
-      this.#pausedSeek = undefined;
+      this.#clearPausedSeek();
       this.#diagnostics?.resetSyncCommitClock();
       playbackPerformanceMetrics.beginPlaybackWindow({
         syncPipelineEnabled: this.#config.enabled && this.#attachedToPlayer,
@@ -464,6 +468,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         videoPanelCount: this.#panelTopics.size,
       });
     } else if (!isPlaying && wasPlaying) {
+      for (const commit of this.#pendingCommits.values()) {
+        if (!commit.dispatched) {
+          this.#cancelCommit(commit);
+        }
+      }
       this.#diagnostics?.resetSyncCommitClock();
       playbackPerformanceMetrics.finishPlaybackWindow();
     }
@@ -942,7 +951,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
     this.#disposed = true;
-    this.#pausedSeek = undefined;
+    this.#clearPausedSeek();
     this.#plannedTargetsNs = [];
     this.#targetRemainderNs = 0n;
     this.#cancelAllPendingCommits();
@@ -1036,31 +1045,68 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     track.dispose();
   }
 
+  #clearPausedSeek(): void {
+    clearTimeout(this.#pausedSeekTimer);
+    this.#pausedSeekTimer = undefined;
+    this.#pausedSeek = undefined;
+  }
+
   #tryCommitPausedSeek(): void {
     const seek = this.#pausedSeek;
     if (
       this.#disposed ||
-      seek == undefined ||
-      seek.committed ||
-      seek.epoch !== this.#epoch ||
+      seek?.epoch !== this.#epoch ||
       this.#isPlaying ||
       this.#tracks.size === 0
     ) {
       return;
     }
 
-    const nowMs = this.#now();
-    for (const track of this.#tracks.values()) {
-      const evaluation: TrackTargetEvaluation = track.evaluateAtTarget(
-        seek.targetTimeNs,
-        this.#config.skewPolicy,
-        nowMs,
-      );
-      if (!evaluation.ready) {
+    if (seek.committed) {
+      // Peers may already be showing this seek while an isolated decoder restarts.
+      if (
+        this.#pendingCommits.size > 0 ||
+        !seek.recoveringTopics ||
+        ![...seek.recoveringTopics].some(
+          (topic) => this.#tracks.get(topic)?.getState() === "STREAMING_CONTINUOUS",
+        )
+      ) {
         return;
       }
+      seek.committed = false;
+    }
+    let recoveringTopics: Set<string> | undefined;
+    const nowMs = this.#now();
+    let allReady = true;
+    let wakeAt = Infinity;
+    for (const track of this.#tracks.values()) {
+      const evaluation = track.evaluateAtTarget(seek.targetTimeNs, this.#config.skewPolicy, nowMs);
+      if (!evaluation.ready) {
+        allReady = false;
+        wakeAt = Math.min(wakeAt, track.getDecoderHangDeadlineMs() ?? Infinity);
+      } else if (evaluation.status === "decoder_recovering") {
+        (recoveringTopics ??= new Set()).add(track.topic);
+      }
+    }
+    // A hard reset can synchronously notify this coordinator and finish the same seek.
+    if (this.#pausedSeek !== seek || this.#pausedSeek.committed) {
+      return;
+    }
+    clearTimeout(this.#pausedSeekTimer);
+    this.#pausedSeekTimer = undefined;
+    if (!allReady) {
+      if (Number.isFinite(wakeAt)) {
+        this.#pausedSeekTimer = setTimeout(
+          () => {
+            this.#tryCommitPausedSeek();
+          },
+          Math.max(1, wakeAt - nowMs),
+        );
+      }
+      return;
     }
 
+    seek.recoveringTopics = recoveringTopics;
     seek.committed = true;
     const commitId = this.#buildAtomicCommit({
       targetTimeNs: seek.targetTimeNs,
@@ -1360,6 +1406,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       }
     }
     this.#onPresented?.(commit.targetTimeNs);
+    if (this.#pausedSeek?.recoveringTopics != undefined) {
+      this.#tryCommitPausedSeek();
+    }
   }
 
   #cancelCommit(commit: PendingCommit): void {
@@ -1371,6 +1420,18 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     if (commit.dispatched) {
       for (const track of this.#tracks.values()) {
         track.discardUnpresentedFrame();
+      }
+    } else {
+      // Building the group has already transferred these frames out of their rings.
+      for (const slots of commit.slotsByPanel.values()) {
+        for (const [topic, slot] of slots) {
+          if (
+            (slot.status === "ready" || slot.status === "stale_source") &&
+            slot.frame != undefined
+          ) {
+            this.#tracks.get(topic)?.discardUnpresentedFrame();
+          }
+        }
       }
     }
     this.#cancelledCommitIds.add(commit.commitId);

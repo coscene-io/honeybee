@@ -1799,7 +1799,10 @@ export class IterablePlayer implements Player {
   async #stateIdle() {
     assert(this.#abort == undefined, "Invariant: some other abort controller exists");
 
-    this.#isPlaying = false;
+    if (this.#isPlaying) {
+      this.#isPlaying = false;
+      this.#syncBridge?.onPlaybackStateChange({ isPlaying: false, speed: this.#speed });
+    }
     this.#presence = PlayerPresence.PRESENT;
 
     // set the latest value of the loaded ranges for the next emit state

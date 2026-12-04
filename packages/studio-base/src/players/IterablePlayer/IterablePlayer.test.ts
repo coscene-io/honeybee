@@ -1942,6 +1942,7 @@ describe("inclusive final timestamp", () => {
       sourceId: "test",
     });
     const coordinator = new SyncPresentationCoordinator();
+    const syncState = jest.spyOn(coordinator, "onPlaybackStateChange");
     const received: number[] = [];
     if (enabled) {
       // Exercise the synchronized iterator without a browser video decoder.
@@ -1965,6 +1966,9 @@ describe("inclusive final timestamp", () => {
       player.startPlayback();
       await waitFor(() => done);
       expect(received).toEqual([0, 1, 2, 3]);
+      if (enabled) {
+        expect(syncState).toHaveBeenLastCalledWith({ isPlaying: false, speed: 1 });
+      }
     } finally {
       await player.close();
       coordinator.dispose();

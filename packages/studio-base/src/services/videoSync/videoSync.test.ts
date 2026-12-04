@@ -858,6 +858,133 @@ describe("videoSync pipeline", () => {
   });
 
   describe("Scenario 4: Commit barrier, multi-panel clone, seek-while-playing, regression, hidden-tab fallback, & feature flag", () => {
+    async function prepareAt(coordinator: SyncPresentationCoordinator, ms: number) {
+      const result = await coordinator.preparePresentation({
+        epoch: coordinator.getEpoch(),
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: BigInt(ms) * MS,
+        untilTimeNs: 1000n * MS,
+        targetSpeed: 1,
+        signal: new AbortController().signal,
+      });
+      if (result.action !== "commit") {
+        throw new Error("Expected video group");
+      }
+      return result.commitId;
+    }
+
+    it("continues from the previous keyframe after resetting a subscription between frames", async () => {
+      const decoder = new MockStreamDecoder();
+      const coordinator = new SyncPresentationCoordinator({ decoderFactory: () => decoder });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p", "/cam");
+      await flushMicrotasks();
+      coordinator.pushLookaheadMessages({
+        epoch: coordinator.getEpoch(),
+        videoMessages: [makeH264Event("/cam", 0, "key"), makeH264Event("/cam", 33)],
+        sourceWatermarkNs: 50n * MS,
+        sourceExhausted: false,
+      });
+      const epoch = coordinator.onDiscontinuity("reset-iterator", 50n * MS);
+      coordinator.pushLookaheadMessages({
+        epoch,
+        videoMessages: [makeH264Event("/cam", 66)],
+        sourceWatermarkNs: 90n * MS,
+        sourceExhausted: true,
+      });
+      const id = await prepareAt(coordinator, 80);
+      const slot = coordinator.claimCommitSlot(id, "p", "/cam");
+      expect(slot).toMatchObject({
+        status: "ready",
+        receiveTimeNs: 66n * MS,
+        frame: expect.anything(),
+      });
+      closeSlotIfNeeded(slot);
+      coordinator.dispose();
+    });
+
+    it("replays an undispatched frame on resume even when the source has no newer frame", async () => {
+      const coordinator = new SyncPresentationCoordinator({
+        decoderFactory: () => new MockStreamDecoder(),
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p", "/cam");
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      await flushMicrotasks();
+      coordinator.pushLookaheadMessages({
+        epoch: coordinator.getEpoch(),
+        videoMessages: [makeH264Event("/cam", 0, "key")],
+        sourceWatermarkNs: 90n * MS,
+        sourceExhausted: true,
+      });
+      const abandoned = await prepareAt(coordinator, 10);
+      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1 });
+      expect(coordinator.isCommitCancelled(abandoned)).toBe(true);
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      const id = await prepareAt(coordinator, 60);
+      const slot = coordinator.claimCommitSlot(id, "p", "/cam");
+      expect(slot).toMatchObject({
+        status: "ready",
+        receiveTimeNs: 0n,
+        frame: expect.anything(),
+        unchanged: false,
+      });
+      closeSlotIfNeeded(slot);
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it.each(["stay paused", "resume"])(
+      "checks a silent paused decoder only while its seek is pending (%s)",
+      async (action) => {
+        const healthy = new MockStreamDecoder();
+        const silent = new MockStreamDecoder();
+        silent.holdOutput = true;
+        const decoders = [healthy, silent];
+        const coordinator = new SyncPresentationCoordinator({
+          decoderFactory: () => decoders.shift()!,
+          config: { hardDecoderHangMs: 30 },
+        });
+        coordinator.setAttachedToPlayer("attached");
+        const frames: string[] = [];
+        for (const topic of ["/healthy", "/silent"]) {
+          coordinator.registerParticipant(topic, topic, {
+            onDirectCommit: ({ commitId }) => {
+              const slot = coordinator.claimCommitSlot(commitId, topic, topic);
+              if (slot?.status === "ready" && slot.frame != undefined) {
+                frames.push(topic);
+              }
+              closeSlotIfNeeded(slot);
+              void coordinator.awaitCommitRender(commitId, topic, () => {});
+            },
+          });
+        }
+        await flushMicrotasks();
+        const epoch = coordinator.onDiscontinuity("seek", 15n * MS);
+        coordinator.onSeekBackfill(epoch, 15n * MS, [
+          makeH264Event("/healthy", 10, "key"),
+          makeH264Event("/silent", 10, "key"),
+        ]);
+        await flushMicrotasks();
+        expect(frames).toEqual([]);
+        if (action === "resume") {
+          coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        expect(silent.recreateEpochs).toHaveLength(action === "resume" ? 0 : 1);
+        expect(frames).toEqual(action === "resume" ? [] : ["/healthy"]);
+        if (action !== "resume") {
+          expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("hard decoder hang"));
+          (console.warn as jest.Mock).mockClear();
+          silent.holdOutput = false;
+          silent.flushHeld();
+          await flushMicrotasks();
+          expect(frames).toEqual(["/healthy", "/silent"]);
+        }
+        coordinator.dispose();
+      },
+    );
+
     it("delivers the displayed camera to a second panel opened while paused", async () => {
       const decoder = new MockStreamDecoder();
       const coordinator = new SyncPresentationCoordinator({ decoderFactory: () => decoder });
@@ -1133,6 +1260,19 @@ describe("videoSync pipeline", () => {
         sourceWatermarkNs: 320n * MS,
         sourceExhausted: false,
       });
+      expect(decoder.resetEpochs).toHaveLength(resetsBefore);
+      const before = await prepareAt(coordinator, 250);
+      const prior = coordinator.claimCommitSlot(before, "p0", "/cam0");
+      expect(prior).toMatchObject({ status: "ready", receiveTimeNs: 233n * MS });
+      closeSlotIfNeeded(prior);
+      const after = await prepareAt(coordinator, 310);
+      const restarted = coordinator.claimCommitSlot(after, "p0", "/cam0");
+      expect(restarted).toMatchObject({
+        status: "ready",
+        receiveTimeNs: 300n * MS,
+        frame: expect.anything(),
+      });
+      closeSlotIfNeeded(restarted);
       expect(decoder.resetEpochs.length).toBeGreaterThan(resetsBefore);
 
       // Feature flag off & excluded UserScript topics disable managed ownership cleanly.
