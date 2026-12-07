@@ -6,7 +6,12 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import FakePlayer from "@foxglove/studio-base/components/MessagePipeline/FakePlayer";
-import { PlayerProblem, PlayerState, Topic } from "@foxglove/studio-base/players/types";
+import {
+  MessageEvent,
+  PlayerProblem,
+  PlayerState,
+  Topic,
+} from "@foxglove/studio-base/players/types";
 
 import { TopicAliasFunctions } from "./StateProcessorFactory";
 import { TopicAliasingPlayer } from "./TopicAliasingPlayer";
@@ -559,5 +564,151 @@ describe("TopicAliasingPlayer", () => {
       }),
     });
     expect(attached).toBe(false);
+  });
+
+  it("forwards setMultiTopicRangeReader across unaliased, 1-to-1, and 1-to-many aliases preserving receiveTime order", async () => {
+    const fakePlayer = new FakePlayer();
+    let attachedBridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0];
+    Object.assign(fakePlayer, {
+      setPlaybackSyncBridge: jest.fn(
+        (bridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]) => {
+          attachedBridge = bridge;
+          return bridge != undefined;
+        },
+      ),
+    });
+
+    const mappers: TopicAliasFunctions = [
+      {
+        extensionId: "alias-ext",
+        aliasFunction: () => [
+          { sourceTopicName: "/cam_raw", name: "/cam_a" },
+          { sourceTopicName: "/cam_raw", name: "/cam_b" },
+          { sourceTopicName: "/cam_solo_raw", name: "/cam_solo" },
+        ],
+      },
+    ];
+    const player = new TopicAliasingPlayer(fakePlayer);
+    player.setAliasFunctions(mappers);
+    player.setListener(async () => {});
+
+    type RangeReader = Parameters<
+      NonNullable<
+        NonNullable<
+          Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]
+        >["setMultiTopicRangeReader"]
+      >
+    >[0];
+    let registeredReader: RangeReader;
+    const attached = player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam_a", "/cam_b", "/cam_solo", "/unaliased"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 250,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      setMultiTopicRangeReader: (reader) => {
+        registeredReader = reader;
+      },
+      onDiscontinuity: () => 1,
+      onSeekBackfill: () => {},
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      planNextTarget: ({ untilTimeNs }) => untilTimeNs,
+      pushLookaheadMessages: () => {},
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: 1,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+    expect(attached).toBe(true);
+    expect(attachedBridge).toBeDefined();
+
+    await fakePlayer.emit(
+      mockPlayerState(undefined, {
+        topics: [
+          { name: "/cam_raw", schemaName: "foxglove.CompressedVideo" },
+          { name: "/cam_solo_raw", schemaName: "foxglove.CompressedVideo" },
+          { name: "/unaliased", schemaName: "foxglove.CompressedVideo" },
+        ],
+      }),
+    );
+
+    const requestedByUnderlying: string[][] = [];
+    const rawMsg1: MessageEvent = {
+      topic: "/cam_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 0 },
+      sizeInBytes: 16,
+      message: { id: 1 },
+    };
+    const soloMsg: MessageEvent = {
+      topic: "/cam_solo_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 50_000_000 },
+      sizeInBytes: 16,
+      message: { id: 2 },
+    };
+    const unaliasedMsg: MessageEvent = {
+      topic: "/unaliased",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 100_000_000 },
+      sizeInBytes: 16,
+      message: { id: 3 },
+    };
+    const rawMsg2: MessageEvent = {
+      topic: "/cam_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 200_000_000 },
+      sizeInBytes: 16,
+      message: { id: 4 },
+    };
+
+    attachedBridge!.setMultiTopicRangeReader?.(async (args) => {
+      requestedByUnderlying.push([...args.topics]);
+      return [rawMsg1, soloMsg, unaliasedMsg, rawMsg2].filter((m) => args.topics.includes(m.topic));
+    });
+    expect(registeredReader).toBeDefined();
+
+    const abortController = new AbortController();
+    // 1. Combined 1-to-many (/cam_a + /cam_b -> /cam_raw), 1-to-1 (/cam_solo -> /cam_solo_raw), and unaliased (/unaliased)
+    const combined = await registeredReader!({
+      topics: ["/cam_a", "/cam_b", "/cam_solo", "/unaliased"],
+      start: { sec: 1, nsec: 0 },
+      end: { sec: 2, nsec: 0 },
+      abortSignal: abortController.signal,
+    });
+    expect(requestedByUnderlying[0]).toEqual(["/cam_raw", "/cam_solo_raw", "/unaliased"]);
+    expect(combined?.map((m) => [m.topic, m.receiveTime.nsec])).toEqual([
+      ["/cam_a", 0],
+      ["/cam_b", 0],
+      ["/cam_solo", 50_000_000],
+      ["/unaliased", 100_000_000],
+      ["/cam_a", 200_000_000],
+      ["/cam_b", 200_000_000],
+    ]);
+    // Unaliased messages are passed through without extra cloning.
+    expect(combined?.[3]).toBe(unaliasedMsg);
+
+    // 2. Requesting only 1-to-1 alias does not emit unrequested sibling aliases.
+    const singleAlias = await registeredReader!({
+      topics: ["/cam_a"],
+      start: { sec: 1, nsec: 0 },
+      end: { sec: 2, nsec: 0 },
+      abortSignal: abortController.signal,
+    });
+    expect(requestedByUnderlying[1]).toEqual(["/cam_raw"]);
+    expect(singleAlias?.map((m) => m.topic)).toEqual(["/cam_a", "/cam_a"]);
+
+    // 3. Detach clears the reader cleanly.
+    attachedBridge!.setMultiTopicRangeReader?.(undefined);
+    expect(registeredReader).toBeUndefined();
   });
 });

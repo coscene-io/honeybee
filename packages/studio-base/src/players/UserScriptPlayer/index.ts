@@ -60,7 +60,10 @@ import {
   PlaybackSpeed,
 } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
-import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
+import type {
+  MultiTopicRangeReaderFn,
+  PlaybackSyncBridge,
+} from "@foxglove/studio-base/services/videoSync/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import { UserScript, UserScripts } from "@foxglove/studio-base/types/panels";
 import Rpc from "@foxglove/studio-base/util/Rpc";
@@ -469,6 +472,7 @@ export default class UserScriptPlayer implements Player {
 
   public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
     if (bridge == undefined) {
+      this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
       this.#syncBridge = undefined;
       this.#player.setPlaybackSyncBridge?.(undefined);
       return false;
@@ -491,6 +495,36 @@ export default class UserScriptPlayer implements Player {
       getLookaheadConfig: () => bridge.getLookaheadConfig(),
       setExcludedTopics: bridge.setExcludedTopics
         ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      setMultiTopicRangeReader: bridge.setMultiTopicRangeReader
+        ? (reader) => {
+            if (reader == undefined) {
+              bridge.setMultiTopicRangeReader?.(undefined);
+              return;
+            }
+            const wrappedReader: MultiTopicRangeReaderFn = async (args) => {
+              if (this.#scriptRegistrationsByOutputTopic.size === 0) {
+                return await reader(args);
+              }
+              const filteredTopics: string[] = [];
+              for (const topic of args.topics) {
+                if (!this.#scriptRegistrationsByOutputTopic.has(topic)) {
+                  filteredTopics.push(topic);
+                }
+              }
+              if (filteredTopics.length === 0) {
+                return [];
+              }
+              if (filteredTopics.length === args.topics.length) {
+                return await reader(args);
+              }
+              return await reader({
+                ...args,
+                topics: filteredTopics,
+              });
+            };
+            bridge.setMultiTopicRangeReader?.(wrappedReader);
+          }
         : undefined,
       onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
       onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {

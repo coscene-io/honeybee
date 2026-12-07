@@ -14,6 +14,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
   type RefObject,
@@ -188,26 +189,44 @@ export function shouldUseThreeDeeRenderer(args: {
   config: Record<string, unknown>;
   customSceneExtensions?: DeepPartial<SceneExtensionConfig>;
   hasActiveSegmentationMaskOverlay: boolean;
+  forceThreeDeeOverlay?: boolean;
+  debugPicking?: boolean;
 }): boolean {
-  const { config, customSceneExtensions, hasActiveSegmentationMaskOverlay } = args;
+  const {
+    config,
+    customSceneExtensions,
+    hasActiveSegmentationMaskOverlay,
+    forceThreeDeeOverlay = false,
+    debugPicking = false,
+  } = args;
   if (customSceneExtensions != undefined) {
     return true;
   }
   if (hasActiveSegmentationMaskOverlay) {
     return true;
   }
-  const scene = config.scene as { enableStats?: boolean } | undefined;
-  if (scene?.enableStats === true) {
+  if (debugPicking) {
+    return true;
+  }
+  const scene = config.scene as { enableStats?: boolean; debugPicking?: boolean } | undefined;
+  if (scene?.enableStats === true || scene?.debugPicking === true) {
     return true;
   }
   const imageMode = config.imageMode as { calibrationTopic?: string } | undefined;
   if (imageMode?.calibrationTopic != undefined) {
+    if (forceThreeDeeOverlay) {
+      return true;
+    }
     const topics = config.topics as Record<string, { visible?: boolean } | undefined> | undefined;
     const hasVisible3DTopic =
       topics != undefined && Object.values(topics).some((topicCfg) => topicCfg?.visible === true);
     const layers = config.layers as Record<string, unknown> | undefined;
     const hasCustomLayers = layers != undefined && Object.keys(layers).length > 0;
-    if (hasVisible3DTopic || hasCustomLayers) {
+    const transforms = config.transforms as
+      Record<string, { visible?: boolean } | undefined> | undefined;
+    const hasVisibleTransforms =
+      transforms != undefined && Object.values(transforms).some((tfCfg) => tfCfg?.visible === true);
+    if (hasVisible3DTopic || hasCustomLayers || hasVisibleTransforms) {
       return true;
     }
   }
@@ -313,10 +332,17 @@ function ImagePanelContent(
     () => false,
   );
 
+  const [forceThreeDeeOverlay, setForceThreeDeeOverlay] = useState(false);
+  const requestThreeDeeEscalation = useCallback(() => {
+    setForceThreeDeeOverlay(true);
+  }, []);
+
   const escalateToThreeDee = shouldUseThreeDeeRenderer({
     config: props.config,
     customSceneExtensions,
     hasActiveSegmentationMaskOverlay: hasActiveMaskOverlay,
+    forceThreeDeeOverlay,
+    debugPicking: props.debugPicking,
   });
 
   if (escalateToThreeDee) {
@@ -330,6 +356,7 @@ function ImagePanelContent(
       onDownloadImage={props.onDownloadImage}
       additionalToolbarIcons={props.additionalToolbarIcons}
       segmentation={segmentation}
+      onRequestThreeDeeEscalation={requestThreeDeeEscalation}
     />
   );
 }

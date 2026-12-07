@@ -1256,7 +1256,7 @@ export class IterablePlayer implements Player {
           });
         }
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, @typescript-eslint/strict-boolean-expressions
-        if (this.#nextState) {
+        if (this.#nextState || this.#closePromise != undefined) {
           return;
         }
       }

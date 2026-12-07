@@ -23,7 +23,10 @@ import {
   SubscribeMessageRangeArgs,
   SubscribePayload,
 } from "@foxglove/studio-base/players/types";
-import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
+import type {
+  MultiTopicRangeReaderFn,
+  PlaybackSyncBridge,
+} from "@foxglove/studio-base/services/videoSync/types";
 
 import { AliasingStateProcessor } from "./AliasingStateProcessor";
 import { IStateProcessor } from "./IStateProcessor";
@@ -127,6 +130,64 @@ export class TopicAliasingPlayer implements Player {
       getLookaheadConfig: () => bridge.getLookaheadConfig(),
       setExcludedTopics: bridge.setExcludedTopics
         ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      setMultiTopicRangeReader: bridge.setMultiTopicRangeReader
+        ? (reader) => {
+            if (reader == undefined) {
+              bridge.setMultiTopicRangeReader?.(undefined);
+              return;
+            }
+            const wrappedReader: MultiTopicRangeReaderFn = async (args) => {
+              if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
+                return await reader(args);
+              }
+              if (args.topics.length === 0) {
+                return [];
+              }
+              const sourceTopics = new Set<string>();
+              const sourceToRequested = new Map<string, string[]>();
+              const seenRequested = new Set<string>();
+              for (const requestedTopic of args.topics) {
+                if (seenRequested.has(requestedTopic)) {
+                  continue;
+                }
+                seenRequested.add(requestedTopic);
+                for (const sourceTopic of this.#stateProcessor.getSourceTopicsForAlias(
+                  requestedTopic,
+                )) {
+                  sourceTopics.add(sourceTopic);
+                  let targets = sourceToRequested.get(sourceTopic);
+                  if (targets == undefined) {
+                    targets = [];
+                    sourceToRequested.set(sourceTopic, targets);
+                  }
+                  targets.push(requestedTopic);
+                }
+              }
+              if (sourceTopics.size === 0) {
+                return [];
+              }
+              const sourceMessages = await reader({
+                ...args,
+                topics: Array.from(sourceTopics),
+              });
+              if (sourceMessages == undefined) {
+                return undefined;
+              }
+              const expanded: MessageEvent[] = [];
+              for (const msg of sourceMessages) {
+                const targets = sourceToRequested.get(msg.topic);
+                if (targets == undefined || targets.length === 0) {
+                  continue;
+                }
+                for (const targetTopic of targets) {
+                  expanded.push(targetTopic === msg.topic ? msg : { ...msg, topic: targetTopic });
+                }
+              }
+              return expanded;
+            };
+            bridge.setMultiTopicRangeReader?.(wrappedReader);
+          }
         : undefined,
       onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
       onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {

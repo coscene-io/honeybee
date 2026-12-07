@@ -21,6 +21,7 @@ import {
 import { useTranslation } from "react-i18next";
 import tc from "tinycolor2";
 import { makeStyles } from "tss-react/mui";
+import { v4 as uuidv4 } from "uuid";
 import { createStore, useStore } from "zustand";
 
 import { filterMap } from "@foxglove/den/collection";
@@ -38,6 +39,7 @@ import type {
   MessageEvent,
   RegisterMessageConverterArgs,
   SettingsTreeAction,
+  SettingsTreeChildren,
   SettingsTreeFields,
   SettingsTreeNodes,
   Topic,
@@ -129,8 +131,14 @@ import {
 import {
   COMPRESSED_IMAGE_DATATYPES,
   COMPRESSED_VIDEO_DATATYPES,
+  GRID_DATATYPES,
   IMAGE_ANNOTATIONS_DATATYPES,
+  LASERSCAN_DATATYPES as FOXGLOVE_LASERSCAN_DATATYPES,
+  POINTCLOUD_DATATYPES as FOXGLOVE_POINTCLOUD_DATATYPES,
+  POSE_IN_FRAME_DATATYPES,
+  POSES_IN_FRAME_DATATYPES,
   RAW_IMAGE_DATATYPES,
+  SCENE_UPDATE_DATATYPES,
 } from "./foxglove";
 import { MessageHandler, type MessageRenderState } from "./renderables/ImageMode/MessageHandler";
 import {
@@ -191,9 +199,21 @@ import {
   IMAGE_DATATYPES as ROS_IMAGE_DATATYPES,
   IMAGE_MARKER_ARRAY_DATATYPES,
   IMAGE_MARKER_DATATYPES,
+  LASERSCAN_DATATYPES as ROS_LASERSCAN_DATATYPES,
+  MARKER_ARRAY_DATATYPES,
+  MARKER_DATATYPES,
+  NAV_PATH_DATATYPES,
+  OCCUPANCY_GRID_DATATYPES,
+  POINTCLOUD_DATATYPES as ROS_POINTCLOUD_DATATYPES,
+  POLYGON_STAMPED_DATATYPES,
+  POSE_ARRAY_DATATYPES,
+  POSE_STAMPED_DATATYPES,
+  POSE_WITH_COVARIANCE_STAMPED_DATATYPES,
+  VELODYNE_SCAN_DATATYPES,
   type CameraInfo,
   type Image as RosImage,
 } from "./ros";
+import { fieldSize } from "./settings";
 import { t3D } from "./t3D";
 import { topicIsConvertibleToSchema } from "./topicIsConvertibleToSchema";
 import { makePose } from "./transforms";
@@ -204,11 +224,26 @@ const HIGHEST_SUPPORTED_CONFIG_VERSION = 1;
 const EM_DASH = "\u2014";
 const LIVE_FPS_THROTTLE_MS = 1_000;
 const MISSING_SYNCHRONIZED_ANNOTATION = "MISSING_SYNCHRONIZED_ANNOTATION";
+const DECODE_IMAGE_ERR_KEY = "DecodeImage";
 const SYNC_STALE_SOURCE_HUD_ID = "SYNC_STALE_SOURCE_NOTICE";
 const SYNC_RECOVERING_HUD_ID = "SYNC_RECOVERING_NOTICE";
 const SYNC_STALLED_HUD_ID = "SYNC_STALLED_NOTICE";
 const SYNC_DECODE_ERROR_ID = "SyncVideoDecodeError";
 const FALLBACK_DECODE_TIMEOUT_MS = 2_000;
+const ROBOT_DESCRIPTION_TOPIC = "/robot_description";
+const GRID_LAYER_ID = "foxglove.Grid";
+const URDF_LAYER_ID = "foxglove.Urdf";
+const DEFAULT_LABEL_SCALE_FACTOR = 1;
+const DEFAULT_MESH_UP_AXIS = "z_up";
+const DEFAULT_TF_EDITABLE = false;
+const DEFAULT_TF_AXIS_SCALE = 1;
+const DEFAULT_TF_LINE_WIDTH_PX = 2;
+const DEFAULT_TF_LINE_COLOR_STR = "#ffff00";
+const DEFAULT_TF_LABEL_SIZE = 0.2;
+const DEFAULT_TF_LABEL_SIZE_PX = 14;
+const DEFAULT_TF_SCALE_INVARIANT_LABELS = false;
+const IMAGE_ONLY_TOPIC_ERROR_MSG =
+  "Camera calibration information is required to display 3D topics";
 
 const LEGACY_ANNOTATION_SCHEMAS = new Set([
   "foxglove_msgs/ImageMarkerArray",
@@ -224,6 +259,31 @@ export const ALL_SUPPORTED_ANNOTATION_SCHEMAS = new Set([
   ...IMAGE_MARKER_ARRAY_DATATYPES,
   ...LEGACY_ANNOTATION_SCHEMAS,
 ]);
+
+export const ALL_SUPPORTED_3D_TOPIC_SCHEMAS = new Set([
+  ...MARKER_DATATYPES,
+  ...MARKER_ARRAY_DATATYPES,
+  ...SCENE_UPDATE_DATATYPES,
+  ...GRID_DATATYPES,
+  ...ROS_LASERSCAN_DATATYPES,
+  ...FOXGLOVE_LASERSCAN_DATATYPES,
+  ...OCCUPANCY_GRID_DATATYPES,
+  ...ROS_POINTCLOUD_DATATYPES,
+  ...FOXGLOVE_POINTCLOUD_DATATYPES,
+  ...POLYGON_STAMPED_DATATYPES,
+  ...POSE_STAMPED_DATATYPES,
+  ...POSE_IN_FRAME_DATATYPES,
+  ...POSE_WITH_COVARIANCE_STAMPED_DATATYPES,
+  ...POSE_ARRAY_DATATYPES,
+  ...POSES_IN_FRAME_DATATYPES,
+  ...NAV_PATH_DATATYPES,
+  ...VELODYNE_SCAN_DATATYPES,
+]);
+
+type PendingNonVideoDecode = {
+  event: MessageEvent<AnyImage>;
+  annotationsByTopic: MessageRenderState["annotationsByTopic"];
+};
 
 /** Tracks active FastImagePanel instances app-wide so FastImageViewport can cap DPR on multi-camera playback. */
 const activeFastImageViewports = new Map<string, IFastImageViewport>();
@@ -253,6 +313,8 @@ export type FastImagePanelProps = {
   onDownloadImage?: (blob: Blob, fileName: string) => void;
   additionalToolbarIcons?: ReactNode;
   segmentation?: SegmentationPanelBridge;
+  /** Called when the user interacts with 3D-only settings (e.g. Transforms on a calibrated panel). */
+  onRequestThreeDeeEscalation?: () => void;
   /** Optional viewport factory override for deterministic unit testing. */
   createViewport?: (
     callbacks: ConstructorParameters<typeof FastImageViewport>[0],
@@ -457,6 +519,26 @@ function findConverterForSchemas(
   );
 }
 
+function isSupportedThreeDeeTopic(topic: Topic): boolean {
+  return (
+    topic.name === ROBOT_DESCRIPTION_TOPIC ||
+    topicIsConvertibleToSchema(topic, ALL_SUPPORTED_3D_TOPIC_SCHEMAS)
+  );
+}
+
+function getRawColorModeKey(settings: Immutable<ConfigWithDefaults>): string {
+  return [
+    settings.colorMode,
+    settings.colorMap,
+    settings.flatColor,
+    settings.explicitAlpha,
+    settings.minValue ?? "",
+    settings.maxValue ?? "",
+    settings.gradient[0],
+    settings.gradient[1],
+  ].join("\0");
+}
+
 function convertMessageIfNeeded(
   event: MessageEvent,
   targetSchemas: ReadonlySet<string>,
@@ -469,7 +551,13 @@ function convertMessageIfNeeded(
   if (!converter) {
     return undefined;
   }
-  const converted = converter.converter(event.message, event);
+  let converted: unknown;
+  try {
+    converted = converter.converter(event.message, event);
+  } catch (error: unknown) {
+    log.warn(`Message converter failed for topic ${event.topic}:`, error);
+    return undefined;
+  }
   if (converted == undefined) {
     return undefined;
   }
@@ -533,6 +621,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     onDownloadImage,
     additionalToolbarIcons,
     segmentation,
+    onRequestThreeDeeEscalation,
     createViewport,
   } = props;
 
@@ -600,6 +689,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     clientX: 0,
     clientY: 0,
   });
+  const [focusedSettingsPath, setFocusedSettingsPath] = useState<readonly string[] | undefined>(
+    undefined,
+  );
 
   // Imperative refs — hot-path state lives here with 0 React re-renders.
   const canvasMountRef = useRef<HTMLDivElement | ReactNull>(ReactNull);
@@ -630,8 +722,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   latestSegmentationRef.current = segmentation;
   const latestOnDownloadImageRef = useRef(onDownloadImage);
   latestOnDownloadImageRef.current = onDownloadImage;
+  const latestOnRequestThreeDeeEscalationRef = useRef(onRequestThreeDeeEscalation);
+  latestOnRequestThreeDeeEscalationRef.current = onRequestThreeDeeEscalation;
   const latestSaveConfigRef = useRef(saveConfig);
   latestSaveConfigRef.current = saveConfig;
+  const latestFocusedSettingsPathRef = useRef(focusedSettingsPath);
+  latestFocusedSettingsPathRef.current = focusedSettingsPath;
   const latestColorSchemeRef = useRef(colorScheme);
   latestColorSchemeRef.current = colorScheme;
   const latestBackgroundColorRef = useRef(backgroundColor);
@@ -650,6 +746,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   const deferredSyncCandidateRef = useRef<DeferredSyncCandidate | undefined>(undefined);
   const removeImageTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const nonManagedDecodeGenRef = useRef(0);
+  const pendingNonVideoRef = useRef<PendingNonVideoDecode | undefined>(undefined);
+  const activeNonVideoGenRef = useRef<number | undefined>(undefined);
+  const nonVideoMicrotaskRef = useRef(false);
   const unmanagedControllerRef = useRef<CompressedVideoController | undefined>(undefined);
   const unmanagedControllerTopicRef = useRef<string | undefined>(undefined);
   const unmanagedRendererFacadeRef = useRef<UnmanagedControllerRenderer | undefined>(undefined);
@@ -737,23 +836,28 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
   }, []);
 
+  const updatePanelConfig = useCallback((updater: (draft: Record<string, unknown>) => void) => {
+    const nextConfig: Record<string, unknown> = { ...latestConfigRef.current };
+    updater(nextConfig);
+    latestConfigRef.current = nextConfig;
+    latestSaveConfigRef.current(nextConfig);
+  }, []);
+
   const updateImageModeConfig = useCallback(
     (updater: (draft: Partial<ImageModeConfig>) => void) => {
-      const currentConfig = latestConfigRef.current;
-      const currentImageMode = (currentConfig.imageMode ?? {}) as Partial<ImageModeConfig>;
-      const nextImageMode: Partial<ImageModeConfig> = {
-        ...currentImageMode,
-        annotations: currentImageMode.annotations ? { ...currentImageMode.annotations } : undefined,
-      };
-      updater(nextImageMode);
-      const nextConfig: Record<string, unknown> = {
-        ...currentConfig,
-        imageMode: nextImageMode,
-      };
-      latestConfigRef.current = nextConfig;
-      latestSaveConfigRef.current(nextConfig);
+      updatePanelConfig((nextConfig) => {
+        const currentImageMode = (nextConfig.imageMode ?? {}) as Partial<ImageModeConfig>;
+        const nextImageMode: Partial<ImageModeConfig> = {
+          ...currentImageMode,
+          annotations: currentImageMode.annotations
+            ? { ...currentImageMode.annotations }
+            : undefined,
+        };
+        updater(nextImageMode);
+        nextConfig.imageMode = nextImageMode;
+      });
     },
-    [],
+    [updatePanelConfig],
   );
 
   const checkCameraFrameIdMatch = useCallback((image: AnyImage | undefined) => {
@@ -793,138 +897,226 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     };
   }, []);
 
-  // Present a decoded RawImage directly onto the viewport.
-  const presentRawImageEvent = useCallback(
-    (event: MessageEvent<RawImage | RosImage>) => {
-      const viewport = viewportRef.current;
-      if (!viewport) {
-        return;
-      }
-      const raw = event.message;
-      if (raw.width <= 0 || raw.height <= 0) {
-        return;
-      }
-      const imageData = new ImageData(raw.width, raw.height);
-      const s = latestSettingsRef.current;
-      decodeRawImage(raw, { ...s, gradient: [s.gradient[0], s.gradient[1]] }, imageData.data);
-      const meta: FastImageFrameMeta = {
-        topic: event.topic,
-        receiveTime: event.receiveTime,
-        timestamp: getTimestampFromImage(raw),
-        event,
-      };
-      clearRemoveImageTimeout();
-      lastRawImageEventRef.current = event;
-      lastDisplayedMetaRef.current = meta;
-      checkCameraFrameIdMatch(raw);
-      viewport.presentFrame(
-        { kind: "image-data", imageData, width: raw.width, height: raw.height },
-        meta,
-      );
-      latestDiagnosticsRef.current?.displayed(
-        panelId,
-        event.topic,
-        toNanoSec(event.receiveTime),
-        toNanoSec(meta.timestamp),
-        diagnosticsOwnerRef.current,
-      );
-    },
-    [checkCameraFrameIdMatch, clearRemoveImageTimeout, panelId],
-  );
+  // Invalidate any queued or in-flight RawImage / CompressedImage / RemoteVideoFrameReference decodes.
+  // Only invoked on true discontinuities (topic switch, seek, playerId change, missing sync clear, unmount)
+  // — NEVER on normal incoming playback frames, preventing live-lock freezes under decode pressure.
+  const invalidateNonVideoDecodes = useCallback(() => {
+    nonManagedDecodeGenRef.current++;
+    pendingNonVideoRef.current = undefined;
+    activeNonVideoGenRef.current = undefined;
+  }, []);
 
-  const presentNonVideoImageAsync = useCallback(
-    (event: MessageEvent<AnyImage>, state: MessageRenderState) => {
+  // Unified single-flight + latest-pending non-video decode & present helper (mirrors ImageRenderable.#scheduleImage).
+  const decodeAndPresentNonVideo = useCallback(
+    async (
+      event: MessageEvent<AnyImage>,
+      annotationsByTopic: MessageRenderState["annotationsByTopic"],
+      gen: number,
+    ): Promise<void> => {
+      const isStillCurrent = (): boolean =>
+        gen === nonManagedDecodeGenRef.current &&
+        viewportRef.current != undefined &&
+        event.topic === latestSettingsRef.current.imageTopic;
+
+      if (!isStillCurrent()) {
+        return;
+      }
+
       if (isRawImage(event.message, event.schemaName)) {
-        presentRawImageEvent(event as MessageEvent<RawImage | RosImage>);
-        if (state.annotationsByTopic != undefined) {
-          viewportRef.current?.setAnnotations(state.annotationsByTopic);
+        const raw = event.message;
+        if (raw.width <= 0 || raw.height <= 0) {
+          return;
+        }
+        try {
+          const imageData = new ImageData(raw.width, raw.height);
+          const s = latestSettingsRef.current;
+          decodeRawImage(raw, { ...s, gradient: [s.gradient[0], s.gradient[1]] }, imageData.data);
+          if (!isStillCurrent()) {
+            return;
+          }
+          const viewport = viewportRef.current;
+          if (!viewport) {
+            return;
+          }
+          layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
+          const meta: FastImageFrameMeta = {
+            topic: event.topic,
+            receiveTime: event.receiveTime,
+            timestamp: getTimestampFromImage(raw),
+            event,
+          };
+          clearRemoveImageTimeout();
+          lastRawImageEventRef.current = event as MessageEvent<RawImage | RosImage>;
+          lastDisplayedMetaRef.current = meta;
+          checkCameraFrameIdMatch(raw);
+          viewport.presentFrame(
+            { kind: "image-data", imageData, width: raw.width, height: raw.height },
+            meta,
+          );
+          if (annotationsByTopic != undefined) {
+            viewport.setAnnotations(annotationsByTopic);
+          }
+          latestDiagnosticsRef.current?.displayed(
+            panelId,
+            event.topic,
+            toNanoSec(event.receiveTime),
+            toNanoSec(meta.timestamp),
+            diagnosticsOwnerRef.current,
+          );
+        } catch (error: unknown) {
+          log.warn("Failed to decode raw image:", error);
+          if (isStillCurrent()) {
+            layerErrorsRef.current?.add(
+              IMAGE_TOPIC_PATH,
+              DECODE_IMAGE_ERR_KEY,
+              `Error decoding image: ${String(error)}`,
+            );
+          }
         }
         return;
       }
 
       if (isCompressedImageEvent(event.schemaName)) {
-        const gen = ++nonManagedDecodeGenRef.current;
         const compressed = event.message as CompressedImage;
-        void decodeCompressedImageToBitmap(compressed)
-          .then((bitmap) => {
-            const viewport = viewportRef.current;
-            if (gen !== nonManagedDecodeGenRef.current || !viewport) {
-              bitmap.close();
-              return;
-            }
-            const meta: FastImageFrameMeta = {
-              topic: event.topic,
-              receiveTime: event.receiveTime,
-              timestamp: getTimestampFromImage(event.message),
-              event,
-            };
-            clearRemoveImageTimeout();
-            lastRawImageEventRef.current = undefined;
-            lastDisplayedMetaRef.current = meta;
-            checkCameraFrameIdMatch(event.message);
-            viewport.presentFrame(
-              { kind: "bitmap", bitmap, width: bitmap.width, height: bitmap.height },
-              meta,
+        try {
+          const bitmap = await decodeCompressedImageToBitmap(compressed);
+          const viewport = viewportRef.current;
+          if (!isStillCurrent() || !viewport) {
+            bitmap.close();
+            return;
+          }
+          layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
+          const meta: FastImageFrameMeta = {
+            topic: event.topic,
+            receiveTime: event.receiveTime,
+            timestamp: getTimestampFromImage(event.message),
+            event,
+          };
+          clearRemoveImageTimeout();
+          lastRawImageEventRef.current = undefined;
+          lastDisplayedMetaRef.current = meta;
+          checkCameraFrameIdMatch(event.message);
+          viewport.presentFrame(
+            { kind: "bitmap", bitmap, width: bitmap.width, height: bitmap.height },
+            meta,
+          );
+          if (annotationsByTopic != undefined) {
+            viewport.setAnnotations(annotationsByTopic);
+          }
+          latestDiagnosticsRef.current?.displayed(
+            panelId,
+            event.topic,
+            toNanoSec(event.receiveTime),
+            toNanoSec(meta.timestamp),
+            diagnosticsOwnerRef.current,
+          );
+        } catch (error: unknown) {
+          log.warn("Failed to decode compressed image:", error);
+          if (isStillCurrent()) {
+            layerErrorsRef.current?.add(
+              IMAGE_TOPIC_PATH,
+              DECODE_IMAGE_ERR_KEY,
+              `Error decoding image: ${String(error)}`,
             );
-            if (state.annotationsByTopic != undefined) {
-              viewport.setAnnotations(state.annotationsByTopic);
-            }
-            latestDiagnosticsRef.current?.displayed(
-              panelId,
-              event.topic,
-              toNanoSec(event.receiveTime),
-              toNanoSec(meta.timestamp),
-              diagnosticsOwnerRef.current,
-            );
-          })
-          .catch((error: unknown) => {
-            log.warn("Failed to decode compressed image:", error);
-          });
+          }
+        }
         return;
       }
 
       if (REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES.has(event.schemaName)) {
-        const gen = ++nonManagedDecodeGenRef.current;
         const ref = event.message as RemoteVideoFrameReference;
-        void getRemoteVideoFrame(ref)
-          .then((frame) => {
-            const viewport = viewportRef.current;
-            if (gen !== nonManagedDecodeGenRef.current || !viewport) {
-              closeVideoFrameSafe(frame);
-              return;
-            }
-            const { width, height } = getVideoFrameDimensions(frame);
-            const meta: FastImageFrameMeta = {
-              topic: event.topic,
-              receiveTime: event.receiveTime,
-              timestamp: getTimestampFromImage(event.message),
-              event,
-            };
-            clearRemoveImageTimeout();
-            lastRawImageEventRef.current = undefined;
-            lastDisplayedMetaRef.current = meta;
-            checkCameraFrameIdMatch(event.message);
-            viewport.presentFrame(
-              { kind: "video-frame", frame, borrowed: false, width, height },
-              meta,
+        try {
+          const frame = await getRemoteVideoFrame(ref);
+          const viewport = viewportRef.current;
+          if (!isStillCurrent() || !viewport) {
+            closeVideoFrameSafe(frame);
+            return;
+          }
+          layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
+          const { width, height } = getVideoFrameDimensions(frame);
+          const meta: FastImageFrameMeta = {
+            topic: event.topic,
+            receiveTime: event.receiveTime,
+            timestamp: getTimestampFromImage(event.message),
+            event,
+          };
+          clearRemoveImageTimeout();
+          lastRawImageEventRef.current = undefined;
+          lastDisplayedMetaRef.current = meta;
+          checkCameraFrameIdMatch(event.message);
+          viewport.presentFrame(
+            { kind: "video-frame", frame, borrowed: false, width, height },
+            meta,
+          );
+          if (annotationsByTopic != undefined) {
+            viewport.setAnnotations(annotationsByTopic);
+          }
+          latestDiagnosticsRef.current?.displayed(
+            panelId,
+            event.topic,
+            toNanoSec(event.receiveTime),
+            toNanoSec(meta.timestamp),
+            diagnosticsOwnerRef.current,
+          );
+        } catch (error: unknown) {
+          log.warn("Failed to fetch remote video frame:", error);
+          if (isStillCurrent()) {
+            layerErrorsRef.current?.add(
+              IMAGE_TOPIC_PATH,
+              DECODE_IMAGE_ERR_KEY,
+              `Error decoding image: ${String(error)}`,
             );
-            if (state.annotationsByTopic != undefined) {
-              viewport.setAnnotations(state.annotationsByTopic);
-            }
-            latestDiagnosticsRef.current?.displayed(
-              panelId,
-              event.topic,
-              toNanoSec(event.receiveTime),
-              toNanoSec(meta.timestamp),
-              diagnosticsOwnerRef.current,
-            );
-          })
-          .catch((error: unknown) => {
-            log.warn("Failed to fetch remote video frame:", error);
-          });
+          }
+        }
       }
     },
-    [checkCameraFrameIdMatch, clearRemoveImageTimeout, panelId, presentRawImageEvent],
+    [checkCameraFrameIdMatch, clearRemoveImageTimeout, panelId],
+  );
+
+  const scheduleNonVideoDrain = useCallback(() => {
+    if (
+      nonVideoMicrotaskRef.current ||
+      activeNonVideoGenRef.current != undefined ||
+      !viewportRef.current
+    ) {
+      return;
+    }
+    nonVideoMicrotaskRef.current = true;
+    queueMicrotask(() => {
+      nonVideoMicrotaskRef.current = false;
+      if (activeNonVideoGenRef.current != undefined) {
+        return;
+      }
+      const pending = pendingNonVideoRef.current;
+      pendingNonVideoRef.current = undefined;
+      if (pending == undefined || !viewportRef.current) {
+        return;
+      }
+      const gen = nonManagedDecodeGenRef.current;
+      if (pending.event.topic !== latestSettingsRef.current.imageTopic) {
+        return;
+      }
+      activeNonVideoGenRef.current = gen;
+      void decodeAndPresentNonVideo(pending.event, pending.annotationsByTopic, gen).finally(() => {
+        if (activeNonVideoGenRef.current === gen) {
+          activeNonVideoGenRef.current = undefined;
+        }
+        if (pendingNonVideoRef.current != undefined) {
+          scheduleNonVideoDrain();
+        }
+      });
+    });
+  }, [decodeAndPresentNonVideo]);
+
+  const enqueueNonVideoImage = useCallback(
+    (
+      event: MessageEvent<AnyImage>,
+      annotationsByTopic: MessageRenderState["annotationsByTopic"],
+    ) => {
+      pendingNonVideoRef.current = { event, annotationsByTopic };
+      scheduleNonVideoDrain();
+    },
+    [scheduleNonVideoDrain],
   );
 
   // Sync MessageHandler outputs (annotations, cameraInfo, non-video images, missing-sync errors)
@@ -995,6 +1187,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       ) {
         viewport?.setAnnotations(new Map());
         if (!isCompressedVideoTopic) {
+          invalidateNonVideoDecodes();
           lastDisplayedMetaRef.current = undefined;
           lastRawImageEventRef.current = undefined;
           viewport?.clearDisplay();
@@ -1007,7 +1200,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         newState.image.message !== oldState?.image?.message &&
         !COMPRESSED_VIDEO_DATATYPES.has(newState.image.schemaName)
       ) {
-        presentNonVideoImageAsync(newState.image, newState);
+        enqueueNonVideoImage(newState.image, newState.annotationsByTopic);
       }
     };
 
@@ -1015,7 +1208,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     return () => {
       handler.removeListener(onMessageState);
     };
-  }, [checkCameraFrameIdMatch, presentNonVideoImageAsync]);
+  }, [checkCameraFrameIdMatch, enqueueNonVideoImage, invalidateNonVideoDecodes]);
 
   // Present a synchronized VideoFrame (borrowed during live commit, or owned if deferred).
   const presentManagedVideoFrame = useCallback(
@@ -1227,6 +1420,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
   // Dispose unmanaged fallback CompressedVideoController + WorkerImageDecoder.
   const disposeUnmanagedVideoFallback = useCallback(() => {
+    unmanagedDecodeReqIdRef.current++;
     unmanagedControllerRef.current?.dispose();
     unmanagedControllerRef.current = undefined;
     unmanagedControllerTopicRef.current = undefined;
@@ -1270,7 +1464,11 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           if (result.type === "TargetFrame" || result.type === "IntermediateFrame") {
             const eventToPresent =
               result.batchIndex != undefined ? (frames[result.batchIndex] ?? target) : target;
-            if (unmanagedDecodeReqIdRef.current !== requestId || !viewportRef.current) {
+            if (
+              unmanagedDecodeReqIdRef.current !== requestId ||
+              eventToPresent.topic !== latestSettingsRef.current.imageTopic ||
+              !viewportRef.current
+            ) {
               closeVideoFrameSafe(result.frame);
               return { ok: false, reason: "stale" };
             }
@@ -1536,6 +1734,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       }
       clearRemoveImageTimeout();
       clearDeferredSyncCandidate();
+      invalidateNonVideoDecodes();
       disposeUnmanagedVideoFallback();
       viewport.dispose();
       if (viewportRef.current === viewport) {
@@ -1554,14 +1753,26 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     viewportRef.current?.setTabVisible(tabVisible);
   }, [tabVisible]);
 
-  // Propagate view settings & re-decode RawImage if colorMode settings changed.
+  // Propagate view settings & re-decode RawImage ONLY when raw colorMode fields actually change.
+  const rawColorModeKey = getRawColorModeKey(imageModeSettings);
+  const prevRawColorModeKeyRef = useRef<string>(rawColorModeKey);
   useEffect(() => {
     viewportRef.current?.setSettings(buildViewSettings());
-    const lastRaw = lastRawImageEventRef.current;
-    if (lastRaw != undefined && lastRaw.topic === imageModeSettings.imageTopic) {
-      presentRawImageEvent(lastRaw);
+    if (prevRawColorModeKeyRef.current !== rawColorModeKey) {
+      prevRawColorModeKeyRef.current = rawColorModeKey;
+      const lastRaw = lastRawImageEventRef.current;
+      if (lastRaw != undefined && lastRaw.topic === imageModeSettings.imageTopic) {
+        enqueueNonVideoImage(lastRaw, undefined);
+      }
     }
-  }, [buildViewSettings, imageModeSettings, backgroundColor, colorScheme, presentRawImageEvent]);
+  }, [
+    buildViewSettings,
+    enqueueNonVideoImage,
+    imageModeSettings,
+    rawColorModeKey,
+    backgroundColor,
+    colorScheme,
+  ]);
 
   // Propagate picking enabled state when Inspections toolbar opens/closes.
   useEffect(() => {
@@ -1572,15 +1783,20 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     }
   }, [interactionsTabType]);
 
-  // Write SELECTED_ID_VARIABLE when selected annotation changes (optional layout context).
+  // Write/clear SELECTED_ID_VARIABLE when selected annotation changes (never clobbers on mount).
+  const hadSelectedAnnotationRef = useRef(false);
   useEffect(() => {
     const setGlobalVariables = currentLayoutContext?.actions.setGlobalVariables;
     if (!setGlobalVariables) {
       return;
     }
     if (selectedAnnotation != undefined) {
+      hadSelectedAnnotationRef.current = true;
       const msg = selectedAnnotation.originalMessage.message as { id?: string | number };
       setGlobalVariables({ [SELECTED_ID_VARIABLE]: msg.id });
+    } else if (hadSelectedAnnotationRef.current) {
+      hadSelectedAnnotationRef.current = false;
+      setGlobalVariables({ [SELECTED_ID_VARIABLE]: undefined });
     }
   }, [currentLayoutContext, selectedAnnotation]);
 
@@ -1614,6 +1830,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       prevTopicForClearRef.current = selectedImageTopic;
       clearRemoveImageTimeout();
       clearDeferredSyncCandidate();
+      invalidateNonVideoDecodes();
+      disposeUnmanagedVideoFallback();
+      clearSyncHudItems();
+      layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
+      layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, SYNC_DECODE_ERROR_ID);
+      layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, IMAGE_TOPIC_DIFFERENT_FRAME);
       lastDisplayedMetaRef.current = undefined;
       lastCommittedEpochRef.current = undefined;
       lastRawImageEventRef.current = undefined;
@@ -1652,8 +1874,11 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   }, [
     clearDeferredSyncCandidate,
     clearRemoveImageTimeout,
+    clearSyncHudItems,
+    disposeUnmanagedVideoFallback,
     getMessagePipeline,
     imageModeSettings,
+    invalidateNonVideoDecodes,
     selectedImageTopic,
     studioTopics,
     updateFpsDom,
@@ -1851,7 +2076,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         lastSeekEpoch = currentEpoch;
 
         clearDeferredSyncCandidate();
-        nonManagedDecodeGenRef.current++;
+        invalidateNonVideoDecodes();
         if (!alreadyPaintedCurrentEpoch) {
           segmentationCaptureRef.current = undefined;
           viewportRef.current?.invalidateForSeek();
@@ -2029,17 +2254,27 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     ensureUnmanagedController,
     flushDeferredSyncCandidateIfReady,
     getMessagePipeline,
+    invalidateNonVideoDecodes,
     isTopicManagedNow,
     panelId,
     subscribeMessagePipeline,
     updateFpsDom,
   ]);
 
-  // Reset per-source state when playerId changes.
+  // Reset per-source state ONLY when playerId genuinely changes (never wipe initial paused hydration!).
+  const prevPlayerIdRef = useRef(playerId);
   useEffect(() => {
+    if (prevPlayerIdRef.current === playerId) {
+      return;
+    }
+    prevPlayerIdRef.current = playerId;
     clearRemoveImageTimeout();
     clearDeferredSyncCandidate();
+    invalidateNonVideoDecodes();
     disposeUnmanagedVideoFallback();
+    clearSyncHudItems();
+    layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
+    layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, SYNC_DECODE_ERROR_ID);
     lastDisplayedMetaRef.current = undefined;
     lastCommittedEpochRef.current = undefined;
     lastRawImageEventRef.current = undefined;
@@ -2054,20 +2289,153 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   }, [
     clearDeferredSyncCandidate,
     clearRemoveImageTimeout,
+    clearSyncHudItems,
     disposeUnmanagedVideoFallback,
     getMessagePipeline,
+    invalidateNonVideoDecodes,
     playerId,
     updateFpsDom,
   ]);
 
-  // SettingsTree action handler + builder (parity with ImageMode + ImageAnnotations).
+  // SettingsTree action handler + builder (full 6-section parity with Renderer baseSettingsTree("image")).
   const handleSettingsAction = useCallback(
     (action: SettingsTreeAction) => {
-      if (action.action !== "update" || action.payload.path.length < 2) {
+      const { path } = action.payload;
+      if (path.length === 0) {
         return;
       }
-      const { path, value } = action.payload;
       const category = path[0];
+
+      if (action.action === "perform-node-action") {
+        const actionId = action.payload.id;
+        if (category === "scene" && actionId === "reset-scene") {
+          updatePanelConfig((draft) => {
+            draft.scene = {};
+          });
+          return;
+        }
+
+        if (category === "transforms" && path.length === 1) {
+          if (actionId === "show-all" || actionId === "hide-all") {
+            const visible = actionId === "show-all";
+            updatePanelConfig((draft) => {
+              const prevTransforms = (draft.transforms ?? {}) as Record<
+                string,
+                Record<string, unknown> | undefined
+              >;
+              const nextTransforms: Record<string, Record<string, unknown>> = {};
+              for (const [key, entry] of Object.entries(prevTransforms)) {
+                nextTransforms[key] = { ...entry, visible };
+              }
+              draft.transforms = nextTransforms;
+            });
+            if (visible && latestSettingsRef.current.calibrationTopic != undefined) {
+              latestOnRequestThreeDeeEscalationRef.current?.();
+            }
+          }
+          return;
+        }
+
+        if (category === "topics" && path.length === 1) {
+          if (actionId === "show-all" || actionId === "hide-all") {
+            const visible = actionId === "show-all";
+            const threeDeeTopics = latestTopicsRef.current.filter(isSupportedThreeDeeTopic);
+            updatePanelConfig((draft) => {
+              const prevTopics = (draft.topics ?? {}) as Record<
+                string,
+                Record<string, unknown> | undefined
+              >;
+              const nextTopics: Record<string, Record<string, unknown> | undefined> = {
+                ...prevTopics,
+              };
+              for (const topic of threeDeeTopics) {
+                nextTopics[topic.name] = { ...prevTopics[topic.name], visible };
+              }
+              draft.topics = nextTopics;
+            });
+          }
+          return;
+        }
+
+        if (category === "layers" && path.length === 1) {
+          if (actionId === GRID_LAYER_ID || actionId.startsWith(`${GRID_LAYER_ID}-`)) {
+            const customInstanceId = `Grid-${uuidv4()}`;
+            updatePanelConfig((draft) => {
+              const prevLayers = (draft.layers ?? {}) as Record<
+                string,
+                { order?: number } | undefined
+              >;
+              const maxOrderLayer = _.maxBy(Object.values(prevLayers), (layer) => layer?.order);
+              const order = 1 + (maxOrderLayer?.order ?? 0);
+              draft.layers = {
+                ...prevLayers,
+                [customInstanceId]: {
+                  visible: true,
+                  frameLocked: true,
+                  label: "Grid",
+                  instanceId: customInstanceId,
+                  layerId: GRID_LAYER_ID,
+                  frameId: undefined,
+                  size: 10,
+                  divisions: 10,
+                  lineWidth: 1,
+                  color: "#248eff",
+                  position: [0, 0, 0],
+                  rotation: [0, 0, 0],
+                  order,
+                },
+              };
+            });
+          } else if (actionId === URDF_LAYER_ID || actionId.startsWith(`${URDF_LAYER_ID}-`)) {
+            const instanceId = uuidv4();
+            updatePanelConfig((draft) => {
+              const prevLayers = (draft.layers ?? {}) as Record<
+                string,
+                { order?: number } | undefined
+              >;
+              const maxOrderLayer = _.maxBy(Object.values(prevLayers), (layer) => layer?.order);
+              const order = 1 + (maxOrderLayer?.order ?? 0);
+              draft.layers = {
+                ...prevLayers,
+                [instanceId]: {
+                  visible: true,
+                  frameLocked: true,
+                  label: "URDF",
+                  instanceId,
+                  layerId: URDF_LAYER_ID,
+                  sourceType: "url",
+                  url: "",
+                  filePath: "",
+                  parameter: "",
+                  topic: "",
+                  framePrefix: "",
+                  displayMode: "auto",
+                  fallbackColor: "#ffffff",
+                  commonResource: "",
+                  order,
+                },
+              };
+            });
+          }
+          return;
+        }
+
+        if (category === "layers" && path.length === 2 && actionId === "delete") {
+          const instanceId = path[1]!;
+          updatePanelConfig((draft) => {
+            const prevLayers = (draft.layers ?? {}) as Record<string, unknown>;
+            const nextLayers = { ...prevLayers };
+            delete nextLayers[instanceId];
+            draft.layers = nextLayers;
+          });
+        }
+        return;
+      }
+
+      if (path.length < 2) {
+        return;
+      }
+      const { value } = action.payload;
 
       if (category === "imageMode") {
         const field = path[1] as keyof ImageModeConfig;
@@ -2083,15 +2451,95 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         return;
       }
 
+      if (category === "scene") {
+        const field = path[1]!;
+        updatePanelConfig((draft) => {
+          const prevScene = (draft.scene ?? {}) as Record<string, unknown>;
+          draft.scene = { ...prevScene, [field]: value };
+        });
+        return;
+      }
+
       if (category === "imageAnnotations" && path[2] === "visible" && typeof value === "boolean") {
         const annTopic = path[1]!;
         updateImageModeConfig((draft) => {
           draft.annotations ??= {};
           draft.annotations[annTopic] = { ...draft.annotations[annTopic], visible: value };
         });
+        return;
+      }
+
+      if (category === "transforms" && path.length === 3) {
+        if (path[1] === "settings") {
+          const setting = path[2]!;
+          updatePanelConfig((draft) => {
+            const prevScene = (draft.scene ?? {}) as Record<string, unknown>;
+            const prevTransformsSettings = (prevScene.transforms ?? {}) as Record<string, unknown>;
+            const nextTransformsSettings: Record<string, unknown> = {
+              ...prevTransformsSettings,
+              [setting]: value,
+            };
+            if (setting === "scaleInvariantLabels") {
+              nextTransformsSettings.labelSize = undefined;
+            }
+            draft.scene = {
+              ...prevScene,
+              transforms: nextTransformsSettings,
+            };
+          });
+          if (latestSettingsRef.current.calibrationTopic != undefined) {
+            latestOnRequestThreeDeeEscalationRef.current?.();
+          }
+          return;
+        }
+
+        const frameKey = path[1]!;
+        const field = path[2]!;
+        updatePanelConfig((draft) => {
+          const prevTransforms = (draft.transforms ?? {}) as Record<
+            string,
+            Record<string, unknown> | undefined
+          >;
+          draft.transforms = {
+            ...prevTransforms,
+            [frameKey]: { ...prevTransforms[frameKey], [field]: value },
+          };
+        });
+        return;
+      }
+
+      if (category === "topics" && path[2] === "visible" && typeof value === "boolean") {
+        const topicName = path[1]!;
+        updatePanelConfig((draft) => {
+          const prevTopics = (draft.topics ?? {}) as Record<
+            string,
+            Record<string, unknown> | undefined
+          >;
+          draft.topics = {
+            ...prevTopics,
+            [topicName]: { ...prevTopics[topicName], visible: value },
+          };
+        });
+        return;
+      }
+
+      if (category === "layers" && path[2] === "visible" && typeof value === "boolean") {
+        const instanceId = path[1]!;
+        updatePanelConfig((draft) => {
+          const prevLayers = (draft.layers ?? {}) as Record<
+            string,
+            Record<string, unknown> | undefined
+          >;
+          if (prevLayers[instanceId] != undefined) {
+            draft.layers = {
+              ...prevLayers,
+              [instanceId]: { ...prevLayers[instanceId], visible: value },
+            };
+          }
+        });
       }
     },
-    [updateImageModeConfig],
+    [updateImageModeConfig, updatePanelConfig],
   );
 
   const publishSettingsTree = useCallback(() => {
@@ -2254,6 +2702,75 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       Object.assign(fields, colorModeFields);
     }
 
+    // Build ["scene"] fields matching SceneSettings.ts ("image" mode).
+    const rawConfig = latestConfigRef.current;
+    const sceneConfig = (rawConfig.scene ?? {}) as {
+      enableStats?: boolean;
+      debugPicking?: boolean;
+      backgroundColor?: string;
+      labelScaleFactor?: number;
+      ignoreColladaUpAxis?: boolean;
+      meshUpAxis?: "y_up" | "z_up";
+      transforms?: {
+        editable?: boolean;
+        showLabel?: boolean;
+        scaleInvariantLabels?: boolean;
+        labelSize?: number;
+        labelMaxDistance?: number;
+        labelMinSpacing?: number;
+        labelFilter?: string;
+        axisScale?: number;
+        lineWidth?: number;
+        lineColor?: string;
+        enablePreloading?: boolean;
+      };
+    };
+    const sceneFields: SettingsTreeFields = {
+      enableStats: {
+        label: t("threeDee:renderStats"),
+        input: "boolean",
+        value: sceneConfig.enableStats,
+      },
+      ...(process.env.NODE_ENV !== "production" && {
+        debugPicking: {
+          label: t("threeDee:debugPicking"),
+          input: "boolean",
+          value: sceneConfig.debugPicking ?? false,
+        },
+      }),
+      backgroundColor: {
+        label: t("threeDee:background"),
+        input: "rgb",
+        value: sceneConfig.backgroundColor,
+      },
+      labelScaleFactor: {
+        label: t("threeDee:labelScale"),
+        help: t("threeDee:labelScaleHelp"),
+        input: "number",
+        min: 0,
+        step: 0.1,
+        precision: 2,
+        value: sceneConfig.labelScaleFactor,
+        placeholder: String(DEFAULT_LABEL_SCALE_FACTOR),
+      },
+      ignoreColladaUpAxis: {
+        label: t("threeDee:ignoreColladaUpAxis"),
+        help: t("threeDee:ignoreColladaUpAxisHelp"),
+        input: "boolean",
+        value: sceneConfig.ignoreColladaUpAxis,
+      },
+      meshUpAxis: {
+        label: t("threeDee:meshUpAxis"),
+        help: t("threeDee:meshUpAxisHelp"),
+        input: "select",
+        value: sceneConfig.meshUpAxis ?? DEFAULT_MESH_UP_AXIS,
+        options: [
+          { label: t("threeDee:YUp"), value: "y_up" },
+          { label: t("threeDee:ZUp"), value: "z_up" },
+        ],
+      },
+    };
+
     // Build ["imageAnnotations"] children prefix-sorted relative to imageTopic.
     const annotationTopics = topics.filter((topic) =>
       topicIsConvertibleToSchema(topic, ALL_SUPPORTED_ANNOTATION_SCHEMAS),
@@ -2270,11 +2787,169 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       };
     }
 
+    // Build ["transforms"] node matching FrameAxes.ts ("image" mode).
+    const transformsSettings = sceneConfig.transforms;
+    const showTfLabel = transformsSettings?.showLabel ?? true;
+    const scaleInvariantLabels =
+      transformsSettings?.scaleInvariantLabels ?? DEFAULT_TF_SCALE_INVARIANT_LABELS;
+    const configTransforms = (rawConfig.transforms ?? {}) as Record<
+      string,
+      { visible?: boolean } | undefined
+    >;
+    const transformChildren: SettingsTreeChildren = {
+      settings: {
+        label: t("threeDee:settings"),
+        defaultExpansionState: "collapsed",
+        order: 0,
+        fields: {
+          editable: {
+            label: t("threeDee:editable"),
+            input: "boolean",
+            value: transformsSettings?.editable ?? DEFAULT_TF_EDITABLE,
+          },
+          showLabel: {
+            label: t("threeDee:labels"),
+            input: "boolean",
+            value: showTfLabel,
+          },
+          ...(showTfLabel && {
+            scaleInvariantLabels: {
+              label: t("threeDee:scaleInvariantLabels"),
+              help: t("threeDee:scaleInvariantLabelsHelp"),
+              input: "boolean",
+              value: scaleInvariantLabels,
+            },
+            labelSize: {
+              label: t("threeDee:labelSize"),
+              input: "number",
+              min: 0,
+              step: scaleInvariantLabels ? 1 : 0.01,
+              precision: scaleInvariantLabels ? 0 : 2,
+              placeholder: String(
+                scaleInvariantLabels ? DEFAULT_TF_LABEL_SIZE_PX : DEFAULT_TF_LABEL_SIZE,
+              ),
+              value: transformsSettings?.labelSize,
+            },
+            labelMaxDistance: {
+              label: t("threeDee:labelMaxDistance"),
+              help: t("threeDee:labelMaxDistanceHelp"),
+              input: "number",
+              min: 0,
+              step: 1,
+              precision: 1,
+              placeholder: "0",
+              value: transformsSettings?.labelMaxDistance,
+            },
+            labelMinSpacing: {
+              label: t("threeDee:labelMinSpacing"),
+              help: t("threeDee:labelMinSpacingHelp"),
+              input: "number",
+              min: 0,
+              step: 5,
+              precision: 0,
+              placeholder: "0",
+              value: transformsSettings?.labelMinSpacing,
+            },
+            labelFilter: {
+              label: t("threeDee:labelHighlightFilter"),
+              help: t("threeDee:labelHighlightFilterHelp"),
+              input: "string",
+              placeholder: "base_link",
+              value: transformsSettings?.labelFilter,
+            },
+          }),
+          axisScale: fieldSize(
+            t("threeDee:axisScale"),
+            transformsSettings?.axisScale,
+            DEFAULT_TF_AXIS_SCALE,
+          ),
+          lineWidth: {
+            label: t("threeDee:lineWidth"),
+            input: "number",
+            min: 0,
+            step: 0.5,
+            precision: 1,
+            value: transformsSettings?.lineWidth,
+            placeholder: String(DEFAULT_TF_LINE_WIDTH_PX),
+          },
+          lineColor: {
+            label: t("threeDee:lineColor"),
+            input: "rgb",
+            value: transformsSettings?.lineColor ?? DEFAULT_TF_LINE_COLOR_STR,
+          },
+          enablePreloading: {
+            label: t("threeDee:enablePreloading"),
+            input: "boolean",
+            value: transformsSettings?.enablePreloading ?? true,
+          },
+        },
+      },
+    };
+    let tfOrder = 1;
+    let tfFrameCount = 0;
+    for (const [frameKey, tfCfg] of Object.entries(configTransforms)) {
+      if (frameKey.startsWith("frame:")) {
+        tfFrameCount++;
+        transformChildren[frameKey] = {
+          label: frameKey.slice("frame:".length),
+          visible: tfCfg?.visible ?? false,
+          order: tfOrder++,
+          defaultExpansionState: "collapsed",
+        };
+      }
+    }
+
+    // Build ["topics"] node listing all supported 3D overlay topics (0 extra subscriptions until escalated).
+    const configTopics = (rawConfig.topics ?? {}) as Record<
+      string,
+      { visible?: boolean } | undefined
+    >;
+    const threeDeeTopics = topics.filter(isSupportedThreeDeeTopic);
+    const topicChildren: SettingsTreeNodes = {};
+    for (const topic of threeDeeTopics) {
+      const visible = configTopics[topic.name]?.visible ?? false;
+      topicChildren[topic.name] = {
+        label: topic.name,
+        visible,
+        error: calibrationTopic == undefined && visible ? IMAGE_ONLY_TOPIC_ERROR_MSG : undefined,
+      };
+    }
+
+    // Build ["layers"] ("Custom Layers") node matching Renderer.ts + Grids.ts + Urdfs.ts.
+    const configLayers = (rawConfig.layers ?? {}) as Record<
+      string,
+      { label?: string; visible?: boolean; order?: number; layerId?: string } | undefined
+    >;
+    const layerEntries = Object.entries(configLayers).filter(
+      (
+        entry,
+      ): entry is [
+        string,
+        { label?: string; visible?: boolean; order?: number; layerId?: string },
+      ] => entry[1] != undefined,
+    );
+    const layerChildren: SettingsTreeNodes = {};
+    for (const [instanceId, layerCfg] of layerEntries) {
+      layerChildren[instanceId] = {
+        label: layerCfg.label ?? layerCfg.layerId ?? instanceId,
+        visible: layerCfg.visible ?? true,
+        order: layerCfg.order,
+        actions: [{ type: "action", id: "delete", label: t("threeDee:delete") }],
+      };
+    }
+    const layerCount = layerEntries.length;
+
     const nodes: SettingsTreeNodes = {
       imageMode: {
         label: t("settingsEditor:general"),
         defaultExpansionState: "expanded",
         fields,
+      },
+      scene: {
+        label: t("threeDee:scene"),
+        defaultExpansionState: "collapsed",
+        actions: [{ type: "action", id: "reset-scene", label: t("threeDee:reset") }],
+        fields: sceneFields,
       },
       imageAnnotations: {
         label: t("threeDee:imageAnnotations"),
@@ -2282,19 +2957,56 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         defaultExpansionState: "expanded",
         children: annotationChildren,
       },
+      transforms: {
+        label: `${t("threeDee:transforms")}${tfFrameCount > 0 ? ` (${tfFrameCount})` : ""}`,
+        actions: [
+          { id: "show-all", type: "action", label: t("threeDee:showAll") },
+          { id: "hide-all", type: "action", label: t("threeDee:hideAll") },
+        ],
+        children: transformChildren,
+      },
+      topics: {
+        label: t("threeDee:topics"),
+        enableVisibilityFilter: true,
+        defaultExpansionState: "expanded",
+        actions: [
+          { id: "show-all", type: "action", label: t("threeDee:showAll") },
+          { id: "hide-all", type: "action", label: t("threeDee:hideAll") },
+        ],
+        children: topicChildren,
+      },
+      layers: {
+        label: `${t("threeDee:customLayers")}${layerCount > 0 ? ` (${layerCount})` : ""}`,
+        actions: [
+          {
+            type: "action",
+            id: GRID_LAYER_ID,
+            label: t("threeDee:addGrid"),
+            icon: "Grid",
+          },
+          {
+            type: "action",
+            id: URDF_LAYER_ID,
+            label: t3D("addURDF"),
+            icon: "PrecisionManufacturing",
+          },
+        ],
+        children: layerChildren,
+      },
     };
 
     updatePanelSettingsTree({
       actionHandler: handleSettingsAction,
       enableFilter: true,
+      focusedPath: latestFocusedSettingsPathRef.current,
       nodes,
     });
   }, [configTooNew, handleSettingsAction, updatePanelSettingsTree]);
 
-  // Publish SettingsTree on structural changes, LayerErrors updates, and i18n language switches.
+  // Publish SettingsTree on structural changes, LayerErrors updates, focused path, and i18n language switches.
   useEffect(() => {
     publishSettingsTree();
-  }, [imageModeSettings, publishSettingsTree, studioTopics]);
+  }, [config, focusedSettingsPath, imageModeSettings, publishSettingsTree, studioTopics]);
 
   useEffect(() => {
     const errors = layerErrorsRef.current;
@@ -2313,21 +3025,40 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     };
   }, [publishSettingsTree]);
 
-  // Register Drag-and-Drop handler (image -> replace imageTopic; annotation -> add visible).
+  // Register Drag-and-Drop handler (image -> replace imageTopic; annotation/3D topic -> add visible).
   useEffect(() => {
     if (configTooNew) {
       setMessagePathDropConfig(undefined);
       return;
     }
-    const getEffect = (path: DraggedMessagePath): "add" | "replace" | undefined => {
+    const classifyDropPath = (
+      path: DraggedMessagePath,
+    ): "image" | "annotation" | "three-dee" | undefined => {
       if (!path.isTopic || path.rootSchemaName == undefined) {
         return undefined;
       }
-      if (ALL_SUPPORTED_IMAGE_SCHEMAS.has(path.rootSchemaName)) {
-        return "replace";
+      const knownTopic = latestTopicsByNameRef.current.get(path.topicName);
+      if (
+        ALL_SUPPORTED_IMAGE_SCHEMAS.has(path.rootSchemaName) ||
+        (knownTopic != undefined &&
+          topicIsConvertibleToSchema(knownTopic, ALL_SUPPORTED_IMAGE_SCHEMAS))
+      ) {
+        return "image";
       }
-      if (ALL_SUPPORTED_ANNOTATION_SCHEMAS.has(path.rootSchemaName)) {
-        return "add";
+      if (
+        ALL_SUPPORTED_ANNOTATION_SCHEMAS.has(path.rootSchemaName) ||
+        (knownTopic != undefined &&
+          topicIsConvertibleToSchema(knownTopic, ALL_SUPPORTED_ANNOTATION_SCHEMAS))
+      ) {
+        return "annotation";
+      }
+      if (
+        path.topicName === ROBOT_DESCRIPTION_TOPIC ||
+        ALL_SUPPORTED_3D_TOPIC_SCHEMAS.has(path.rootSchemaName) ||
+        (knownTopic != undefined &&
+          topicIsConvertibleToSchema(knownTopic, ALL_SUPPORTED_3D_TOPIC_SCHEMAS))
+      ) {
+        return "three-dee";
       }
       return undefined;
     };
@@ -2336,30 +3067,58 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       getDropStatus(paths): MessagePathDropStatus {
         let effect: "add" | "replace" | undefined;
         for (const path of paths) {
-          const pathEffect = getEffect(path);
-          if (pathEffect == undefined) {
+          const kind = classifyDropPath(path);
+          if (kind == undefined) {
             return { canDrop: false };
           }
-          if (pathEffect === "replace") {
+          if (kind === "image") {
             effect = "replace";
           } else {
-            effect ??= pathEffect;
+            effect ??= "add";
           }
         }
         return effect != undefined ? { canDrop: true, effect } : { canDrop: false };
       },
       handleDrop(paths) {
-        updateImageModeConfig((draft) => {
+        updatePanelConfig((draft) => {
+          const prevImageMode = (draft.imageMode ?? {}) as Partial<ImageModeConfig>;
+          let nextImageMode: Partial<ImageModeConfig> | undefined;
+          let nextTopics: Record<string, Record<string, unknown> | undefined> | undefined;
+
           for (const path of paths) {
-            if (!path.isTopic || path.rootSchemaName == undefined) {
-              continue;
+            const kind = classifyDropPath(path);
+            if (kind === "image") {
+              nextImageMode ??= {
+                ...prevImageMode,
+                annotations: prevImageMode.annotations
+                  ? { ...prevImageMode.annotations }
+                  : undefined,
+              };
+              nextImageMode.imageTopic = path.topicName;
+            } else if (kind === "annotation") {
+              nextImageMode ??= {
+                ...prevImageMode,
+                annotations: prevImageMode.annotations
+                  ? { ...prevImageMode.annotations }
+                  : undefined,
+              };
+              nextImageMode.annotations ??= {};
+              nextImageMode.annotations[path.topicName] = { visible: true };
+            } else if (kind === "three-dee") {
+              const prevTopics = (draft.topics ?? {}) as Record<
+                string,
+                Record<string, unknown> | undefined
+              >;
+              nextTopics ??= { ...prevTopics };
+              nextTopics[path.topicName] = { ...nextTopics[path.topicName], visible: true };
             }
-            if (ALL_SUPPORTED_IMAGE_SCHEMAS.has(path.rootSchemaName)) {
-              draft.imageTopic = path.topicName;
-            } else if (ALL_SUPPORTED_ANNOTATION_SCHEMAS.has(path.rootSchemaName)) {
-              draft.annotations ??= {};
-              draft.annotations[path.topicName] = { visible: true };
-            }
+          }
+
+          if (nextImageMode != undefined) {
+            draft.imageMode = nextImageMode;
+          }
+          if (nextTopics != undefined) {
+            draft.topics = nextTopics;
           }
         });
       },
@@ -2367,7 +3126,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     return () => {
       setMessagePathDropConfig(undefined);
     };
-  }, [configTooNew, setMessagePathDropConfig, updateImageModeConfig]);
+  }, [configTooNew, setMessagePathDropConfig, updatePanelConfig]);
 
   // Wire SegmentationPanelBridge (publish sources, seek capture block, sync paused encodeImageUrl).
   useEffect(() => {
@@ -2557,6 +3316,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     viewportRef.current?.resetView();
   }, []);
 
+  const onShowTopicSettings = useCallback((topic: string) => {
+    const known = latestTopicsByNameRef.current.get(topic);
+    if (known != undefined && topicIsConvertibleToSchema(known, ALL_SUPPORTED_ANNOTATION_SCHEMAS)) {
+      setFocusedSettingsPath(["imageAnnotations", topic]);
+    } else {
+      setFocusedSettingsPath(["topics", topic]);
+    }
+  }, []);
+
   const addPanel = useCallback<LayoutActions["addPanel"]>(
     ({ type, updateIfExists, getState }) => {
       openSiblingPanel({
@@ -2629,6 +3397,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
                 <Interactions
                   addPanel={addPanel}
                   interactionsTabType={interactionsTabType}
+                  onShowTopicSettings={onShowTopicSettings}
                   selectedObject={selectedObject}
                   setInteractionsTabType={setInteractionsTabType}
                   timezone={timezone}

@@ -225,5 +225,77 @@ describe("Image panel rollout gate", () => {
         hasActiveSegmentationMaskOverlay: true,
       }),
     ).toBe(true);
+
+    // Saved layout with calibrationTopic + visible TF transforms escalates to ThreeDeeRender.
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: {
+          imageMode: { imageTopic: "/cam0", calibrationTopic: "/cam0/info" },
+          transforms: { "frame:base_link": { visible: true } },
+        },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(true);
+
+    // Without calibrationTopic, transforms alone do not escalate.
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: {
+          imageMode: { imageTopic: "/cam0" },
+          transforms: { "frame:base_link": { visible: true } },
+        },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(false);
+
+    // forceThreeDeeOverlay escalates only when calibrationTopic is set.
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0", calibrationTopic: "/cam0/info" } },
+        hasActiveSegmentationMaskOverlay: false,
+        forceThreeDeeOverlay: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0" } },
+        hasActiveSegmentationMaskOverlay: false,
+        forceThreeDeeOverlay: true,
+      }),
+    ).toBe(false);
+
+    // debugPicking (either in config.scene or via prop) escalates unconditionally.
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0" }, scene: { debugPicking: true } },
+        hasActiveSegmentationMaskOverlay: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseThreeDeeRenderer({
+        config: { imageMode: { imageTopic: "/cam0" } },
+        hasActiveSegmentationMaskOverlay: false,
+        debugPicking: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("escalates dynamically when FastImagePanel invokes onRequestThreeDeeEscalation on a calibrated panel", () => {
+    renderOnSource(undefined, "available", {
+      imageMode: { imageTopic: "/camera", calibrationTopic: "/camera/info" },
+    });
+    expect(screen.getByTestId("image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+
+    const fastProps = mockFastImagePanelProps.mock.calls.at(-1)![0] as {
+      onRequestThreeDeeEscalation?: () => void;
+    };
+    expect(typeof fastProps.onRequestThreeDeeEscalation).toBe("function");
+
+    act(() => {
+      fastProps.onRequestThreeDeeEscalation?.();
+    });
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("image-renderer")).toBeNull();
   });
 });

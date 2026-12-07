@@ -11,7 +11,7 @@ import { SnackbarProvider } from "notistack";
 import { Profiler, type ReactNode, useContext, useLayoutEffect } from "react";
 import { createStore } from "zustand";
 
-import type { MessageEvent } from "@foxglove/studio";
+import type { MessageEvent, SettingsTree } from "@foxglove/studio";
 import { useAutoDisconnection } from "@foxglove/studio-base/components/AppBar/hooks/useAutoDisconnection";
 import {
   ContextInternal,
@@ -35,6 +35,7 @@ import AppConfigurationContext, {
   type AppConfigurationValue,
   type IAppConfiguration,
 } from "@foxglove/studio-base/context/AppConfigurationContext";
+import CurrentLayoutContext from "@foxglove/studio-base/context/CurrentLayoutContext";
 import MockS3FileServiceContextProvider from "@foxglove/studio-base/context/MockS3FileServiceContextProvider";
 import MockUrdfStorageContextProvider from "@foxglove/studio-base/context/MockUrdfStorageContextProvider";
 import { PanelStateContext } from "@foxglove/studio-base/context/PanelStateContext";
@@ -80,8 +81,20 @@ import type {
   FastImageInputFrame,
   FastImageViewportCallbacks,
   IFastImageViewport,
+  PickedAnnotation2D,
 } from "./fastImage";
 import type { CompressedVideo } from "./renderables/Images/ImageTypes";
+import { decodeCompressedImageToBitmap } from "./renderables/Images/decodeImage";
+
+jest.mock("./renderables/Images/decodeImage", () => {
+  const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+    "./renderables/Images/decodeImage",
+  );
+  return {
+    ...actual,
+    decodeCompressedImageToBitmap: jest.fn(actual.decodeCompressedImageToBitmap),
+  };
+});
 
 // Mock PanelToolbar so tests focus purely on FastImagePanel behavior without full layout chrome.
 jest.mock("@foxglove/studio-base/components/PanelToolbar", () => ({
@@ -345,22 +358,29 @@ function setupHarness(options?: {
   initiallyManaged?: boolean;
   segmentation?: SegmentationPanelBridge;
   onDownloadImage?: (blob: Blob, fileName: string) => void;
+  onRequestThreeDeeEscalation?: () => void;
+  panelId?: string;
+  existingStore?: ReturnType<typeof createMessagePipelineStore>;
 }) {
-  const store = createMessagePipelineStore({
-    promisesToWaitForRef: { current: [] },
-    initialPlayer: undefined,
-    urdfStorage: {} as IUrdfStorage,
-    s3FileService: {} as S3FileService,
-  });
+  const store =
+    options?.existingStore ??
+    createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: undefined,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
   const topics = options?.topics ?? [
     { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
     { name: "/cam0/annotations", schemaName: "foxglove.ImageAnnotations" },
     { name: "/other/annotations", schemaName: "foxglove.ImageAnnotations" },
   ];
-  store.getState().dispatch({
-    type: "update-player-state",
-    playerState: makePlayerState({ topics }),
-  });
+  if (!options?.existingStore) {
+    store.getState().dispatch({
+      type: "update-player-state",
+      playerState: makePlayerState({ topics }),
+    });
+  }
 
   const syncCoordinator = createMockSyncCoordinator();
   if (options?.initiallyManaged === false) {
@@ -382,7 +402,7 @@ function setupHarness(options?: {
 
   const panelContextValue: PanelContextType<PanelConfig> = {
     type: "Image",
-    id: "Image!test",
+    id: options?.panelId ?? "Image!test",
     title: "Image",
     config: options?.config ?? { imageMode: { imageTopic: "/cam0" } },
     saveConfig,
@@ -452,6 +472,7 @@ function setupHarness(options?: {
                               saveConfig={saveConfig}
                               onDownloadImage={options?.onDownloadImage}
                               segmentation={options?.segmentation}
+                              onRequestThreeDeeEscalation={options?.onRequestThreeDeeEscalation}
                               createViewport={createViewport}
                             />
                           </Profiler>
@@ -1208,14 +1229,14 @@ describe("FastImagePanel", () => {
     expect(unpublish).toHaveBeenCalledTimes(1);
   });
 
-  it("decodes non-managed RawImage messages and enforces foxgloveConfigVersion <= 1", () => {
+  it("decodes non-managed RawImage messages and enforces foxgloveConfigVersion <= 1", async () => {
     const harness = setupHarness({
       config: { imageMode: { imageTopic: "/raw_cam" } },
       topics: [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }],
     });
     const viewport = harness.getViewport();
 
-    act(() => {
+    await act(async () => {
       harness.store.getState().dispatch({
         type: "update-player-state",
         playerState: makePlayerState({
@@ -1239,6 +1260,7 @@ describe("FastImagePanel", () => {
           ],
         }),
       });
+      await Promise.resolve();
     });
 
     expect(viewport.presentFrame).toHaveBeenCalledWith(
@@ -1613,6 +1635,678 @@ describe("FastImagePanel", () => {
       });
     }
     expect(renderCount).toBe(rendersAfterPresent);
+    store.getState().syncCoordinator?.dispose();
+  });
+
+  it("contains unsupported ROS RawImage encoding errors inside panel LayerErrors without breaking MessagePipeline dispatch", async () => {
+    const harness = setupHarness({
+      config: { imageMode: { imageTopic: "/raw_cam" } },
+      topics: [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }],
+    });
+    const viewport = harness.getViewport();
+
+    // Dispatch an unsupported encoding ("rgb16") — MUST NOT throw out of dispatch().
+    await act(async () => {
+      expect(() => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            topics: [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }],
+            messages: [
+              {
+                topic: "/raw_cam",
+                schemaName: "sensor_msgs/Image",
+                receiveTime: { sec: 1, nsec: 0 },
+                sizeInBytes: 24,
+                message: {
+                  header: { seq: 1, stamp: { sec: 1, nsec: 0 }, frame_id: "cam0" },
+                  height: 2,
+                  width: 2,
+                  encoding: "rgb16",
+                  is_bigendian: 0,
+                  step: 12,
+                  data: new Uint8Array(24),
+                },
+              },
+            ],
+          }),
+        });
+      }).not.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const errTree = harness.updateSettingsTree.mock.calls.at(-1)![1] as SettingsTree;
+    expect(errTree.nodes.imageMode?.fields?.imageTopic?.error).toContain("Error decoding image");
+    expect(viewport.presentFrame).not.toHaveBeenCalled();
+
+    // Subsequent valid rgb8 frame succeeds and clears the panel error.
+    await act(async () => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({
+          currentTimeSec: 2,
+          topics: [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }],
+          messages: [
+            {
+              topic: "/raw_cam",
+              schemaName: "sensor_msgs/Image",
+              receiveTime: { sec: 2, nsec: 0 },
+              sizeInBytes: 12,
+              message: {
+                header: { seq: 2, stamp: { sec: 2, nsec: 0 }, frame_id: "cam0" },
+                height: 2,
+                width: 2,
+                encoding: "rgb8",
+                is_bigendian: 0,
+                step: 6,
+                data: new Uint8Array(12).fill(128),
+              },
+            },
+          ],
+        }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+    const clearedTree = harness.updateSettingsTree.mock.calls.at(-1)![1] as SettingsTree;
+    expect(clearedTree.nodes.imageMode?.fields?.imageTopic?.error).toBeUndefined();
+    (console.warn as jest.Mock).mockClear();
+  });
+
+  it("coalesces burst JPEG CompressedImage frames via single-flight scheduler without freezing under slow decode", async () => {
+    const resolvers: Array<(bitmap: ImageBitmap) => void> = [];
+    const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
+      typeof decodeCompressedImageToBitmap
+    >;
+    decodeMock.mockReset();
+    decodeMock.mockImplementation(
+      async () =>
+        await new Promise<ImageBitmap>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/jpeg_cam" } },
+        topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+      });
+      const viewport = harness.getViewport();
+
+      const emitJpeg = (sec: number) => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: sec,
+            topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+            messages: [
+              {
+                topic: "/jpeg_cam",
+                schemaName: "foxglove.CompressedImage",
+                receiveTime: { sec, nsec: 0 },
+                sizeInBytes: 4,
+                message: {
+                  timestamp: { sec, nsec: 0 },
+                  frame_id: "cam0",
+                  data: new Uint8Array([0xff, 0xd8, 0xff, sec]),
+                  format: "jpeg",
+                },
+              },
+            ],
+          }),
+        });
+      };
+
+      // Frame 1 starts decoding; while slow, Frames 2, 3, and 4 arrive in a rapid burst.
+      await act(async () => {
+        emitJpeg(1);
+        await Promise.resolve();
+      });
+      expect(decodeMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        emitJpeg(2);
+        emitJpeg(3);
+        emitJpeg(4);
+        await Promise.resolve();
+      });
+      // Single-flight: STILL only 1 concurrent decode in flight (never spawns 4!).
+      expect(decodeMock).toHaveBeenCalledTimes(1);
+
+      // Resolve Frame 1: MUST paint Frame 1 (NOT dropped!) and immediately drain latest Frame 4.
+      const close1 = jest.fn();
+      const bmp1 = { width: 320, height: 240, close: close1 } as unknown as ImageBitmap;
+      await act(async () => {
+        resolvers[0]!(bmp1);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(close1).not.toHaveBeenCalled();
+      expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", bitmap: bmp1 }),
+        expect.objectContaining({ receiveTime: { sec: 1, nsec: 0 } }),
+      );
+      expect(decodeMock).toHaveBeenCalledTimes(2);
+
+      // Resolve coalesced Frame 4 (skipped intermediate Frames 2 & 3).
+      const close4 = jest.fn();
+      const bmp4 = { width: 320, height: 240, close: close4 } as unknown as ImageBitmap;
+      await act(async () => {
+        resolvers[1]!(bmp4);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(close4).not.toHaveBeenCalled();
+      expect(viewport.presentFrame).toHaveBeenCalledTimes(2);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", bitmap: bmp4 }),
+        expect.objectContaining({ receiveTime: { sec: 4, nsec: 0 } }),
+      );
+    } finally {
+      const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+        "./renderables/Images/decodeImage",
+      );
+      decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
+    }
+  });
+
+  it("discards stale in-flight JPEG bitmap when switching to another camera topic (Codex #4801293086)", async () => {
+    let resolveStaleJpeg!: (bitmap: ImageBitmap) => void;
+    const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
+      typeof decodeCompressedImageToBitmap
+    >;
+    decodeMock.mockReset();
+    decodeMock.mockImplementation(
+      async () =>
+        await new Promise<ImageBitmap>((resolve) => {
+          resolveStaleJpeg = resolve;
+        }),
+    );
+
+    try {
+      const topics: Topic[] = [
+        { name: "/jpeg_a", schemaName: "foxglove.CompressedImage" },
+        { name: "/raw_b", schemaName: "sensor_msgs/Image" },
+      ];
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/jpeg_a" } },
+        topics,
+      });
+      const viewport = harness.getViewport();
+
+      // Start an in-flight JPEG decode on /jpeg_a.
+      await act(async () => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: 1,
+            topics,
+            messages: [
+              {
+                topic: "/jpeg_a",
+                schemaName: "foxglove.CompressedImage",
+                receiveTime: { sec: 1, nsec: 0 },
+                sizeInBytes: 4,
+                message: {
+                  timestamp: { sec: 1, nsec: 0 },
+                  frame_id: "cam_a",
+                  data: new Uint8Array([1, 2, 3, 4]),
+                  format: "jpeg",
+                },
+              },
+            ],
+          }),
+        });
+        await Promise.resolve();
+      });
+      expect(decodeMock).toHaveBeenCalledTimes(1);
+
+      // Switch panel to /raw_b and render a /raw_b frame BEFORE /jpeg_a's decode resolves.
+      harness.rerenderPanel({ config: { imageMode: { imageTopic: "/raw_b" } } });
+      await act(async () => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: 2,
+            topics,
+            messages: [
+              {
+                topic: "/raw_b",
+                schemaName: "sensor_msgs/Image",
+                receiveTime: { sec: 2, nsec: 0 },
+                sizeInBytes: 12,
+                message: {
+                  header: { seq: 1, stamp: { sec: 2, nsec: 0 }, frame_id: "cam_b" },
+                  height: 2,
+                  width: 2,
+                  encoding: "rgb8",
+                  is_bigendian: 0,
+                  step: 6,
+                  data: new Uint8Array(12).fill(200),
+                },
+              },
+            ],
+          }),
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "image-data" }),
+        expect.objectContaining({ topic: "/raw_b" }),
+      );
+
+      // Now /jpeg_a's slow decode finally resolves: MUST close stale bitmap and NEVER overwrite /raw_b!
+      const closeStale = jest.fn();
+      const staleBitmap = { width: 640, height: 480, close: closeStale } as unknown as ImageBitmap;
+      await act(async () => {
+        resolveStaleJpeg(staleBitmap);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(closeStale).toHaveBeenCalledTimes(1);
+      expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+      expect(viewport.getDisplayedMetadata()?.topic).toBe("/raw_b");
+    } finally {
+      const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+        "./renderables/Images/decodeImage",
+      );
+      decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
+    }
+  });
+
+  it("retains hydrated cached RawImage on a second paused panel mount (Codex #4801293079)", async () => {
+    const sharedStore = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: undefined,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+    const topics: Topic[] = [{ name: "/raw_cam", schemaName: "sensor_msgs/Image" }];
+
+    // Panel 1 is already subscribed and received a paused RawImage frame.
+    sharedStore
+      .getState()
+      .public.setSubscriptions("Image!first", [{ topic: "/raw_cam", preloadType: "partial" }]);
+    sharedStore.getState().dispatch({
+      type: "update-player-state",
+      playerState: makePlayerState({
+        isPlaying: false,
+        currentTimeSec: 5,
+        topics,
+        messages: [
+          {
+            topic: "/raw_cam",
+            schemaName: "sensor_msgs/Image",
+            receiveTime: { sec: 5, nsec: 0 },
+            sizeInBytes: 12,
+            message: {
+              header: { seq: 1, stamp: { sec: 5, nsec: 0 }, frame_id: "cam0" },
+              height: 2,
+              width: 2,
+              encoding: "rgb8",
+              is_bigendian: 0,
+              step: 6,
+              data: new Uint8Array(12).fill(99),
+            },
+          },
+        ],
+      }),
+    });
+
+    // Mount Panel 2 on the same already-subscribed topic while paused (no new PlayerState emitted).
+    let harness!: ReturnType<typeof setupHarness>;
+    await act(async () => {
+      harness = setupHarness({
+        existingStore: sharedStore,
+        panelId: "Image!second",
+        config: { imageMode: { imageTopic: "/raw_cam" } },
+        topics,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const viewport = harness.getViewport();
+    expect(viewport.presentFrame).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "image-data", width: 2, height: 2 }),
+      expect.objectContaining({ topic: "/raw_cam" }),
+    );
+    expect(viewport.clearDisplay).not.toHaveBeenCalled();
+    expect(viewport.getDisplayedMetadata()?.topic).toBe("/raw_cam");
+    sharedStore.getState().syncCoordinator?.dispose();
+  });
+
+  it("exposes full 6-section SettingsTree parity, 3D drag-and-drop, and escalation triggers without subscribing 3D topics prematurely", () => {
+    const onRequestThreeDeeEscalation = jest.fn();
+    const topics: Topic[] = [
+      { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
+      { name: "/cam0/info", schemaName: "sensor_msgs/CameraInfo" },
+      { name: "/cam0/annotations", schemaName: "foxglove.ImageAnnotations" },
+      { name: "/lidar", schemaName: "sensor_msgs/PointCloud2" },
+      { name: "/markers", schemaName: "visualization_msgs/MarkerArray" },
+      { name: "/robot_description", schemaName: "std_msgs/String" },
+    ];
+    const harness = setupHarness({
+      config: { imageMode: { imageTopic: "/cam0", calibrationTopic: "/cam0/info" } },
+      topics,
+      onRequestThreeDeeEscalation,
+    });
+
+    // 3D topics must NOT be subscribed while staying on FastImagePanel.
+    const subscribedTopics = harness.store.getState().public.subscriptions.map((s) => s.topic);
+    expect(subscribedTopics).toEqual(["/cam0", "/cam0/info"]);
+
+    const tree = harness.updateSettingsTree.mock.calls.at(-1)![1] as SettingsTree;
+    expect(Object.keys(tree.nodes)).toEqual([
+      "imageMode",
+      "scene",
+      "imageAnnotations",
+      "transforms",
+      "topics",
+      "layers",
+    ]);
+    expect(tree.nodes.scene?.defaultExpansionState).toBe("collapsed");
+    expect(tree.nodes.topics?.children?.["/lidar"]).toBeDefined();
+    expect(tree.nodes.topics?.children?.["/markers"]).toBeDefined();
+    expect(tree.nodes.topics?.children?.["/robot_description"]).toBeDefined();
+
+    // 1. Scene backgroundColor + enableStats + reset-scene
+    tree.actionHandler({
+      action: "update",
+      payload: { path: ["scene", "backgroundColor"], input: "rgb", value: "#112233" },
+    });
+    expect(
+      (harness.saveConfig.mock.calls.at(-1)![0] as { scene?: { backgroundColor?: string } }).scene
+        ?.backgroundColor,
+    ).toBe("#112233");
+
+    tree.actionHandler({
+      action: "update",
+      payload: { path: ["scene", "enableStats"], input: "boolean", value: true },
+    });
+    expect(
+      (harness.saveConfig.mock.calls.at(-1)![0] as { scene?: { enableStats?: boolean } }).scene
+        ?.enableStats,
+    ).toBe(true);
+
+    tree.actionHandler({
+      action: "perform-node-action",
+      payload: { id: "reset-scene", path: ["scene"] },
+    });
+    expect((harness.saveConfig.mock.calls.at(-1)![0] as { scene?: unknown }).scene).toEqual({});
+
+    // 2. Transforms show-all & settings on calibrated panel request escalation
+    tree.actionHandler({
+      action: "perform-node-action",
+      payload: { id: "show-all", path: ["transforms"] },
+    });
+    expect(onRequestThreeDeeEscalation).toHaveBeenCalledTimes(1);
+
+    tree.actionHandler({
+      action: "update",
+      payload: { path: ["transforms", "settings", "showLabel"], input: "boolean", value: false },
+    });
+    expect(onRequestThreeDeeEscalation).toHaveBeenCalledTimes(2);
+
+    // 3. Toggling a 3D topic writes config.topics["/lidar"].visible = true
+    tree.actionHandler({
+      action: "update",
+      payload: { path: ["topics", "/lidar", "visible"], input: "boolean", value: true },
+    });
+    expect(
+      (
+        harness.saveConfig.mock.calls.at(-1)![0] as {
+          topics?: Record<string, { visible?: boolean }>;
+        }
+      ).topics?.["/lidar"]?.visible,
+    ).toBe(true);
+
+    // 4. Adding Grid and URDF custom layers writes exact layer config entries
+    tree.actionHandler({
+      action: "perform-node-action",
+      payload: { id: "foxglove.Grid", path: ["layers"] },
+    });
+    const gridLayers = (
+      harness.saveConfig.mock.calls.at(-1)![0] as {
+        layers?: Record<string, { layerId?: string }>;
+      }
+    ).layers!;
+    expect(Object.values(gridLayers).some((l) => l.layerId === "foxglove.Grid")).toBe(true);
+
+    tree.actionHandler({
+      action: "perform-node-action",
+      payload: { id: "foxglove.Urdf", path: ["layers"] },
+    });
+    const urdfLayers = (
+      harness.saveConfig.mock.calls.at(-1)![0] as {
+        layers?: Record<string, { layerId?: string }>;
+      }
+    ).layers!;
+    expect(Object.values(urdfLayers).some((l) => l.layerId === "foxglove.Urdf")).toBe(true);
+
+    // 5. Dropping a 3D PointCloud2 topic returns add & marks visible: true
+    const dropConfig = harness.getDropConfig()!;
+    expect(
+      dropConfig.getDropStatus([
+        {
+          path: "/lidar",
+          rootSchemaName: "sensor_msgs/PointCloud2",
+          isTopic: true,
+          isLeaf: false,
+          topicName: "/lidar",
+        },
+      ]),
+    ).toEqual({ canDrop: true, effect: "add" });
+    dropConfig.handleDrop([
+      {
+        path: "/lidar",
+        rootSchemaName: "sensor_msgs/PointCloud2",
+        isTopic: true,
+        isLeaf: false,
+        topicName: "/lidar",
+      },
+    ]);
+    expect(
+      (
+        harness.saveConfig.mock.calls.at(-1)![0] as {
+          topics?: Record<string, { visible?: boolean }>;
+        }
+      ).topics?.["/lidar"]?.visible,
+    ).toBe(true);
+
+    // 6. Without calibrationTopic, visible 3D topic displays calibration-required error
+    harness.rerenderPanel({
+      config: { imageMode: { imageTopic: "/cam0" }, topics: { "/lidar": { visible: true } } },
+    });
+    const uncalibratedTree = harness.updateSettingsTree.mock.calls.at(-1)![1] as SettingsTree;
+    expect(uncalibratedTree.nodes.topics?.children?.["/lidar"]?.error).toBe(
+      "Camera calibration information is required to display 3D topics",
+    );
+    (console.warn as jest.Mock).mockClear();
+  });
+
+  it("sets and clears SELECTED_ID_VARIABLE on annotation selection/deselection without clobbering on mount, and re-decodes paused RawImage on colorMode change", async () => {
+    const setGlobalVariables = jest.fn();
+    const layoutContextValue = {
+      addLayoutStateListener: jest.fn(),
+      removeLayoutStateListener: jest.fn(),
+      addSelectedPanelIdsListener: jest.fn(),
+      removeSelectedPanelIdsListener: jest.fn(),
+      getSelectedPanelIds: jest.fn(() => []),
+      setSelectedPanelIds: jest.fn(),
+      actions: {
+        setGlobalVariables,
+        getCurrentLayoutState: jest.fn(() => ({ selectedLayout: undefined })),
+      },
+    } as unknown as React.ContextType<typeof CurrentLayoutContext>;
+
+    const topics: Topic[] = [{ name: "/depth", schemaName: "sensor_msgs/Image" }];
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: undefined,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+    store.getState().dispatch({
+      type: "update-player-state",
+      playerState: makePlayerState({ isPlaying: false, topics }),
+    });
+
+    const appConfig: IAppConfiguration = {
+      get: () => undefined,
+      set: async () => {},
+      addChangeListener: jest.fn(),
+      removeChangeListener: jest.fn(),
+    };
+    let createdViewport: FakeViewport | undefined;
+    const createViewport: FastImagePanelProps["createViewport"] = (cbs) => {
+      createdViewport = new FakeViewport(cbs ?? {});
+      return createdViewport;
+    };
+    const renderTree = (cfg: Record<string, unknown>) => (
+      <ThemeProvider isDark>
+        <AppConfigurationContext.Provider value={appConfig}>
+          <CurrentLayoutContext.Provider value={layoutContextValue}>
+            <SnackbarProvider>
+              <ContextInternal.Provider value={store}>
+                <PanelStateContextProvider>
+                  <PanelContext.Provider
+                    value={{
+                      type: "Image",
+                      id: "Image!sel",
+                      title: "Image",
+                      config: cfg,
+                      saveConfig: jest.fn(),
+                      updatePanelConfigs: jest.fn(),
+                      openSiblingPanel: jest.fn(),
+                      replacePanel: jest.fn(),
+                      enterFullscreen: jest.fn(),
+                      exitFullscreen: jest.fn(),
+                      isFullscreen: false,
+                      hasFullscreenDescendant: false,
+                      setHasFullscreenDescendant: jest.fn(),
+                      setMessagePathDropConfig: jest.fn(),
+                    }}
+                  >
+                    <FastImagePanel
+                      config={cfg}
+                      saveConfig={jest.fn()}
+                      createViewport={createViewport}
+                    />
+                  </PanelContext.Provider>
+                </PanelStateContextProvider>
+              </ContextInternal.Provider>
+            </SnackbarProvider>
+          </CurrentLayoutContext.Provider>
+        </AppConfigurationContext.Provider>
+      </ThemeProvider>
+    );
+
+    const { rerender } = render(
+      renderTree({ imageMode: { imageTopic: "/depth", colorMode: "gradient" } }),
+    );
+    // Must NOT clobber global variable on initial mount.
+    expect(setGlobalVariables).not.toHaveBeenCalled();
+
+    // Selecting an annotation sets selected_id; deselecting clears it to undefined.
+    act(() => {
+      createdViewport!.callbacks.onPickAnnotation?.(
+        [
+          {
+            topic: "/cam0/annotations",
+            annotation: {
+              type: "circle",
+              stamp: { sec: 1, nsec: 0 },
+              position: { x: 10, y: 10 },
+              radius: 5,
+              thickness: 1,
+              outlineColor: { r: 1, g: 0, b: 0, a: 1 },
+              fillColor: undefined,
+              style: "circle",
+            },
+            details: { id: 42 },
+            originalMessage: {
+              topic: "/cam0/annotations",
+              schemaName: "foxglove.ImageAnnotations",
+              receiveTime: { sec: 1, nsec: 0 },
+              sizeInBytes: 10,
+              message: { id: 42 } as unknown as PickedAnnotation2D["originalMessage"]["message"],
+            },
+          } as unknown as PickedAnnotation2D,
+        ],
+        { clientX: 10, clientY: 10 },
+      );
+    });
+    expect(setGlobalVariables).toHaveBeenLastCalledWith({ selected_id: 42 });
+
+    act(() => {
+      createdViewport!.callbacks.onPickAnnotation?.([], { clientX: 20, clientY: 20 });
+    });
+    expect(setGlobalVariables).toHaveBeenLastCalledWith({ selected_id: undefined });
+
+    // Deliver paused 16UC1 RawImage, then update colorMap while paused -> re-decodes safely!
+    await act(async () => {
+      store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({
+          isPlaying: false,
+          topics,
+          messages: [
+            {
+              topic: "/depth",
+              schemaName: "sensor_msgs/Image",
+              receiveTime: { sec: 3, nsec: 0 },
+              sizeInBytes: 8,
+              message: {
+                header: { seq: 1, stamp: { sec: 3, nsec: 0 }, frame_id: "depth" },
+                height: 2,
+                width: 2,
+                encoding: "16UC1",
+                is_bigendian: 0,
+                step: 4,
+                data: new Uint8Array([0, 1, 0, 2, 0, 3, 0, 4]),
+              },
+            },
+          ],
+        }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(createdViewport!.presentFrame).toHaveBeenCalledTimes(1);
+
+    // Changing rotation alone does NOT trigger redundant RawImage re-decode.
+    await act(async () => {
+      rerender(
+        renderTree({ imageMode: { imageTopic: "/depth", colorMode: "gradient", rotation: 90 } }),
+      );
+      await Promise.resolve();
+    });
+    expect(createdViewport!.presentFrame).toHaveBeenCalledTimes(1);
+
+    // Changing colorMode/colorMap DOES re-decode the paused RawImage cleanly.
+    await act(async () => {
+      rerender(
+        renderTree({
+          imageMode: {
+            imageTopic: "/depth",
+            colorMode: "colormap",
+            colorMap: "turbo",
+            rotation: 90,
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(createdViewport!.presentFrame).toHaveBeenCalledTimes(2);
     store.getState().syncCoordinator?.dispose();
   });
 });
