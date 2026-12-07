@@ -7,6 +7,7 @@
 
 import {
   inspectVideoPacket,
+  type InspectVideoPacketResult,
   type PacketInspection,
 } from "@foxglove/den/video/h26x/inspectVideoPacket";
 import { type Time, toNanoSec } from "@foxglove/rostime";
@@ -35,6 +36,40 @@ export type Finding = Interval & {
   clock?: GapClock;
   resetDecoder?: boolean;
 };
+
+export type WorkerVideoDiagnosticsDelta = {
+  topic: string;
+  format: "h264" | "h265";
+  coverage: readonly Interval[];
+  sawKey: boolean;
+  reorder?: boolean;
+  bFrameTimes?: readonly { log: bigint; media?: bigint; bFrame: boolean | undefined }[];
+  findings?: readonly {
+    kind: string;
+    key?: string;
+    start: bigint;
+    end: bigint;
+    duration?: number;
+    detail?: string;
+    clock?: GapClock;
+    open?: boolean;
+    resetDecoder?: boolean;
+  }[];
+  recentGap?: GapMeasurement;
+  longestGap?: GapMeasurement;
+};
+
+const VALID_FINDING_KINDS = new Set<FindingKind>([
+  "bFrame",
+  "order",
+  "regression",
+  "gap",
+  "empty",
+  "annexB",
+  "malformed",
+  "parameters",
+  "decodeError",
+]);
 
 // Keep collecting while the sidebar is closed, with bounded detail per topic and category.
 export const DIAGNOSTIC_HISTORY_LIMIT = 1024;
@@ -301,10 +336,88 @@ export class VideoDiagnostics {
     addCoverage(this.topic(topic), start <= end ? start : end, end);
   }
 
-  public inspect(topicName: string, input: VideoInput, run: VideoRun): void {
+  /**
+   * Merge a worker-batched video diagnostics summary without running synchronous
+   * NAL inspection on the main thread during playback.
+   */
+  public applyWorkerDelta(delta: WorkerVideoDiagnosticsDelta): void {
+    const topic = this.topic(delta.topic);
+    topic.format = delta.format;
+    topic.sawKey ||= delta.sawKey;
+    if (delta.reorder != undefined) {
+      topic.reorder = delta.reorder;
+    }
+    for (const interval of delta.coverage) {
+      addCoverage(
+        topic,
+        interval.start <= interval.end ? interval.start : interval.end,
+        interval.end,
+      );
+    }
+    if (delta.bFrameTimes != undefined && delta.bFrameTimes.length > 0) {
+      const slices = (topic.slices ??= new SliceHistory(delta.topic));
+      for (const sample of delta.bFrameTimes) {
+        slices.observe(
+          sample.log,
+          sample.media,
+          { key: false, missing: [], bFrame: sample.bFrame },
+          delta.format,
+        );
+      }
+    }
+    if (delta.findings != undefined) {
+      for (const finding of delta.findings) {
+        if (!VALID_FINDING_KINDS.has(finding.kind as FindingKind)) {
+          continue;
+        }
+        const id = finding.key ?? String(finding.start);
+        if (finding.kind === "gap") {
+          const old = topic.findings.get("gap")?.get(id);
+          const isClosing = finding.open !== true;
+          const duration = finding.duration ?? 0;
+          const shouldRecord =
+            isClosing ||
+            old == undefined ||
+            (old.open === true && (duration > (old.duration ?? 0) || old.clock !== finding.clock));
+          if (!shouldRecord) {
+            continue;
+          }
+        }
+        this.record(
+          {
+            kind: finding.kind as FindingKind,
+            topic: delta.topic,
+            start: finding.start,
+            end: finding.end,
+            duration: finding.duration,
+            detail: finding.detail,
+            clock: finding.clock,
+            open: finding.open,
+            resetDecoder: finding.resetDecoder,
+          },
+          id,
+        );
+      }
+    }
+    if (delta.recentGap != undefined) {
+      topic.recentGap = delta.recentGap;
+    }
+    if (
+      delta.longestGap != undefined &&
+      (topic.longestGap == undefined || delta.longestGap.duration > topic.longestGap.duration)
+    ) {
+      topic.longestGap = delta.longestGap;
+    }
+  }
+
+  public inspect(
+    topicName: string,
+    input: VideoInput,
+    run: VideoRun,
+  ): InspectVideoPacketResult | undefined {
     const { format, timestamp, data } = input.message;
     if (format !== "h264" && format !== "h265") {
-      return;
+      return undefined;
     }
     const topic = this.topic(topicName);
     topic.format = format;
@@ -395,5 +508,6 @@ export class VideoDiagnostics {
       run.useRecordClock = media == undefined;
     }
     run.previous = stamp;
+    return info;
   }
 }

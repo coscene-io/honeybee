@@ -77,6 +77,8 @@ function initRenderStateBuilder(): BuildRenderStateFn {
   let prevBlocks: undefined | Immutable<(undefined | MessageBlock)[]>;
   let prevSeekTime: number | undefined;
   let prevSortedTopics: BuilderRenderStateInput["sortedTopics"] | undefined;
+  let prevTopicMapSortedTopics: BuilderRenderStateInput["sortedTopics"] | undefined;
+  let prevTopicToSchemaNameMap: Record<string, string | undefined> = {};
   let prevMessageConverters: BuilderRenderStateInput["messageConverters"] | undefined;
   let prevSharedPanelState: BuilderRenderStateInput["sharedPanelState"];
   let prevCurrentFrame: Immutable<RenderState["currentFrame"]>;
@@ -107,10 +109,15 @@ function initRenderStateBuilder(): BuildRenderStateFn {
       extensionData,
     } = input;
 
-    const topicToSchemaNameMap = _.mapValues(
-      _.keyBy(sortedTopics, "name"),
-      ({ schemaName }) => schemaName,
-    );
+    if (sortedTopics !== prevTopicMapSortedTopics) {
+      prevTopicMapSortedTopics = sortedTopics;
+      const nextMap: Record<string, string | undefined> = {};
+      for (const topic of sortedTopics) {
+        nextMap[topic.name] = topic.schemaName;
+      }
+      prevTopicToSchemaNameMap = nextMap;
+    }
+    const topicToSchemaNameMap = prevTopicToSchemaNameMap;
 
     // Should render indicates whether any fields of render state are updated
     let shouldRender = false;

@@ -45,7 +45,7 @@ const useStyles = makeStyles()((theme) => ({
   toggleSpacer: { height: 28, width: 28, flexShrink: 0 },
 }));
 
-export function MomentTrackList({
+export const MomentTrackList = React.memo(function MomentTrackList({
   layout,
   view,
   onViewChange,
@@ -146,4 +146,4 @@ export function MomentTrackList({
         })}
     </div>
   );
-}
+});

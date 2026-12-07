@@ -244,8 +244,8 @@ export function createSegmentationServiceForClient(options: {
   const ranges = new Map<string, WireTimelineRange[]>();
   let summaries: Record<string, AnnotationSummary> = {};
   const timelineListeners = new Set<() => void>();
-  /** Per topic, the latest timeline request; an older answer arriving later is dropped. */
-  const timelineGeneration = new Map<string, number>();
+  /** Latest timeline read per camera, shared with previews while a new camera is loading. */
+  const timelineReads = new Map<string, Promise<void>>();
   /** Aborts reads this service starts on its own (a camera registered later); see dispose(). */
   const background = new AbortController();
   let timelineWarning: string | undefined;
@@ -254,8 +254,6 @@ export function createSegmentationServiceForClient(options: {
       listener();
     }
   };
-  /** Topics whose timeline was requested, so a later camera registration reads only its own. */
-  const timelineTopics = new Set<string>();
   const diagnostics: LiveServiceDiagnostics = {
     recordName,
     timelineErrors: {},
@@ -369,50 +367,40 @@ export function createSegmentationServiceForClient(options: {
     return items;
   }
 
-  async function refreshTimeline(
-    signal?: AbortSignal,
-    topics: "all" | "unread" = "all",
-  ): Promise<void> {
+  async function readTimeline(videoId: string, topic: string, signal?: AbortSignal): Promise<void> {
+    const read: Promise<void> = listAll(async (pageToken) => {
+      const response = await client.listTimelineRanges(
+        { parent: recordName, topic, pageSize: PAGE_SIZE, pageToken },
+        { signal },
+      );
+      return { items: response.timelineRanges, next: response.nextPageToken };
+    }).then(
+      (items) => {
+        if (timelineReads.get(videoId) === read) {
+          ranges.set(videoId, items);
+          delete diagnostics.timelineErrors[topic];
+        }
+      },
+      (error: unknown) => {
+        if (timelineReads.get(videoId) === read) {
+          timelineReads.delete(videoId);
+          ranges.delete(videoId);
+          throwIfAborted(signal);
+          diagnostics.timelineErrors[topic] = describeRpcError(error);
+        }
+      },
+    );
+    timelineReads.set(videoId, read);
+    await read;
+  }
+
+  async function refreshTimeline(signal?: AbortSignal, videos = doc.videos): Promise<void> {
     await Promise.all(
-      doc.videos
-        .filter(
-          (video) =>
-            video.topic != undefined &&
-            video.topic !== "" &&
-            !(topics === "unread" && timelineTopics.has(video.topic)),
-        )
-        .map(async (video) => {
-          timelineTopics.add(video.topic!);
-          const topic = video.topic!;
-          const generation = (timelineGeneration.get(topic) ?? 0) + 1;
-          timelineGeneration.set(topic, generation);
-          const current = () => timelineGeneration.get(topic) === generation;
-          try {
-            const items = await listAll(async (pageToken) => {
-              const response = await client.listTimelineRanges(
-                { parent: recordName, topic, pageSize: PAGE_SIZE, pageToken },
-                { signal },
-              );
-              return { items: response.timelineRanges, next: response.nextPageToken };
-            });
-            if (!current()) {
-              return;
-            }
-            ranges.set(video.id, items);
-            delete diagnostics.timelineErrors[topic];
-          } catch (error) {
-            if (!current()) {
-              return;
-            }
-            // Unread again, so the next camera registration retries it.
-            timelineTopics.delete(topic);
-            throwIfAborted(signal);
-            // The catalog stays usable without a timeline; unloaded frames then show no presence
-            // until their geometry is read. The error is kept in diagnostics().
-            ranges.delete(video.id);
-            diagnostics.timelineErrors[topic] = describeRpcError(error);
-          }
-        }),
+      videos.map(async (video) => {
+        if (video.topic != undefined && video.topic !== "") {
+          await readTimeline(video.id, video.topic, signal);
+        }
+      }),
     );
     rebuildSummaries();
     const errors = Object.entries(diagnostics.timelineErrors);
@@ -1013,15 +1001,11 @@ export function createSegmentationServiceForClient(options: {
       reindex();
       rebuildSummaries();
       // Another camera joined after the document read: read its timeline once.
-      if (
-        doc.videos.some(
-          (video) =>
-            video.topic != undefined && video.topic !== "" && !timelineTopics.has(video.topic),
-        )
-      ) {
-        // Not awaited: metadata updates are synchronous. dispose() aborts it, and a newer read of
-        // the same topic wins over it (timelineGeneration).
-        void refreshTimeline(background.signal, "unread")
+      const unread = doc.videos.filter(
+        (video) => video.topic != undefined && video.topic !== "" && !timelineReads.has(video.id),
+      );
+      if (unread.length > 0) {
+        void refreshTimeline(background.signal, unread)
           .then(notifyTimeline)
           .catch(() => {
             // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
@@ -1071,6 +1055,26 @@ export function createSegmentationServiceForClient(options: {
         annotations: {},
         annotationSummaries: { ...summaries },
       };
+    },
+    async previewWindowMayHaveAnnotations(videoId, startSec, endSec) {
+      // Saving invalidates the old timeline. Refresh it on the next preview of this camera.
+      if (!timelineReads.has(videoId) && ranges.has(videoId)) {
+        await refreshTimeline(background.signal, [videoOf(videoId)]);
+        notifyTimeline();
+      }
+      const read = timelineReads.get(videoId);
+      await read;
+      const items = ranges.get(videoId);
+      if (!read || timelineReads.get(videoId) !== read || !items) {
+        return true;
+      }
+      const start = windowBoundaryMicros(startNs, startSec);
+      const end = windowBoundaryMicros(startNs, endSec);
+      return items.some((range) => {
+        const from = wireFrameTimeMicros(range.startTime);
+        const to = wireFrameTimeMicros(range.endTime);
+        return from == undefined || to == undefined || to < from || (from <= end && to >= start);
+      });
     },
     async loadFrameWindow(videoId, startSec, endSec, signal): Promise<FrameWindow> {
       validateFrameWindow(startSec, endSec);
@@ -1150,6 +1154,7 @@ export function createSegmentationServiceForClient(options: {
           }
         }
         for (const [frameId, { video, snapshot }] of snapshots) {
+          timelineReads.delete(video.id);
           frameSavedAt.set(frameId, epoch);
           if (!loadedFrames.has(frameId)) {
             continue;
@@ -1251,8 +1256,7 @@ export function createSegmentationServiceForClient(options: {
           occluded.delete(key);
         }
       }
-      // Timeline presence only matters for unloaded frames. A save writes loaded frames only, so
-      // their presence is unchanged; a delete cascades, so drop the deleted instances' ranges.
+      // Keep the existing summaries for unloaded frames. Drop cascaded deletes immediately.
       if (removedInstances.length > 0 || removedClasses.length > 0) {
         const kept = new Set(doc.instances.map((item) => instanceResource(item.id)));
         for (const [videoId, videoRanges] of ranges) {

@@ -274,6 +274,7 @@ export function SegmentationImageEntry({
   );
   const generation = useRef(0);
   const previewGeneration = useRef(0);
+  const [hasPreviewFrames, setHasPreviewFrames] = useState(false);
   const blockedImage = useRef<object | undefined>(undefined);
   const lastSyncedImage = useRef<object | undefined>(undefined);
   // What the last source registration read; see `sync`.
@@ -361,13 +362,13 @@ export function SegmentationImageEntry({
     if (!data) {
       return retryOnFrame();
     }
-    const cached = [
-      ...(pipeline.playerState.progress.messageCache?.blocks.flatMap(
-        (block) => block?.messagesByTopic[topic] ?? [],
-      ) ?? []),
-      ...data.messages.filter((message) => message.topic === topic),
-    ];
-    if (!image && cached.length === 0) {
+    if (
+      !image &&
+      !data.messages.some((message) => message.topic === topic) &&
+      pipeline.playerState.progress.messageCache?.blocks.some(
+        (block) => (block?.messagesByTopic[topic]?.length ?? 0) > 0,
+      ) !== true
+    ) {
       return retryOnFrame();
     }
     const epoch = ++previewGeneration.current;
@@ -375,7 +376,6 @@ export function SegmentationImageEntry({
     const listing = new AbortController();
     const superseded = () =>
       gate.stop || epoch !== previewGeneration.current || host.session.getState().open;
-    host.session.setState({ previewLoading: true });
     void (async () => {
       try {
         const stableRecordId = segmentationSourceKey({
@@ -388,21 +388,63 @@ export function SegmentationImageEntry({
         const sessionKey = JSON.stringify([userKey, stableRecordId, backendKey])!;
         const startNs = toNanoSec(data.startTime);
         const durationSec = Number(toNanoSec(data.endTime) - startNs) / 1e9;
-        const stamps = new Map<string, SegmentationImageMetadata>();
-        for (const message of cached) {
-          const value = message.message as {
-            timestamp?: SegmentationImageMetadata["timestamp"];
-            header?: { stamp: SegmentationImageMetadata["timestamp"] };
-          };
-          const timestamp = value.header?.stamp ?? value.timestamp ?? message.receiveTime;
-          const stamp: SegmentationImageMetadata = {
-            topic,
-            timestamp,
-            receiveTime: message.receiveTime,
-            decodedIdentity: message,
-          };
-          stamps.set(imageFrameIdentity(stamp), stamp);
+        const document = sourceDocument({
+          recordId: stableRecordId,
+          recordName: pipeline.playerState.name ?? t("currentMedia"),
+          videoId,
+          topic,
+          image,
+          durationSec,
+          sizeBytes: 0,
+          frames: [],
+        });
+        const { runtime, created } = host.registry.acquire(sessionKey, panelId, () =>
+          createSourceRuntime(document, startNs),
+        );
+        await runtime.initialize();
+        if (superseded()) {
+          return;
         }
+        if (!created) {
+          runtime.registerSource(document);
+        }
+        const { startSec, endSec } = segmentationWindow(previewWindowStart, durationSec);
+        const mayHaveAnnotations = await runtime.service.previewWindowMayHaveAnnotations?.(
+          videoId,
+          startSec,
+          endSec,
+        );
+        if (superseded()) {
+          return;
+        }
+        // The read-only sidebar and Moment references still need the recording's catalog.
+        if (host.session.getState().previewRuntime !== runtime) {
+          host.session.setState({ previewRuntime: runtime });
+        }
+        if (mayHaveAnnotations === false) {
+          // Frames already registered by the editor can still have local geometry.
+          setHasPreviewFrames(
+            runtime.store
+              .getState()
+              .document?.frames.some(
+                (frame) =>
+                  frame.videoId === videoId &&
+                  frame.timestampSec >= startSec &&
+                  frame.timestampSec <= endSec,
+              ) ?? false,
+          );
+          return;
+        }
+
+        const stamps = receivedFrameStamps(
+          [
+            ...(pipeline.playerState.progress.messageCache?.blocks.flatMap(
+              (block) => block?.messagesByTopic[topic] ?? [],
+            ) ?? []),
+            ...data.messages,
+          ],
+          topic,
+        );
         if (image) {
           stamps.set(imageFrameIdentity(image), image);
         }
@@ -423,49 +465,22 @@ export function SegmentationImageEntry({
               listing.signal,
             );
             for (const item of listed) {
-              const stamp: SegmentationImageMetadata = {
-                topic,
-                ...item,
-                decodedIdentity: item,
-              };
-              const key = imageFrameIdentity(stamp);
+              const key = imageFrameIdentity(item);
               if (!stamps.has(key)) {
-                stamps.set(key, stamp);
+                stamps.set(key, item);
               }
             }
           } catch {
             // Cancelled or unsupported: the cached and displayed frames still register.
           }
           if (superseded()) {
-            if (!gate.stop && epoch === previewGeneration.current) {
-              host.session.setState({ previewLoading: false });
-            }
             return;
           }
         }
-        const document = sourceDocument({
-          recordId: stableRecordId,
-          recordName: pipeline.playerState.name ?? t("currentMedia"),
-          videoId,
-          topic,
-          image,
-          durationSec,
-          sizeBytes: 0,
+        runtime.registerSource({
+          videos: document.videos,
           frames: framesFromStamps(videoId, startNs, stamps.values()),
         });
-        const { runtime, created } = host.registry.acquire(sessionKey, panelId, () =>
-          createSourceRuntime(document, startNs),
-        );
-        if (!created) {
-          runtime.registerSource(document);
-        }
-        await runtime.initialize();
-        if (superseded()) {
-          if (!gate.stop && epoch === previewGeneration.current) {
-            host.session.setState({ previewLoading: false });
-          }
-          return;
-        }
         const state = runtime.store.getState();
         const frames = state.document?.frames.filter((item) => item.videoId === videoId) ?? [];
         // Every camera panel loads its own window into the shared preview runtime. The foreground
@@ -479,26 +494,18 @@ export function SegmentationImageEntry({
             durationSec,
           )
         ) {
-          const { startSec, endSec } = segmentationWindow(previewWindowStart, durationSec);
           await state.prefetchFrameWindow(videoId, startSec, endSec);
         }
-        if (superseded()) {
-          if (!gate.stop && epoch === previewGeneration.current) {
-            host.session.setState({ previewLoading: false });
-          }
-          return;
+        if (!superseded()) {
+          setHasPreviewFrames(frames.length > 0);
         }
-        host.session.setState({ previewRuntime: runtime, previewLoading: false });
       } catch {
-        if (!gate.stop && epoch === previewGeneration.current) {
-          host.session.setState({ previewLoading: false });
-        }
+        // Read-only preview is best effort. Playback and explicit editing stay available.
       }
     })();
     return () => {
       gate.stop = true;
       listing.abort();
-      host.session.setState({ previewLoading: false });
     };
   }, [
     host,
@@ -912,6 +919,20 @@ export function SegmentationImageEntry({
             return;
           }
           runtime.registerSource(document);
+          // A read-only preview can initialize the catalog without loading a single frame.
+          // On first entry, warm the displayed window just as a newly opened editor does.
+          const state = runtime.store.getState();
+          if (
+            !host.session.getState().open &&
+            state.currentFrameId == undefined &&
+            document.frames.length > 0
+          ) {
+            const offset = image
+              ? Number(toNanoSec(image.receiveTime) - startNs) / 1e9
+              : document.frames[0]!.timestampSec;
+            const { startSec, endSec } = segmentationWindow(offset, durationSec);
+            await state.prefetchFrameWindow(videoId, startSec, endSec);
+          }
         }
       }
       await runtime.initialize();
@@ -1092,7 +1113,7 @@ export function SegmentationImageEntry({
   if (sessionRuntime) {
     return undefined;
   }
-  const preview = (
+  const preview = hasPreviewFrames && (
     <SegmentationPreview
       containerRef={containerRef}
       topic={topic}

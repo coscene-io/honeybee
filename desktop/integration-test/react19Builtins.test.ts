@@ -45,7 +45,8 @@ it("mounts, seeks, closes, and reopens each built-in extension panel", async () 
         await panel.waitFor();
         // A toolbar alone would also appear when a deferred independent root never commits.
         if (name === "3D" || name === "Image") {
-          await panel.locator("canvas").waitFor();
+          // The image surface is mounted first, underneath its annotation canvas.
+          await panel.locator("canvas").first().waitFor();
           await page.waitForFunction(() => {
             const canvas = document.querySelector<HTMLCanvasElement>(
               '[data-testid^="panel-mouseenter-container"] canvas',

@@ -53,6 +53,9 @@ type PlaybackTimeDisplayMethodProps = {
   compact?: boolean;
   appTimeFormat: IAppTimeFormat;
   currentTime?: Time;
+  hasCurrentTime?: boolean;
+  getCurrentTime?: () => Time | undefined;
+  subscribeCurrentTime?: (listener: (time: Time | undefined) => void) => () => void;
   startTime?: Time;
   endTime?: Time;
   timezone?: string;
@@ -62,6 +65,40 @@ type PlaybackTimeDisplayMethodProps = {
 };
 
 type InputError = { kind: "format" } | { kind: "range"; method: TimeDisplayMethod };
+
+function formatFullTimeString(
+  time: Time,
+  timeFormat: TimeDisplayMethod,
+  startTime: Time | undefined,
+  timezone: string | undefined,
+): string {
+  if (timeFormat === "REL") {
+    return formatRelativeTime(time, startTime);
+  }
+  if (timeFormat === "SEC") {
+    return formatTimeRaw(time);
+  }
+  return format(time, timezone);
+}
+
+function formatDisplayTimeString({
+  time,
+  timeFormat,
+  compact,
+  startTime,
+  timezone,
+}: {
+  time: Time;
+  timeFormat: TimeDisplayMethod;
+  compact: boolean;
+  startTime: Time | undefined;
+  timezone: string | undefined;
+}): string {
+  if (compact && timeFormat === "TOD") {
+    return formatTime(time, timezone);
+  }
+  return formatFullTimeString(time, timeFormat, startTime, timezone);
+}
 
 const useStyles = makeStyles<{
   timeDisplayMethod: TimeDisplayMethod;
@@ -140,22 +177,96 @@ const useStyles = makeStyles<{
   },
 }));
 
-function PlaybackTimeMethodMenu({
+const LazyPlaybackTimeTooltip = React.memo(function LazyPlaybackTimeTooltip({
+  currentTimeProp,
+  getCurrentTime,
+  subscribeCurrentTime,
   timeFormat,
-  timeRawString,
-  timeOfDayString,
-  relativeTimeString,
+  startTime,
+  timezone,
+}: {
+  currentTimeProp?: Time;
+  getCurrentTime: () => Time | undefined;
+  subscribeCurrentTime?: (listener: (time: Time | undefined) => void) => () => void;
+  timeFormat: TimeDisplayMethod;
+  startTime?: Time;
+  timezone?: string;
+}): React.JSX.Element {
+  const [time, setTime] = useState<Time | undefined>(() => currentTimeProp ?? getCurrentTime());
+
+  useEffect(() => {
+    setTime(currentTimeProp ?? getCurrentTime());
+    if (!subscribeCurrentTime) {
+      return undefined;
+    }
+    return subscribeCurrentTime((nextTime) => {
+      setTime(nextTime);
+    });
+  }, [currentTimeProp, getCurrentTime, subscribeCurrentTime]);
+
+  const resolved = currentTimeProp ?? time ?? getCurrentTime();
+  const text = useMemo(() => {
+    if (!resolved) {
+      return "";
+    }
+    return timeFormat === "REL"
+      ? formatSourceTime(resolved, timezone)
+      : formatFullTimeString(resolved, timeFormat, startTime, timezone);
+  }, [resolved, startTime, timeFormat, timezone]);
+
+  return <>{text}</>;
+});
+
+const PlaybackTimeMethodMenu = React.memo(function PlaybackTimeMethodMenu({
+  currentTimeProp,
+  timeFormat,
+  getCurrentTime,
+  subscribeCurrentTime,
+  startTime,
+  timezone,
   setTimeFormat,
 }: {
+  currentTimeProp?: Time;
   timeFormat: TimeDisplayMethod;
-  timeRawString?: string;
-  timeOfDayString?: string;
-  relativeTimeString?: string;
+  getCurrentTime: () => Time | undefined;
+  subscribeCurrentTime?: (listener: (time: Time | undefined) => void) => () => void;
+  startTime?: Time;
+  timezone?: string;
   setTimeFormat: (format: TimeDisplayMethod) => Promise<void>;
 }): React.JSX.Element {
   const { t } = useTranslation(["general", "appSettings"]);
   const [anchorEl, setAnchorEl] = useState<undefined | HTMLElement>(undefined);
   const open = Boolean(anchorEl);
+  const [previewTime, setPreviewTime] = useState<Time | undefined>(undefined);
+
+  useEffect(() => {
+    if (!open) {
+      return undefined;
+    }
+    setPreviewTime(currentTimeProp ?? getCurrentTime());
+    if (!subscribeCurrentTime) {
+      return undefined;
+    }
+    return subscribeCurrentTime((nextTime) => {
+      setPreviewTime(nextTime);
+    });
+  }, [currentTimeProp, getCurrentTime, open, subscribeCurrentTime]);
+
+  const effectivePreviewTime = open
+    ? (currentTimeProp ?? previewTime ?? getCurrentTime())
+    : undefined;
+  const timeOfDayString = useMemo(
+    () => (effectivePreviewTime ? format(effectivePreviewTime, timezone) : undefined),
+    [effectivePreviewTime, timezone],
+  );
+  const timeRawString = useMemo(
+    () => (effectivePreviewTime ? formatTimeRaw(effectivePreviewTime) : undefined),
+    [effectivePreviewTime],
+  );
+  const relativeTimeString = useMemo(
+    () => (effectivePreviewTime ? formatRelativeTime(effectivePreviewTime, startTime) : undefined),
+    [effectivePreviewTime, startTime],
+  );
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     setAnchorEl(event.currentTarget);
@@ -228,12 +339,15 @@ function PlaybackTimeMethodMenu({
       </Menu>
     </>
   );
-}
+});
 
 export function UnconnectedPlaybackTimeDisplay({
   compact = false,
   appTimeFormat,
   currentTime,
+  hasCurrentTime: hasCurrentTimeProp,
+  getCurrentTime,
+  subscribeCurrentTime,
   startTime,
   endTime,
   timezone,
@@ -244,20 +358,18 @@ export function UnconnectedPlaybackTimeDisplay({
   const { t } = useTranslation(["general", "appSettings"]);
   const inputRef = useRef<HTMLInputElement>(ReactNull);
   const editingRef = useRef(false);
-  const originalInputRef = useRef<string>(undefined);
+  const originalInputRef = useRef<string | undefined>(undefined);
+  const draftTextRef = useRef<string | undefined>(undefined);
+  const lastRenderedTextRef = useRef<string | undefined>(undefined);
+  const currentTimePropRef = useRef(currentTime);
+  currentTimePropRef.current = currentTime;
 
-  const timeRawString = useMemo(
-    () => (currentTime ? formatTimeRaw(currentTime) : undefined),
-    [currentTime],
+  const hasCurrentTime = hasCurrentTimeProp ?? currentTime != undefined;
+  const getLatestCurrentTime = useCallback(
+    () => (getCurrentTime ? getCurrentTime() : currentTimePropRef.current),
+    [getCurrentTime],
   );
-  const timeOfDayString = useMemo(
-    () => (currentTime ? format(currentTime, timezone) : undefined),
-    [currentTime, timezone],
-  );
-  const relativeTimeString = useMemo(
-    () => (currentTime ? formatRelativeTime(currentTime, startTime) : undefined),
-    [currentTime, startTime],
-  );
+
   const totalDuration = useMemo(
     () =>
       startTime && endTime ? formatPlaybackDuration(subtract(endTime, startTime)) : "--:--:--.---",
@@ -268,16 +380,34 @@ export function UnconnectedPlaybackTimeDisplay({
     compact,
     relativeTimeWidth: Math.max(12, totalDuration.length),
   });
-  const currentTimeString =
-    appTimeFormat.timeFormat === "REL"
-      ? relativeTimeString
-      : appTimeFormat.timeFormat === "SEC"
-        ? timeRawString
-        : timeOfDayString;
   const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [inputText, setInputText] = useState<string | undefined>(currentTimeString ?? undefined);
   const [inputError, setInputError] = useState<InputError>();
   const hasError = inputError != undefined;
+
+  const syncInputValueToDisplayTime = useCallback(
+    (time?: Time, options?: { force?: boolean }) => {
+      const input = inputRef.current;
+      if (!input || editingRef.current) {
+        return;
+      }
+      const force = options?.force ?? true;
+      const resolvedTime = time ?? getLatestCurrentTime();
+      const nextText = resolvedTime
+        ? formatDisplayTimeString({
+            time: resolvedTime,
+            timeFormat: appTimeFormat.timeFormat,
+            compact,
+            startTime,
+            timezone,
+          })
+        : "";
+      if (force || nextText !== lastRenderedTextRef.current) {
+        input.value = nextText;
+        lastRenderedTextRef.current = nextText;
+      }
+    },
+    [appTimeFormat.timeFormat, compact, getLatestCurrentTime, startTime, timezone],
+  );
 
   let errorMessage: string | undefined;
   if (inputError?.kind === "format") {
@@ -309,6 +439,33 @@ export function UnconnectedPlaybackTimeDisplay({
   }
 
   useLayoutEffect(() => {
+    if (!editingRef.current) {
+      syncInputValueToDisplayTime();
+    }
+  }, [
+    currentTime,
+    appTimeFormat.timeFormat,
+    compact,
+    timezone,
+    startTime,
+    hasCurrentTime,
+    isEditing,
+    syncInputValueToDisplayTime,
+  ]);
+
+  useEffect(() => {
+    if (!subscribeCurrentTime || !hasCurrentTime) {
+      return undefined;
+    }
+    const unsubscribe = subscribeCurrentTime((nextTime) => {
+      syncInputValueToDisplayTime(nextTime, { force: false });
+    });
+    // Close any gap between useLayoutEffect and async useEffect subscription setup.
+    syncInputValueToDisplayTime(undefined, { force: false });
+    return unsubscribe;
+  }, [hasCurrentTime, subscribeCurrentTime, syncInputValueToDisplayTime]);
+
+  useLayoutEffect(() => {
     if (isEditing) {
       // Compact TOD expands on focus; select only after the complete value reaches the DOM.
       inputRef.current?.select();
@@ -319,7 +476,8 @@ export function UnconnectedPlaybackTimeDisplay({
     if (!editingRef.current) {
       return true;
     }
-    if (inputText === originalInputRef.current || !inputText?.trim()) {
+    const text = draftTextRef.current;
+    if (text === originalInputRef.current || !text?.trim()) {
       editingRef.current = false;
       return true;
     }
@@ -327,7 +485,7 @@ export function UnconnectedPlaybackTimeDisplay({
       return false;
     }
     const parsed = getValidatedTimeAndMethodFromString({
-      text: inputText,
+      text,
       timezone,
       timeFormat: appTimeFormat.timeFormat,
       playbackOrigin: startTime,
@@ -350,7 +508,7 @@ export function UnconnectedPlaybackTimeDisplay({
       void appTimeFormat.setTimeFormat(parsed.method);
     }
     return true;
-  }, [inputText, startTime, endTime, timezone, onSeek, appTimeFormat]);
+  }, [startTime, endTime, timezone, onSeek, appTimeFormat]);
 
   const onSubmit = useCallback(
     (event: React.SubmitEvent) => {
@@ -363,10 +521,14 @@ export function UnconnectedPlaybackTimeDisplay({
     [commitInput],
   );
 
+  const syncInputValueToDisplayTimeRef = useRef(syncInputValueToDisplayTime);
+  syncInputValueToDisplayTimeRef.current = syncInputValueToDisplayTime;
+
   useEffect(() => {
     editingRef.current = false;
     setIsEditing(false);
     setInputError(undefined);
+    syncInputValueToDisplayTimeRef.current();
   }, [appTimeFormat.timeFormat, startTime?.sec, startTime?.nsec]);
 
   useEffect(() => {
@@ -374,53 +536,98 @@ export function UnconnectedPlaybackTimeDisplay({
       editingRef.current = false;
       setIsEditing(false);
       setInputError(undefined);
+      syncInputValueToDisplayTimeRef.current();
     }
   }, [hasError, isPlaying]);
 
+  const tooltipTitle = useMemo(() => {
+    if (errorMessage != undefined) {
+      return errorMessage;
+    }
+    if (isEditing) {
+      return "";
+    }
+    return (
+      <LazyPlaybackTimeTooltip
+        currentTimeProp={currentTime}
+        getCurrentTime={getLatestCurrentTime}
+        subscribeCurrentTime={subscribeCurrentTime}
+        timeFormat={appTimeFormat.timeFormat}
+        startTime={startTime}
+        timezone={timezone}
+      />
+    );
+  }, [
+    appTimeFormat.timeFormat,
+    currentTime,
+    errorMessage,
+    getLatestCurrentTime,
+    isEditing,
+    startTime,
+    subscribeCurrentTime,
+    timezone,
+  ]);
+
+  const initialDisplayText = useMemo(() => {
+    if (!hasCurrentTime) {
+      return "";
+    }
+    const latest = getLatestCurrentTime();
+    return latest
+      ? formatDisplayTimeString({
+          time: latest,
+          timeFormat: appTimeFormat.timeFormat,
+          compact,
+          startTime,
+          timezone,
+        })
+      : "";
+  }, [
+    appTimeFormat.timeFormat,
+    compact,
+    getLatestCurrentTime,
+    hasCurrentTime,
+    startTime,
+    timezone,
+  ]);
+
   return (
     <Stack direction="row" alignItems="center" flexGrow={0} gap={0.5}>
-      {currentTime ? (
+      {hasCurrentTime ? (
         <form onSubmit={onSubmit} style={{ width: "100%" }}>
-          <Tooltip
-            title={
-              errorMessage ??
-              (!isEditing
-                ? appTimeFormat.timeFormat === "REL"
-                  ? formatSourceTime(currentTime, timezone)
-                  : currentTimeString
-                : "")
-            }
-          >
+          <Tooltip title={tooltipTitle}>
             <TextField
               className={cx(classes.textField, { [classes.textFieldError]: hasError })}
               aria-label="Playback Time Method"
               data-testid="PlaybackTime-text"
               inputRef={inputRef}
-              value={
-                isEditing
-                  ? inputText
-                  : compact && appTimeFormat.timeFormat === "TOD"
-                    ? formatTime(currentTime, timezone)
-                    : currentTimeString
-              }
+              defaultValue={initialDisplayText}
               error={hasError}
               variant="filled"
               size="small"
               onFocus={(event) => {
-                if (event.target !== inputRef.current) {
+                const input = inputRef.current;
+                if (!input || event.target !== input) {
                   return;
                 }
                 onPause();
                 editingRef.current = true;
-                originalInputRef.current = currentTimeString;
+                const latest = getLatestCurrentTime();
+                const fullText = latest
+                  ? formatFullTimeString(latest, appTimeFormat.timeFormat, startTime, timezone)
+                  : "";
+                originalInputRef.current = fullText;
+                draftTextRef.current = fullText;
+                input.value = fullText;
+                lastRenderedTextRef.current = fullText;
                 setIsEditing(true);
-                setInputText(currentTimeString);
               }}
               onBlur={(e) => {
                 e.preventDefault();
                 commitInput();
                 editingRef.current = false;
                 setIsEditing(false);
+                syncInputValueToDisplayTime();
               }}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
@@ -429,12 +636,13 @@ export function UnconnectedPlaybackTimeDisplay({
                   editingRef.current = false;
                   setInputError(undefined);
                   setIsEditing(false);
+                  syncInputValueToDisplayTime();
                   inputRef.current?.blur();
                 }
               }}
               onChange={(event) => {
+                draftTextRef.current = event.target.value;
                 setInputError(undefined);
-                setInputText(event.target.value);
               }}
               slotProps={{
                 htmlInput: {
@@ -457,15 +665,13 @@ export function UnconnectedPlaybackTimeDisplay({
                         </Typography>
                       )}
                       <PlaybackTimeMethodMenu
-                        {...{
-                          currentTime,
-                          timezone,
-                          timeOfDayString,
-                          timeRawString,
-                          relativeTimeString,
-                          timeFormat: appTimeFormat.timeFormat,
-                          setTimeFormat: appTimeFormat.setTimeFormat,
-                        }}
+                        currentTimeProp={currentTime}
+                        getCurrentTime={getLatestCurrentTime}
+                        subscribeCurrentTime={subscribeCurrentTime}
+                        startTime={startTime}
+                        timezone={timezone}
+                        timeFormat={appTimeFormat.timeFormat}
+                        setTimeFormat={appTimeFormat.setTimeFormat}
                       />
                     </>
                   ),

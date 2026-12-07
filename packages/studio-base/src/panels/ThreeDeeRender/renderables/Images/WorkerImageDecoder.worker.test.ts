@@ -15,12 +15,40 @@ const mockH264GetFrameInfo = jest.fn((data: Uint8Array) => ({
 const mockH264RewriteForLowLatencyDecoding = jest.fn(
   (data: Uint8Array) => new Uint8Array([...data, 0xaa]),
 );
+const mockH265GetFrameInfo = jest.fn((data: Uint8Array) => ({
+  isKeyFrame: data[4] === 0x26,
+  mayNeedRewrite: false as const,
+}));
+const mockH265ParseDecoderConfig = jest.fn((data: Uint8Array) =>
+  data[5] === 0xff ? undefined : { codec: "hev1.mock" },
+);
 let mockInitImpl: (() => Promise<void>) | undefined;
 let mockQueueFramesImpl:
   | ((
       frames: readonly unknown[],
       onFrame: (frame: { frame: VideoFrame; metadata: unknown }) => void,
+      options?: { deadlineMs?: number; signal?: AbortSignal },
     ) => void | Promise<void>)
+  | undefined;
+let mockSubmitStreamChunkImpl:
+  | ((
+      chunk: {
+        data: Uint8Array;
+        timestampMicros: number;
+        type: "key" | "delta";
+        retainOutput: boolean;
+        transferable?: boolean;
+        metadata: unknown;
+      },
+      callbacks: {
+        onOutput: (frame: {
+          frame: VideoFrame;
+          metadata: unknown;
+          decodeQueueSize: number;
+        }) => void;
+        onProgress?: (progress: { metadata: unknown; decodeQueueSize: number }) => void;
+      },
+    ) => boolean)
   | undefined;
 
 jest.mock("@coscene-io/comlink", () => ({
@@ -31,8 +59,9 @@ jest.mock("@coscene-io/comlink", () => ({
 jest.mock("@foxglove/den/video", () => {
   class MockedVideoPlayer {
     readonly #errorListeners = new Set<(error: Error) => void>();
+    readonly #codecReclaimedListeners = new Set<(error: Error) => void>();
     public initialized = false;
-    public readonly init = jest.fn(async () => {
+    public readonly init = jest.fn(async (_config: VideoDecoderConfig, _options?: unknown) => {
       if (mockInitImpl != undefined) {
         await mockInitImpl();
       }
@@ -42,24 +71,61 @@ jest.mock("@foxglove/den/video", () => {
     public readonly resetForSeek = jest.fn(() => {
       this.initialized = false;
     });
+    public readonly resetStream = jest.fn(() => {
+      this.initialized = false;
+    });
+    public readonly recreateDecoder = jest.fn((_options?: { preserveConfig?: boolean }) => {
+      this.initialized = _options?.preserveConfig === true;
+    });
+    public readonly cancelPendingStream = jest.fn();
     public readonly discardQueuedFramesExcept = jest.fn();
     public readonly queueFrames = jest.fn(
       async (
         frames: readonly unknown[],
         onFrame: (frame: { frame: VideoFrame; metadata: unknown }) => void,
+        options?: { deadlineMs?: number; signal?: AbortSignal },
       ) => {
-        await mockQueueFramesImpl?.(frames, onFrame);
+        await mockQueueFramesImpl?.(frames, onFrame, options);
+      },
+    );
+    public readonly submitStreamChunk = jest.fn(
+      (
+        chunk: {
+          data: Uint8Array;
+          timestampMicros: number;
+          type: "key" | "delta";
+          retainOutput: boolean;
+          transferable?: boolean;
+          metadata: unknown;
+        },
+        callbacks: {
+          onOutput: (frame: {
+            frame: VideoFrame;
+            metadata: unknown;
+            decodeQueueSize: number;
+          }) => void;
+          onProgress?: (progress: { metadata: unknown; decodeQueueSize: number }) => void;
+        },
+      ) => {
+        if (mockSubmitStreamChunkImpl != undefined) {
+          return mockSubmitStreamChunkImpl(chunk, callbacks);
+        }
+        return true;
       },
     );
     public readonly on = jest.fn((event: string, listener: (error: Error) => void) => {
       if (event === "error") {
         this.#errorListeners.add(listener);
+      } else if (event === "codecReclaimed") {
+        this.#codecReclaimedListeners.add(listener);
       }
       return this;
     });
     public readonly off = jest.fn((event: string, listener: (error: Error) => void) => {
       if (event === "error") {
         this.#errorListeners.delete(listener);
+      } else if (event === "codecReclaimed") {
+        this.#codecReclaimedListeners.delete(listener);
       }
       return this;
     });
@@ -68,9 +134,14 @@ jest.mock("@foxglove/den/video", () => {
         listener(error);
       }
     }
+    public emitCodecReclaimed(error: Error): void {
+      for (const listener of this.#codecReclaimedListeners) {
+        listener(error);
+      }
+    }
 
     public constructor() {
-      mockVideoPlayers.push(this as unknown as MockVideoPlayer);
+      mockVideoPlayers.push(this);
     }
   }
 
@@ -83,8 +154,9 @@ jest.mock("@foxglove/den/video", () => {
         data[5] === 0xff ? undefined : { codec: "avc1.mock" },
     },
     H265: {
-      IsKeyframe: jest.fn(() => false),
-      ParseDecoderConfig: jest.fn(() => undefined),
+      IsKeyframe: jest.fn((data: Uint8Array) => data[4] === 0x26),
+      GetFrameInfo: mockH265GetFrameInfo,
+      ParseDecoderConfig: mockH265ParseDecoderConfig,
     },
     VideoPlayer: MockedVideoPlayer,
   };
@@ -92,14 +164,19 @@ jest.mock("@foxglove/den/video", () => {
 
 type MockVideoPlayer = {
   initialized: boolean;
-  init: jest.Mock<Promise<void>, [VideoDecoderConfig]>;
+  init: jest.Mock<Promise<void>, [VideoDecoderConfig, unknown?]>;
   isInitialized: jest.Mock<boolean, []>;
   resetForSeek: jest.Mock<void, []>;
+  resetStream: jest.Mock<void, []>;
+  recreateDecoder: jest.Mock<void, [{ preserveConfig?: boolean }?]>;
+  cancelPendingStream: jest.Mock<void, []>;
   discardQueuedFramesExcept: jest.Mock<void, [number?]>;
   queueFrames: jest.Mock;
+  submitStreamChunk: jest.Mock;
   on: jest.Mock;
   off: jest.Mock;
   emitError: (error: Error) => void;
+  emitCodecReclaimed: (error: Error) => void;
 };
 
 let service: typeof import("./WorkerImageDecoder.worker").service;
@@ -163,6 +240,7 @@ describe("WorkerImageDecoder worker video batches", () => {
     jest.clearAllMocks();
     mockInitImpl = undefined;
     mockQueueFramesImpl = undefined;
+    mockSubmitStreamChunkImpl = undefined;
     service = (await import("./WorkerImageDecoder.worker")).service;
   });
 
@@ -377,12 +455,13 @@ describe("WorkerImageDecoder worker video batches", () => {
     ).rejects.toThrow("anyFrameTimeoutMs must be greater than or equal to targetFrameTimeoutMs");
   });
 
-  it("starts frame timeouts only after the decoder queue drains", async () => {
+  it("anchors frame timeouts at decode submission without resetting the decoder on soft timeout", async () => {
     jest.useFakeTimers();
-    let resolveDrain: (() => void) | undefined;
-    mockQueueFramesImpl = async () => {
-      await new Promise<void>((resolve) => {
-        resolveDrain = resolve;
+    let capturedSignal: AbortSignal | undefined;
+    mockQueueFramesImpl = async (_frames, _onFrame, options) => {
+      capturedSignal = options?.signal;
+      await new Promise<void>(() => {
+        // Simulates a stalled WebCodecs decode queue that never emits dequeue.
       });
     };
 
@@ -399,15 +478,13 @@ describe("WorkerImageDecoder worker video batches", () => {
       });
     await flushPromises();
 
-    await jest.advanceTimersByTimeAsync(100);
+    await jest.advanceTimersByTimeAsync(29);
     expect(settled).toBe(false);
 
-    resolveDrain?.();
-    await flushPromises();
-    expect(settled).toBe(false);
-
-    await jest.advanceTimersByTimeAsync(30);
+    await jest.advanceTimersByTimeAsync(1);
     await expect(resultPromise).resolves.toEqual({ type: "Timeout", requestId: 1 });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(mockVideoPlayers[0]!.resetForSeek).not.toHaveBeenCalled();
   });
 
   it("returns an exact target that is the first output after the target timeout", async () => {
@@ -499,33 +576,26 @@ describe("WorkerImageDecoder worker video batches", () => {
     expect(mockVideoPlayers[0]!.resetForSeek).not.toHaveBeenCalled();
   });
 
-  it("does not return a decoded target until the decoder queue drains", async () => {
-    let resolveDrain: (() => void) | undefined;
-    mockQueueFramesImpl = async () => {
-      await new Promise<void>((resolve) => {
-        resolveDrain = resolve;
+  it("returns a decoded target immediately on arrival without waiting for the decoder queue to drain", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    mockQueueFramesImpl = async (_frames, _onFrame, options) => {
+      capturedSignal = options?.signal;
+      await new Promise<void>(() => {
+        // Queue drain stays pending while the target frame already arrived.
       });
     };
 
-    let settled = false;
-    const resultPromise = service
-      .decodeVideoFrames({
-        requestId: 1,
-        targetFrameTimeoutMs: 30,
-        frames: [{ frame: h264Frame(1, "key"), receiveTime: 1n }],
-      })
-      .then((result) => {
-        settled = true;
-        return result;
-      });
+    const resultPromise = service.decodeVideoFrames({
+      requestId: 1,
+      targetFrameTimeoutMs: 30,
+      frames: [{ frame: h264Frame(1, "key"), receiveTime: 1n }],
+    });
     await flushPromises();
 
     emitLastQueuedFrame(mockVideoPlayers[0]!);
-    await flushPromises();
-    expect(settled).toBe(false);
-
-    resolveDrain?.();
     await expect(resultPromise).resolves.toMatchObject({ type: "TargetFrame" });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(mockVideoPlayers[0]!.resetForSeek).not.toHaveBeenCalled();
   });
 
   it("preserves a reordered target that arrives before an earlier frame", async () => {
@@ -867,4 +937,289 @@ describe("WorkerImageDecoder worker video batches", () => {
       ).resolves.toMatchObject({ type: "Aborted" });
     },
   );
+
+  it("reuses pre-parsed frameInfo without rescanning NALUs and honors shared-buffer transfer safety", async () => {
+    const sharedBacking = new Uint8Array([0, 0, 0, 1, 0x65, 0, 0, 0, 0, 1, 0x41, 0]);
+    const sharedView1 = sharedBacking.subarray(0, 6);
+    const sharedView2 = sharedBacking.subarray(6, 12);
+    const soleOwned = new Uint8Array([0, 0, 0, 1, 0x41, 0]);
+
+    const resultPromise = service.decodeVideoFrames({
+      requestId: 1,
+      targetFrameTimeoutMs: 1000,
+      h264HardwareAcceleration: "no-preference",
+      frames: [
+        {
+          frame: {
+            format: "h264",
+            data: sharedView1,
+            timestamp: { sec: 1, nsec: 0 },
+            frame_id: "camera",
+          },
+          receiveTime: 1n,
+          frameInfo: { type: "key", mayNeedRewrite: false },
+        },
+        {
+          frame: {
+            format: "h264",
+            data: sharedView2,
+            timestamp: { sec: 2, nsec: 0 },
+            frame_id: "camera",
+          },
+          receiveTime: 2n,
+          frameInfo: { type: "delta", mayNeedRewrite: false },
+        },
+        {
+          frame: {
+            format: "h264",
+            data: soleOwned,
+            timestamp: { sec: 3, nsec: 0 },
+            frame_id: "camera",
+          },
+          receiveTime: 3n,
+          frameInfo: { type: "delta", mayNeedRewrite: false },
+        },
+      ],
+    });
+    await flushPromises();
+
+    const player = mockVideoPlayers[0]!;
+    expect(mockH264GetFrameInfo).not.toHaveBeenCalled();
+    expect(player.init).toHaveBeenCalledWith(
+      { codec: "avc1.mock" },
+      { hardwareAcceleration: "no-preference" },
+    );
+    const queuedFrames = player.queueFrames.mock.calls[0]![0] as Array<{ transferable?: boolean }>;
+    expect(queuedFrames.map((f) => f.transferable)).toEqual([false, false, true]);
+
+    emitLastQueuedFrame(player);
+    await expect(resultPromise).resolves.toMatchObject({ type: "TargetFrame" });
+  });
+
+  it("keeps HEVC on default prefer-hardware even when h264HardwareAcceleration is set", async () => {
+    const hevcFrame: CompressedVideo = {
+      format: "h265",
+      data: new Uint8Array([0, 0, 0, 1, 0x26, 0]),
+      timestamp: { sec: 1, nsec: 0 },
+      frame_id: "camera",
+    };
+
+    const resultPromise = service.decodeVideoFrames({
+      requestId: 1,
+      targetFrameTimeoutMs: 1000,
+      h264HardwareAcceleration: "no-preference",
+      frames: [{ frame: hevcFrame, receiveTime: 1n }],
+    });
+    await flushPromises();
+
+    const player = mockVideoPlayers[0]!;
+    expect(mockH265GetFrameInfo).toHaveBeenCalledTimes(1);
+    // Called without an options override so VideoPlayer uses its default "prefer-hardware".
+    expect(player.init).toHaveBeenCalledWith({ codec: "hev1.mock" });
+
+    emitLastQueuedFrame(player);
+    await expect(resultPromise).resolves.toMatchObject({ type: "TargetFrame" });
+  });
+
+  describe("streaming MessagePort API", () => {
+    function createMockPort(): {
+      port: MessagePort;
+      postMessage: jest.Mock;
+      close: jest.Mock;
+    } {
+      const postMessage = jest.fn();
+      const close = jest.fn();
+      return {
+        port: { postMessage, close } as unknown as MessagePort,
+        postMessage,
+        close,
+      };
+    }
+
+    it("streams retained decoded-frame (with transfer) and non-retained progress messages while reusing frameInfo", async () => {
+      const { port, postMessage } = createMockPort();
+      service.initStreamPort(port);
+
+      const frame0 = h264Frame(1, "key");
+      const frame1 = h264Frame(2, "delta");
+
+      await service.submitStreamChunks({
+        epoch: 1,
+        chunks: [
+          {
+            frame: frame0,
+            receiveTimeNs: 1_000n,
+            frameSeq: 10,
+            retainOutput: false,
+            frameInfo: { type: "key", mayNeedRewrite: false },
+          },
+          {
+            frame: frame1,
+            receiveTimeNs: 2_000n,
+            frameSeq: 11,
+            retainOutput: true,
+            frameInfo: { type: "delta", mayNeedRewrite: false },
+          },
+        ],
+      });
+
+      const player = mockVideoPlayers[0]!;
+      expect(mockH264GetFrameInfo).not.toHaveBeenCalled();
+      expect(player.submitStreamChunk).toHaveBeenCalledTimes(2);
+
+      // Fire onProgress for chunk 0 and onOutput for chunk 1.
+      const call0 = player.submitStreamChunk.mock.calls[0]!;
+      const call1 = player.submitStreamChunk.mock.calls[1]!;
+      call0[1].onProgress({ metadata: call0[0].metadata, decodeQueueSize: 1 });
+
+      const decodedVideoFrame = { close: jest.fn() } as unknown as VideoFrame;
+      call1[1].onOutput({
+        frame: decodedVideoFrame,
+        metadata: call1[0].metadata,
+        decodeQueueSize: 0,
+      });
+
+      expect(postMessage).toHaveBeenNthCalledWith(1, {
+        type: "progress",
+        epoch: 1,
+        lastCompletedFrameSeq: 10,
+        decodeQueueSize: 1,
+      });
+      expect(postMessage).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          type: "decoded-frame",
+          epoch: 1,
+          frameSeq: 11,
+          receiveTimeNs: 2_000n,
+          originalTimestampNs: 2_000_000_000n,
+          frame: decodedVideoFrame,
+          decodeQueueSize: 0,
+        }),
+        [decodedVideoFrame],
+      );
+      expect((decodedVideoFrame as unknown as { close: jest.Mock }).close).not.toHaveBeenCalled();
+
+      // A stale-epoch onOutput after resetStream closes its frame instead of posting.
+      service.resetStream(2);
+      const staleFrame = { close: jest.fn() } as unknown as VideoFrame;
+      call1[1].onOutput({
+        frame: staleFrame,
+        metadata: call1[0].metadata,
+        decodeQueueSize: 0,
+      });
+      expect((staleFrame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+      expect(postMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it("serializes concurrent submitStreamChunks and drops queued pre-reset batches on same-epoch resetStream", async () => {
+      const { port } = createMockPort();
+      service.initStreamPort(port);
+
+      let resolveInit: (() => void) | undefined;
+      mockInitImpl = async () => {
+        await new Promise<void>((resolve) => {
+          resolveInit = resolve;
+        });
+      };
+
+      const call1 = service.submitStreamChunks({
+        epoch: 1,
+        chunks: [
+          { frame: h264Frame(1, "key"), receiveTimeNs: 1n, frameSeq: 1, retainOutput: true },
+        ],
+      });
+      const call2 = service.submitStreamChunks({
+        epoch: 1,
+        chunks: [
+          { frame: h264Frame(2, "delta"), receiveTimeNs: 2n, frameSeq: 2, retainOutput: true },
+        ],
+      });
+      await flushPromises();
+
+      // Reset with the SAME epoch before init resolves: both pre-reset calls must be skipped.
+      service.resetStream(1);
+      resolveInit?.();
+      await Promise.all([call1, call2]);
+
+      const player = mockVideoPlayers[0]!;
+      expect(player.submitStreamChunk).not.toHaveBeenCalled();
+
+      // Post-reset submission runs cleanly.
+      mockInitImpl = undefined;
+      await service.submitStreamChunks({
+        epoch: 1,
+        chunks: [
+          { frame: h264Frame(3, "key"), receiveTimeNs: 3n, frameSeq: 3, retainOutput: true },
+        ],
+      });
+      expect(player.submitStreamChunk).toHaveBeenCalledTimes(1);
+    });
+
+    it("posts out-of-order, decoder-error, and codec-reclaimed once without duplicates", async () => {
+      const { port, postMessage } = createMockPort();
+      service.initStreamPort(port);
+
+      await service.submitStreamChunks({
+        epoch: 1,
+        chunks: [
+          { frame: h264Frame(5, "key"), receiveTimeNs: 5n, frameSeq: 1, retainOutput: true },
+        ],
+      });
+      const player = mockVideoPlayers[0]!;
+
+      // 1. Out-of-order frame resets stream and posts out-of-order.
+      await service.submitStreamChunks({
+        epoch: 1,
+        chunks: [
+          { frame: h264Frame(4, "delta"), receiveTimeNs: 4n, frameSeq: 2, retainOutput: true },
+        ],
+      });
+      expect(player.resetStream).toHaveBeenCalledTimes(1);
+      expect(postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "out-of-order", epoch: 1, frameSeq: 2 }),
+      );
+
+      // 2. Synchronous throw after VideoPlayer emits codecReclaimed posts ONLY ONE codec-reclaimed.
+      await service.submitStreamChunks({
+        epoch: 2,
+        chunks: [
+          { frame: h264Frame(6, "key"), receiveTimeNs: 6n, frameSeq: 3, retainOutput: true },
+        ],
+      });
+      postMessage.mockClear();
+      mockSubmitStreamChunkImpl = () => {
+        const err = new DOMException("hardware decoder reclaimed", "QuotaExceededError");
+        player.emitCodecReclaimed(err);
+        throw err;
+      };
+      await service.submitStreamChunks({
+        epoch: 2,
+        chunks: [
+          { frame: h264Frame(7, "delta"), receiveTimeNs: 7n, frameSeq: 4, retainOutput: true },
+        ],
+      });
+      expect(player.recreateDecoder).toHaveBeenCalledWith({ preserveConfig: true });
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "codec-reclaimed", epoch: 2, frameSeq: 4 }),
+      );
+      expect(console.warn).toHaveBeenCalled();
+      jest.mocked(console.warn).mockClear();
+
+      // 3. Explicit recreateDecoder updates epoch and abandons old decoder.
+      service.recreateDecoder(3);
+      expect(player.recreateDecoder).toHaveBeenLastCalledWith();
+
+      // 4. Async decoder-error posts decoder-error and resets stream.
+      postMessage.mockClear();
+      player.emitError(new DOMException("decode failure", "EncodingError"));
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "decoder-error", epoch: 3, message: "decode failure" }),
+      );
+      expect(console.error).toHaveBeenCalled();
+      jest.mocked(console.error).mockClear();
+    });
+  });
 });

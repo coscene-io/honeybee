@@ -19,40 +19,76 @@ export type CompressedVideoMessageEvent = MessageEvent<
 
 export type RecordCompressedVideoKeyframe = (topic: string, receiveTime: Time) => void;
 
+export type CompressedVideoKeyframeLookup<
+  T extends CompressedVideoMessageEvent = CompressedVideoMessageEvent,
+> = (messageEvent: T) => { isKeyframe: boolean } | undefined;
+
+function resolveIsKeyframe<T extends CompressedVideoMessageEvent>(
+  messageEvent: T,
+  getFrameInfo?: CompressedVideoKeyframeLookup<T>,
+): boolean {
+  const preParsed = getFrameInfo?.(messageEvent);
+  if (preParsed != undefined) {
+    return preParsed.isKeyframe;
+  }
+  const data = messageEvent.message.data;
+  return isVideoKeyframe({
+    format: messageEvent.message.format,
+    data: data instanceof Uint8Array || Array.isArray(data) ? data : undefined,
+  });
+}
+
 /**
  * Compressed video frames depend on previous frames. Keep the newest decodable GOP instead of
  * keeping only the last message. If a newer keyframe arrives, older frames on the same topic can be
  * discarded because the keyframe starts a new decodable segment.
+ *
+ * Scans backwards per topic and stops inspecting a topic once its newest keyframe is found.
  */
-export function filterCompressedVideoQueue(
-  queue: CompressedVideoMessageEvent[],
-): CompressedVideoMessageEvent[] {
-  return filterCompressedVideoQueueWithKeyframes(queue);
+export function filterCompressedVideoQueue<
+  T extends CompressedVideoMessageEvent = CompressedVideoMessageEvent,
+>(queue: T[], getFrameInfo?: CompressedVideoKeyframeLookup<T>): T[] {
+  if (queue.length === 0) {
+    return [];
+  }
+
+  const foundKeyframeTopics = new Set<string>();
+  const keep = new Uint8Array(queue.length);
+
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const messageEvent = queue[i]!;
+    if (foundKeyframeTopics.has(messageEvent.topic)) {
+      continue;
+    }
+    keep[i] = 1;
+    if (resolveIsKeyframe(messageEvent, getFrameInfo)) {
+      foundKeyframeTopics.add(messageEvent.topic);
+    }
+  }
+
+  return queue.filter((_, index) => keep[index] === 1);
 }
 
-export function recordKeyframesAndFilterCompressedVideoQueue(
-  queue: CompressedVideoMessageEvent[],
+export function recordKeyframesAndFilterCompressedVideoQueue<
+  T extends CompressedVideoMessageEvent = CompressedVideoMessageEvent,
+>(
+  queue: T[],
   recordKeyframe: RecordCompressedVideoKeyframe,
-): CompressedVideoMessageEvent[] {
-  return filterCompressedVideoQueueWithKeyframes(queue, recordKeyframe);
+  getFrameInfo?: CompressedVideoKeyframeLookup<T>,
+): T[] {
+  return filterCompressedVideoQueueWithKeyframes(queue, recordKeyframe, getFrameInfo);
 }
 
-function filterCompressedVideoQueueWithKeyframes(
-  queue: CompressedVideoMessageEvent[],
+function filterCompressedVideoQueueWithKeyframes<T extends CompressedVideoMessageEvent>(
+  queue: T[],
   recordKeyframe?: RecordCompressedVideoKeyframe,
-): CompressedVideoMessageEvent[] {
-  const selectedMessages = new Set<CompressedVideoMessageEvent>();
-  const messagesByTopic = new Map<
-    string,
-    { messageEvent: CompressedVideoMessageEvent; isKeyframe: boolean }[]
-  >();
+  getFrameInfo?: CompressedVideoKeyframeLookup<T>,
+): T[] {
+  const selectedMessages = new Set<T>();
+  const messagesByTopic = new Map<string, { messageEvent: T; isKeyframe: boolean }[]>();
 
   for (const messageEvent of queue) {
-    const data = messageEvent.message.data;
-    const isKeyframe = isVideoKeyframe({
-      format: messageEvent.message.format,
-      data: data instanceof Uint8Array || Array.isArray(data) ? data : undefined,
-    });
+    const isKeyframe = resolveIsKeyframe(messageEvent, getFrameInfo);
     if (isKeyframe) {
       recordKeyframe?.(messageEvent.topic, messageEvent.receiveTime);
     }

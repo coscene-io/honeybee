@@ -22,6 +22,8 @@ import type { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 type ResumeFrame = () => void;
 export type MessagePipelineContext = Immutable<{
   playerState: PlayerState;
+  /** Visible playback clock while a video group is being staged. */
+  presentedTime?: Time;
   sortedTopics: Topic[];
   datatypes: RosDatatypes;
   subscriptions: SubscribePayload[];
@@ -46,3 +48,7 @@ export type MessagePipelineContext = Immutable<{
   close: () => void;
   reOpen: () => void;
 }>;
+
+export function selectPresentedTime(ctx: MessagePipelineContext): Time | undefined {
+  return ctx.presentedTime ?? ctx.playerState.activeData?.currentTime;
+}

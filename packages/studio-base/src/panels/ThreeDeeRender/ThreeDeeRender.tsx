@@ -33,6 +33,7 @@ import {
 } from "@foxglove/studio-base/panels/ThreeDeeRender/SceneExtensionConfig";
 import type { SegmentationPanelBridge } from "@foxglove/studio-base/segmentation/imageSource";
 import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import type { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
 
 import type {
@@ -146,6 +147,8 @@ async function processRenderState(
  */
 export function ThreeDeeRender(props: {
   diagnostics?: PanelDiagnostics;
+  syncCoordinator?: SyncPresentationCoordinator;
+  panelId?: string;
   context: BuiltinPanelExtensionContext;
   interfaceMode: InterfaceMode;
   testOptions: TestOptions;
@@ -215,6 +218,10 @@ export function ThreeDeeRender(props: {
   const latestRenderStateRef = useRef<Immutable<RenderState> | undefined>(undefined);
   const subscribeMessageRangeRef = useLatest(subscribeMessageRange);
   const playbackContextRef = useLatest(context);
+  const syncCoordinatorRef = useLatest(props.syncCoordinator);
+  const syncPanelId = props.panelId ?? props.diagnostics?.panelId;
+  const syncPanelIdRef = useLatest(syncPanelId);
+  const lastConsumedCommitIdRef = useRef<number | undefined>(undefined);
 
   const { enqueueSnackbar } = useSnackbar();
 
@@ -227,6 +234,8 @@ export function ThreeDeeRender(props: {
 
   useEffect(() => {
     const pendingRenders = pendingRendersRef.current;
+    const syncCoordinator = syncCoordinatorRef.current;
+    const panelId = syncPanelIdRef.current;
     const newRenderer = canvas
       ? new Renderer({
           canvas,
@@ -240,6 +249,8 @@ export function ThreeDeeRender(props: {
           ),
           displayTemporaryError,
           testOptions,
+          syncCoordinator,
+          syncPanelId: panelId,
         })
       : undefined;
     rendererRef.current = newRenderer;
@@ -251,6 +262,8 @@ export function ThreeDeeRender(props: {
     newRenderer?.on("configChange", propagateConfig);
     if (newRenderer != undefined) {
       newRenderer.diagnostics = props.diagnostics;
+      newRenderer.syncCoordinator = syncCoordinator;
+      newRenderer.syncPanelId = panelId;
       newRenderer.subscribeMessageRange = subscribeMessageRangeRef.current;
       newRenderer.getPlaybackIsPlaying = () =>
         playbackContextRef.current.unstable_getPlaybackIsPlaying?.() ?? false;
@@ -279,6 +292,9 @@ export function ThreeDeeRender(props: {
     setRenderer(newRenderer);
 
     return () => {
+      if (syncCoordinator != undefined && panelId != undefined) {
+        syncCoordinator.abortParticipantCommit(panelId);
+      }
       for (const [finish, owner] of pendingRenders) {
         if (owner === newRenderer) {
           finish();
@@ -293,6 +309,8 @@ export function ThreeDeeRender(props: {
   }, [
     canvas,
     props.diagnostics,
+    props.syncCoordinator,
+    syncPanelId,
     configRef,
     config.scene.transforms?.enablePreloading,
     customSceneExtensions,
@@ -302,6 +320,8 @@ export function ThreeDeeRender(props: {
     displayTemporaryError,
     subscribeMessageRangeRef,
     playbackContextRef,
+    syncCoordinatorRef,
+    syncPanelIdRef,
   ]);
 
   // Combined effect for renderer setup operations
@@ -510,17 +530,61 @@ export function ThreeDeeRender(props: {
           finish();
           return;
         }
+        const syncCoordinator = syncCoordinatorRef.current;
+        const panelId = syncPanelIdRef.current;
+        const pendingCommitId =
+          syncCoordinator != undefined && panelId != undefined
+            ? syncCoordinator.getPendingCommitIdForPanel(panelId)
+            : undefined;
+        // Dedup + settled bypass: unrelated re-renders (extensionData, colorScheme, pan/zoom)
+        // never re-consume an already-consumed or settled commitId and never enter the barrier.
+        const commitId =
+          pendingCommitId != undefined &&
+          pendingCommitId !== lastConsumedCommitIdRef.current &&
+          !syncCoordinator!.isCommitSettled(pendingCommitId)
+            ? pendingCommitId
+            : undefined;
+        if (commitId != undefined) {
+          lastConsumedCommitIdRef.current = commitId;
+        }
         rendererWorkRef.current = rendererWorkRef.current
           .then(async () => {
             if (!isCurrent()) {
+              if (commitId != undefined && syncCoordinator != undefined && panelId != undefined) {
+                syncCoordinator.abortParticipantCommit(panelId, commitId);
+              }
               return;
             }
-            await processRenderState(currentRenderer, renderStateSnapshot);
+            currentRenderer.activePresentationCommitId = commitId;
+            try {
+              await processRenderState(currentRenderer, renderStateSnapshot);
+            } finally {
+              if (currentRenderer.activePresentationCommitId === commitId) {
+                currentRenderer.activePresentationCommitId = undefined;
+              }
+            }
             if (isCurrent()) {
-              currentRenderer.animationFrame();
+              if (commitId != undefined && syncCoordinator != undefined && panelId != undefined) {
+                await syncCoordinator.awaitCommitRender(commitId, panelId, () => {
+                  if (isCurrent()) {
+                    currentRenderer.animationFrame();
+                  }
+                });
+              } else {
+                currentRenderer.animationFrame();
+              }
+            } else if (
+              commitId != undefined &&
+              syncCoordinator != undefined &&
+              panelId != undefined
+            ) {
+              syncCoordinator.abortParticipantCommit(panelId, commitId);
             }
           })
           .catch((error: unknown) => {
+            if (commitId != undefined && syncCoordinator != undefined && panelId != undefined) {
+              syncCoordinator.abortParticipantCommit(panelId, commitId);
+            }
             log.error(error);
           })
           .finally(finish);
@@ -550,7 +614,7 @@ export function ThreeDeeRender(props: {
         finish();
       }
     };
-  }, [context]);
+  }, [context, syncCoordinatorRef, syncPanelIdRef]);
 
   // Build a list of topics to subscribe to
   const [topicsToSubscribe, setTopicsToSubscribe] = useState<Subscription[] | undefined>(undefined);

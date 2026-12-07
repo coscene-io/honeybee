@@ -240,9 +240,36 @@ describe("H265", () => {
     });
   });
 
+  describe("GetFrameInfo", () => {
+    it("identifies IRAP keyframes, delta frames, and non-AnnexB buffers with mayNeedRewrite=false", () => {
+      const idrFrame = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x00, 0x00]);
+      const deltaFrame = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00]);
+      const multiSliceWithTrailingIdr = new Uint8Array([
+        0x00, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00, 0x01, 0x28, 0x01,
+      ]);
+      const nonAnnexB = new Uint8Array([0x01, 0x26, 0x01, 0x00]);
+
+      expect(H265.GetFrameInfo(idrFrame)).toEqual({ isKeyFrame: true, mayNeedRewrite: false });
+      expect(H265.GetFrameInfo(deltaFrame)).toEqual({ isKeyFrame: false, mayNeedRewrite: false });
+      expect(H265.GetFrameInfo(multiSliceWithTrailingIdr)).toEqual({
+        isKeyFrame: true,
+        mayNeedRewrite: false,
+      });
+      expect(H265.GetFrameInfo(nonAnnexB)).toEqual({ isKeyFrame: false, mayNeedRewrite: false });
+      expect(new H265().GetFrameInfo(idrFrame)).toEqual({
+        isKeyFrame: true,
+        mayNeedRewrite: false,
+      });
+    });
+  });
+
   describe("HasBFrames", () => {
-    it("reads the SPS picture reordering declaration", () => {
+    it("reads the SPS picture reordering declaration and caches by content", () => {
       expect(H265.HasBFrames(SAMPLE_B_FRAME_SPS)).toBe(true);
+      // Repeat call hits LRU cache and preserves result across subarray views.
+      const padded = new Uint8Array(6 + SAMPLE_B_FRAME_SPS.length + 4);
+      padded.set(SAMPLE_B_FRAME_SPS, 6);
+      expect(H265.HasBFrames(padded.subarray(6, 6 + SAMPLE_B_FRAME_SPS.length))).toBe(true);
     });
 
     it("returns undefined before an SPS is available", () => {

@@ -8,15 +8,15 @@
 import EventEmitter from "eventemitter3";
 
 import { Condvar } from "@foxglove/den/async";
-import { VecQueue } from "@foxglove/den/collection";
 import Log from "@foxglove/log";
-import { add as addTime, compare, clampTime } from "@foxglove/rostime";
+import { add as addTime, compare, clampTime, fromSec, toSec } from "@foxglove/rostime";
 import { Time, MessageEvent } from "@foxglove/studio";
 import {
   getReadAheadDurationDefaultTime,
   getReadAheadDurationMinTime,
 } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import type { MessageCacheMetricSink } from "@foxglove/studio-base/persistence/IndexedDbMessageStore";
+import { CircularQueue } from "@foxglove/studio-base/services/videoSync/CircularQueue";
 import { Range } from "@foxglove/studio-base/util/ranges";
 
 import { CachingIterableSource } from "./CachingIterableSource";
@@ -50,6 +50,8 @@ type Options = {
 interface EventTypes {
   /** Dispatched when the loaded ranges have changed. Use `loadedRanges()` to get the new ranges. */
   loadedRangesChange: () => void;
+  /** Dispatched opportunistically when newly produced results enter the in-memory read cache or producer finishes. */
+  dataAvailable: () => void;
 }
 
 /**
@@ -77,7 +79,7 @@ class BufferedIterableSource<MessageType = unknown>
   #writeSignal = new Condvar();
 
   // The producer loads results into the cache and the consumer reads from the cache.
-  #cache = new VecQueue<IteratorResult<MessageType>>();
+  #cache = new CircularQueue<IteratorResult<MessageType>>(64);
 
   // The location of the consumer read head
   #readHead: Time = { sec: 0, nsec: 0 };
@@ -90,7 +92,8 @@ class BufferedIterableSource<MessageType = unknown>
 
   #initResult?: Initalization;
 
-  // How far ahead of the read head we should try to keep buffering
+  // Base and speed-adjusted lookahead durations
+  readonly #baseReadAheadDuration: Time;
   #readAheadDuration: Time;
 
   // The minimum duration to buffer before playback resumes
@@ -103,7 +106,8 @@ class BufferedIterableSource<MessageType = unknown>
     super();
 
     this.sourceType = source.sourceType ?? "deserialized";
-    this.#readAheadDuration = opt?.readAheadDuration ?? DEFAULT_READ_AHEAD_DURATION;
+    this.#baseReadAheadDuration = opt?.readAheadDuration ?? DEFAULT_READ_AHEAD_DURATION;
+    this.#readAheadDuration = this.#baseReadAheadDuration;
     this.#minReadAheadDuration = opt?.minReadAheadDuration ?? DEFAULT_MIN_READ_AHEAD_DURATION;
     this.#source = new CachingIterableSource<MessageType>(source, {
       maxTotalSize: opt?.maxCacheSizeBytes,
@@ -172,6 +176,8 @@ class BufferedIterableSource<MessageType = unknown>
         this.#initResult.end,
       );
 
+      let enqueuedSinceDataEvent = 0;
+
       for await (const result of sourceIterator) {
         if (this.#aborted) {
           return;
@@ -199,8 +205,13 @@ class BufferedIterableSource<MessageType = unknown>
 
             // enqueue the stamp and wakeup the reader
             // but the reader might not be reading - cause it is not being read from
-            this.#cache.enqueue(result);
+            const wasEmpty = this.#cache.size() === 0;
+            this.#cache.push(result);
             this.#readSignal.notifyAll();
+            if (wasEmpty) {
+              enqueuedSinceDataEvent = 0;
+              this.emit("dataAvailable");
+            }
 
             await this.#writeSignal.wait();
             readUntil = addTime(this.#readHead, this.#readAheadDuration);
@@ -208,7 +219,13 @@ class BufferedIterableSource<MessageType = unknown>
           continue;
         }
 
-        this.#cache.enqueue(result);
+        const wasEmpty = this.#cache.size() === 0;
+        this.#cache.push(result);
+        enqueuedSinceDataEvent++;
+        if (wasEmpty || enqueuedSinceDataEvent >= 32) {
+          enqueuedSinceDataEvent = 0;
+          this.emit("dataAvailable");
+        }
 
         // We tend to expect message revents (not problems) so optimistically grab the receive time
         // and minReadAheadUntil
@@ -255,6 +272,7 @@ class BufferedIterableSource<MessageType = unknown>
       // Indicate to the consumer that it can try reading again
       this.#readSignal.notifyAll();
       this.#readDone = true;
+      this.emit("dataAvailable");
     }
 
     log.debug("producer done");
@@ -322,6 +340,83 @@ class BufferedIterableSource<MessageType = unknown>
     return this.#source.getCacheSize();
   }
 
+  /** Returns true when at least one IteratorResult is already cached for non-blocking lookahead drain. */
+  public hasBufferedResult(): boolean {
+    return this.#cache.size() > 0;
+  }
+
+  /** Returns true once the background producer has finished reading all results from the source. */
+  public isProducerDone(): boolean {
+    return this.#readDone;
+  }
+
+  /** Scale the producer read-ahead horizon for high-speed playback (e.g. 4x-16x), clamped [2s, 30s]. */
+  public setPlaybackSpeed(speed: number): void {
+    const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
+    const baseSec = toSec(this.#baseReadAheadDuration);
+    const minSec = toSec(this.#minReadAheadDuration);
+    const scaledSec =
+      safeSpeed <= 1 ? baseSec : Math.max(minSec, Math.min(30, Math.max(2, baseSec * safeSpeed)));
+    this.#readAheadDuration = fromSec(scaledSec);
+    this.#writeSignal.notifyAll();
+  }
+
+  /**
+   * Synchronously drain up to `maxCount` buffered results whose timestamp is <= `endTime`
+   * (or stops before the first message strictly > `endTime`). Eliminates hundreds of async
+   * generator `.next()` hops per tick on high-speed multi-camera playback.
+   */
+  public drainBatch(
+    endTime: Time,
+    maxCount: number,
+    maxBytes = Number.POSITIVE_INFINITY,
+  ): Readonly<IteratorResult<MessageType>>[] {
+    const out: Readonly<IteratorResult<MessageType>>[] = [];
+    if (maxCount <= 0 || this.#cache.size() === 0) {
+      return out;
+    }
+    let drainedBytes = 0;
+    while (out.length < maxCount && this.#cache.size() > 0) {
+      const next = this.#cache.peek()!;
+      if (next.type === "message-event" && compare(next.msgEvent.receiveTime, endTime) > 0) {
+        break;
+      }
+      if (
+        next.type === "message-event" &&
+        out.length > 0 &&
+        drainedBytes + next.msgEvent.sizeInBytes > maxBytes
+      ) {
+        break;
+      }
+      this.#cache.shift();
+      if (next.type === "stamp") {
+        this.#readHead = next.stamp;
+        out.push(next);
+        if (compare(next.stamp, endTime) >= 0) {
+          break;
+        }
+        continue;
+      }
+      if (next.type === "message-event") {
+        this.#readHead = next.msgEvent.receiveTime;
+        drainedBytes += next.msgEvent.sizeInBytes;
+      }
+      out.push(next);
+    }
+    if (out.length > 0) {
+      this.#writeSignal.notifyAll();
+    }
+    return out;
+  }
+
+  /** Cache-first synchronous range read for keyframe lookbacks (falls back to source on miss). */
+  public readCachedRange(args: { topics: ReadonlySet<string>; start: Time; end: Time }): {
+    complete: boolean;
+    messages: MessageEvent<MessageType>[];
+  } {
+    return this.#source.readCachedRange(args);
+  }
+
   public messageIterator(
     args: MessageIteratorArgs,
   ): AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> {
@@ -353,14 +448,14 @@ class BufferedIterableSource<MessageType = unknown>
     // generator functions
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    return (async function* bufferedIterableGenerator() {
+    const gen = (async function* bufferedIterableGenerator() {
       try {
         if (args.topics.size === 0) {
           return;
         }
 
         for (;;) {
-          const item = self.#cache.dequeue();
+          const item = self.#cache.shift();
           if (!item) {
             if (self.#readDone) {
               break;
@@ -392,6 +487,17 @@ class BufferedIterableSource<MessageType = unknown>
         await self.stopProducer();
       }
     })();
+
+    // If `.next()` was never called (suspended-start while paused), JS skips a generator's
+    // `finally` block on `.return()` — explicitly stop the background producer so it never
+    // thrashes the worker / HTTP Range cache during subsequent cold seeks!
+    const origReturn = gen.return.bind(gen);
+    gen.return = async (value) => {
+      const result = await origReturn(value);
+      await self.stopProducer();
+      return result;
+    };
+    return gen;
   }
 
   public async getBackfillMessages(
