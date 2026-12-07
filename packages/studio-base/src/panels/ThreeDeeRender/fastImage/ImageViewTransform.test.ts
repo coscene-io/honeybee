@@ -189,6 +189,30 @@ describe("ImageViewTransform", () => {
     expect(transform.getNativeImageView()).toBeDefined();
   });
 
+  it.each([
+    ["cleared", undefined],
+    ["invalid", { ...makeDistortedCameraInfo(-0.1), width: 0 }],
+  ] as const)("fits the current image after calibration is %s", (_reason, nextInfo) => {
+    const transform = new ImageViewTransform();
+    transform.setCanvasSize(640, 480);
+    transform.setImageDimensions(640, 480);
+    transform.setCameraInfo(makeDistortedCameraInfo(-0.1));
+    transform.setImageDimensions(1280, 720);
+    expect(transform.hasDistortion()).toBe(true);
+
+    transform.setCameraInfo(nextInfo);
+    expect(transform.setImageDimensions(1280, 720)).toBe(false);
+    // A 16:9 frame fits the 4:3 canvas with 60px bars above and below.
+    const [scaleX, , , scaleY, left, top] = transform.getAffineMatrix()!;
+    expect(scaleX).toBeCloseTo(0.5);
+    expect(scaleY).toBeCloseTo(0.5);
+    expect(left).toBeCloseTo(0);
+    expect(top).toBeCloseTo(60);
+    const center = transform.imagePixelToCanvas({ x: 0, y: 0 }, 640, 360);
+    expect(center.x).toBeCloseTo(320);
+    expect(center.y).toBeCloseTo(240);
+  });
+
   it("round-trips imagePixelToCanvas <-> canvasToImagePixel under radial distortion", () => {
     const transform = new ImageViewTransform();
     transform.setCanvasSize(960, 540);

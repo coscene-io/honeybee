@@ -93,8 +93,6 @@ export class ImageViewTransform {
   private calibrationInfo: CameraInfo | undefined;
   private calibrationModel: PinholeCameraModel | undefined;
   private fallbackModel: PinholeCameraModel | undefined;
-  private fallbackWidth = 0;
-  private fallbackHeight = 0;
 
   private rotation: ImageRotation = 0;
   private flipHorizontal = false;
@@ -187,16 +185,7 @@ export class ImageViewTransform {
     }
     this.imageWidth = safeW;
     this.imageHeight = safeH;
-    if (
-      this.calibrationModel == undefined &&
-      safeW > 0 &&
-      safeH > 0 &&
-      (this.fallbackWidth !== safeW || this.fallbackHeight !== safeH)
-    ) {
-      this.fallbackWidth = safeW;
-      this.fallbackHeight = safeH;
-      this.fallbackModel = new PinholeCameraModel(createFallbackCameraInfo(safeW, safeH));
-    }
+    this.updateFallbackModel();
     this.recompute();
     return true;
   }
@@ -206,22 +195,12 @@ export class ImageViewTransform {
       return false;
     }
     this.calibrationInfo = info;
-    if (info == undefined) {
+    try {
+      this.calibrationModel = info == undefined ? undefined : new PinholeCameraModel(info);
+    } catch {
       this.calibrationModel = undefined;
-      if (this.imageWidth > 0 && this.imageHeight > 0 && this.fallbackModel == undefined) {
-        this.fallbackWidth = this.imageWidth;
-        this.fallbackHeight = this.imageHeight;
-        this.fallbackModel = new PinholeCameraModel(
-          createFallbackCameraInfo(this.imageWidth, this.imageHeight),
-        );
-      }
-    } else {
-      try {
-        this.calibrationModel = new PinholeCameraModel(info);
-      } catch {
-        this.calibrationModel = undefined;
-      }
     }
+    this.updateFallbackModel();
     this.recompute();
     return true;
   }
@@ -625,6 +604,20 @@ export class ImageViewTransform {
     this.cachedBoundsModel = model;
     this.cachedBounds = bounds;
     return bounds;
+  }
+
+  private updateFallbackModel(): void {
+    const { imageWidth, imageHeight, fallbackModel } = this;
+    if (
+      this.calibrationModel == undefined &&
+      imageWidth > 0 &&
+      imageHeight > 0 &&
+      (fallbackModel?.width !== imageWidth || fallbackModel.height !== imageHeight)
+    ) {
+      this.fallbackModel = new PinholeCameraModel(
+        createFallbackCameraInfo(imageWidth, imageHeight),
+      );
+    }
   }
 
   private recompute(): void {
