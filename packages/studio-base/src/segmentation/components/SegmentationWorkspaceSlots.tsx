@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { useSnackbar } from "notistack";
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore, type StoreApi } from "zustand";
 import { useShallow } from "zustand/react/shallow";
@@ -143,11 +143,38 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
     }
   }, [enqueueSnackbar, t]);
 
-  // Staged and unsent edits live only in memory: ask before the page goes away with them.
+  // First time an open editing session produces a staged change, remind the user that edits stay
+  // local until submitted from the top bar. Shown once per session so it never spams.
+  const activeRuntime = useSegmentationSession((state) => (state.open ? state.runtime : undefined));
+  const remindedRuntimeRef = useRef<object | undefined>(undefined);
+  useEffect(() => {
+    if (!activeRuntime) {
+      remindedRuntimeRef.current = undefined;
+      return;
+    }
+    return activeRuntime.store.subscribe((state, previous) => {
+      if (
+        remindedRuntimeRef.current !== activeRuntime &&
+        previous.stagedOperations.length === 0 &&
+        state.stagedOperations.length > 0
+      ) {
+        remindedRuntimeRef.current = activeRuntime;
+        enqueueSnackbar(t("stagedChangesToast"), {
+          variant: "info",
+          key: "segmentation-staged-reminder",
+        });
+      }
+    });
+  }, [activeRuntime, enqueueSnackbar, t]);
+
+  // Staged edits, unsent batches, running propagation and unfinished drawing drafts live only in
+  // memory: ask before the page goes away with them.
   const unsaved = useSyncExternalStore(host.registry.subscribe, host.registry.hasUnsavedWork);
+  const hasDraft = useSegmentationSession((state) => state.open && state.draftHistory != undefined);
+  const hasUnsaved = unsaved || hasDraft;
   useEffect(() => {
     // Electron has no browser recovery flow; preventing unload there can block window close.
-    if (!unsaved || getBrowserSession() == undefined) {
+    if (!hasUnsaved || getBrowserSession() == undefined) {
       return;
     }
     const confirmLeave = (event: BeforeUnloadEvent) => {
@@ -159,7 +186,7 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
     return () => {
       window.removeEventListener("beforeunload", confirmLeave);
     };
-  }, [unsaved]);
+  }, [hasUnsaved]);
 
   return (
     <>

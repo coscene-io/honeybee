@@ -61,6 +61,7 @@ export const segmentation = {
   collapseNode: "Collapse {{label}}",
   confirm: "Confirm",
   confirmClearStaged: "Clear staged changes?",
+  continueAnnotating: "Continue annotating",
   conversionHolesFilled: "{{holes}} hole(s) will be filled",
   conversionPartsDropped: "{{droppedComponents}} small part(s) will be dropped",
   conversionPixelChange: "{{lostPixels}} pixels lost, {{addedPixels}} pixels added",
@@ -98,6 +99,7 @@ export const segmentation = {
   directionBackward: "Backward",
   directionBoth: "Both ways",
   directionForward: "Forward",
+  discardAndEnd: "Discard changes and end",
   discardSubmit: "Discard",
   discardSubmitHint:
     "Drop this batch's changes. Batches queued after it were not sent; they return to the staged changes.",
@@ -114,6 +116,20 @@ export const segmentation = {
   editSpatialAnnotation: "Edit spatial annotation",
   effectiveRange: "Effective propagation range",
   endAnnotation: "End annotation",
+  endAnnotationDraftHint:
+    "There is an unfinished drawing draft on the canvas. Press Enter to finish it, or discard it to end.",
+  endAnnotationDraftNotSubmitted:
+    "The unfinished drawing draft on the canvas will not be submitted.",
+  endAnnotationFailedCount_one:
+    "{{count}} submission batch failed and has not been saved. Review the submission queue to retry or discard it.",
+  endAnnotationFailedCount_other:
+    "{{count}} submission batches failed and have not been saved. Review the submission queue to retry or discard them.",
+  endAnnotationStagedCount_one:
+    "You have {{count}} staged change that has not been submitted to the server yet.",
+  endAnnotationStagedCount_other:
+    "You have {{count}} staged changes that have not been submitted to the server yet.",
+  endAnnotationUnsavedTitle: "Unsubmitted annotation changes",
+  endWithoutSubmitting: "End anyway",
   enterConfirmsEscCancels: "Enter confirms; Esc cancels.",
   eraser: "Eraser",
   errorCancelAckMismatch: "Cancellation acknowledgement belongs to another request; retry stopping",
@@ -279,6 +295,7 @@ export const segmentation = {
   noStagedChanges: "No staged changes",
   nodeActions: "Actions for {{label}}",
   opacity: "Opacity",
+  openSubmissionQueue: "Open submission queue",
   operationType: "Type: {{label}}",
   opLabelCreateClass: "Create class",
   opLabelRenameClass: "Rename class",
@@ -444,9 +461,14 @@ export const segmentation = {
     "Click “Edit spatial annotation” in the app bar. Classes and instances are shared across the record; polygons belong to a camera's frame.",
   sidebarOpen: "All cameras · classes and instances are shared across the record",
   sidebarPreview: "Current frame of each camera · read-only",
+  sidebarUnsavedChanges_one: "{{count}} staged change not saved yet. Click Submit in the top bar.",
+  sidebarUnsavedChanges_other:
+    "{{count}} staged changes not saved yet. Click Submit in the top bar.",
   size: "Size",
   sourceFrameDirection: "Source frame {{frame}} · {{direction}}",
   spaceSidebar: "Space",
+  stagedChangesToast:
+    "Changes are staged locally, not saved yet. Click Submit in the top bar to save.",
   stagedCount_one: "{{count}} staged change",
   stagedCount_other: "{{count}} staged changes",
   stagedQueue: "Waiting to submit: {{count}}",
@@ -464,10 +486,13 @@ export const segmentation = {
   submissionQueue: "Submission queue",
   submissionQueueCount: "Submission queue · {{count}}",
   submit: "Submit",
+  submitAndEnd: "Submit {{count}} and end",
   submitCount: "Submit {{count}}",
   submitInBackground: "Submissions run in a background queue; you can keep editing.",
   submitMessage: "Submit message",
   submitMessagePlaceholder: "Submit message (optional)",
+  submitPendingHint_one: "{{count}} staged change not saved yet. Click to submit.",
+  submitPendingHint_other: "{{count}} staged changes not saved yet. Click to submit.",
   targetClass: "Target class",
   targetInstance: "Target instance",
   timelineWarning:

@@ -15,9 +15,10 @@ import { useStore } from "zustand";
 import { AppBarIconButton } from "@foxglove/studio-base/components/AppBar/AppBarIconButton";
 
 import { useSegmentationEnabled } from "../featureFlag";
-import { endSegmentationSession } from "../runtime";
+import type { SegmentationRuntime } from "../runtime";
 import { mainSegmentationCanvas } from "../segmentationChrome";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
+import { useEndAnnotationControl } from "./EndAnnotationConfirm";
 import { SegmentationActionMenu } from "./SegmentationActionMenu";
 
 const useStyles = makeStyles()((theme) => ({
@@ -35,6 +36,46 @@ const useStyles = makeStyles()((theme) => ({
   button: { whiteSpace: "nowrap" },
 }));
 
+function EndAnnotationButton({
+  runtime,
+  className,
+  onClick,
+}: {
+  runtime: SegmentationRuntime | undefined;
+  className: string;
+  onClick: () => void;
+}): React.JSX.Element {
+  const { t } = useTranslation("segmentation");
+  if (!runtime) {
+    return (
+      <Button className={className} size="small" color="inherit" onClick={onClick}>
+        {t("endAnnotation")}
+      </Button>
+    );
+  }
+  return <LockedEndAnnotationButton runtime={runtime} className={className} onClick={onClick} />;
+}
+
+function LockedEndAnnotationButton({
+  runtime,
+  className,
+  onClick,
+}: {
+  runtime: SegmentationRuntime;
+  className: string;
+  onClick: () => void;
+}): React.JSX.Element {
+  const { t } = useTranslation("segmentation");
+  const locked = useStore(runtime.store, (state) =>
+    ["running", "stopping"].includes(state.propagation.status),
+  );
+  return (
+    <Button className={className} size="small" color="inherit" disabled={locked} onClick={onClick}>
+      {t("endAnnotation")}
+    </Button>
+  );
+}
+
 /** Record-level annotation controls. They sit in the app bar, once, beside layout save and revert. */
 export function SegmentationAppBarControls(): React.JSX.Element | undefined {
   const { classes } = useStyles();
@@ -42,6 +83,8 @@ export function SegmentationAppBarControls(): React.JSX.Element | undefined {
   const host = useSegmentationHost();
   const canvases = useStore(host.chrome, (state) => state.canvases);
   const open = useSegmentationSession((state) => state.open);
+  const runtime = useSegmentationSession((state) => (state.open ? state.runtime : undefined));
+  const { requestEnd, dialog } = useEndAnnotationControl();
   // Annotations are read and saved only through the AnnotationService: the entry is offered only
   // with the rollout flag on and a cloud record open, and is hidden (not disabled) otherwise.
   const available = useSegmentationEnabled();
@@ -55,17 +98,9 @@ export function SegmentationAppBarControls(): React.JSX.Element | undefined {
     <div className={classes.root} data-testid="segmentation-app-bar">
       {open ? (
         <>
-          <SegmentationActionMenu />
-          <Button
-            className={classes.button}
-            size="small"
-            color="inherit"
-            onClick={() => {
-              endSegmentationSession(host.session);
-            }}
-          >
-            {t("endAnnotation")}
-          </Button>
+          <SegmentationActionMenu onEndAnnotation={requestEnd} />
+          <EndAnnotationButton runtime={runtime} className={classes.button} onClick={requestEnd} />
+          {dialog}
         </>
       ) : (
         <>

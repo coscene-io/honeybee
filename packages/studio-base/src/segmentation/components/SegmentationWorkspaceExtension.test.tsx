@@ -8,6 +8,7 @@
 
 import { act, render, screen, waitFor } from "@testing-library/react";
 import i18n from "i18next";
+import { SnackbarProvider } from "notistack";
 import { useContext } from "react";
 import { createStore, type StoreApi } from "zustand";
 
@@ -21,12 +22,13 @@ import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceC
 import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 
 import { SEGMENTATION_FEATURE_FLAG } from "../featureFlag";
-import type { SegmentationRuntime } from "../runtime";
+import { endSegmentationSession, type SegmentationRuntime } from "../runtime";
 import { SegmentationHostContext, type SegmentationHost } from "../segmentationHostContext";
+import { SegmentationSidebar } from "./SegmentationSidebar";
 import { SegmentationWorkspaceExtension } from "./SegmentationWorkspaceExtension";
 import { CLOUD_RECORD, createCoreDataSourceStore } from "../testing/coreDataSource";
 import { createMockSegmentationRuntime } from "../testing/mockRuntime";
-import { createSeedDocument } from "../testing/mockService";
+import { createSeedDocument, setMockControls } from "../testing/mockService";
 import { allowSlowRunner } from "../testing/slowRunner";
 
 allowSlowRunner();
@@ -316,6 +318,149 @@ describe("leaving the page", () => {
     await withUnsavedWork(host);
     view.unmount();
     expect(unload()).toBe(false);
+  });
+
+  it("blocks unload on move and delete edits, then unbinds after submit or discard", async () => {
+    renderExtension();
+    const host = await registered();
+    const runtime = createMockSegmentationRuntime(createSeedDocument());
+    setMockControls(runtime.service, { delayMs: 0 });
+    host.registry.acquire("record-sidebar-unload", "panel-sidebar-unload", () => runtime);
+    await runtime.initialize();
+    expect(unload()).toBe(false);
+
+    act(() => {
+      runtime.store.getState().moveInstance("instance-1", "class-2");
+    });
+    expect(unload()).toBe(true);
+
+    act(() => {
+      runtime.store.getState().deleteInstance("instance-1", "all");
+    });
+    expect(unload()).toBe(true);
+
+    // Submitting and finishing clears the unload guard.
+    act(() => {
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(unload()).toBe(false);
+
+    // Reverting staged changes and exiting annotation also clears the unload guard.
+    act(() => {
+      host.session.setState({ runtime, open: true });
+      runtime.store.getState().deleteInstance("instance-2", "all");
+    });
+    expect(unload()).toBe(true);
+    act(() => {
+      runtime.store.getState().revertStaging();
+      endSegmentationSession(host.session);
+    });
+    expect(unload()).toBe(false);
+  });
+
+  it("blocks unload while an unconfirmed drawing draft exists and clears when cancelled or closed", async () => {
+    renderExtension();
+    const host = await registered();
+    const runtime = createMockSegmentationRuntime(createSeedDocument());
+    host.registry.acquire("record-draft-unload", "panel-draft-unload", () => runtime);
+    await runtime.initialize();
+    act(() => {
+      host.session.setState({ runtime, open: true });
+    });
+    expect(unload()).toBe(false);
+
+    act(() => {
+      host.session.setState({ draftHistory: { undo: () => true } });
+    });
+    expect(unload()).toBe(true);
+
+    act(() => {
+      host.session.setState({ draftHistory: undefined });
+    });
+    expect(unload()).toBe(false);
+
+    // Exiting the annotation session also drops draft unload protection.
+    act(() => {
+      host.session.setState({ draftHistory: { undo: () => true } });
+    });
+    expect(unload()).toBe(true);
+    act(() => {
+      endSegmentationSession(host.session);
+    });
+    expect(unload()).toBe(false);
+  });
+});
+
+describe("staged change feedback", () => {
+  function SidebarWhenReady(): React.JSX.Element | undefined {
+    return useContext(SegmentationHostContext) ? <SegmentationSidebar /> : undefined;
+  }
+
+  it("shows a one-time snackbar reminder per open session and an unsaved status bar in the sidebar", async () => {
+    render(<SnackbarProvider maxSnack={3}>{tree(<SidebarWhenReady />)}</SnackbarProvider>);
+    const host = await registered();
+    const runtime = createMockSegmentationRuntime(createSeedDocument());
+    setMockControls(runtime.service, { delayMs: 0 });
+    host.registry.acquire("record-feedback", "panel-feedback", () => runtime);
+    await runtime.initialize();
+    act(() => {
+      host.session.setState({ runtime, open: true, sourceReady: true });
+    });
+
+    expect(screen.queryByTestId("segmentation-sidebar-unsaved")).toBeNull();
+    expect(
+      screen.queryByText(
+        "Changes are staged locally, not saved yet. Click Submit in the top bar to save.",
+      ),
+    ).toBeNull();
+
+    // First staged mutation triggers one snackbar toast and updates the sidebar status notice.
+    act(() => {
+      runtime.store.getState().moveInstance("instance-1", "class-2");
+    });
+    expect(
+      await screen.findByText(
+        "Changes are staged locally, not saved yet. Click Submit in the top bar to save.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByTestId("segmentation-sidebar-unsaved").textContent).toBe(
+      "1 staged change not saved yet. Click Submit in the top bar.",
+    );
+
+    // Subsequent mutations increment the sidebar count without spamming duplicate toasts.
+    act(() => {
+      runtime.store.getState().deleteInstance("instance-1", "all");
+    });
+    expect(
+      screen.getAllByText(
+        "Changes are staged locally, not saved yet. Click Submit in the top bar to save.",
+      ),
+    ).toHaveLength(1);
+    expect(screen.getByTestId("segmentation-sidebar-unsaved").textContent).toBe(
+      "2 staged changes not saved yet. Click Submit in the top bar.",
+    );
+
+    // Chinese localization updates the sidebar notice cleanly.
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(screen.getByTestId("segmentation-sidebar-unsaved").textContent).toBe(
+      "有 2 项修改已暂存，尚未保存，请点击顶栏「提交」。",
+    );
+
+    // Submitting clears the sidebar notice.
+    act(() => {
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("segmentation-sidebar-unsaved")).toBeNull();
+    });
   });
 });
 
