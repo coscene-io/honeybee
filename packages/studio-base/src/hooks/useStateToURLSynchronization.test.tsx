@@ -18,7 +18,11 @@
 import { act, renderHook } from "@testing-library/react";
 import { ReactNode } from "react";
 
-import { useMessagePipeline } from "@foxglove/studio-base/components/MessagePipeline";
+import {
+  useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
+} from "@foxglove/studio-base/components/MessagePipeline";
 import { useStateToURLSynchronization } from "@foxglove/studio-base/hooks/useStateToURLSynchronization";
 import { useSyncTimeFromUrl } from "@foxglove/studio-base/hooks/useSyncTimeFromUrl";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
@@ -33,7 +37,34 @@ jest.mock("@foxglove/studio-base/util/browserSession", () => ({
 jest.mock("@foxglove/studio-base/context/CurrentLayoutContext");
 jest.mock("@foxglove/studio-base/components/MessagePipeline");
 
+function setupMockPipeline(getState: () => unknown): {
+  emit: () => void;
+} {
+  const listeners = new Set<(ctx: unknown) => void>();
+  (useMessagePipeline as jest.Mock).mockImplementation((selector) => selector(getState()));
+  (useMessagePipelineGetter as jest.Mock).mockReturnValue(getState);
+  (useMessagePipelineSubscribe as jest.Mock).mockReturnValue((listener: (ctx: unknown) => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  });
+  return {
+    emit() {
+      const state = getState();
+      for (const listener of listeners) {
+        listener(state);
+      }
+    },
+  };
+}
+
 describe("useStateToURLSynchronization", () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
   it.each([
     { capabilities: [], presence: PlayerPresence.NOT_PRESENT },
     { capabilities: [], presence: PlayerPresence.INITIALIZING },
@@ -45,11 +76,9 @@ describe("useStateToURLSynchronization", () => {
     const originalUrl =
       "http://localhost/viz?ds=coscene-data-platform&ds.key=record&layoutId=layout&time=2025-04-07T02%3A08%3A22.721000000Z#detail";
     window.history.replaceState(undefined, "", originalUrl);
-    (useMessagePipeline as jest.Mock).mockImplementation((selector) =>
-      selector({
-        playerState: { activeData: undefined, capabilities, presence },
-      }),
-    );
+    setupMockPipeline(() => ({
+      playerState: { activeData: undefined, capabilities, presence },
+    }));
     renderHook(useStateToURLSynchronization, {
       wrapper: ({ children }) => <EventsProvider>{children}</EventsProvider>,
     });
@@ -61,9 +90,7 @@ describe("useStateToURLSynchronization", () => {
       "http://localhost/viz?ds=coscene-websocket&ds.key=live&time=2025-04-07T02%3A08%3A22.721000000Z#detail";
     window.history.replaceState(undefined, "", originalUrl);
     let presence = PlayerPresence.INITIALIZING;
-    (useMessagePipeline as jest.Mock).mockImplementation((selector) =>
-      selector({ playerState: { capabilities: [], presence } }),
-    );
+    setupMockPipeline(() => ({ playerState: { capabilities: [], presence } }));
     const { rerender } = renderHook(useStateToURLSynchronization);
     expect(window.location.href).toBe(originalUrl);
     presence = PlayerPresence.PRESENT;
@@ -76,15 +103,13 @@ describe("useStateToURLSynchronization", () => {
   it("does not apply a discarded live-source seek to a later recording", () => {
     window.history.replaceState(undefined, "", "http://localhost/viz?time=1970-01-01T00:00:01Z");
     const state: { seekPlayback?: jest.Mock } = {};
-    (useMessagePipeline as jest.Mock).mockImplementation((selector) =>
-      selector({
-        playerState: {
-          presence: PlayerPresence.PRESENT,
-          capabilities: state.seekPlayback == undefined ? [] : ["playbackControl"],
-        },
-        seekPlayback: state.seekPlayback,
-      }),
-    );
+    setupMockPipeline(() => ({
+      playerState: {
+        presence: PlayerPresence.PRESENT,
+        capabilities: state.seekPlayback == undefined ? [] : ["playbackControl"],
+      },
+      seekPlayback: state.seekPlayback,
+    }));
     const { rerender } = renderHook(() => {
       useSyncTimeFromUrl({ time: { sec: 1, nsec: 0 } });
       useStateToURLSynchronization();
@@ -98,15 +123,13 @@ describe("useStateToURLSynchronization", () => {
   it("applies the launch seek once when an initializing recording becomes ready", () => {
     const seekPlayback = jest.fn();
     let presence = PlayerPresence.INITIALIZING;
-    (useMessagePipeline as jest.Mock).mockImplementation((selector) =>
-      selector({
-        playerState: {
-          presence,
-          capabilities: presence === PlayerPresence.PRESENT ? ["playbackControl"] : [],
-        },
-        seekPlayback: presence === PlayerPresence.PRESENT ? seekPlayback : undefined,
-      }),
-    );
+    setupMockPipeline(() => ({
+      playerState: {
+        presence,
+        capabilities: presence === PlayerPresence.PRESENT ? ["playbackControl"] : [],
+      },
+      seekPlayback: presence === PlayerPresence.PRESENT ? seekPlayback : undefined,
+    }));
     const target = { time: { sec: 1, nsec: 0 } };
     const { rerender } = renderHook(() => {
       useSyncTimeFromUrl(target);
@@ -124,20 +147,18 @@ describe("useStateToURLSynchronization", () => {
     window.history.replaceState(undefined, "", "http://localhost/");
     const spy = jest.spyOn(window.history, "replaceState");
 
-    (useMessagePipeline as jest.Mock).mockImplementation((selector) =>
-      selector({
-        playerState: {
-          activeData: {
-            currentTime: { sec: 1, nsec: 1 },
-          },
-          capabilities: ["playbackControl"],
-          urlState: {
-            sourceId: "test-source",
-            parameters: { a: "one", b: "two" },
-          },
+    setupMockPipeline(() => ({
+      playerState: {
+        activeData: {
+          currentTime: { sec: 1, nsec: 1 },
         },
-      }),
-    );
+        capabilities: ["playbackControl"],
+        urlState: {
+          sourceId: "test-source",
+          parameters: { a: "one", b: "two" },
+        },
+      },
+    }));
 
     const wrapper = ({ children }: { children: ReactNode }) => (
       <EventsProvider>{children}</EventsProvider>
@@ -151,6 +172,111 @@ describe("useStateToURLSynchronization", () => {
       "http://localhost/?time=1970-01-01T00%3A00%3A01.000000001Z",
     );
   });
+
+  it("debounces subscribed currentTime updates at 500ms with maxWait without re-rendering", () => {
+    jest.useFakeTimers();
+    window.history.replaceState(undefined, "", "http://localhost/");
+    let currentTime = { sec: 1, nsec: 0 };
+    const pipeline = setupMockPipeline(() => ({
+      playerState: {
+        activeData: { currentTime },
+        capabilities: ["playbackControl"],
+        presence: PlayerPresence.PRESENT,
+      },
+    }));
+
+    let renderCount = 0;
+    const { unmount } = renderHook(() => {
+      renderCount += 1;
+      useStateToURLSynchronization();
+    });
+
+    expect(renderCount).toBe(1);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 1, nsec: 0 });
+
+    // Continuous ticks every 200ms should flush at 500ms via maxWait without causing re-renders.
+    currentTime = { sec: 2, nsec: 0 };
+    pipeline.emit();
+    jest.advanceTimersByTime(200);
+    currentTime = { sec: 3, nsec: 0 };
+    pipeline.emit();
+    jest.advanceTimersByTime(200);
+    currentTime = { sec: 4, nsec: 0 };
+    pipeline.emit();
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 1, nsec: 0 });
+
+    jest.advanceTimersByTime(100);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 4, nsec: 0 });
+    expect(renderCount).toBe(1);
+
+    // Trailing debounce after a single tick flushes after 500ms.
+    currentTime = { sec: 5, nsec: 0 };
+    pipeline.emit();
+    jest.advanceTimersByTime(499);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 4, nsec: 0 });
+    jest.advanceTimersByTime(1);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 5, nsec: 0 });
+    expect(renderCount).toBe(1);
+
+    // Unmount cancels pending updates.
+    currentTime = { sec: 6, nsec: 0 };
+    pipeline.emit();
+    unmount();
+    jest.advanceTimersByTime(500);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 5, nsec: 0 });
+  });
+
+  it("preserves pending 500ms debounce and avoids redundant history.replaceState on PRESENT <-> BUFFERING transitions", () => {
+    jest.useFakeTimers();
+    window.history.replaceState(undefined, "", "http://localhost/");
+    let currentTime: { sec: number; nsec: number } | undefined = { sec: 1, nsec: 0 };
+    let presence = PlayerPresence.PRESENT;
+    const pipeline = setupMockPipeline(() => ({
+      playerState: {
+        activeData: currentTime == undefined ? undefined : { currentTime },
+        capabilities: ["playbackControl"],
+        presence,
+      },
+    }));
+
+    const replaceStateSpy = jest.spyOn(window.history, "replaceState");
+    const { rerender } = renderHook(useStateToURLSynchronization);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    replaceStateSpy.mockClear();
+
+    // Flipping PRESENT -> BUFFERING -> PRESENT when currentTime has not changed should not spam replaceState.
+    presence = PlayerPresence.BUFFERING;
+    rerender();
+    presence = PlayerPresence.PRESENT;
+    rerender();
+    expect(replaceStateSpy).not.toHaveBeenCalled();
+
+    // Flipping PRESENT -> BUFFERING -> PRESENT while a 500ms debounce is pending must preserve the timer.
+    currentTime = { sec: 2, nsec: 0 };
+    pipeline.emit();
+    jest.advanceTimersByTime(200);
+    presence = PlayerPresence.BUFFERING;
+    rerender();
+    jest.advanceTimersByTime(100);
+    presence = PlayerPresence.PRESENT;
+    rerender();
+    expect(replaceStateSpy).not.toHaveBeenCalled();
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 1, nsec: 0 });
+
+    jest.advanceTimersByTime(200);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 2, nsec: 0 });
+
+    // Dropping currentTime to undefined while canSeek stays true clears lastSyncedTime so the next
+    // defined timestamp syncs immediately.
+    replaceStateSpy.mockClear();
+    currentTime = undefined;
+    pipeline.emit();
+    currentTime = { sec: 10, nsec: 0 };
+    pipeline.emit();
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    expect(parseAppURLState(new URL(window.location.href))?.time).toEqual({ sec: 10, nsec: 0 });
+  });
 });
 
 it("captures the latest position on a session boundary and does not erase it during teardown", () => {
@@ -160,11 +286,9 @@ it("captures the latest position on a session boundary and does not erase it dur
   window.history.replaceState(undefined, "", "/viz?ds.key=record&layoutId=layout#panel");
   let currentTime = { sec: 1, nsec: 0 };
   let capabilities = ["playbackControl"];
-  (useMessagePipeline as jest.Mock).mockImplementation((selector) =>
-    selector({
-      playerState: { activeData: { currentTime }, capabilities, presence: PlayerPresence.PRESENT },
-    }),
-  );
+  setupMockPipeline(() => ({
+    playerState: { activeData: { currentTime }, capabilities, presence: PlayerPresence.PRESENT },
+  }));
   const { rerender } = renderHook(useStateToURLSynchronization);
   currentTime = { sec: 5, nsec: 123 };
   rerender();

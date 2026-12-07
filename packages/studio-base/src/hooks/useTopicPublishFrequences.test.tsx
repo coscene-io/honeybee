@@ -93,4 +93,101 @@ describe("useTopicPublishFrequencies", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("keeps referential stability and avoids re-renders when currentTime ticks on a static source", () => {
+    const sharedStats = new Map([
+      [
+        "topic_a",
+        {
+          numMessages: 10,
+          firstMessageTime: { sec: 1, nsec: 0 },
+          lastMessageTime: { sec: 5, nsec: 0 },
+        },
+      ],
+    ]);
+    const capabilities = [PlayerCapabilities.playbackControl];
+    const startTime = { sec: 0, nsec: 0 };
+    const endTime = { sec: 10, nsec: 0 };
+    let currentTime = { sec: 2, nsec: 0 };
+    let renderCount = 0;
+
+    const { result, rerender } = renderHook(
+      () => {
+        renderCount++;
+        return useTopicPublishFrequencies();
+      },
+      {
+        wrapper: ({ children }) => (
+          <MockMessagePipelineProvider
+            activeData={{ currentTime, startTime, endTime, topicStats: sharedStats }}
+            capabilities={capabilities}
+          >
+            {children}
+          </MockMessagePipelineProvider>
+        ),
+      },
+    );
+
+    const firstFrequencies = result.current;
+    expect(firstFrequencies).toStrictEqual({ topic_a: 2.25 });
+    const rendersAfterMount = renderCount;
+
+    currentTime = { sec: 3, nsec: 0 };
+    rerender();
+    currentTime = { sec: 4, nsec: 0 };
+    rerender();
+
+    // Wrapper rerenders re-invoke the hook, but the returned map identity never churns
+    // and MessagePipeline store updates from currentTime alone trigger 0 extra store renders.
+    expect(result.current).toBe(firstFrequencies);
+    expect(renderCount - rendersAfterMount).toBe(2);
+  });
+
+  it("throttles live source recomputation to 1 Hz", () => {
+    const nowSpy = jest.spyOn(Date, "now").mockReturnValue(1_000);
+
+    try {
+      let activeData: Partial<PlayerState["activeData"]> = {
+        currentTime: { sec: 2, nsec: 0 },
+        endTime: { sec: 10, nsec: 0 },
+        startTime: { sec: 0, nsec: 0 },
+        topicStats: new Map([["topic_a", { numMessages: 10 }]]),
+      };
+
+      const { result, rerender } = renderHook(useTopicPublishFrequencies, {
+        wrapper: ({ children }) => (
+          <MockMessagePipelineProvider activeData={activeData}>
+            {children}
+          </MockMessagePipelineProvider>
+        ),
+      });
+
+      const initialResult = result.current;
+      expect(initialResult).toStrictEqual({});
+
+      // Within the 1s throttle window, returns the previous reference without recomputing.
+      nowSpy.mockReturnValue(1_500);
+      activeData = {
+        currentTime: { sec: 2, nsec: 500_000_000 },
+        endTime: { sec: 10, nsec: 0 },
+        startTime: { sec: 0, nsec: 0 },
+        topicStats: new Map([["topic_a", { numMessages: 15 }]]),
+      };
+      rerender();
+      expect(result.current).toBe(initialResult);
+
+      // Once >= 1000ms has elapsed, recomputes live frequencies.
+      nowSpy.mockReturnValue(2_000);
+      activeData = {
+        currentTime: { sec: 3, nsec: 0 },
+        endTime: { sec: 10, nsec: 0 },
+        startTime: { sec: 0, nsec: 0 },
+        topicStats: new Map([["topic_a", { numMessages: 20 }]]),
+      };
+      rerender();
+      expect(result.current).toStrictEqual({ topic_a: 10 });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

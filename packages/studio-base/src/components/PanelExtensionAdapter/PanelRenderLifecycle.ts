@@ -18,7 +18,6 @@ export class PanelRenderLifecycle {
   readonly #getInput: () => BuilderRenderStateInput;
   readonly #pauseFrame: () => () => void;
   readonly #onError: (error: unknown) => void;
-  readonly #onSlowRender: (state: "busy" | "idle") => void;
   readonly #buildRenderState = initRenderStateBuilder();
   #active = true;
   #ready = false;
@@ -33,12 +32,10 @@ export class PanelRenderLifecycle {
     getInput: () => BuilderRenderStateInput;
     pauseFrame: () => () => void;
     onError: (error: unknown) => void;
-    onSlowRender: (state: "busy" | "idle") => void;
   }) {
     this.#getInput = args.getInput;
     this.#pauseFrame = args.pauseFrame;
     this.#onError = args.onError;
-    this.#onSlowRender = args.onSlowRender;
   }
 
   public isActive(): boolean {
@@ -65,11 +62,7 @@ export class PanelRenderLifecycle {
       return;
     }
     this.#pending = true;
-    if (!this.#ready || !this.#handler || this.#scheduled) {
-      return;
-    }
-    if (this.#token) {
-      this.#onSlowRender("busy");
+    if (!this.#ready || !this.#handler || this.#scheduled || this.#token) {
       return;
     }
     this.#scheduled = true;
@@ -105,7 +98,6 @@ export class PanelRenderLifecycle {
       const state =
         this.#buildRenderState(this.#getInput()) ?? (this.#force ? this.#lastState : undefined);
       this.#force = false;
-      this.#onSlowRender("idle");
       if (!state) {
         return;
       }

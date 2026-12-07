@@ -2404,4 +2404,124 @@ describe("UserScriptPlayer", () => {
       expect(callCount("transform")).toBe(2);
     });
   });
+
+  describe("setPlaybackSyncBridge", () => {
+    it("forwards setMultiTopicRangeReader and defensively excludes UserScript output topics", async () => {
+      const fakePlayer = new FakePlayer();
+      let attachedBridge: Parameters<NonNullable<UserScriptPlayer["setPlaybackSyncBridge"]>>[0];
+      Object.assign(fakePlayer, {
+        setPlaybackSyncBridge: jest.fn(
+          (bridge: Parameters<NonNullable<UserScriptPlayer["setPlaybackSyncBridge"]>>[0]) => {
+            attachedBridge = bridge;
+            return bridge != undefined;
+          },
+        ),
+      });
+
+      const userScriptPlayer = new UserScriptPlayer(fakePlayer, defaultUserScriptActions);
+      const outputTopic = `${DEFAULT_STUDIO_SCRIPT_PREFIX}1`;
+      await userScriptPlayer.setUserScripts({
+        script1: { name: outputTopic, sourceCode: nodeUserCode },
+      });
+      userScriptPlayer.setSubscriptions([{ topic: outputTopic }]);
+      const [done] = setListenerHelper(userScriptPlayer);
+      await fakePlayer.emit({
+        activeData: {
+          ...basicPlayerState,
+          messages: [upstreamFirst],
+          currentTime: upstreamFirst.receiveTime,
+          topics: [{ name: "/np_input", schemaName: "std_msgs/Header" }],
+          datatypes: new Map(
+            Object.entries({ foo: { definitions: [] }, "std_msgs/Header": { definitions: [] } }),
+          ),
+        },
+      });
+      await done;
+
+      type RangeReader = Parameters<
+        NonNullable<
+          NonNullable<
+            Parameters<NonNullable<UserScriptPlayer["setPlaybackSyncBridge"]>>[0]
+          >["setMultiTopicRangeReader"]
+        >
+      >[0];
+      let registeredReader: RangeReader;
+      const excludedTopicsCalls: ReadonlySet<string>[] = [];
+
+      const attached = userScriptPlayer.setPlaybackSyncBridge({
+        isActive: () => true,
+        getManagedVideoTopics: () => new Set(["/cam0", outputTopic]),
+        getLookaheadConfig: () => ({
+          maxSlots: 3,
+          maxWallAheadMs: 250,
+          maxInflightChunks: 16,
+          maxLookaheadMsgs: 1000,
+          maxLookaheadBytes: 1024 * 1024,
+          targetCommitIntervalMs: 16.7,
+          effectiveSpeed: 1,
+        }),
+        setExcludedTopics: (topics) => {
+          excludedTopicsCalls.push(topics);
+        },
+        setMultiTopicRangeReader: (reader) => {
+          registeredReader = reader;
+        },
+        onDiscontinuity: () => 1,
+        onSeekBackfill: () => {},
+        onSpeedChange: () => ({ needsRewind: false }),
+        onPlaybackStateChange: () => {},
+        planNextTarget: ({ untilTimeNs }) => untilTimeNs,
+        pushLookaheadMessages: () => {},
+        preparePresentation: async (args) => ({
+          action: "commit",
+          commitId: 1,
+          targetTimeNs: args.proposedTargetTimeNs,
+          effectiveSpeed: args.targetSpeed,
+        }),
+      });
+      expect(attached).toBe(true);
+      expect(attachedBridge).toBeDefined();
+      expect(excludedTopicsCalls.at(-1)?.has(outputTopic)).toBe(true);
+
+      const underlyingCalls: string[][] = [];
+      const cam0Msg: MessageEvent = {
+        topic: "/cam0",
+        schemaName: "foxglove.CompressedVideo",
+        receiveTime: { sec: 1, nsec: 0 },
+        sizeInBytes: 16,
+        message: { data: new Uint8Array([0, 0, 0, 1, 0x65]) },
+      };
+      attachedBridge!.setMultiTopicRangeReader?.(async (args) => {
+        underlyingCalls.push([...args.topics]);
+        return args.topics.includes("/cam0") ? [cam0Msg] : [];
+      });
+      expect(registeredReader).toBeDefined();
+
+      const abortController = new AbortController();
+      // Mixed request: UserScript output topic is filtered out before hitting underlying reader.
+      const mixed = await registeredReader!({
+        topics: ["/cam0", outputTopic],
+        start: { sec: 0, nsec: 0 },
+        end: { sec: 2, nsec: 0 },
+        abortSignal: abortController.signal,
+      });
+      expect(underlyingCalls).toEqual([["/cam0"]]);
+      expect(mixed).toEqual([cam0Msg]);
+
+      // Request containing ONLY UserScript output topics returns [] without calling underlying reader.
+      const outputOnly = await registeredReader!({
+        topics: [outputTopic],
+        start: { sec: 0, nsec: 0 },
+        end: { sec: 2, nsec: 0 },
+        abortSignal: abortController.signal,
+      });
+      expect(underlyingCalls).toEqual([["/cam0"]]);
+      expect(outputOnly).toEqual([]);
+
+      // Detaching clears the registered range reader.
+      userScriptPlayer.setPlaybackSyncBridge(undefined);
+      expect(registeredReader).toBeUndefined();
+      await userScriptPlayer.close();
+    });
+  });
 });

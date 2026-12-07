@@ -821,4 +821,53 @@ describe("BufferedIterableSource", () => {
     await messageIterator.return?.();
     expect(messageIteratorCount).toEqual(1);
   });
+
+  it("exposes hasBufferedResult(), isProducerDone(), and emits dataAvailable for non-blocking lookahead drain", async () => {
+    const source = new TestSource();
+    const bufferedSource = new BufferedIterableSource(source);
+    await bufferedSource.initialize();
+
+    let dataAvailableEvents = 0;
+    bufferedSource.on("dataAvailable", () => {
+      dataAvailableEvents++;
+    });
+
+    source.messageIterator = async function* messageIterator(
+      _args: MessageIteratorArgs,
+    ): AsyncIterableIterator<Readonly<IteratorResult>> {
+      for (let i = 0; i < 4; i++) {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "cam",
+            receiveTime: { sec: i, nsec: 0 },
+            message: undefined,
+            sizeInBytes: 10,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+      }
+    };
+
+    const iter = bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+    });
+
+    // Allow producer microtasks to enqueue into cache.
+    for (let i = 0; i < 10 && !bufferedSource.hasBufferedResult(); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(bufferedSource.hasBufferedResult()).toBe(true);
+    expect(dataAvailableEvents).toBeGreaterThanOrEqual(1);
+
+    // Drain all 4 messages without blocking.
+    for (let i = 0; i < 4; i++) {
+      const next = await iter.next();
+      expect(next.done).toBe(false);
+    }
+    const end = await iter.next();
+    expect(end.done).toBe(true);
+    expect(bufferedSource.hasBufferedResult()).toBe(false);
+    expect(bufferedSource.isProducerDone()).toBe(true);
+  });
 });

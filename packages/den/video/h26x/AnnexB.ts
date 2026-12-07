@@ -56,7 +56,31 @@ export function getFirstNaluOfType(
  * given buffer, starting at the given offset.
  */
 export function findNextStartCode(data: ArrayLike<number>, start: number): number {
-  let i = start;
+  const from = start < 0 ? 0 : start;
+  if (from >= data.length - 3) {
+    return data.length;
+  }
+
+  if (data instanceof Uint8Array) {
+    let idx = data.indexOf(1, from + 2);
+    while (idx !== -1) {
+      if (data[idx - 1] === 0 && data[idx - 2] === 0) {
+        if (idx - 3 >= from && data[idx - 3] === 0) {
+          return idx - 3;
+        }
+        // Preserve exact parity with `while (i < data.length - 3)` for a 3-byte start code.
+        if (idx < data.length - 1) {
+          return idx - 2;
+        }
+        return data.length;
+      }
+      // Since data[idx] === 1, the earliest next `0x00 0x00 0x01` has its `0x01` at idx + 3.
+      idx = data.indexOf(1, idx + 3);
+    }
+    return data.length;
+  }
+
+  let i = from;
   while (i < data.length - 3) {
     const isStartCode3Bytes = data[i + 0] === 0 && data[i + 1] === 0 && data[i + 2] === 1;
     if (isStartCode3Bytes) {
@@ -81,7 +105,29 @@ export function findNextStartCode(data: ArrayLike<number>, start: number): numbe
  * given buffer, starting at the given offset.
  */
 export function findNextStartCodeEnd(data: ArrayLike<number>, start: number): number {
-  let i = start;
+  const from = start < 0 ? 0 : start;
+  if (from >= data.length - 3) {
+    return data.length;
+  }
+
+  if (data instanceof Uint8Array) {
+    let idx = data.indexOf(1, from + 2);
+    while (idx !== -1) {
+      if (data[idx - 1] === 0 && data[idx - 2] === 0) {
+        if (idx - 3 >= from && data[idx - 3] === 0) {
+          return idx + 1;
+        }
+        if (idx < data.length - 1) {
+          return idx + 1;
+        }
+        return data.length;
+      }
+      idx = data.indexOf(1, idx + 3);
+    }
+    return data.length;
+  }
+
+  let i = from;
   while (i < data.length - 3) {
     const isStartCode3Bytes = data[i + 0] === 0 && data[i + 1] === 0 && data[i + 2] === 1;
     if (isStartCode3Bytes) {

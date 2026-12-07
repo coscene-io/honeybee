@@ -245,7 +245,6 @@ export const segmentation = {
   loading: "Loading…",
   loadingAnnotations: "Loading annotations…",
   loadingCapabilities: "Loading the model's propagation capabilities…",
-  loadingExistingAnnotations: "Loading existing annotations",
   lockFollowing: "The view follows the latest result. Everything else is locked until you stop.",
   lockPreparing: "Preparing the video and model. The first frame usually takes 10–20 seconds…",
   lockRunning_one: "Propagating live · {{count}} frame received",

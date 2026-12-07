@@ -182,3 +182,58 @@ describe("formatTime.formatSourceTime", () => {
     expect(formatTime.formatSourceTime(stamp, "UTC")).toBe(formatTime.format(stamp, "UTC"));
   });
 });
+
+describe("formatTime integer-second cache", () => {
+  it("formats sub-second timestamps consistently within a cached second and across rollovers", () => {
+    expect(formatTime.format({ sec: 1700000000, nsec: 0 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.000 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 5_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.005 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 99_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.099 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 99_999_999 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.100 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 999_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.999 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 1_234_567_890 }, "UTC")).toBe(
+      "2023-11-14 10:13:21.234 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 5_000_000 }, "America/Los_Angeles")).toBe(
+      "2023-11-14 2:13:20.005 PM PST",
+    );
+    expect(formatTime.formatTime({ sec: 1700000000, nsec: 42_000_000 }, "Asia/Shanghai")).toBe(
+      "6:13:20.042 AM CST",
+    );
+  });
+
+  it("remains accurate across cache eviction beyond 64 distinct seconds", () => {
+    const baseSec = 1700000100;
+    for (let i = 0; i < 80; i++) {
+      const stamp = { sec: baseSec + i, nsec: (i % 10) * 100_000_000 };
+      const expected = `${formatTime.formatDate(stamp, "UTC")} ${formatTime.formatTime(stamp, "UTC")}`;
+      expect(formatTime.format(stamp, "UTC")).toBe(expected);
+    }
+    expect(formatTime.format({ sec: baseSec, nsec: 123_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:15:00.123 PM UTC",
+    );
+  });
+
+  it("preserves negative timestamp error guards", () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(formatTime.formatDate({ sec: -1, nsec: 0 }, "UTC")).toBe("(invalid negative time)");
+      expect(formatTime.formatTime({ sec: 0, nsec: -1 }, "UTC")).toBe("(invalid negative time)");
+      expect(formatTime.format({ sec: -1, nsec: 0 }, "UTC")).toBe(
+        "(invalid negative time) (invalid negative time)",
+      );
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});

@@ -24,6 +24,10 @@ import Panel from "@foxglove/studio-base/components/Panel";
 import { usePanelContext } from "@foxglove/studio-base/components/PanelContext";
 import { UnconnectedPanelLayout } from "@foxglove/studio-base/components/PanelLayout";
 import Stack from "@foxglove/studio-base/components/Stack";
+import {
+  TabVisibilityContext,
+  useTabVisible,
+} from "@foxglove/studio-base/context/TabVisibilityContext";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 import {
   DraggingTabPanelState,
@@ -72,6 +76,7 @@ type Props = { config: Config; saveConfig: SaveConfig<Config> };
 
 function Tab({ config, saveConfig }: Props) {
   const { id: panelId, hasFullscreenDescendant } = usePanelContext();
+  const parentVisible = useTabVisible();
   const { classes } = useStyles();
 
   const { tabs, activeTabIdx } = config;
@@ -179,28 +184,32 @@ function Tab({ config, saveConfig }: Props) {
                   isActive ? classes.visibleTab : classes.hiddenTab
                 }`}
               >
-                {tabLayout != undefined ? (
-                  <TabDndContext.Provider value={{ preventTabDrop: preventTabDrop && isActive }}>
-                    <UnconnectedPanelLayout
-                      layout={tabLayout}
-                      onChange={tabLayoutChangeHandlers[tabIndex]!}
-                      tabId={panelId}
-                    />
-                  </TabDndContext.Provider>
-                ) : (
-                  <EmptyPanelLayout tabId={panelId} />
-                )}
+                <TabVisibilityContext.Provider value={parentVisible && isActive}>
+                  {tabLayout != undefined ? (
+                    <TabDndContext.Provider value={{ preventTabDrop: preventTabDrop && isActive }}>
+                      <UnconnectedPanelLayout
+                        layout={tabLayout}
+                        onChange={tabLayoutChangeHandlers[tabIndex]!}
+                        tabId={panelId}
+                      />
+                    </TabDndContext.Provider>
+                  ) : (
+                    <EmptyPanelLayout tabId={panelId} />
+                  )}
+                </TabVisibilityContext.Provider>
               </div>
             );
           })
         ) : activeLayout != undefined ? (
-          <TabDndContext.Provider value={{ preventTabDrop }}>
-            <UnconnectedPanelLayout
-              layout={activeLayout}
-              onChange={activeTabLayoutChangeHandler ?? (() => undefined)}
-              tabId={panelId}
-            />
-          </TabDndContext.Provider>
+          <TabVisibilityContext.Provider value={parentVisible}>
+            <TabDndContext.Provider value={{ preventTabDrop }}>
+              <UnconnectedPanelLayout
+                layout={activeLayout}
+                onChange={activeTabLayoutChangeHandler ?? (() => undefined)}
+                tabId={panelId}
+              />
+            </TabDndContext.Provider>
+          </TabVisibilityContext.Provider>
         ) : (
           <EmptyPanelLayout tabId={panelId} />
         )}

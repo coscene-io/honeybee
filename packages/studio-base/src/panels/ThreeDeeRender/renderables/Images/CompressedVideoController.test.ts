@@ -1242,4 +1242,33 @@ describe("awaited video tick scheduling", () => {
       expect(tick.every((event) => Array.isArray(event.message.data))).toBe(true);
     },
   );
+
+  it("reuses diagnostics.inspect() NAL metadata on hot path without redundant H264.IsKeyframe rescans", async () => {
+    jest.restoreAllMocks();
+    const session = new PlaybackDiagnostics();
+    const isKeyframeSpy = jest.spyOn(H264, "IsKeyframe");
+    const { controller, display } = setup({ session, panelId: "p0" });
+
+    const key = frame(1_000_000_000, "key");
+    key.message.data = Uint8Array.of(0, 0, 0, 1, 0x65, 0xb0);
+    const delta = frame(1_033_000_000, "delta");
+    delta.message.data = Uint8Array.of(0, 0, 0, 1, 0x41, 0xa0);
+
+    await controller.enqueueVideoFrames([key, delta]);
+
+    // diagnostics.inspect() parsed each packet once; CompressedVideoController reused the result
+    // without calling H264.IsKeyframe() again AND forwarded pre-parsed metadata via getFrameInfo!
+    expect(isKeyframeSpy).toHaveBeenCalledTimes(0);
+    expect(display).toHaveBeenCalledTimes(1);
+    const [displayedFrames, , displayOptions] = display.mock.calls[0]!;
+    expect(displayOptions?.getFrameInfo?.(displayedFrames[0]!)).toEqual({
+      type: "key",
+      mayNeedRewrite: true,
+    });
+    expect(displayOptions?.getFrameInfo?.(displayedFrames[1]!)).toEqual({
+      type: "delta",
+      mayNeedRewrite: false,
+    });
+    controller.dispose();
+  });
 });

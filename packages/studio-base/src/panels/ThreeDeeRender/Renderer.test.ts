@@ -1051,4 +1051,35 @@ describe("Renderer.handleAllFramesMessages behavior", () => {
     expect(renderer.isPlaybackStopped()).toBe(true);
     renderer.dispose();
   });
+
+  it("handles webglcontextlost and webglcontextrestored on the canvas and cleans up listeners on dispose", () => {
+    const renderer = new Renderer({ ...defaultRendererProps, canvas });
+    const gl = renderer.gl as unknown as { render: jest.Mock; clear: jest.Mock };
+    const queueSpy = jest.spyOn(renderer, "queueAnimationFrame");
+
+    gl.render.mockClear();
+    gl.clear.mockClear();
+
+    const lostEvent = new Event("webglcontextlost", { cancelable: true });
+    canvas.dispatchEvent(lostEvent);
+    expect(lostEvent.defaultPrevented).toBe(true);
+
+    // While WebGL context is lost, animationFrame skips WebGL rendering safely
+    renderer.animationFrame();
+    expect(gl.clear).not.toHaveBeenCalled();
+    expect(gl.render).not.toHaveBeenCalled();
+
+    // Context restore clears lost flag and queues a fresh animation frame
+    canvas.dispatchEvent(new Event("webglcontextrestored"));
+    expect(queueSpy).toHaveBeenCalledTimes(1);
+    renderer.animationFrame();
+    expect(gl.clear).toHaveBeenCalledTimes(1);
+    expect(gl.render).toHaveBeenCalledTimes(1);
+
+    // After dispose, context listeners are removed
+    queueSpy.mockClear();
+    renderer.dispose();
+    canvas.dispatchEvent(new Event("webglcontextrestored"));
+    expect(queueSpy).not.toHaveBeenCalled();
+  });
 });

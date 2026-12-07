@@ -7,7 +7,9 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { Profiler, useContext, useEffect } from "react";
 
+import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
 
@@ -411,5 +413,117 @@ describe("Slider", () => {
     });
 
     expect(screen.queryByTestId("playback-current-time-indicator")).toBeNull();
+  });
+
+  it("updates indicator position imperatively without re-rendering and handles viewport boundary crossings", () => {
+    type MockPipelineStore = NonNullable<React.ContextType<typeof ContextInternal>>;
+    type MockSetPropsDispatch = (action: {
+      type: "set-mock-props";
+      mockProps: {
+        startTime: { sec: number; nsec: number };
+        endTime: { sec: number; nsec: number };
+        currentTime: { sec: number; nsec: number };
+      };
+    }) => void;
+
+    let pipelineStore: MockPipelineStore | undefined;
+    function StoreProbe(): ReactNull {
+      const store = useContext(ContextInternal);
+      useEffect(() => {
+        pipelineStore = store;
+      }, [store]);
+      return ReactNull;
+    }
+
+    const onRender = jest.fn();
+    const startTime = { sec: 100, nsec: 0 };
+    const endTime = { sec: 110, nsec: 0 };
+    const initialViewport: TimelineViewport = {
+      totalStartSec: 0,
+      totalEndSec: 10,
+      visibleStartSec: 2,
+      visibleEndSec: 8,
+    };
+
+    const makeTree = (viewport: TimelineViewport) => (
+      <ThemeProvider isDark>
+        <MockMessagePipelineProvider
+          startTime={startTime}
+          currentTime={{ sec: 105, nsec: 0 }}
+          endTime={endTime}
+        >
+          <StoreProbe />
+          <Profiler id="slider" onRender={onRender}>
+            <Slider cursor="pointer" onChange={jest.fn()} viewport={viewport} />
+          </Profiler>
+        </MockMessagePipelineProvider>
+      </ThemeProvider>
+    );
+
+    const { rerender } = render(makeTree(initialViewport));
+    expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("50%");
+    const rendersAfterMount = onRender.mock.calls.length;
+
+    const dispatchTime = (sec: number) => {
+      (pipelineStore!.getState().dispatch as unknown as MockSetPropsDispatch)({
+        type: "set-mock-props",
+        mockProps: {
+          startTime,
+          endTime,
+          currentTime: { sec, nsec: 0 },
+        },
+      });
+    };
+
+    // Moving inside the visible range updates style.left imperatively with zero React re-renders.
+    act(() => {
+      dispatchTime(108);
+    });
+    expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("100%");
+    expect(onRender).toHaveBeenCalledTimes(rendersAfterMount);
+
+    // Crossing outside [0, 1] hides the indicator.
+    act(() => {
+      dispatchTime(109);
+    });
+    expect(screen.queryByTestId("playback-current-time-indicator")).toBeNull();
+
+    // Crossing back inside remounts at the exact new position.
+    act(() => {
+      dispatchTime(105);
+    });
+    expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("50%");
+
+    // Changing viewport while paused updates indicator.style.left via useLayoutEffect.
+    rerender(
+      makeTree({
+        totalStartSec: 0,
+        totalEndSec: 10,
+        visibleStartSec: 4,
+        visibleEndSec: 8,
+      }),
+    );
+    expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("25%");
+
+    // Panning viewport past the current time hides it and panning back restores exact left%.
+    rerender(
+      makeTree({
+        totalStartSec: 0,
+        totalEndSec: 10,
+        visibleStartSec: 6,
+        visibleEndSec: 10,
+      }),
+    );
+    expect(screen.queryByTestId("playback-current-time-indicator")).toBeNull();
+
+    rerender(
+      makeTree({
+        totalStartSec: 0,
+        totalEndSec: 10,
+        visibleStartSec: 4,
+        visibleEndSec: 8,
+      }),
+    );
+    expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("25%");
   });
 });

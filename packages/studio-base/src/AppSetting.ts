@@ -58,6 +58,8 @@ export enum AppSetting {
   REQUEST_WINDOW = "requestWindow",
   READ_AHEAD_DURATION = "readAheadDuration",
   PLAYBACK_SPILL_CACHE_ENABLED = "playback.spillCacheEnabled",
+  SYNC_PLAYBACK_PIPELINE_ENABLED = "playback.syncVideoPipelineEnabled",
+  VIDEO_H264_HARDWARE_ACCELERATION = "playback.videoH264HardwareAcceleration",
   MANIFEST_STORAGE_SOURCE = "manifestStorageSource",
 
   // Remote Config

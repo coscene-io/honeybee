@@ -5,7 +5,15 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import type { Player, SubscribeMessageRangeArgs } from "@foxglove/studio-base/players/types";
+import FakePlayer from "@foxglove/studio-base/components/MessagePipeline/FakePlayer";
+import { TopicAliasingPlayer } from "@foxglove/studio-base/players/TopicAliasingPlayer/TopicAliasingPlayer";
+import UserScriptPlayer from "@foxglove/studio-base/players/UserScriptPlayer";
+import { PlayerCapabilities, PlayerPresence } from "@foxglove/studio-base/players/types";
+import type {
+  Player,
+  PlayerState,
+  SubscribeMessageRangeArgs,
+} from "@foxglove/studio-base/players/types";
 import type { IUrdfStorage } from "@foxglove/studio-base/services/IUrdfStorage";
 import type { S3FileService } from "@foxglove/studio-base/services/S3FileService";
 
@@ -150,5 +158,190 @@ describe("MessagePipeline store", () => {
 
     expect(close).toHaveBeenCalledTimes(1);
     expect(reOpen).not.toHaveBeenCalled();
+  });
+
+  it("keeps SyncPresentationCoordinator detached for live players wrapped in TopicAliasingPlayer + UserScriptPlayer (Bug 1)", () => {
+    const livePlayer = new FakePlayer();
+    const aliasedLive = new TopicAliasingPlayer(livePlayer);
+    const wrappedLive = new UserScriptPlayer(aliasedLive, {
+      setUserScriptDiagnostics: jest.fn(),
+      addUserScriptLogs: jest.fn(),
+      setUserScriptRosLib: jest.fn(),
+      setUserScriptTypesLib: jest.fn(),
+    });
+
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: wrappedLive,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const coordinator = store.getState().syncCoordinator!;
+    expect(coordinator).toBeDefined();
+    // Coordinator must stay detached until a real playback player attaches the bridge.
+    expect(coordinator.isTopicManaged("/cam0")).toBe(false);
+    expect(wrappedLive.setPlaybackSyncBridge(coordinator)).toBe(false);
+    expect(coordinator.isTopicManaged("/cam0")).toBe(false);
+
+    // reset() must also keep live-wrapped players detached so legacy CompressedVideoController runs.
+    store.getState().reset();
+    const resetCoordinator = store.getState().syncCoordinator!;
+    expect(resetCoordinator.isTopicManaged("/cam0")).toBe(false);
+    resetCoordinator.dispose();
+  });
+
+  it("attaches SyncPresentationCoordinator across wrappers when underlying player supports setPlaybackSyncBridge (Bug 1)", () => {
+    const playbackPlayer = new FakePlayer();
+    let attachedBridgeCount = 0;
+    Object.assign(playbackPlayer, {
+      setPlaybackSyncBridge: jest.fn((bridge: unknown) => {
+        if (bridge != undefined) {
+          attachedBridgeCount++;
+          return true;
+        }
+        return false;
+      }),
+    });
+
+    const wrappedPlayback = new UserScriptPlayer(new TopicAliasingPlayer(playbackPlayer), {
+      setUserScriptDiagnostics: jest.fn(),
+      addUserScriptLogs: jest.fn(),
+      setUserScriptRosLib: jest.fn(),
+      setUserScriptTypesLib: jest.fn(),
+    });
+
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: wrappedPlayback,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const coordinator = store.getState().syncCoordinator!;
+    expect(wrappedPlayback.setPlaybackSyncBridge(coordinator)).toBe(true);
+    coordinator.setAttachedToPlayer("attached");
+    expect(coordinator.isTopicManaged("/cam0")).toBe(true);
+
+    // reset() re-attaches cleanly to the underlying playback player.
+    store.getState().reset();
+    const resetCoordinator = store.getState().syncCoordinator!;
+    expect(attachedBridgeCount).toBe(2);
+    expect(resetCoordinator.isTopicManaged("/cam0")).toBe(true);
+    resetCoordinator.dispose();
+  });
+
+  it("manages presentedTimeStore independently of public state and clears on reset or deactivation", () => {
+    const playbackPlayer = new FakePlayer();
+    Object.assign(playbackPlayer, {
+      setPlaybackSyncBridge: jest.fn(() => true),
+    });
+
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: playbackPlayer,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const coordinator = store.getState().syncCoordinator!;
+    coordinator.setAttachedToPlayer("attached");
+    const isActiveSpy = jest.spyOn(coordinator, "isActive").mockReturnValue(true);
+    const presentedStore = store.getState().presentedTimeStore!;
+
+    const makePlayerState = (sec: number, opts?: { active?: boolean }): PlayerState => ({
+      presence: PlayerPresence.PRESENT,
+      progress: {},
+      capabilities: [PlayerCapabilities.playbackControl],
+      profile: undefined,
+      playerId: "p1",
+      activeData:
+        opts?.active !== false
+          ? {
+              messages: [],
+              totalBytesReceived: 0,
+              currentTime: { sec, nsec: 0 },
+              startTime: { sec: 0, nsec: 0 },
+              endTime: { sec: 100, nsec: 0 },
+              isPlaying: true,
+              repeatEnabled: false,
+              speed: 1,
+              lastSeekTime: 0,
+              topics: [],
+              topicStats: new Map(),
+              datatypes: new Map(),
+            }
+          : undefined,
+    });
+
+    // First activeData sets currentTime = 10s (no previous currentTime yet).
+    store.getState().dispatch({ type: "update-player-state", playerState: makePlayerState(10) });
+    expect(presentedStore.getState().presentedTime).toBeUndefined();
+    expect(store.getState().public.presentedTime).toBeUndefined();
+
+    // While staging ahead before first onPresented, presentedTimeStore latches previous currentTime.
+    store.getState().dispatch({ type: "update-player-state", playerState: makePlayerState(11) });
+    expect(presentedStore.getState().presentedTime).toEqual({ sec: 10, nsec: 0 });
+    expect(store.getState().public.presentedTime).toBeUndefined();
+
+    // Updating presentedTimeStore directly MUST NOT replace state.public or notify main store listeners.
+    const prevPublic = store.getState().public;
+    const mainStoreListener = jest.fn();
+    const unsubMain = store.subscribe(mainStoreListener);
+    presentedStore.setState({ presentedTime: { sec: 12, nsec: 500 } });
+    expect(store.getState().public).toBe(prevPublic);
+    expect(mainStoreListener).not.toHaveBeenCalled();
+    unsubMain();
+
+    // Subsequent player tick preserves presentedTimeStore while sync is active.
+    store.getState().dispatch({ type: "update-player-state", playerState: makePlayerState(13) });
+    expect(presentedStore.getState().presentedTime).toEqual({ sec: 12, nsec: 500 });
+
+    // activeData becoming undefined clears presentedTimeStore.
+    store.getState().dispatch({
+      type: "update-player-state",
+      playerState: makePlayerState(13, { active: false }),
+    });
+    expect(presentedStore.getState().presentedTime).toBeUndefined();
+
+    // Sync deactivation clears presentedTimeStore on next player state update.
+    presentedStore.setState({ presentedTime: { sec: 14, nsec: 0 } });
+    isActiveSpy.mockReturnValue(false);
+    coordinator.updateConfig({ enabled: false });
+    store.getState().dispatch({ type: "update-player-state", playerState: makePlayerState(15) });
+    expect(presentedStore.getState().presentedTime).toBeUndefined();
+    isActiveSpy.mockRestore();
+
+    // reset() clears presentedTimeStore AND preserves store instance identity for active subscribers.
+    presentedStore.setState({ presentedTime: { sec: 16, nsec: 0 } });
+    const presentedListener = jest.fn();
+    const unsubPresented = presentedStore.subscribe(presentedListener);
+    store.getState().reset();
+    expect(store.getState().presentedTimeStore).toBe(presentedStore);
+    expect(presentedStore.getState().presentedTime).toBeUndefined();
+    expect(presentedListener).toHaveBeenCalledTimes(1);
+    unsubPresented();
+    store.getState().syncCoordinator?.dispose();
+  });
+
+  it("initializes and clears reactTickTracker and renderDone on reset()", () => {
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: undefined,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const tracker = store.getState().reactTickTracker;
+    expect(tracker).toEqual({ inPlayerStateUpdate: false, reactConsumerChanged: false });
+    tracker!.inPlayerStateUpdate = true;
+    tracker!.reactConsumerChanged = true;
+    store.setState({ renderDone: () => {} });
+
+    store.getState().reset();
+    expect(store.getState().reactTickTracker).toBe(tracker);
+    expect(tracker).toEqual({ inPlayerStateUpdate: false, reactConsumerChanged: false });
+    expect(store.getState().renderDone).toBeUndefined();
+    store.getState().syncCoordinator?.dispose();
   });
 });

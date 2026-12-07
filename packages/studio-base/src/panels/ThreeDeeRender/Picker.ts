@@ -89,24 +89,29 @@ export class Picker {
   #emptyScene: THREE.Scene;
   #pixelBuffer: Uint8Array;
   #currClearColor = new THREE.Color();
-  #pickingTarget: THREE.WebGLRenderTarget;
+  #pickingTarget?: THREE.WebGLRenderTarget;
   #isDebugPass = false;
 
   public constructor(gl: THREE.WebGLRenderer, scene: THREE.Scene) {
     this.#gl = gl;
     this.#scene = scene;
 
-    // This is the PIXEL_WIDTH x PIXEL_WIDTH render target we use to do the picking
-    this.#pickingTarget = new THREE.WebGLRenderTarget(PIXEL_WIDTH, PIXEL_WIDTH, {
+    this.#pixelBuffer = new Uint8Array(4);
+    // We need to be inside of .render in order to call renderBufferDirect in
+    // renderList() so create an empty scene
+    this.#emptyScene = new THREE.Scene();
+  }
+
+  #ensurePickingTarget(): THREE.WebGLRenderTarget {
+    // Lazily allocate the offscreen picking render target on first click/pick so panels that
+    // never perform GPU picking avoid allocating an unused WebGLRenderTarget.
+    this.#pickingTarget ??= new THREE.WebGLRenderTarget(PIXEL_WIDTH, PIXEL_WIDTH, {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
       format: THREE.RGBAFormat, // stores objectIds as uint32
       generateMipmaps: false,
     });
-    this.#pixelBuffer = new Uint8Array(4);
-    // We need to be inside of .render in order to call renderBufferDirect in
-    // renderList() so create an empty scene
-    this.#emptyScene = new THREE.Scene();
+    return this.#pickingTarget;
   }
 
   public dispose(): void {
@@ -114,7 +119,8 @@ export class Picker {
       material.dispose();
     }
     this.#materialCache.clear();
-    this.#pickingTarget.dispose();
+    this.#pickingTarget?.dispose();
+    this.#pickingTarget = undefined;
   }
 
   public pick(
@@ -129,10 +135,11 @@ export class Picker {
     this.#camera = camera;
     const { xInView, yInView } = this.#updateCameraForPickAndGetPickCoordsInView(x, y, options);
 
-    const originalRenderState = this.#prepareGLRendererForPick();
+    const pickingTarget = this.#ensurePickingTarget();
+    const originalRenderState = this.#prepareGLRendererForPick(pickingTarget);
 
     this.#gl.render(this.#emptyScene, camera);
-    this.#gl.readRenderTargetPixels(this.#pickingTarget, xInView, yInView, 1, 1, this.#pixelBuffer);
+    this.#gl.readRenderTargetPixels(pickingTarget, xInView, yInView, 1, 1, this.#pixelBuffer);
 
     this.#cleanUpGlRendererFromPick(originalRenderState);
     this.#resetCameraFromPick(options);
@@ -162,10 +169,11 @@ export class Picker {
     this.#camera = camera;
     const { xInView, yInView } = this.#updateCameraForPickAndGetPickCoordsInView(x, y, options);
 
-    const originalRenderState = this.#prepareGLRendererForPick();
+    const pickingTarget = this.#ensurePickingTarget();
+    const originalRenderState = this.#prepareGLRendererForPick(pickingTarget);
 
     this.#gl.render(this.#emptyScene, this.#camera);
-    this.#gl.readRenderTargetPixels(this.#pickingTarget, xInView, yInView, 1, 1, this.#pixelBuffer);
+    this.#gl.readRenderTargetPixels(pickingTarget, xInView, yInView, 1, 1, this.#pixelBuffer);
 
     this.#cleanUpGlRendererFromPick(originalRenderState);
     this.#resetCameraFromPick(options);
@@ -200,8 +208,9 @@ export class Picker {
       this.#camera.setViewOffset(w, h, xi, yi, PIXEL_WIDTH, PIXEL_WIDTH);
       return { xInView: hw, yInView: hw };
     } else {
-      if (this.#pickingTarget.width !== w || this.#pickingTarget.height !== h) {
-        this.#pickingTarget.setSize(w, h);
+      const pickingTarget = this.#ensurePickingTarget();
+      if (pickingTarget.width !== w || pickingTarget.height !== h) {
+        pickingTarget.setSize(w, h);
       }
       const xi = Math.max(0, x * pixelRatio);
       // Flip y coordinate to match WebGL coordinate system
@@ -217,14 +226,14 @@ export class Picker {
     }
   }
 
-  #prepareGLRendererForPick(): {
+  #prepareGLRendererForPick(pickingTarget: THREE.WebGLRenderTarget): {
     originalRenderTarget: THREE.WebGLRenderTarget | ReactNull;
     originalAlpha: number;
   } {
     const originalRenderTarget = this.#gl.getRenderTarget();
     const originalAlpha = this.#gl.getClearAlpha();
     this.#gl.getClearColor(this.#currClearColor);
-    this.#gl.setRenderTarget(this.#pickingTarget);
+    this.#gl.setRenderTarget(pickingTarget);
     this.#gl.setClearColor(WHITE_COLOR, 1);
     this.#gl.clear();
     return { originalRenderTarget, originalAlpha };
@@ -318,10 +327,8 @@ export class Picker {
 
     const isSprite = material.type === "SpriteMaterial";
 
-    const pickResolution = tempResolution.set(
-      this.#pickingTarget.width,
-      this.#pickingTarget.height,
-    );
+    const pickingTarget = this.#ensurePickingTarget();
+    const pickResolution = tempResolution.set(pickingTarget.width, pickingTarget.height);
     const sizeAttenuation = (material as Partial<THREE.PointsMaterial>).sizeAttenuation === true;
     const pickingMaterial = renderItem.object.userData.pickingMaterial as
       THREE.ShaderMaterial | undefined;

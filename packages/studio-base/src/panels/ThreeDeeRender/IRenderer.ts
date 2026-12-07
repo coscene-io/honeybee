@@ -36,6 +36,7 @@ import type {
 } from "@foxglove/studio-base/segmentation/imageSource";
 import IAnalytics from "@foxglove/studio-base/services/IAnalytics";
 import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import type { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import { LabelPool } from "@foxglove/three-text";
 
 import { Input } from "./Input";
@@ -318,6 +319,12 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
   getPlaybackIsPlaying?: () => boolean;
   /** Hold global playback controls while a video seek is being recovered. */
   diagnostics?: PanelDiagnostics;
+  /** Shared multi-camera lookahead presentation coordinator (internal, not on public RenderState). */
+  syncCoordinator?: SyncPresentationCoordinator;
+  /** Stable panel identifier used to participate in SyncPresentationCoordinator commit barriers. */
+  syncPanelId?: string;
+  /** Commit token currently being staged during processMessageEvents(). */
+  activePresentationCommitId?: number;
   acquireKeyframeSearchLock?: () => () => void;
   endTime?: bigint;
   isPlaybackStopped(): boolean;
