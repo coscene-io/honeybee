@@ -6,8 +6,8 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import type { TFunction } from "i18next";
-import { useRef, useState } from "react";
-import type { RefObject } from "react";
+import { useCallback, useRef, useState } from "react";
+import type { Dispatch, RefObject, SetStateAction } from "react";
 import type { StoreApi } from "zustand";
 
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
@@ -25,6 +25,7 @@ import type {
   SegmentationCanvasProps,
   VertexRef,
 } from "./canvasTypes";
+import type { DraftHistory } from "../../editHistory";
 import type { EditorPoint } from "../../editorGeometry";
 import type { QuickPoint } from "../../quickSegment";
 import type { SegmentationHost } from "../../segmentationHostContext";
@@ -133,8 +134,25 @@ function useEditState() {
   // Selected vertices, oldest first; the last one is the "active" point (context menu, footer).
   const [selectedVertices, setSelectedVertices] = useState<VertexRef[]>([]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>();
-  const [draft, setDraft] = useState<EditorPoint[]>([]);
-  const [quickPoints, setQuickPoints] = useState<QuickPoint[]>([]);
+  const [draft, setDraftState] = useState<EditorPoint[]>([]);
+  const draftRef = useRef<EditorPoint[]>([]);
+  const setDraft: Dispatch<SetStateAction<EditorPoint[]>> = useCallback((next) => {
+    const resolved = typeof next === "function" ? next(draftRef.current) : next;
+    draftRef.current = resolved;
+    setDraftState(resolved);
+  }, []);
+  const [quickPoints, setQuickPointsState] = useState<QuickPoint[]>([]);
+  const quickPointsRef = useRef<QuickPoint[]>([]);
+  const setQuickPoints: Dispatch<SetStateAction<QuickPoint[]>> = useCallback((next) => {
+    const resolved = typeof next === "function" ? next(quickPointsRef.current) : next;
+    quickPointsRef.current = resolved;
+    setQuickPointsState(resolved);
+  }, []);
+  /** Latest draft-undo callback for this canvas, wired by useDrawingEffects. */
+  const undoDraftRef = useRef<() => boolean>(() => false);
+  const [draftHistory] = useState<DraftHistory>(() => ({
+    undo: () => undoDraftRef.current(),
+  }));
   const [quickResult, setQuickResult] = useState<QuickResult>();
   const [quickBusy, setQuickBusy] = useState(false);
   const quickRequest = useRef<AbortController | undefined>(undefined);
@@ -156,9 +174,13 @@ function useEditState() {
     contextMenu,
     setContextMenu,
     draft,
+    draftRef,
     setDraft,
     quickPoints,
+    quickPointsRef,
     setQuickPoints,
+    undoDraftRef,
+    draftHistory,
     quickResult,
     setQuickResult,
     quickBusy,

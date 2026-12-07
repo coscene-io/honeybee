@@ -282,7 +282,9 @@ export function handlePointerUp(c: CanvasContext, event: PointerEvent): void {
   }
   if (active?.type === "pan" && active.button === 2 && !active.moved && !d.navigationLocked) {
     if (d.drawing && d.quickMode && !d.locked && !ui.peekOriginal) {
-      addQuickPoint(c, event, "negative");
+      if (!d.draftElsewhere && claimShownFrame(c)) {
+        addQuickPoint(c, event, "negative");
+      }
     } else {
       ui.setContextMenu({ x: event.clientX, y: event.clientY, target: contextTarget(c, event) });
     }

@@ -70,7 +70,7 @@ function ActionButtons({
   const staged = useStore(store, (state) => state.stagedOperations.length);
   const host = useSegmentationHost();
   const [submitAnchor, setSubmitAnchor] = useState<HTMLElement>();
-  const busy = !frameReady || loading;
+  const busy = !frameReady || loading || locked;
   const dirty = staged > 0;
   const closeSubmit = () => {
     setSubmitAnchor(undefined);

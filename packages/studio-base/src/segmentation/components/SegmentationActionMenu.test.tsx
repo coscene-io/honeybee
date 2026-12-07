@@ -106,4 +106,24 @@ describe("SegmentationActionMenu", () => {
     expect(testHost().session.getState().open).toBe(false);
     runtime.dispose();
   });
+
+  it("disables undo and redo while propagation is running", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    act(() => {
+      runtime.store.getState().addClass("Fresh class");
+      runtime.store.getState().addClass("Second class");
+      runtime.store.getState().undo();
+      runtime.store.setState({ propagation: { status: "running", processedFrames: 1 } });
+    });
+    expect(screen.getByRole("button", { name: "Undo annotation" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.getByRole("button", { name: "Redo annotation" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    runtime.dispose();
+  });
 });

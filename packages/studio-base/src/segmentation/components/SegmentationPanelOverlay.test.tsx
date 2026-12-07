@@ -26,8 +26,19 @@ jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
   useMessagePipelineGetter: () => () => ({ playerState: {} }),
 }));
 jest.mock("./SegmentationWorkbench", () => ({
-  SegmentationWorkbench: ({ imageUrl }: { imageUrl?: string }) => (
-    <div role="img" aria-label="Workbench" data-image={imageUrl ?? "pending"} />
+  SegmentationWorkbench: ({
+    imageUrl,
+    onClaimFocus,
+  }: {
+    imageUrl?: string;
+    onClaimFocus?: () => void;
+  }) => (
+    <div
+      role="img"
+      aria-label="Workbench"
+      data-image={imageUrl ?? "pending"}
+      onClick={onClaimFocus}
+    />
   ),
 }));
 
@@ -98,6 +109,43 @@ describe("SegmentationPanelOverlay", () => {
       runtime: undefined,
       panelId: undefined,
       open: false,
+      surfaces: {},
+    });
+  });
+
+  it("syncs sourceReady to the claimed camera's surface when switching focus between panels", async () => {
+    const runtime = createMockSegmentationRuntime();
+    setMockControls(runtime.service, { delayMs: 0 });
+    await runtime.initialize();
+    testHost().session.setState({
+      runtime,
+      open: true,
+      panelId: "left",
+      sourceReady: false,
+      surfaces: {
+        left: { frameId: "frame-0", imageUrl: "data:image/png;base64,left", sourceReady: false },
+        right: { frameId: "side-0", imageUrl: "data:image/png;base64,right", sourceReady: true },
+      },
+    });
+    const { unmount } = render(
+      <>
+        <SegmentationPanelOverlay panelId="left" />
+        <SegmentationPanelOverlay panelId="right" />
+      </>,
+    );
+    const workbenches = screen.getAllByRole("img", { name: "Workbench" });
+    act(() => {
+      workbenches[1]!.click();
+    });
+    expect(testHost().session.getState().panelId).toBe("right");
+    expect(testHost().session.getState().sourceReady).toBe(true);
+    unmount();
+    runtime.dispose();
+    testHost().session.setState({
+      runtime: undefined,
+      panelId: undefined,
+      open: false,
+      sourceReady: true,
       surfaces: {},
     });
   });

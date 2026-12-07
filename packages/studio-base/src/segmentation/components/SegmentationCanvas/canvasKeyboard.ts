@@ -11,11 +11,13 @@ import {
   cancelGesture,
   enterEditMode,
   finishDrawing,
+  releaseDraftSession,
   run,
   setBrushRadiusByUser,
   switchTool,
 } from "./canvasActions";
 import { brushAfterKey, panKeyDelta, toScreen } from "./canvasMath";
+import type { Drag } from "./canvasTypes";
 import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
 import { removeVertices, nudge } from "./vertexEditing";
@@ -76,33 +78,49 @@ const spaceKey: KeyHandler = (c, event) => {
  * asked for again, or cleared with the last point) or a polygon vertex. False when it holds none.
  */
 export function removeLastDraftPoint(c: CanvasContext): boolean {
-  if (c.d.drawing == undefined) {
+  const live = c.store.getState();
+  if (live.drawing == undefined) {
     return false;
   }
-  const remaining = c.d.quickMode ? c.ui.quickPoints.length : c.ui.draft.length;
-  if (remaining === 0) {
+  const quickMode = live.creationTool === "quick";
+  const points = quickMode ? c.ui.quickPointsRef.current : c.ui.draftRef.current;
+  if (points.length === 0) {
     return false;
   }
-  if (c.d.quickMode) {
-    requestQuickMask(c, c.ui.quickPoints.slice(0, -1));
+  if (quickMode) {
+    requestQuickMask(c, c.ui.quickPointsRef.current.slice(0, -1));
   } else {
-    c.ui.setDraft(c.ui.draft.slice(0, -1));
+    c.ui.setDraft(c.ui.draftRef.current.slice(0, -1));
   }
-  if (remaining === 1) {
+  if (points.length === 1) {
     // An empty draft can start again on any camera.
-    c.host.session.setState({ strokeFrameId: undefined });
+    releaseDraftSession(c);
   }
   return true;
 }
 
+function hasActiveEditGesture(drag: Drag | undefined): boolean {
+  return drag?.type === "stroke" || drag?.type === "polygon" || drag?.type === "vertices";
+}
+
 /**
  * History keys go through `editHistory`, like the app-bar buttons: while drawing they act on the
- * draft (wherever its canvas is), never on the staged edits of other cameras.
+ * draft (wherever its canvas is), never on the staged edits of other cameras. An in-progress brush
+ * stroke or polygon drag on this canvas is cancelled first, without touching staged history.
  */
 function historyKey(c: CanvasContext, event: KeyEvent, step: "undo" | "redo"): boolean {
   consume(event);
+  if (["running", "stopping"].includes(c.state.propagationStatus)) {
+    return true;
+  }
   // A canvas locked only because another camera holds the draft still forwards to that draft.
   if (c.d.locked && !c.d.draftElsewhere) {
+    return true;
+  }
+  if (hasActiveEditGesture(c.ui.drag.current)) {
+    if (step === "undo") {
+      cancelGesture(c.ui);
+    }
     return true;
   }
   run(c, () => {
@@ -284,12 +302,17 @@ const escapeKey: KeyHandler = (c, event) => {
     return true;
   }
   ui.setDraft([]);
+  ui.quickRequest.current?.abort();
+  ui.setQuickPoints([]);
+  ui.setQuickResult(undefined);
+  ui.setQuickBusy(false);
   ui.setPreview(undefined);
   ui.setMarquee(undefined);
   ui.setStroke(undefined);
   ui.previewRef.current = undefined;
   ui.drag.current = undefined;
   ui.setPanning(false);
+  releaseDraftSession(c);
   c.state.cancelDrawing();
   ui.setError(undefined);
   return true;

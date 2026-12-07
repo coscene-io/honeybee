@@ -106,8 +106,9 @@ export function SegmentationPanelOverlay({
       maskOverlayControls={maskOverlayControls}
       onClaimFocus={() => {
         const live = host.session.getState();
-        if (live.panelId !== panelId) {
-          host.session.setState({ panelId });
+        const ready = live.surfaces[panelId]?.sourceReady ?? false;
+        if (live.panelId !== panelId || live.sourceReady !== ready) {
+          host.session.setState({ panelId, sourceReady: ready });
         }
       }}
     />

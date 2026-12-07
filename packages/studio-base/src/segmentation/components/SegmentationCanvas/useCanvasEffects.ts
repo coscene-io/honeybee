@@ -17,7 +17,6 @@ import {
 } from "./canvasActions";
 import { removeLastDraftPoint } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
-import type { DraftHistory } from "../../editHistory";
 
 /** Callbacks with a stable identity, for effects that must not re-run when state changes. */
 function useGestureCallbacks(c: CanvasContext) {
@@ -74,8 +73,16 @@ function useViewEffects(c: CanvasContext): void {
 function useDrawingEffects(c: CanvasContext): void {
   const { ui, d, store, host } = c;
   const { drawing, drawingKey, frameId, tool, brushActive, focusedInstanceId } = d;
-  const { setQuickPoints, setQuickResult, setQuickBusy, quickRequest, setStroke, setBrushCursor } =
-    ui;
+  const {
+    setQuickPoints,
+    setQuickResult,
+    setQuickBusy,
+    quickRequest,
+    setStroke,
+    setBrushCursor,
+    undoDraftRef,
+    draftHistory,
+  } = ui;
   // Keyed on the drawing's identity, not the object: a retarget must keep the click that made it.
   useEffect(() => {
     quickRequest.current?.abort();
@@ -94,31 +101,41 @@ function useDrawingEffects(c: CanvasContext): void {
   const holdsDraft =
     drawing != undefined && (d.quickMode ? ui.quickPoints.length > 0 : ui.draft.length > 0);
   const undoDraftPoint = useStableCallback(() => removeLastDraftPoint(c));
-  useEffect(() => {
+  useLayoutEffect(() => {
+    undoDraftRef.current = undoDraftPoint;
+  }, [undoDraftRef, undoDraftPoint]);
+  useLayoutEffect(() => {
     if (!holdsDraft) {
+      if (host.session.getState().draftHistory === draftHistory) {
+        host.session.setState({ draftHistory: undefined });
+      }
       return undefined;
     }
-    const draft: DraftHistory = { undo: undoDraftPoint };
-    host.session.setState({ draftHistory: draft });
+    if (host.session.getState().draftHistory !== draftHistory) {
+      host.session.setState({ draftHistory });
+    }
     return () => {
-      if (host.session.getState().draftHistory === draft) {
+      if (host.session.getState().draftHistory === draftHistory) {
         host.session.setState({ draftHistory: undefined });
       }
     };
-  }, [holdsDraft, host, undoDraftPoint]);
+  }, [holdsDraft, drawingKey, host, draftHistory]);
   // Ending the drawing, or starting a new one (which drops every draft), releases the camera that
   // held the old draft; otherwise the other cameras stay locked with nothing drawn.
   const lastDrawingKey = useRef(drawingKey);
   useEffect(() => {
     const restarted = lastDrawingKey.current != undefined && lastDrawingKey.current !== drawingKey;
     lastDrawingKey.current = drawingKey;
-    if (
-      (store.getState().drawing == undefined || restarted) &&
-      host.session.getState().strokeFrameId != undefined
-    ) {
-      host.session.setState({ strokeFrameId: undefined });
+    if (store.getState().drawing == undefined || restarted) {
+      const live = host.session.getState();
+      if (live.strokeFrameId != undefined || live.draftHistory === draftHistory) {
+        host.session.setState({
+          ...(live.strokeFrameId != undefined ? { strokeFrameId: undefined } : {}),
+          ...(live.draftHistory === draftHistory ? { draftHistory: undefined } : {}),
+        });
+      }
     }
-  }, [drawingKey, store, host]);
+  }, [drawingKey, store, host, draftHistory]);
 }
 
 /** Resets held keys, selection and drafts when the edit scope or the frame changes. */

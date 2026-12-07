@@ -205,6 +205,9 @@ export function finishStroke(c: CanvasContext, points: EditorPoint[]): void {
     if (focusedObservation?.kind === "polygons") {
       throw new Error(c.t("convertBeforePainting"));
     }
+    if (brush.mode === "erase" && !focusedObservation) {
+      return;
+    }
     const mask = applyStroke(focusedObservation, runs, brush.mode);
     c.state.replaceMask(
       focusedInstanceId,
@@ -244,7 +247,8 @@ export function claimShownFrame(c: CanvasContext): boolean {
   const live = c.store.getState();
   try {
     if (live.drawing != undefined) {
-      if (c.host.session.getState().strokeFrameId != undefined) {
+      const strokeFrame = c.host.session.getState().strokeFrameId;
+      if (strokeFrame != undefined && strokeFrame !== shownFrameId) {
         return false;
       }
       live.retargetDrawing(shownFrameId);
@@ -259,10 +263,33 @@ export function claimShownFrame(c: CanvasContext): boolean {
   return true;
 }
 
-/** Remembers which frame the drawing started on, once its first point is placed. */
+/** Remembers which frame the drawing started on and publishes its draft undo immediately. */
 export function markStrokeFrame(c: CanvasContext): void {
-  if (c.host.session.getState().strokeFrameId == undefined) {
-    c.host.session.setState({ strokeFrameId: c.props.frameId ?? c.d.frameId });
+  const live = c.host.session.getState();
+  const targetFrameId = c.props.frameId ?? c.d.frameId;
+  if (live.strokeFrameId != undefined && live.strokeFrameId !== targetFrameId) {
+    return;
+  }
+  if (live.strokeFrameId !== targetFrameId || live.draftHistory !== c.ui.draftHistory) {
+    c.host.session.setState({
+      strokeFrameId: targetFrameId,
+      draftHistory: c.ui.draftHistory,
+    });
+  }
+}
+
+/** Releases this canvas's draft ownership on the shared session (stroke lock and draft undo). */
+export function releaseDraftSession(c: CanvasContext): void {
+  const live = c.host.session.getState();
+  const ownsStroke =
+    live.strokeFrameId != undefined &&
+    (c.props.frameId == undefined || live.strokeFrameId === c.props.frameId);
+  const ownsHistory = live.draftHistory === c.ui.draftHistory;
+  if (ownsStroke || ownsHistory) {
+    c.host.session.setState({
+      ...(ownsStroke ? { strokeFrameId: undefined } : {}),
+      ...(ownsHistory ? { draftHistory: undefined } : {}),
+    });
   }
 }
 
@@ -271,7 +298,11 @@ export function switchTool(c: CanvasContext, next: CreationTool): void {
     return;
   }
   c.ui.setDraft([]);
-  c.host.session.setState({ strokeFrameId: undefined });
+  c.ui.quickRequest.current?.abort();
+  c.ui.setQuickPoints([]);
+  c.ui.setQuickResult(undefined);
+  c.ui.setQuickBusy(false);
+  releaseDraftSession(c);
   run(c, () => {
     c.state.setCreationTool(next);
   });
@@ -280,7 +311,8 @@ export function switchTool(c: CanvasContext, next: CreationTool): void {
 /** Commits the quick mask or the drawn polygon of the drawing in progress. */
 export function finishDrawing(c: CanvasContext): void {
   const { drawing, locked, frameId, document, quickMode } = c.d;
-  const { quickBusy, quickResult, draft } = c.ui;
+  const { quickBusy, quickResult } = c.ui;
+  const draft = c.ui.draftRef.current;
   if (!drawing || locked || !frameId) {
     return;
   }
@@ -297,11 +329,15 @@ export function finishDrawing(c: CanvasContext): void {
     const mask = { ...quickResult.mask, source: "quick" as const };
     run(c, () => {
       c.state.addMask(drawing.instanceId, mask);
+      c.ui.quickRequest.current?.abort();
+      c.ui.setQuickPoints([]);
+      c.ui.setQuickResult(undefined);
+      c.ui.setQuickBusy(false);
+      releaseDraftSession(c);
       if (before === "polygons") {
         c.ui.setNotice(c.t("polygonsMergedIntoMask"));
       }
     });
-    c.host.session.setState({ strokeFrameId: undefined });
     return;
   }
   if (draft.length < 3) {
@@ -315,11 +351,11 @@ export function finishDrawing(c: CanvasContext): void {
   run(c, () => {
     c.state.addPolygon(drawing.instanceId, draft);
     c.ui.setDraft([]);
+    releaseDraftSession(c);
     if (before === "mask") {
       c.ui.setNotice(c.t("polygonRasterized"));
     }
   });
-  c.host.session.setState({ strokeFrameId: undefined });
 }
 
 /** Enter on a selected polygon: start editing it. */
