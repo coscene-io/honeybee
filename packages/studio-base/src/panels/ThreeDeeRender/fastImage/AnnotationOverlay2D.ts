@@ -67,9 +67,6 @@ function mapsShallowEqual(
   a: ReadonlyMap<string, NormalizedAnnotations>,
   b: ReadonlyMap<string, NormalizedAnnotations>,
 ): boolean {
-  if (a === b) {
-    return true;
-  }
   if (a.size !== b.size) {
     return false;
   }
@@ -202,7 +199,8 @@ export class AnnotationOverlay2D {
     if (mapsShallowEqual(this.annotationsByTopic, annotationsByTopic)) {
       return false;
     }
-    this.annotationsByTopic = annotationsByTopic;
+    // MessageHandler reuses its map and replaces entries in place when sync is off.
+    this.annotationsByTopic = new Map(annotationsByTopic);
     if (this.hasAnyAnnotations() || this.hasDrawnContent) {
       this.dirty = true;
     }
