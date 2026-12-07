@@ -27,6 +27,7 @@ type TopicLease = {
   assigned: HardwareAcceleration;
   usesHwSlot: boolean;
   quotaDowngraded: boolean;
+  submitted: boolean;
 };
 
 export type HardwareDecoderBrokerOptions = {
@@ -48,15 +49,16 @@ function detectDefaultHwCap(): number {
  * Coordinates hardware vs software WebCodecs `HardwareAcceleration` hints across all active
  * camera topics to prevent GPU driver `QuotaExceededError` / codec-reclamation storms.
  *
- * - Enforces platform HW decoder caps (default 12 macOS, 8 Win/Linux).
+ * - Limits H.264 hardware reservations (default 12 macOS, 8 Win/Linux).
  * - Prioritizes `hero > visible > thumbnail > hidden` topics (preempting lower-priority H.264
- *   sessions when at cap).
+ *   reservations before submission; running decoders retain their slot until close or reclamation).
  * - Keeps H.265 on `"prefer-hardware"` (falling back to `"no-preference"` only after quota error).
  * - Auto-decrements `hwCap` on `reportQuotaExceeded(topic)` and falls back to `"prefer-software"`
  *   for H.264.
  */
 export class HardwareDecoderBroker implements IHardwareDecoderBroker {
   private hwCap: number;
+  private closingHw = 0;
   private readonly leases = new Map<string, TopicLease>();
 
   public constructor(options: HardwareDecoderBrokerOptions = {}) {
@@ -79,9 +81,15 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
         assigned: "prefer-software",
         usesHwSlot: false,
         quotaDowngraded: false,
+        submitted: false,
       };
       this.leases.set(topic, lease);
     } else {
+      // WebCodecs keeps its configuration across delta frames and stream resets. A different
+      // hint on a later batch cannot move a running decoder to another backend.
+      if (lease.submitted) {
+        return lease.assigned;
+      }
       if (lease.format !== format) {
         lease.format = format;
         lease.quotaDowngraded = false;
@@ -146,7 +154,7 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
       return;
     }
     lease.priority = priority;
-    if (priority === "hidden" && lease.format === "h264" && lease.usesHwSlot) {
+    if (priority === "hidden" && !lease.submitted && lease.format === "h264" && lease.usesHwSlot) {
       lease.usesHwSlot = false;
       lease.assigned = "prefer-software";
     }
@@ -166,18 +174,35 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
       return "prefer-software";
     }
 
+    lease.submitted = false; // The worker has already discarded the reclaimed decoder.
     lease.quotaDowngraded = true;
     lease.usesHwSlot = false;
     lease.assigned = lease.format === "h265" ? "no-preference" : "prefer-software";
     return lease.assigned;
   }
 
-  public release(topic: string): void {
+  public markSubmitted(topic: string): void {
+    const lease = this.leases.get(topic);
+    if (lease != undefined) {
+      lease.submitted = true;
+    }
+  }
+
+  public beginClose(topic: string): () => void {
+    const lease = this.leases.get(topic);
     this.leases.delete(topic);
+    if (lease?.usesHwSlot !== true) {
+      return () => {};
+    }
+    // A new session may reuse the same topic name before the old worker acknowledges close.
+    this.closingHw++;
+    return () => {
+      this.closingHw--;
+    };
   }
 
   public getStats(): { hwActive: number; hwCap: number; swActive: number } {
-    let hwActive = 0;
+    let hwActive = this.closingHw;
     let swActive = 0;
     for (const lease of this.leases.values()) {
       if (lease.usesHwSlot) {
@@ -190,7 +215,7 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
   }
 
   private countHwActive(): number {
-    let count = 0;
+    let count = this.closingHw;
     for (const lease of this.leases.values()) {
       if (lease.usesHwSlot) {
         count++;
@@ -206,7 +231,12 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
     let lowest: TopicLease | undefined;
     let lowestRank = targetRank;
     for (const lease of this.leases.values()) {
-      if (lease.topic === excludeTopic || lease.format !== "h264" || !lease.usesHwSlot) {
+      if (
+        lease.submitted ||
+        lease.topic === excludeTopic ||
+        lease.format !== "h264" ||
+        !lease.usesHwSlot
+      ) {
         continue;
       }
       const rank = PRIORITY_RANK[lease.priority];

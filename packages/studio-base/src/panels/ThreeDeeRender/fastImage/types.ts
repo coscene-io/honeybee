@@ -69,12 +69,6 @@ export type FastImageViewportCallbacks = {
     hits: readonly PickedAnnotation2D[],
     clientPos: { clientX: number; clientY: number },
   ) => void;
-  /**
-   * Synchronously borrows the currently paused frame for managed (`borrowed: true`) video topics
-   * so pan/zoom/reset/rotate/flip/brightness/contrast/resize/DPR-snap redraws Layer 0 cleanly
-   * without pinning any VideoFrame inside FastImageViewport. `release()` is guaranteed in `finally`.
-   */
-  borrowPausedFrame?: () => { frame: VideoFrame; release: () => void } | undefined;
 };
 
 export interface IFastImageViewport {

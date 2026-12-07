@@ -519,7 +519,7 @@ describe("FastImagePanel", () => {
     latestContextMenuGetItems = undefined;
   });
 
-  it("achieves 0 React re-renders across 20 playback frames, uses borrowed frames with 0 clones, updates FPS DOM ref, and records diagnostics", () => {
+  it("passes 20 borrowed frames to the viewport without React re-renders and updates FPS and diagnostics", () => {
     const stableTopics: Topic[] = [
       { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
       { name: "/cam0/annotations", schemaName: "foxglove.ImageAnnotations" },
@@ -962,7 +962,7 @@ describe("FastImagePanel", () => {
     );
   });
 
-  it("exports the displayed native frame while paused or playing and rejects a different frame", async () => {
+  it("downloads the displayed source directly while paused or playing", async () => {
     const onDownloadImage = jest.fn();
     const harness = setupHarness({ onDownloadImage });
     const viewport = harness.getViewport();
@@ -1000,78 +1000,29 @@ describe("FastImagePanel", () => {
       });
     });
 
-    const pausedClone = createMockVideoFrame();
-    const pausedOnClosed = jest.fn();
-    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
-      frame: pausedClone,
-      event: makeCompressedVideoEvent("/cam0", 123, 456),
-      onFrameClosed: pausedOnClosed,
-    });
-
-    const items = latestContextMenuGetItems!();
-    expect(items[0]!.disabled).toBe(false);
-    await act(async () => {
-      await items[0]!.onclick!();
-    });
-
-    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledWith(
-      "/cam0",
-      123_000_000_456n,
-    );
-    expect(viewport.exportPngBlob).toHaveBeenCalledWith(pausedClone);
-    expect(pausedClone.close).toHaveBeenCalledTimes(1);
-    expect(pausedOnClosed).toHaveBeenCalledTimes(1);
-    expect(onDownloadImage).toHaveBeenCalledWith(expect.any(Blob), "cam0-123-456");
-    expect(harness.logEvent).toHaveBeenCalledWith(AppEvent.IMAGE_DOWNLOAD);
-
-    // While playing -> uses requestFullResSnapshot.
-    const playSnap = createMockVideoFrame();
-    const playOnClosed = jest.fn();
-    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
-      frame: playSnap,
-      event: makeCompressedVideoEvent("/cam0", 123, 456),
-      onFrameClosed: playOnClosed,
-    });
+    const download = async () => {
+      const item = latestContextMenuGetItems!()[0]!;
+      expect(item.disabled).toBe(false);
+      await act(async () => {
+        await item.onclick!();
+      });
+    };
+    await download();
     act(() => {
       harness.store.getState().dispatch({
         type: "update-player-state",
         playerState: makePlayerState({ currentTimeSec: 124, isPlaying: true }),
       });
     });
-    await act(async () => {
-      await latestContextMenuGetItems!()[0]!.onclick!();
-    });
-    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledWith(
-      "/cam0",
-      123_000_000_456n,
-    );
-    expect(viewport.exportPngBlob).toHaveBeenLastCalledWith(playSnap);
-    expect(playSnap.close).toHaveBeenCalledTimes(1);
-    expect(playOnClosed).toHaveBeenCalledTimes(1);
-
-    const previousFrame = createMockVideoFrame();
-    const onFrameClosed = jest.fn();
-    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
-      frame: previousFrame,
-      event: makeCompressedVideoEvent("/cam0", 122),
-      onFrameClosed,
-    });
-    await act(async () => {
-      await latestContextMenuGetItems!()[0]!.onclick!();
-    });
-    expect(screen.getByText(/no longer available for export/)).toBeTruthy();
-    expect(console.error).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: expect.stringContaining("no longer available for export"),
-      }),
-    );
-    jest.mocked(console.error).mockClear();
+    await download();
+    expect(onDownloadImage).toHaveBeenCalledWith(expect.any(Blob), "cam0-123-456");
+    expect(harness.logEvent).toHaveBeenCalledWith(AppEvent.IMAGE_DOWNLOAD);
+    expect(viewport.exportPngBlob).toHaveBeenCalledTimes(2);
+    expect(harness.syncCoordinator.requestFullResSnapshot).not.toHaveBeenCalled();
     expect(onDownloadImage).toHaveBeenCalledTimes(2);
-    expect(previousFrame.close).toHaveBeenCalledTimes(1);
-    expect(onFrameClosed).toHaveBeenCalledTimes(1);
   });
 
-  it("registers with SyncPresentationCoordinator even when isTopicManaged() is initially false on mount and supports borrowPausedFrame + hover Interactions", () => {
+  it("registers with SyncPresentationCoordinator even when isTopicManaged() is initially false on mount and supports hover Interactions", () => {
     const harness = setupHarness({ initiallyManaged: false });
     const viewport = harness.getViewport();
 
@@ -1083,7 +1034,7 @@ describe("FastImagePanel", () => {
       expect.objectContaining({ mode: "imperative" }),
     );
 
-    // Once parent attaches (with ZERO React re-renders of FastImagePanel!), commits & borrowPausedFrame work.
+    // Once parent attaches (with ZERO React re-renders of FastImagePanel!), synchronized commits work.
     harness.syncCoordinator.isTopicManaged.mockReturnValue(true);
     act(() => {
       harness.store.getState().dispatch({
@@ -1113,21 +1064,7 @@ describe("FastImagePanel", () => {
       });
     });
 
-    const borrowCb = viewport.callbacks.borrowPausedFrame;
-    expect(borrowCb).toBeDefined();
-
-    const pausedClone = createMockVideoFrame();
-    const pausedOnClosed = jest.fn();
-    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce({
-      frame: pausedClone,
-      event: makeCompressedVideoEvent("/cam0", 15),
-      onFrameClosed: pausedOnClosed,
-    });
-    const borrowed = borrowCb!();
-    expect(borrowed?.frame).toBe(pausedClone);
-    borrowed!.release();
-    expect(pausedClone.close).toHaveBeenCalledTimes(1);
-    expect(pausedOnClosed).toHaveBeenCalledTimes(1);
+    expect(viewport.presentFrame).toHaveBeenCalled();
 
     // Hovering panel root reveals <Interactions /> inside a pointer-events: auto container.
     expect(screen.queryByRole("button", { name: "Inspect objects" })).toBeNull();
@@ -1199,8 +1136,7 @@ describe("FastImagePanel", () => {
     expect(img).toBeDefined();
     expect(img!.topic).toBe("/cam0");
 
-    expect(displayedFrame.clone).toHaveBeenCalledTimes(1);
-    expect(viewport.lastInput).toMatchObject({ borrowed: false, frame: displayedFrame.clones[0] });
+    expect(viewport.lastInput).toMatchObject({ borrowed: true, frame: displayedFrame });
     expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
     expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
     expect(viewport.encodeDataUrlSync).toHaveBeenCalledTimes(1);

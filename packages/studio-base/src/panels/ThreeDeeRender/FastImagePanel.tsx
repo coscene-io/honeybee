@@ -1230,19 +1230,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       lastDisplayedMetaRef.current = meta;
       checkCameraFrameIdMatch(event.message);
 
-      // The segmentation editor reads native pixels synchronously, including immediately after Pause.
-      // Keep one owned handle for it. Ordinary video panels only borrow the frame for this draw.
-      const keepForSegmentation = borrowed && latestSegmentationRef.current != undefined;
-      viewport.presentFrame(
-        {
-          kind: "video-frame",
-          frame: keepForSegmentation ? frame.clone() : frame,
-          borrowed: borrowed && !keepForSegmentation,
-          width,
-          height,
-        },
-        meta,
-      );
+      viewport.presentFrame({ kind: "video-frame", frame, borrowed, width, height }, meta);
       messageHandlerRef.current?.updateImageState(event, event.message);
       latestDiagnosticsRef.current?.displayed(
         panelId,
@@ -1693,31 +1681,6 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         setPickedAnnotations(hits);
         const single = hits.length === 1 ? hits[0] : undefined;
         setSelectedAnnotation(single);
-      },
-      borrowPausedFrame: () => {
-        if (isPlayingRef.current) {
-          return undefined;
-        }
-        const meta = lastDisplayedMetaRef.current;
-        if (meta == undefined || !isTopicManagedNow(meta.topic)) {
-          return undefined;
-        }
-        const cloned = latestSyncCoordinatorRef.current?.clonePausedFrame(meta.topic);
-        if (cloned == undefined) {
-          return undefined;
-        }
-        if (toNanoSec(cloned.event.receiveTime) !== toNanoSec(meta.receiveTime)) {
-          closeVideoFrameSafe(cloned.frame);
-          cloned.onFrameClosed();
-          return undefined;
-        }
-        return {
-          frame: cloned.frame,
-          release: () => {
-            closeVideoFrameSafe(cloned.frame);
-            cloned.onFrameClosed();
-          },
-        };
       },
     });
     viewportRef.current = viewport;
@@ -3249,24 +3212,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       return;
     }
 
-    let snapshotFrame: VideoFrame | undefined;
-    let onFrameClosed: (() => void) | undefined;
     try {
-      if (isTopicManagedNow(meta.topic) && latestSegmentationRef.current == undefined) {
-        // The coordinator also serves paused frames, matched to the displayed receive time.
-        const receiveTimeNs = toNanoSec(meta.receiveTime);
-        const snap = await latestSyncCoordinatorRef.current?.requestFullResSnapshot(
-          meta.topic,
-          receiveTimeNs,
-        );
-        snapshotFrame = snap?.frame;
-        onFrameClosed = snap?.onFrameClosed;
-        if (snap?.event == undefined || toNanoSec(snap.event.receiveTime) !== receiveTimeNs) {
-          throw new Error("The displayed video frame is no longer available for export");
-        }
-      }
-
-      const blob = await viewport.exportPngBlob(snapshotFrame);
+      const blob = await viewport.exportPngBlob();
       const topicName = meta.topic.replace(/^\/+/, "");
       const stamp = meta.timestamp;
       const fileName = `${topicName}-${stamp.sec}-${stamp.nsec}`;
@@ -3279,13 +3226,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     } catch (error: unknown) {
       log.error(error);
       enqueueSnackbar((error as Error).toString(), { variant: "error" });
-    } finally {
-      if (snapshotFrame != undefined) {
-        closeVideoFrameSafe(snapshotFrame);
-        onFrameClosed?.();
-      }
     }
-  }, [analytics, enqueueSnackbar, isTopicManagedNow]);
+  }, [analytics, enqueueSnackbar]);
 
   const getContextMenuItems = useCallback((): PanelContextMenuItem[] => {
     return [

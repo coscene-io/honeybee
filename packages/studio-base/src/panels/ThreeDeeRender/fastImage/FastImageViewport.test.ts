@@ -19,6 +19,9 @@ class MockVideoFrame {
   public readonly codedWidth: number;
   public readonly codedHeight: number;
   public readonly close = jest.fn();
+  public clone(): MockVideoFrame {
+    return new MockVideoFrame(this.displayWidth, this.displayHeight);
+  }
 
   public constructor(width: number, height: number) {
     this.displayWidth = width;
@@ -593,55 +596,47 @@ describe("FastImageViewport", () => {
     viewport.dispose();
   });
 
-  it("redraws managed borrowed frames while paused via borrowPausedFrame on zoom/pan/rotate/DPR-snap and always invokes release()", () => {
+  it("redraws the displayed frame across a camera gap and releases only its own handles", async () => {
     const container = document.createElement("div");
     jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
     jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
-
-    const pausedClone = new MockVideoFrame(1280, 720);
-    const release = jest.fn();
-    const borrowPausedFrame = jest.fn(() => ({
-      frame: pausedClone as unknown as VideoFrame,
-      release,
-    }));
-
-    const viewport = new FastImageViewport({ borrowPausedFrame });
+    const viewport = new FastImageViewport();
     viewport.mount(container);
-    const canvas = viewport.getCanvasElement()!;
-    const ctx = contextsByCanvas.get(canvas)!;
-
-    // Present initial borrowed VideoFrame during playback
-    viewport.setPlaybackActive(true, 8, 1);
-    const liveFrame = new MockVideoFrame(1280, 720);
-    viewport.presentFrame(
-      {
-        kind: "video-frame",
-        frame: liveFrame as unknown as VideoFrame,
-        borrowed: true,
-        width: 1280,
-        height: 720,
-      },
-      makeMeta(),
-    );
-    expect(liveFrame.close).not.toHaveBeenCalled();
-    expect(ctx.drawImage).toHaveBeenCalledTimes(1);
-
-    // Pause -> Retina DPR snap triggers borrowPausedFrame -> draws Layer 0 and releases immediately
-    viewport.setPlaybackActive(false, 8, 1);
-    expect(borrowPausedFrame).toHaveBeenCalledTimes(1);
-    expect(ctx.drawImage).toHaveBeenLastCalledWith(pausedClone, 0, 0);
-    expect(release).toHaveBeenCalledTimes(1);
-    expect(pausedClone.close).not.toHaveBeenCalled();
-
-    // Zoom, pan, rotate, brightness change while paused all redraw Layer 0 via borrowPausedFrame
-    viewport.zoomAt(2.0, 320, 180);
+    const ctx = contextsByCanvas.get(viewport.getCanvasElement()!)!;
+    viewport.setPlaybackActive(true, 8, 4);
+    const present = () => {
+      const incoming = new MockVideoFrame(1280, 720);
+      const owned = new MockVideoFrame(1280, 720);
+      jest.spyOn(incoming, "clone").mockReturnValue(owned);
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          borrowed: true,
+          frame: incoming as unknown as VideoFrame,
+          width: 1280,
+          height: 720,
+        },
+        makeMeta(),
+      );
+      expect(incoming.close).not.toHaveBeenCalled();
+      incoming.close(); // The coordinator releases its borrowed handle after the shared blit.
+      return owned;
+    };
+    const first = present();
+    const displayed = present(); // exercises the cached draw path, same dimensions
+    viewport.zoomAt(2, 320, 180);
     viewport.panBy(20, -15);
     viewport.setSettings(makeSettings({ rotation: 90, flipHorizontal: true }));
-    expect(borrowPausedFrame).toHaveBeenCalledTimes(4);
-    expect(release).toHaveBeenCalledTimes(4);
-    expect(ctx.drawImage).toHaveBeenCalledTimes(5);
-
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(displayed, 0, 0);
+    expect(first.close).toHaveBeenCalledTimes(1);
+    viewport.setPlaybackActive(false, 8, 4);
+    await viewport.exportPngBlob();
+    expect(toBlobSpy.mock.instances[0]).toMatchObject({ width: 720, height: 1280 });
+    viewport.invalidateForSeek();
+    expect(displayed.close).toHaveBeenCalledTimes(1);
+    await expect(viewport.exportPngBlob()).rejects.toThrow();
     viewport.dispose();
+    expect(displayed.close).toHaveBeenCalledTimes(1);
   });
 
   it("preserves full native resolution for pillarboxed 4:3 images and uses full Retina backing store when zoomed >1.5x", () => {

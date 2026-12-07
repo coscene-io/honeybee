@@ -1578,7 +1578,6 @@ export class TopicVideoTrack {
       this.session.flushDiagnostics();
       this.session.close();
       this.session = undefined;
-      this.decodePool?.broker.release(this.topic);
     }
     if (this.port != undefined) {
       // MessagePort requires null to clear its event handler.

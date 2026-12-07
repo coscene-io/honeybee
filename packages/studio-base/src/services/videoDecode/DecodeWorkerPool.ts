@@ -46,7 +46,10 @@ type PooledWorkerSlot = {
   port: MessagePort;
   onPortMessage: (event: MessageEvent) => void;
   sessions: Map<number, ActiveSessionRecord>;
-  closingDiagnosticsHandlers: Map<number, (ev: TopicDecoderEvent) => void>;
+  closingSessions: Map<
+    number,
+    { onEvent: (ev: TopicDecoderEvent) => void; finishClose: () => void }
+  >;
   onWorkerError: EventListener;
 };
 
@@ -149,6 +152,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
         if (args.epoch > record.lastEpoch) {
           record.lastEpoch = args.epoch;
         }
+        this.broker.markSubmitted(record.topic);
         this.postBatchSlab(record, args.epoch, args.items, args.hwAccel);
       },
       resetStream: (epoch) => {
@@ -196,6 +200,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
         if (args.epoch > record.lastEpoch) {
           record.lastEpoch = args.epoch;
         }
+        this.broker.markSubmitted(record.topic);
         const msg: PoolWorkerInMessage = {
           type: "replay-gop",
           topicId,
@@ -227,10 +232,13 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
       for (const record of [...slot.sessions.values()]) {
         record.closed = true;
         this.resolvePendingSnapshots(record);
-        this.broker.release(record.topic);
+        this.broker.beginClose(record.topic)();
       }
       slot.sessions.clear();
-      slot.closingDiagnosticsHandlers.clear();
+      for (const closing of slot.closingSessions.values()) {
+        closing.finishClose();
+      }
+      slot.closingSessions.clear();
       slot.port.removeEventListener("message", slot.onPortMessage);
       slot.port.close();
       slot.worker.removeEventListener?.("error", slot.onWorkerError);
@@ -297,7 +305,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
         this.handleWorkerOutMessage(slot, event.data as PoolWorkerOutMessage);
       },
       sessions,
-      closingDiagnosticsHandlers: new Map(),
+      closingSessions: new Map(),
       onWorkerError,
     };
 
@@ -317,7 +325,8 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
 
   private handleWorkerOutMessage(slot: PooledWorkerSlot, msg: PoolWorkerOutMessage): void {
     if (msg.type === "session-closed") {
-      slot.closingDiagnosticsHandlers.delete(msg.topicId);
+      slot.closingSessions.get(msg.topicId)?.finishClose();
+      slot.closingSessions.delete(msg.topicId);
       return;
     }
 
@@ -339,7 +348,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
 
     if (record == undefined || record.closed) {
       if (msg.event.type === "diagnostics-delta") {
-        slot.closingDiagnosticsHandlers.get(msg.topicId)?.(msg.event);
+        slot.closingSessions.get(msg.topicId)?.onEvent(msg.event);
         return;
       }
       if (msg.event.type === "decoded-frame") {
@@ -429,7 +438,10 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
     this.resolvePendingSnapshots(record);
     record.slot.sessions.delete(record.topicId);
     if (!this.disposed) {
-      record.slot.closingDiagnosticsHandlers.set(record.topicId, record.onEvent);
+      record.slot.closingSessions.set(record.topicId, {
+        onEvent: record.onEvent,
+        finishClose: this.broker.beginClose(record.topic),
+      });
       const msg: PoolWorkerInMessage = { type: "close-session", topicId: record.topicId };
       record.slot.port.postMessage(msg);
     }

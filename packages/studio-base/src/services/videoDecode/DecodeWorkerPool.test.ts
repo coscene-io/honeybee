@@ -214,12 +214,13 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
 
   function createPool(options?: {
     maxWorkers?: number;
+    hwCap?: number;
     maxGopRingBytes?: number;
     diagnosticsFlushIntervalMs?: number;
   }): DecodeWorkerPool {
     return new DecodeWorkerPool({
       maxWorkers: options?.maxWorkers ?? 2,
-      broker: new HardwareDecoderBroker({ defaultHwCap: 8 }),
+      broker: new HardwareDecoderBroker({ defaultHwCap: options?.hwCap ?? 8 }),
       createMessageChannel: createInProcessChannel,
       createWorker: () => {
         const runtime = new DecodePoolWorkerRuntime({
@@ -272,6 +273,55 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it("keeps a live H.264 slot occupied across priority changes until its decoder is closed", async () => {
+    const pool = createPool({ maxWorkers: 2, hwCap: 1 });
+    const submit = async (
+      session: ReturnType<typeof pool.openSession>,
+      priority: "hero" | "thumbnail",
+      seq: number,
+    ) => {
+      const hwAccel = pool.broker.acquireHint(session.topic, "h264", priority);
+      session.submitBatch({
+        epoch: 1,
+        hwAccel,
+        items: [
+          {
+            frameSeq: seq,
+            receiveTimeNs: BigInt(seq) * 1_000_000n,
+            format: "h264",
+            data: H264_NON_LL_KEY,
+            nalFlags: 0,
+            retainOutput: true,
+            gopId: seq,
+          },
+        ],
+      });
+      await flushMicrotasks();
+    };
+    const thumb = pool.openSession("/thumb", jest.fn());
+    const hero = pool.openSession("/hero", jest.fn());
+    await submit(thumb, "thumbnail", 1);
+    await submit(hero, "hero", 1);
+    const [first, second] = MockVideoDecoder.instances;
+    expect(first?.configuredConfig?.hardwareAcceleration).toBe("prefer-hardware");
+    expect(second?.configuredConfig?.hardwareAcceleration).toBe("prefer-software");
+    pool.broker.updatePriority("/thumb", "hidden");
+    const other = pool.openSession("/other", jest.fn());
+    await submit(other, "hero", 1);
+    expect(MockVideoDecoder.instances[2]?.configuredConfig?.hardwareAcceleration).toBe(
+      "prefer-software",
+    );
+    expect(first?.state).toBe("configured");
+    thumb.close();
+    expect(first?.state).toBe("closed");
+    const next = pool.openSession("/next", jest.fn());
+    await submit(next, "hero", 1);
+    expect(MockVideoDecoder.instances[3]?.configuredConfig?.hardwareAcceleration).toBe(
+      "prefer-hardware",
+    );
+    pool.dispose();
   });
 
   it("shards 12 topics across fixed maxWorkers=3 and never detaches caller source ArrayBuffers", async () => {

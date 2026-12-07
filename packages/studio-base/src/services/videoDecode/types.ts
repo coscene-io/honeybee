@@ -102,7 +102,10 @@ export interface IHardwareDecoderBroker {
   updatePriority(topic: string, priority: DecoderPriority): void;
   /** Decrements HW cap and returns the fallback acceleration hint ("prefer-software" for H.264). */
   reportQuotaExceeded(topic: string): HardwareAcceleration;
-  release(topic: string): void;
+  /** Keep the selected backend for the lifetime of the submitted decoder. */
+  markSubmitted(topic: string): void;
+  /** Return a completion callback to invoke once the worker has actually closed the decoder. */
+  beginClose(topic: string): () => void;
   getStats(): { hwActive: number; hwCap: number; swActive: number };
 }
 

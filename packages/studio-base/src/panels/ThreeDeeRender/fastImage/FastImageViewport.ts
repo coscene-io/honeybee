@@ -166,7 +166,7 @@ function closeSafe(resource: VideoFrame | ImageBitmap): void {
  * Tier 1 (Zero-WebGL Canvas2D) + Tier 2 (Shared single-GPU compositor) Image Panel Viewport.
  *
  * - Scales to 32-64 simultaneous camera panels with 0 per-panel WebGL contexts.
- * - Borrows synchronized frames for one draw. Keeps only the latest owned source for redraw/export.
+ * - Retains one native source handle for redraw/export until its replacement, seek, clear, or disposal.
  * - Uses display-size + adaptive DPR backing store (caps DPR to 1.0 during multi-camera / >1x
  *   playback and snaps instantaneously to full Retina DPR on pause or zoom > 1.5x).
  * - Decouples Layer 1 annotations into a dirty-flagged 2D overlay with analytical hit-testing.
@@ -431,7 +431,7 @@ export class FastImageViewport implements IFastImageViewport {
       return;
     }
 
-    // Ultra-fast steady-state Tier-1 borrowed VideoFrame path: 0 object allocations,
+    // Steady-state Tier-1 borrowed VideoFrame path: cached geometry,
     // 0 DOM reads, and 2 native Canvas2D calls (setTransform + drawImage) when full-bleed.
     if (
       input.kind === "video-frame" &&
@@ -453,9 +453,6 @@ export class FastImageViewport implements IFastImageViewport {
       this.displayedMeta = meta;
       this.frameCounter++;
       this.captureBlocked = false;
-      if (this.retainedFrame != undefined) {
-        this.releaseRetainedFrame();
-      }
       const ctx = this.ctx;
       if (this.cachedNeedsBgClear) {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -479,6 +476,7 @@ export class FastImageViewport implements IFastImageViewport {
           this.cachedEffectiveDpr,
         );
       }
+      this.replaceRetainedFrame(input);
       this.callbacks.onFramePresented?.();
       return;
     }
@@ -495,12 +493,7 @@ export class FastImageViewport implements IFastImageViewport {
     this.drawInputFrame(input);
     this.renderOverlayIfDirty();
 
-    if (input.kind === "video-frame" && input.borrowed) {
-      this.releaseRetainedFrame();
-    } else {
-      // This is the only full-resolution source for unmanaged video and still images.
-      this.replaceRetainedFrame(input);
-    }
+    this.replaceRetainedFrame(input);
 
     this.callbacks.onFramePresented?.();
   }
@@ -950,25 +943,7 @@ export class FastImageViewport implements IFastImageViewport {
   private redrawRetainedOrBackground(): void {
     if (this.retainedFrame) {
       this.drawInputFrame(this.retainedFrame);
-    } else if (this.displayedMeta != undefined) {
-      const borrowed = this.callbacks.borrowPausedFrame?.();
-      if (borrowed) {
-        try {
-          const { width, height } = getSourceDimensions(borrowed.frame);
-          if (width > 0 && height > 0) {
-            this.drawInputFrame({
-              kind: "video-frame",
-              frame: borrowed.frame,
-              borrowed: true,
-              width,
-              height,
-            });
-          }
-        } finally {
-          borrowed.release();
-        }
-      }
-    } else {
+    } else if (this.displayedMeta == undefined) {
       this.paintBackground();
     }
     this.renderOverlayIfDirty();
@@ -1030,7 +1005,12 @@ export class FastImageViewport implements IFastImageViewport {
       return;
     }
     const prev = this.retainedFrame;
-    this.retainedFrame = next;
+    // VideoFrame.clone() shares the underlying pixels. The coordinator may close the
+    // borrowed handle as soon as this draw returns, even for a camera's last frame.
+    this.retainedFrame =
+      next.kind === "video-frame" && next.borrowed
+        ? { ...next, frame: next.frame.clone(), borrowed: false }
+        : next;
     if (!prev) {
       return;
     }

@@ -18,12 +18,12 @@ describe("HardwareDecoderBroker", () => {
     expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 1 });
 
     // Releasing a HW topic frees a slot for /cam2
-    broker.release("/cam0");
+    broker.beginClose("/cam0")();
     expect(broker.acquireHint("/cam2", "h264", "visible")).toBe("prefer-hardware");
     expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 0 });
   });
 
-  it("prioritizes hero > visible > thumbnail > hidden and preempts lower-priority H.264 sessions", () => {
+  it("prioritizes hero > visible > thumbnail > hidden and preempts unsubmitted H.264 reservations", () => {
     const broker = new HardwareDecoderBroker({ defaultHwCap: 2 });
 
     expect(broker.acquireHint("/thumb0", "h264", "thumbnail")).toBe("prefer-hardware");
@@ -38,6 +38,19 @@ describe("HardwareDecoderBroker", () => {
     // Transitioning an HW holder to hidden releases its HW slot immediately
     broker.updatePriority("/hero", "hidden");
     expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 2, swActive: 3 });
+  });
+
+  it("does not recycle a closing slot on another worker or a reopened topic until acknowledged", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 1 });
+    expect(broker.acquireHint("/cam", "h264", "visible")).toBe("prefer-hardware");
+    broker.markSubmitted("/cam");
+    const closed = broker.beginClose("/cam");
+    expect(broker.acquireHint("/cam", "h264", "hero")).toBe("prefer-software");
+    broker.markSubmitted("/cam");
+    expect(broker.acquireHint("/other", "h264", "hero")).toBe("prefer-software");
+    closed();
+    expect(broker.acquireHint("/other", "h264", "hero")).toBe("prefer-hardware");
+    expect(broker.acquireHint("/cam", "h264", "hero")).toBe("prefer-software");
   });
 
   it("honors explicit H.264 userOverride while keeping HEVC on prefer-hardware", () => {
