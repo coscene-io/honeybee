@@ -196,7 +196,13 @@ export function createSegmentationStore(
       return {
         selection: filterSegmentationSelection(next, current.selection, current.currentFrameId),
         focus,
-        ...(!focus ? { editing: false, drawing: undefined } : {}),
+        ...(!focus
+          ? {
+              editing: false,
+              drawing: undefined,
+              ...(current.viewMode === "instance" ? { viewMode: "all" as const } : {}),
+            }
+          : {}),
         // A drawing session ends with its instance (deleted, merged away or undone).
         ...(current.drawing &&
         !next.instances.some((instance) => instance.id === current.drawing!.instanceId)
@@ -842,6 +848,9 @@ export function createSegmentationStore(
           (focus?.type !== current.focus?.type || focus?.id !== current.focus?.id);
         set({
           focus,
+          ...(focus == undefined && current.viewMode === "instance"
+            ? { viewMode: "all" as const }
+            : {}),
           ...(switching || (current.drawing && owner(focus) !== current.drawing.instanceId)
             ? { drawing: undefined }
             : {}),
@@ -1119,7 +1128,9 @@ export function createSegmentationStore(
         if (service.supportsInstanceMerge !== true) {
           throw new SegmentationError("errorInstanceMergeUnsupported");
         }
-        observation(targetInstanceId);
+        if (!document().instances.some((instance) => instance.id === targetInstanceId)) {
+          throw new SegmentationError("errorUnknownInstance");
+        }
         const sources = sourceIds.filter((id) => id !== targetInstanceId);
         if (sources.some((id) => !document().instances.some((item) => item.id === id))) {
           throw new SegmentationError("errorUnknownSourceInstance");

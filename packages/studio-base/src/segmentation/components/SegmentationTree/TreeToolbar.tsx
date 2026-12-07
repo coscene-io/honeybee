@@ -5,12 +5,13 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Box, Button, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
+import { Box, Button, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from "@mui/material";
 import type { MouseEvent } from "react";
 import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import type { ActionAvailability, ToolbarAvailability } from "./treeLogic";
 import type { SegmentationStore } from "../../types";
 
 const useStyles = makeStyles()((theme) => ({
@@ -55,6 +56,7 @@ const useStyles = makeStyles()((theme) => ({
     gap: theme.spacing(0.75),
     "& .MuiButton-root": {
       textTransform: "none",
+      width: "100%",
       minWidth: 0,
       minHeight: 0,
       height: 26,
@@ -63,6 +65,13 @@ const useStyles = makeStyles()((theme) => ({
       borderColor: theme.palette.divider,
       color: theme.palette.text.secondary,
     },
+  },
+  gridTooltipAnchor: {
+    display: "flex",
+    minWidth: 0,
+  },
+  inlineTooltipAnchor: {
+    display: "inline-flex",
   },
   secondaryTools: {
     display: "flex",
@@ -89,20 +98,20 @@ type TreeToolbarProps = {
   editing: boolean;
   selecting: boolean;
   disabled: boolean;
-  locked: boolean;
-  newDisabled: boolean;
-  mergeDisabled: boolean;
-  deleteDisabled: boolean;
+  hardLocked: boolean;
+  availability: ToolbarAvailability;
   hintId: string;
   actions: TreeToolbarActions;
 };
 
 /** Header, display modes and the tree-wide action buttons. */
 export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): React.JSX.Element {
-  const { instanceCount, viewMode, hasFocus, editing, selecting, disabled, locked } = props;
-  const { newDisabled, mergeDisabled, deleteDisabled, hintId, actions } = props;
+  const { instanceCount, viewMode, hasFocus, editing, selecting, disabled, hardLocked } = props;
+  const { availability, hintId, actions } = props;
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const reasonOf = (item: ActionAvailability): string =>
+    item.disabled && item.reasonKey ? t(item.reasonKey) : "";
   return (
     <>
       <Box className={classes.header}>
@@ -140,34 +149,46 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
         </Typography>
       )}
       <Box className={classes.toolRow}>
+        <Tooltip title={reasonOf(availability.newAction)}>
+          <span className={classes.gridTooltipAnchor}>
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={availability.newAction.disabled}
+              onClick={actions.beginCreation}
+            >
+              {t("new")}
+            </Button>
+          </span>
+        </Tooltip>
+        <Tooltip title={reasonOf(availability.mergeAction)}>
+          <span className={classes.gridTooltipAnchor}>
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={availability.mergeAction.disabled}
+              onClick={actions.openMerge}
+            >
+              {t("merge")}
+            </Button>
+          </span>
+        </Tooltip>
+        <Tooltip title={reasonOf(availability.deleteAction)}>
+          <span className={classes.gridTooltipAnchor}>
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={availability.deleteAction.disabled}
+              onClick={actions.openDelete}
+            >
+              {t("delete")}
+            </Button>
+          </span>
+        </Tooltip>
         <Button
           size="small"
           variant="outlined"
-          disabled={newDisabled}
-          onClick={actions.beginCreation}
-        >
-          {t("new")}
-        </Button>
-        <Button
-          size="small"
-          variant="outlined"
-          disabled={mergeDisabled}
-          onClick={actions.openMerge}
-        >
-          {t("merge")}
-        </Button>
-        <Button
-          size="small"
-          variant="outlined"
-          disabled={deleteDisabled}
-          onClick={actions.openDelete}
-        >
-          {t("delete")}
-        </Button>
-        <Button
-          size="small"
-          variant="outlined"
-          disabled={locked}
+          disabled={hardLocked}
           aria-pressed={selecting}
           onClick={actions.toggleSelecting}
         >
@@ -175,17 +196,21 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
         </Button>
       </Box>
       <Box className={classes.secondaryTools}>
-        <Button
-          size="small"
-          variant={editing ? "contained" : "text"}
-          disabled={locked || !hasFocus}
-          aria-pressed={editing}
-          onClick={actions.toggleEditing}
-        >
-          {editing ? t("doneEditing") : t("edit")}
-        </Button>
+        <Tooltip title={reasonOf(availability.editAction)}>
+          <span className={classes.inlineTooltipAnchor}>
+            <Button
+              size="small"
+              variant={editing ? "contained" : "text"}
+              disabled={availability.editAction.disabled}
+              aria-pressed={editing}
+              onClick={actions.toggleEditing}
+            >
+              {editing ? t("doneEditing") : t("edit")}
+            </Button>
+          </span>
+        </Tooltip>
         {hasFocus && (
-          <Button size="small" disabled={disabled} onClick={actions.clearFocus}>
+          <Button size="small" disabled={hardLocked} onClick={actions.clearFocus}>
             {t("clearFocus")}
           </Button>
         )}

@@ -22,17 +22,20 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { memo } from "react";
+import { memo, useId } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import {
   affectedInstancesOf,
+  deleteFrameScopeAvailability,
   dialogNodesOf,
+  dialogRequiresImage,
   dialogTitleKey,
   mergeTargetsOf,
   moveTargetsOf,
 } from "./treeLogic";
+import type { ActionAvailability } from "./treeLogic";
 import type { TreeDialog } from "./treeTypes";
 import { compactSelection } from "../../editorTree";
 import type { SegmentationDocument, SegmentationNodeRef } from "../../types";
@@ -46,6 +49,7 @@ const useStyles = makeStyles()((theme) => ({
     "& dd": { margin: 0, fontFamily: "monospace" },
   },
   scope: { marginTop: theme.spacing(2) },
+  scopeReason: { display: "block", marginTop: theme.spacing(0.75) },
 }));
 
 type Affected = {
@@ -174,10 +178,16 @@ function TargetSelect({
   );
 }
 
-function DialogFields(props: FieldsProps & { onSubmit: () => void }): React.JSX.Element {
-  const { dialog, document, focus, dragged, name, scope, onName, onScope, onSubmit } = props;
+function DialogFields(
+  props: FieldsProps & { frameScope: ActionAvailability; onSubmit: () => void },
+): React.JSX.Element {
+  const { dialog, document, focus, dragged, name, scope, frameScope, onName, onScope, onSubmit } =
+    props;
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const frameReasonId = useId();
+  const frameReason =
+    frameScope.disabled && frameScope.reasonKey ? t(frameScope.reasonKey) : undefined;
   return (
     <>
       {dialog?.type === "rename" && (
@@ -232,9 +242,25 @@ function DialogFields(props: FieldsProps & { onSubmit: () => void }): React.JSX.
             }}
             className={classes.scope}
           >
-            <ToggleButton value="frame">{t("currentFrame")}</ToggleButton>
+            <ToggleButton
+              value="frame"
+              disabled={frameScope.disabled}
+              aria-describedby={frameReason ? frameReasonId : undefined}
+            >
+              {t("currentFrame")}
+            </ToggleButton>
             <ToggleButton value="all">{t("allFrames")}</ToggleButton>
           </ToggleButtonGroup>
+          {frameReason && (
+            <Typography
+              id={frameReasonId}
+              variant="caption"
+              color="text.secondary"
+              className={classes.scopeReason}
+            >
+              {frameReason}
+            </Typography>
+          )}
         </>
       )}
     </>
@@ -242,8 +268,10 @@ function DialogFields(props: FieldsProps & { onSubmit: () => void }): React.JSX.
 }
 
 type TreeDialogViewProps = FieldsProps & {
+  currentFrameId: string | undefined;
   error: string | undefined;
-  locked: boolean;
+  hardLocked: boolean;
+  editLocked: boolean;
   onClose: () => void;
   onConfirm: () => void;
 };
@@ -252,7 +280,19 @@ type TreeDialogViewProps = FieldsProps & {
 export const TreeDialogView = memo(function TreeDialogView(
   props: TreeDialogViewProps,
 ): React.JSX.Element {
-  const { dialog, document, error, name, target, locked, onClose, onConfirm } = props;
+  const {
+    dialog,
+    document,
+    currentFrameId,
+    error,
+    name,
+    target,
+    scope,
+    hardLocked,
+    editLocked,
+    onClose,
+    onConfirm,
+  } = props;
   const { t } = useTranslation("segmentation");
   const compact = document
     ? compactSelection(document, dialogNodesOf(dialog))
@@ -262,8 +302,19 @@ export const TreeDialogView = memo(function TreeDialogView(
         (id) => dialog?.type !== "merge" || id !== target,
       )
     : [];
+  const frameScope: ActionAvailability =
+    dialog?.type === "delete"
+      ? deleteFrameScopeAvailability({
+          document,
+          nodes: dialog.nodes,
+          frameId: currentFrameId,
+          editLocked,
+        })
+      : { disabled: false };
   const confirmDisabled =
-    locked ||
+    hardLocked ||
+    (editLocked && dialogRequiresImage(document, dialog, scope)) ||
+    (dialog?.type === "delete" && scope === "frame" && frameScope.disabled) ||
     ((dialog?.type === "merge" || dialog?.type === "move") && !target) ||
     (dialog?.type === "rename" && !name.trim());
   return (
@@ -276,6 +327,7 @@ export const TreeDialogView = memo(function TreeDialogView(
         )}
         <DialogFields
           {...props}
+          frameScope={frameScope}
           onSubmit={() => {
             if (!confirmDisabled) {
               onConfirm();

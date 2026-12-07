@@ -27,8 +27,8 @@ function BoundTree({
     store,
     (state) => state.loading || ["running", "stopping"].includes(state.propagation.status),
   );
-  // Waiting for the edited camera's image only holds back edits. Choosing rows and switching
-  // frames stay available, so a new seek or frame switch can replace the wait.
+  // Waiting for the edited camera's image only holds back frame-dependent edits. Navigation,
+  // exiting edit mode, and record-wide metadata actions stay available.
   return (
     <SegmentationTree store={store} disabled={!open || unavailable} editLocked={!sourceReady} />
   );
