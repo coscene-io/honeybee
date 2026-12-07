@@ -19,6 +19,8 @@ import { IDeserializedIterableSource, Initalization, IteratorResult } from "./II
 import { IterablePlayer } from "./IterablePlayer";
 
 const TOPICS = ["/cameraA", "/cameraB"];
+// The first keyframes at 100 ms arrive in the first playback tick.
+const RECORDING_START = fromMillis(99);
 
 function frame(
   ms: number,
@@ -44,7 +46,7 @@ class TestSource implements IDeserializedIterableSource {
 
   public async initialize(): Promise<Initalization> {
     return {
-      start: fromMillis(0),
+      start: RECORDING_START,
       end: fromMillis(1000),
       topics: TOPICS.map((name) => ({ name, schemaName: "foxglove.CompressedVideo" })),
       topicStats: new Map(),
@@ -93,7 +95,8 @@ async function createPlayer(onState?: (state: PlayerState) => Promise<void>) {
     return (
       state?.presence === PlayerPresence.PRESENT &&
       state.activeData?.isPlaying === false &&
-      compare(state.activeData.currentTime, fromMillis(99)) === 0
+      state.progress.fullyLoadedFractionRanges != undefined &&
+      compare(state.activeData.currentTime, state.activeData.startTime) === 0
     );
   });
   return { player, states };
@@ -153,7 +156,7 @@ describe("pause/resume message continuity", () => {
 
       const renderer = {
         currentTime: 0n,
-        startTime: 0n,
+        startTime: toNanoSec(RECORDING_START),
         stopped: false,
         isPlaybackStopped: () => renderer.stopped,
         subscribeMessageRange: jest.fn(() => undefined),

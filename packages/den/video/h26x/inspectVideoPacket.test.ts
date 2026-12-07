@@ -30,12 +30,21 @@ it.each(samples)(
     const read = (hex: string) => inspectVideoPacket(sample.format, Buffer.from(hex, "hex"), pps);
     expect(read(sample.key)).toMatchObject({
       key: true,
+      mayNeedRewrite: sample.format === "h264",
       bFrame: false,
       missing: [],
       reorder: true,
     });
-    expect(read(sample.predicted)).toMatchObject({ key: false, bFrame: false });
-    expect(read(sample.b)).toMatchObject({ key: false, bFrame: true });
+    expect(read(sample.predicted)).toMatchObject({
+      key: false,
+      mayNeedRewrite: false,
+      bFrame: false,
+    });
+    expect(read(sample.b)).toMatchObject({
+      key: false,
+      mayNeedRewrite: false,
+      bFrame: true,
+    });
   },
 );
 it("reports missing context and incomplete inputs", () => {
@@ -55,4 +64,27 @@ it("rejects a trailing start code but allows Annex B trailing zero bytes", () =>
   expect(read("0000").problem).toBeUndefined();
   expect(read("000001").problem).toBe("malformed");
   expect(read("00000001").problem).toBe("malformed");
+});
+
+it("sets mayNeedRewrite for H.264 SPS-only or IDR-only packets and always false for H.265", () => {
+  const pps = new Map<number, number>();
+  // H.264 IDR without SPS still sets mayNeedRewrite = true (matching H264.GetFrameInfo).
+  expect(inspectVideoPacket("h264", [0, 0, 1, 0x65, 0xb0], pps)).toMatchObject({
+    key: true,
+    mayNeedRewrite: true,
+  });
+  // H.264 SPS followed by P-slice sets key = false, mayNeedRewrite = true.
+  const spsPlusP = Buffer.from(
+    "0000016764000aacd94426c044000003000400000300283c489658000001419a236c411ffeb52bef",
+    "hex",
+  );
+  expect(inspectVideoPacket("h264", spsPlusP, pps)).toMatchObject({
+    key: false,
+    mayNeedRewrite: true,
+  });
+  // H.265 keyframe never needs H.264 SPS rewrite.
+  expect(inspectVideoPacket("h265", Buffer.from(samples[1]!.key, "hex"), new Map())).toMatchObject({
+    key: true,
+    mayNeedRewrite: false,
+  });
 });

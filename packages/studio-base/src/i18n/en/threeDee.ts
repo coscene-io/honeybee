@@ -198,6 +198,10 @@ export const threeDee = {
   waitingForCalibration: "Waiting for calibration messages…",
   waitingForImages: "Waiting for image messages…",
   waitingForSyncAnnotations: "Waiting for synchronized annotations…",
+  staleSourceFrame: "Stale frame (-{{lagMs}} ms)",
+  streamEndedFrame: "Stream ended (last frame -{{lagMs}} ms)",
+  decoderRecovering: "Decoder recovering — waiting for keyframe…",
+  decoderStalled: "Decoding lagged (-{{lagMs}} ms)",
 
   // URDF
   displayMode: "Display mode",

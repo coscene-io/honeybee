@@ -208,4 +208,8 @@ export const threeDee: Partial<TypeOptions["resources"]["threeDee"]> = {
   softLimit: "ソフト制限",
   kPosition: "位置定数",
   kVelocity: "速度定数",
+  staleSourceFrame: "古いフレーム (-{{lagMs}} ms)",
+  streamEndedFrame: "ストリーム終了（最終フレーム -{{lagMs}} ms）",
+  decoderRecovering: "デコーダー復旧中 — キーフレーム待機中…",
+  decoderStalled: "デコード遅延 (-{{lagMs}} ms)",
 };

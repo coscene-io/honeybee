@@ -6,7 +6,12 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import FakePlayer from "@foxglove/studio-base/components/MessagePipeline/FakePlayer";
-import { PlayerProblem, PlayerState, Topic } from "@foxglove/studio-base/players/types";
+import {
+  MessageEvent,
+  PlayerProblem,
+  PlayerState,
+  Topic,
+} from "@foxglove/studio-base/players/types";
 
 import { TopicAliasFunctions } from "./StateProcessorFactory";
 import { TopicAliasingPlayer } from "./TopicAliasingPlayer";
@@ -420,5 +425,290 @@ describe("TopicAliasingPlayer", () => {
       { topic: "/original_topic_1" },
       { topic: "/topic_2" },
     ]);
+  });
+
+  it("expands video lookahead and backfill messages 1-to-many through setPlaybackSyncBridge without advancing the player-owned epoch", async () => {
+    const fakePlayer = new FakePlayer();
+    let attachedBridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0];
+    Object.assign(fakePlayer, {
+      setPlaybackSyncBridge: jest.fn(
+        (bridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]) => {
+          attachedBridge = bridge;
+          return bridge != undefined;
+        },
+      ),
+    });
+
+    const mappers: TopicAliasFunctions = [
+      {
+        extensionId: "alias-ext",
+        aliasFunction: (opt) =>
+          opt.globalVariables["enableSecondAlias"] === true
+            ? [
+                { sourceTopicName: "/cam_raw", name: "/cam_a" },
+                { sourceTopicName: "/cam_raw", name: "/cam_b" },
+              ]
+            : [{ sourceTopicName: "/cam_raw", name: "/cam_a" }],
+      },
+    ];
+    const player = new TopicAliasingPlayer(fakePlayer);
+    player.setAliasFunctions(mappers);
+    player.setListener(async () => {});
+
+    const receivedLookahead: string[][] = [];
+    const receivedBackfill: string[][] = [];
+    const discontinuities: string[] = [];
+    const attached = player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam_a", "/cam_b"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 250,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      onDiscontinuity: (reason) => {
+        discontinuities.push(reason);
+        return discontinuities.length;
+      },
+      onSeekBackfill: (_epoch, _target, msgs) => {
+        receivedBackfill.push(msgs.map((m) => m.topic));
+      },
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      planNextTarget: ({ fromTimeNs, untilTimeNs, elapsedWallMs, targetSpeed }) => {
+        const next = fromTimeNs + BigInt(Math.round(elapsedWallMs * targetSpeed * 1e6));
+        return next <= untilTimeNs ? next : untilTimeNs;
+      },
+      pushLookaheadMessages: (args) => {
+        receivedLookahead.push(args.videoMessages.map((m) => m.topic));
+      },
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: 1,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+    expect(attached).toBe(true);
+
+    await fakePlayer.emit(
+      mockPlayerState(undefined, {
+        topics: [{ name: "/cam_raw", schemaName: "foxglove.CompressedVideo" }],
+      }),
+    );
+
+    expect(attachedBridge).toBeDefined();
+    // Inverse mapping asks underlying IterablePlayer for /cam_raw.
+    expect([...attachedBridge!.getManagedVideoTopics()]).toEqual(
+      expect.arrayContaining(["/cam_raw"]),
+    );
+
+    // Aliasing an unsubscribed topic must not invalidate the epoch owned by the player.
+    player.setGlobalVariables({ enableSecondAlias: true });
+    expect(discontinuities).toEqual([]);
+
+    const sampleEvent = {
+      topic: "/cam_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 0 },
+      sizeInBytes: 16,
+      message: {
+        timestamp: { sec: 1, nsec: 0 },
+        frame_id: "cam",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    };
+    attachedBridge!.pushLookaheadMessages({
+      epoch: 1,
+      videoMessages: [sampleEvent],
+      sourceWatermarkNs: 1_000_000_000n,
+      sourceExhausted: false,
+    });
+    attachedBridge!.onSeekBackfill(1, 1_000_000_000n, [sampleEvent]);
+
+    expect(receivedLookahead).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
+    expect(receivedBackfill).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
+  });
+
+  it("returns false from setPlaybackSyncBridge when underlying live player does not implement it (Bug 1)", () => {
+    const livePlayer = new FakePlayer();
+    const player = new TopicAliasingPlayer(livePlayer);
+    const attached = player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam0"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 250,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      onDiscontinuity: () => 1,
+      onSeekBackfill: () => {},
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      planNextTarget: ({ untilTimeNs }) => untilTimeNs,
+      pushLookaheadMessages: () => {},
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: 1,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+    expect(attached).toBe(false);
+  });
+
+  it("forwards setMultiTopicRangeReader across unaliased, 1-to-1, and 1-to-many aliases preserving receiveTime order", async () => {
+    const fakePlayer = new FakePlayer();
+    let attachedBridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0];
+    Object.assign(fakePlayer, {
+      setPlaybackSyncBridge: jest.fn(
+        (bridge: Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]) => {
+          attachedBridge = bridge;
+          return bridge != undefined;
+        },
+      ),
+    });
+
+    const mappers: TopicAliasFunctions = [
+      {
+        extensionId: "alias-ext",
+        aliasFunction: () => [
+          { sourceTopicName: "/cam_raw", name: "/cam_a" },
+          { sourceTopicName: "/cam_raw", name: "/cam_b" },
+          { sourceTopicName: "/cam_solo_raw", name: "/cam_solo" },
+        ],
+      },
+    ];
+    const player = new TopicAliasingPlayer(fakePlayer);
+    player.setAliasFunctions(mappers);
+    player.setListener(async () => {});
+
+    type RangeReader = Parameters<
+      NonNullable<
+        NonNullable<
+          Parameters<NonNullable<TopicAliasingPlayer["setPlaybackSyncBridge"]>>[0]
+        >["setMultiTopicRangeReader"]
+      >
+    >[0];
+    let registeredReader: RangeReader;
+    const attached = player.setPlaybackSyncBridge({
+      isActive: () => true,
+      getManagedVideoTopics: () => new Set(["/cam_a", "/cam_b", "/cam_solo", "/unaliased"]),
+      getLookaheadConfig: () => ({
+        maxSlots: 3,
+        maxWallAheadMs: 250,
+        maxInflightChunks: 16,
+        maxLookaheadMsgs: 1000,
+        maxLookaheadBytes: 1024 * 1024,
+        targetCommitIntervalMs: 16.7,
+        effectiveSpeed: 1,
+      }),
+      setMultiTopicRangeReader: (reader) => {
+        registeredReader = reader;
+      },
+      onDiscontinuity: () => 1,
+      onSeekBackfill: () => {},
+      onSpeedChange: () => ({ needsRewind: false }),
+      onPlaybackStateChange: () => {},
+      planNextTarget: ({ untilTimeNs }) => untilTimeNs,
+      pushLookaheadMessages: () => {},
+      preparePresentation: async (args) => ({
+        action: "commit",
+        commitId: 1,
+        targetTimeNs: args.proposedTargetTimeNs,
+        effectiveSpeed: args.targetSpeed,
+      }),
+    });
+    expect(attached).toBe(true);
+    expect(attachedBridge).toBeDefined();
+
+    await fakePlayer.emit(
+      mockPlayerState(undefined, {
+        topics: [
+          { name: "/cam_raw", schemaName: "foxglove.CompressedVideo" },
+          { name: "/cam_solo_raw", schemaName: "foxglove.CompressedVideo" },
+          { name: "/unaliased", schemaName: "foxglove.CompressedVideo" },
+        ],
+      }),
+    );
+
+    const requestedByUnderlying: string[][] = [];
+    const rawMsg1: MessageEvent = {
+      topic: "/cam_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 0 },
+      sizeInBytes: 16,
+      message: { id: 1 },
+    };
+    const soloMsg: MessageEvent = {
+      topic: "/cam_solo_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 50_000_000 },
+      sizeInBytes: 16,
+      message: { id: 2 },
+    };
+    const unaliasedMsg: MessageEvent = {
+      topic: "/unaliased",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 100_000_000 },
+      sizeInBytes: 16,
+      message: { id: 3 },
+    };
+    const rawMsg2: MessageEvent = {
+      topic: "/cam_raw",
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec: 1, nsec: 200_000_000 },
+      sizeInBytes: 16,
+      message: { id: 4 },
+    };
+
+    attachedBridge!.setMultiTopicRangeReader?.(async (args) => {
+      requestedByUnderlying.push([...args.topics]);
+      return [rawMsg1, soloMsg, unaliasedMsg, rawMsg2].filter((m) => args.topics.includes(m.topic));
+    });
+    expect(registeredReader).toBeDefined();
+
+    const abortController = new AbortController();
+    // 1. Combined 1-to-many (/cam_a + /cam_b -> /cam_raw), 1-to-1 (/cam_solo -> /cam_solo_raw), and unaliased (/unaliased)
+    const combined = await registeredReader!({
+      topics: ["/cam_a", "/cam_b", "/cam_solo", "/unaliased"],
+      start: { sec: 1, nsec: 0 },
+      end: { sec: 2, nsec: 0 },
+      abortSignal: abortController.signal,
+    });
+    expect(requestedByUnderlying[0]).toEqual(["/cam_raw", "/cam_solo_raw", "/unaliased"]);
+    expect(combined?.map((m) => [m.topic, m.receiveTime.nsec])).toEqual([
+      ["/cam_a", 0],
+      ["/cam_b", 0],
+      ["/cam_solo", 50_000_000],
+      ["/unaliased", 100_000_000],
+      ["/cam_a", 200_000_000],
+      ["/cam_b", 200_000_000],
+    ]);
+    // Unaliased messages are passed through without extra cloning.
+    expect(combined?.[3]).toBe(unaliasedMsg);
+
+    // 2. Requesting only 1-to-1 alias does not emit unrequested sibling aliases.
+    const singleAlias = await registeredReader!({
+      topics: ["/cam_a"],
+      start: { sec: 1, nsec: 0 },
+      end: { sec: 2, nsec: 0 },
+      abortSignal: abortController.signal,
+    });
+    expect(requestedByUnderlying[1]).toEqual(["/cam_raw"]);
+    expect(singleAlias?.map((m) => m.topic)).toEqual(["/cam_a", "/cam_a"]);
+
+    // 3. Detach clears the reader cleanly.
+    attachedBridge!.setMultiTopicRangeReader?.(undefined);
+    expect(registeredReader).toBeUndefined();
   });
 });

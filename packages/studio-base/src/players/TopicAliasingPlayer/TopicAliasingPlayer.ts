@@ -12,6 +12,7 @@ import { Time } from "@foxglove/rostime";
 import { Immutable, Metadata, ParameterValue } from "@foxglove/studio";
 import { Asset } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
+import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import {
   AdvertiseOptions,
   MessageEvent,
@@ -22,7 +23,12 @@ import {
   SubscribeMessageRangeArgs,
   SubscribePayload,
 } from "@foxglove/studio-base/players/types";
+import type {
+  MultiTopicRangeReaderFn,
+  PlaybackSyncBridge,
+} from "@foxglove/studio-base/services/videoSync/types";
 
+import { AliasingStateProcessor } from "./AliasingStateProcessor";
 import { IStateProcessor } from "./IStateProcessor";
 import { NoopStateProcessor } from "./NoopStateProcessor";
 import {
@@ -87,6 +93,120 @@ export class TopicAliasingPlayer implements Player {
   public setAliasFunctions(aliasFunctions: Immutable<TopicAliasFunctions>): void {
     this.#inputs = { ...this.#inputs, aliasFunctions };
     this.#skipAliasing = aliasFunctions.length === 0;
+  }
+
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
+    if (bridge == undefined) {
+      this.#player.setPlaybackSyncBridge?.(undefined);
+      return false;
+    }
+
+    const expandVideoMessages = (
+      videoMessages: readonly MessageEvent<CompressedVideo>[],
+    ): readonly MessageEvent<CompressedVideo>[] => {
+      if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
+        return videoMessages;
+      }
+      return this.#stateProcessor.aliasMessages(
+        videoMessages,
+      ) as readonly MessageEvent<CompressedVideo>[];
+    };
+
+    const wrappedBridge: PlaybackSyncBridge = {
+      isActive: () => bridge.isActive(),
+      getManagedVideoTopics: () => {
+        const requested = bridge.getManagedVideoTopics();
+        if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
+          return requested;
+        }
+        const sourceTopics = new Set<string>();
+        for (const topic of requested) {
+          for (const sourceTopic of this.#stateProcessor.getSourceTopicsForAlias(topic)) {
+            sourceTopics.add(sourceTopic);
+          }
+        }
+        return sourceTopics;
+      },
+      getLookaheadConfig: () => bridge.getLookaheadConfig(),
+      setExcludedTopics: bridge.setExcludedTopics
+        ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      setMultiTopicRangeReader: bridge.setMultiTopicRangeReader
+        ? (reader) => {
+            if (reader == undefined) {
+              bridge.setMultiTopicRangeReader?.(undefined);
+              return;
+            }
+            const wrappedReader: MultiTopicRangeReaderFn = async (args) => {
+              if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
+                return await reader(args);
+              }
+              if (args.topics.length === 0) {
+                return [];
+              }
+              const sourceTopics = new Set<string>();
+              const sourceToRequested = new Map<string, string[]>();
+              const seenRequested = new Set<string>();
+              for (const requestedTopic of args.topics) {
+                if (seenRequested.has(requestedTopic)) {
+                  continue;
+                }
+                seenRequested.add(requestedTopic);
+                for (const sourceTopic of this.#stateProcessor.getSourceTopicsForAlias(
+                  requestedTopic,
+                )) {
+                  sourceTopics.add(sourceTopic);
+                  let targets = sourceToRequested.get(sourceTopic);
+                  if (targets == undefined) {
+                    targets = [];
+                    sourceToRequested.set(sourceTopic, targets);
+                  }
+                  targets.push(requestedTopic);
+                }
+              }
+              if (sourceTopics.size === 0) {
+                return [];
+              }
+              const sourceMessages = await reader({
+                ...args,
+                topics: Array.from(sourceTopics),
+              });
+              if (sourceMessages == undefined) {
+                return undefined;
+              }
+              const expanded: MessageEvent[] = [];
+              for (const msg of sourceMessages) {
+                const targets = sourceToRequested.get(msg.topic);
+                if (targets == undefined || targets.length === 0) {
+                  continue;
+                }
+                for (const targetTopic of targets) {
+                  expanded.push(targetTopic === msg.topic ? msg : { ...msg, topic: targetTopic });
+                }
+              }
+              return expanded;
+            };
+            bridge.setMultiTopicRangeReader?.(wrappedReader);
+          }
+        : undefined,
+      onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
+      onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {
+        bridge.onSeekBackfill(epoch, targetTimeNs, expandVideoMessages(videoMessages));
+      },
+      onSpeedChange: (speed) => bridge.onSpeedChange(speed),
+      onPlaybackStateChange: (state) => {
+        bridge.onPlaybackStateChange(state);
+      },
+      planNextTarget: (args) => bridge.planNextTarget(args),
+      pushLookaheadMessages: (args) => {
+        bridge.pushLookaheadMessages({
+          ...args,
+          videoMessages: expandVideoMessages(args.videoMessages),
+        });
+      },
+      preparePresentation: async (args) => await bridge.preparePresentation(args),
+    };
+    return this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
   }
 
   public async close(): Promise<void> {

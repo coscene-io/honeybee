@@ -67,6 +67,12 @@ export interface SegmentationService {
   /** Append real source metadata without changing annotation identity. */
   updateSourceMetadata?(metadata: Pick<SegmentationDocument, "videos" | "frames">): void;
   loadDocument(signal?: AbortSignal): Promise<SegmentationDocument>;
+  /** Only a successful timeline read can rule out geometry for a read-only preview. */
+  previewWindowMayHaveAnnotations?(
+    videoId: string,
+    startSec: number,
+    endSec: number,
+  ): Promise<boolean>;
   loadFrameWindow(
     videoId: string,
     startSec: number,

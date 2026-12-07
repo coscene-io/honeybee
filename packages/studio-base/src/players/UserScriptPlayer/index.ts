@@ -60,6 +60,10 @@ import {
   PlaybackSpeed,
 } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
+import type {
+  MultiTopicRangeReaderFn,
+  PlaybackSyncBridge,
+} from "@foxglove/studio-base/services/videoSync/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import { UserScript, UserScripts } from "@foxglove/studio-base/types/panels";
 import Rpc from "@foxglove/studio-base/util/Rpc";
@@ -127,6 +131,7 @@ export default class UserScriptPlayer implements Player {
   #memoizedScriptDatatypes: readonly RosDatatypes[] = [];
   #memoizedScriptTopics: readonly Topic[] = [];
   #scriptRegistrationsByOutputTopic = new Map<string, ScriptRegistration>();
+  #syncBridge?: PlaybackSyncBridge;
 
   #subscriptions: SubscribePayload[] = [];
   #scriptSubscriptions: Record<string, SubscribePayload> = {};
@@ -463,6 +468,84 @@ export default class UserScriptPlayer implements Player {
 
   public setGlobalVariables(globalVariables: GlobalVariables): void {
     this.#globalVariables = globalVariables;
+  }
+
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
+    if (bridge == undefined) {
+      this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
+      this.#syncBridge = undefined;
+      this.#player.setPlaybackSyncBridge?.(undefined);
+      return false;
+    }
+    const wrappedBridge: PlaybackSyncBridge = {
+      isActive: () => bridge.isActive(),
+      getManagedVideoTopics: () => {
+        const topics = bridge.getManagedVideoTopics();
+        if (this.#scriptRegistrationsByOutputTopic.size === 0) {
+          return topics;
+        }
+        const filtered = new Set<string>();
+        for (const topic of topics) {
+          if (!this.#scriptRegistrationsByOutputTopic.has(topic)) {
+            filtered.add(topic);
+          }
+        }
+        return filtered;
+      },
+      getLookaheadConfig: () => bridge.getLookaheadConfig(),
+      setExcludedTopics: bridge.setExcludedTopics
+        ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      setMultiTopicRangeReader: bridge.setMultiTopicRangeReader
+        ? (reader) => {
+            if (reader == undefined) {
+              bridge.setMultiTopicRangeReader?.(undefined);
+              return;
+            }
+            const wrappedReader: MultiTopicRangeReaderFn = async (args) => {
+              if (this.#scriptRegistrationsByOutputTopic.size === 0) {
+                return await reader(args);
+              }
+              const filteredTopics: string[] = [];
+              for (const topic of args.topics) {
+                if (!this.#scriptRegistrationsByOutputTopic.has(topic)) {
+                  filteredTopics.push(topic);
+                }
+              }
+              if (filteredTopics.length === 0) {
+                return [];
+              }
+              if (filteredTopics.length === args.topics.length) {
+                return await reader(args);
+              }
+              return await reader({
+                ...args,
+                topics: filteredTopics,
+              });
+            };
+            bridge.setMultiTopicRangeReader?.(wrappedReader);
+          }
+        : undefined,
+      onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
+      onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {
+        bridge.onSeekBackfill(epoch, targetTimeNs, videoMessages);
+      },
+      onSpeedChange: (speed) => bridge.onSpeedChange(speed),
+      onPlaybackStateChange: (state) => {
+        bridge.onPlaybackStateChange(state);
+      },
+      planNextTarget: (args) => bridge.planNextTarget(args),
+      pushLookaheadMessages: (args) => {
+        bridge.pushLookaheadMessages(args);
+      },
+      preparePresentation: async (args) => await bridge.preparePresentation(args),
+    };
+    const attached = this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
+    this.#syncBridge = attached ? bridge : undefined;
+    if (attached) {
+      bridge.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
+    }
+    return attached;
   }
 
   // Called when userScript state is updated (i.e. scripts are saved)
@@ -914,6 +997,7 @@ export default class UserScriptPlayer implements Player {
     }
     state.scriptRegistrations = [];
     this.#scriptRegistrationsByOutputTopic = new Map();
+    this.#syncBridge?.setExcludedTopics?.(new Set());
 
     const rosLib = await this.#getRosLib(state);
     const typesLib = await this.#getTypesLib(state);
@@ -1022,6 +1106,7 @@ export default class UserScriptPlayer implements Player {
     this.#scriptRegistrationsByOutputTopic = new Map(
       validScriptRegistrations.map((registration) => [registration.output.name, registration]),
     );
+    this.#syncBridge?.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
     const scriptTopics = state.scriptRegistrations.map(({ output }) => output);
     if (!_.isEqual(scriptTopics, this.#memoizedScriptTopics)) {
       this.#memoizedScriptTopics = scriptTopics;
@@ -1528,6 +1613,7 @@ export default class UserScriptPlayer implements Player {
         state.lastPlayerStateActiveData = undefined;
         state.inputsByOutputTopic.clear();
         this.#scriptRegistrationsByOutputTopic = new Map();
+        this.#syncBridge?.setExcludedTopics?.(new Set());
         this.#memoizedScriptDatatypes = [];
         this.#memoizedScriptTopics = [];
         this.#lastMessageByInputTopic.clear();

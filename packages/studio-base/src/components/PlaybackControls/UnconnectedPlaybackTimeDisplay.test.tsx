@@ -8,6 +8,7 @@
 
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import i18n from "i18next";
+import { Profiler } from "react";
 
 import type { Time } from "@foxglove/rostime";
 import type { IAppTimeFormat } from "@foxglove/studio-base/hooks/useAppTimeFormat";
@@ -263,5 +264,214 @@ describe("absolute playback input tooltips", () => {
     expect(tooltip.textContent).toContain(range);
     expect(onSeek).not.toHaveBeenCalled();
     expect(setTimeFormat).not.toHaveBeenCalled();
+  });
+});
+
+describe("imperative subscription playback time display", () => {
+  function createTimeSubscription(initialTime: Time) {
+    let current = initialTime;
+    const listeners = new Set<(time: Time | undefined) => void>();
+    return {
+      getCurrentTime: () => current,
+      subscribeCurrentTime: (listener: (time: Time | undefined) => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      emit(nextTime: Time | undefined) {
+        if (nextTime != undefined) {
+          current = nextTime;
+        }
+        for (const listener of listeners) {
+          listener(nextTime);
+        }
+      },
+    };
+  }
+
+  it("updates input text imperatively via subscription without re-rendering", () => {
+    const startTime = { sec: 1_700_000_000, nsec: 0 };
+    const endTime = { sec: 1_700_000_060, nsec: 0 };
+    const sub = createTimeSubscription({ sec: 1_700_000_005, nsec: 123_000_000 });
+    const appTimeFormat = {
+      timeFormat: "TOD" as TimeDisplayMethod,
+      setTimeFormat: jest.fn().mockResolvedValue(undefined),
+    } as unknown as IAppTimeFormat;
+    const onRender = jest.fn();
+
+    render(
+      <ThemeProvider isDark>
+        <Profiler id="time-display" onRender={onRender}>
+          <UnconnectedPlaybackTimeDisplay
+            appTimeFormat={appTimeFormat}
+            timezone="UTC"
+            hasCurrentTime
+            getCurrentTime={sub.getCurrentTime}
+            subscribeCurrentTime={sub.subscribeCurrentTime}
+            startTime={startTime}
+            endTime={endTime}
+            onPause={jest.fn()}
+            onSeek={jest.fn()}
+            isPlaying
+          />
+        </Profiler>
+      </ThemeProvider>,
+    );
+
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "Current playback time" });
+    expect(input.value).toBe("2023-11-14 10:13:25.123 PM UTC");
+    const rendersAfterMount = onRender.mock.calls.length;
+
+    act(() => {
+      sub.emit({ sec: 1_700_000_005, nsec: 456_000_000 });
+      sub.emit({ sec: 1_700_000_006, nsec: 789_000_000 });
+    });
+
+    expect(input.value).toBe("2023-11-14 10:13:26.789 PM UTC");
+    expect(onRender).toHaveBeenCalledTimes(rendersAfterMount);
+  });
+
+  it("preserves user edits while focused and restores latest subscribed time on Escape and invalid blur", () => {
+    const startTime = { sec: 1_700_000_000, nsec: 0 };
+    const endTime = { sec: 1_700_000_060, nsec: 0 };
+    const sub = createTimeSubscription({ sec: 1_700_000_005, nsec: 0 });
+    const onSeek = jest.fn();
+    const appTimeFormat = {
+      timeFormat: "REL" as TimeDisplayMethod,
+      setTimeFormat: jest.fn().mockResolvedValue(undefined),
+    } as unknown as IAppTimeFormat;
+
+    render(
+      <ThemeProvider isDark>
+        <UnconnectedPlaybackTimeDisplay
+          appTimeFormat={appTimeFormat}
+          timezone="UTC"
+          hasCurrentTime
+          getCurrentTime={sub.getCurrentTime}
+          subscribeCurrentTime={sub.subscribeCurrentTime}
+          startTime={startTime}
+          endTime={endTime}
+          onPause={jest.fn()}
+          onSeek={onSeek}
+          isPlaying={false}
+        />
+      </ThemeProvider>,
+    );
+
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "Elapsed time" });
+    expect(input.value).toBe("00:00:05.000");
+
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "00:00:20" } });
+    act(() => {
+      sub.emit({ sec: 1_700_000_009, nsec: 250_000_000 });
+    });
+    expect(input.value).toBe("00:00:20");
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.blur(input);
+    expect(input.value).toBe("00:00:09.250");
+    expect(onSeek).not.toHaveBeenCalled();
+
+    // Invalid edit blur restores display time while preserving aria-invalid
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "not-a-time" } });
+    fireEvent.blur(input);
+    expect(input.value).toBe("00:00:09.250");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(onSeek).not.toHaveBeenCalled();
+  });
+
+  it("renders lazy tooltip and menu previews on demand and live-updates them while open", async () => {
+    const startTime = { sec: 1_700_000_000, nsec: 0 };
+    const endTime = { sec: 1_700_000_060, nsec: 0 };
+    const sub = createTimeSubscription({ sec: 1_700_000_005, nsec: 123_000_000 });
+    const appTimeFormat = {
+      timeFormat: "REL" as TimeDisplayMethod,
+      setTimeFormat: jest.fn().mockResolvedValue(undefined),
+    } as unknown as IAppTimeFormat;
+
+    render(
+      <ThemeProvider isDark>
+        <UnconnectedPlaybackTimeDisplay
+          appTimeFormat={appTimeFormat}
+          timezone="UTC"
+          hasCurrentTime
+          getCurrentTime={sub.getCurrentTime}
+          subscribeCurrentTime={sub.subscribeCurrentTime}
+          startTime={startTime}
+          endTime={endTime}
+          onPause={jest.fn()}
+          onSeek={jest.fn()}
+          isPlaying={false}
+        />
+      </ThemeProvider>,
+    );
+
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "Elapsed time" });
+    fireEvent.mouseOver(input);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip.textContent).toBe("2023-11-14 10:13:25.123 PM UTC");
+
+    act(() => {
+      sub.emit({ sec: 1_700_000_007, nsec: 500_000_000 });
+    });
+    expect(tooltip.textContent).toBe("2023-11-14 10:13:27.500 PM UTC");
+    expect(input.value).toBe("00:00:07.500");
+
+    fireEvent.click(screen.getByRole("button", { name: "Time display format" }));
+    expect(screen.getByRole("menuitem", { name: /2023-11-14 10:13:27\.500 PM UTC/ })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /1700000007\.500000000/ })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /00:00:07\.500/ })).toBeTruthy();
+
+    act(() => {
+      sub.emit({ sec: 1_700_000_008, nsec: 0 });
+    });
+    expect(screen.getByRole("menuitem", { name: /00:00:08\.000/ })).toBeTruthy();
+  });
+
+  it("synchronously re-formats input when compact or timeFormat props change", () => {
+    const startTime = { sec: 1_700_000_000, nsec: 0 };
+    const endTime = { sec: 1_700_000_060, nsec: 0 };
+    const sub = createTimeSubscription({ sec: 1_700_000_005, nsec: 123_000_000 });
+    const makeElement = ({
+      timeFormat,
+      compact,
+    }: {
+      timeFormat: TimeDisplayMethod;
+      compact: boolean;
+    }) => (
+      <ThemeProvider isDark>
+        <UnconnectedPlaybackTimeDisplay
+          compact={compact}
+          appTimeFormat={
+            {
+              timeFormat,
+              setTimeFormat: jest.fn().mockResolvedValue(undefined),
+            } as unknown as IAppTimeFormat
+          }
+          timezone="UTC"
+          hasCurrentTime
+          getCurrentTime={sub.getCurrentTime}
+          subscribeCurrentTime={sub.subscribeCurrentTime}
+          startTime={startTime}
+          endTime={endTime}
+          onPause={jest.fn()}
+          onSeek={jest.fn()}
+          isPlaying={false}
+        />
+      </ThemeProvider>
+    );
+
+    const { rerender } = render(makeElement({ timeFormat: "TOD", compact: false }));
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "Current playback time" });
+    expect(input.value).toBe("2023-11-14 10:13:25.123 PM UTC");
+
+    rerender(makeElement({ timeFormat: "TOD", compact: true }));
+    expect(input.value).toBe("10:13:25.123 PM UTC");
+
+    rerender(makeElement({ timeFormat: "SEC", compact: true }));
+    expect(input.value).toBe("1700000005.123000000");
   });
 });

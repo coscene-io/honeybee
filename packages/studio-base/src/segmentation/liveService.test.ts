@@ -151,11 +151,8 @@ function setup(document = sourceDocument()) {
         if (server.paginateTimeline && request.pageToken === "") {
           return { timelineRanges: ranges, nextPageToken: "remaining" };
         }
-        return {
-          timelineRanges: server.paginateTimeline
-            ? server.rawRanges
-            : [...ranges, ...server.rawRanges],
-        };
+        const extra = server.rawRanges.filter((range) => range.topic === request.topic);
+        return { timelineRanges: server.paginateTimeline ? extra : [...ranges, ...extra] };
       },
       listFrames: async (request) => {
         server.listFrames.push(request);
@@ -357,6 +354,61 @@ describe("live annotation service", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
+  it("skips only windows proven empty by the complete timeline, including its endpoints", async () => {
+    const { server, service } = setup();
+    const check = service.previewWindowMayHaveAnnotations!.bind(service);
+    expect(await check("video", 0, 10)).toBe(true);
+    server.paginateTimeline = true;
+    server.rawRanges.push({
+      instance: `${R}/instances/${OTHER_ID}`,
+      topic: TOPIC,
+      startTime: frameTimeOf(START_NS + 10_000_000_000n),
+      endTime: frameTimeOf(START_NS + 20_000_000_000n),
+    });
+    await service.loadDocument();
+    expect(await check("video", 0, 10)).toBe(true);
+    expect(await check("video", 20, 30)).toBe(true);
+    expect(await check("video", 30, 40)).toBe(false);
+    expect(server.timelineReads).toBe(2);
+    expect(server.listFrames).toHaveLength(0);
+
+    server.rawRanges[0]!.endTime = undefined;
+    await service.loadDocument();
+    expect(await check("video", 30, 40)).toBe(true);
+    server.timelineError = new ConnectError("no timeline", Code.Unavailable);
+    await service.loadDocument();
+    expect(await check("video", 30, 40)).toBe(true);
+  });
+
+  it("shares pending reads and keeps empty and annotated cameras independent", async () => {
+    const { server, service, document } = setup();
+    await service.loadDocument();
+    const cameras = [1, 2, 3, 4].map((n) => ({
+      ...document.videos[0]!,
+      id: `cam-${n}`,
+      topic: `/cam/${n}`,
+    }));
+    server.rawRanges.push({
+      instance: `${R}/instances/${OTHER_ID}`,
+      topic: cameras[1]!.topic,
+      startTime: frameTimeOf(LOG_TIMES[1]!),
+      endTime: frameTimeOf(LOG_TIMES[1]!),
+    });
+    let release!: () => void;
+    server.holdNextTimeline = new Promise((resolve) => {
+      release = resolve;
+    });
+    service.updateSourceMetadata!({ videos: cameras, frames: [] });
+    const windows = cameras.map(
+      async (camera) => await service.previewWindowMayHaveAnnotations!(camera.id, 0, 10),
+    );
+    expect(await service.previewWindowMayHaveAnnotations!("video", 0, 10)).toBe(false);
+    release();
+    expect(await Promise.all(windows)).toEqual([false, true, false, false]);
+    expect(server.timelineReads).toBe(5);
+    expect(server.listFrames).toHaveLength(0);
+  });
+
   it("marks unloaded frames from timeline ranges", async () => {
     const { server, service, document } = setup();
     seedServer(server);
@@ -551,6 +603,8 @@ describe("live annotation service", () => {
     seedServer(server);
     await service.loadDocument();
     const reads = server.timelineReads;
+    const firstSec = document.frames[0]!.timestampSec;
+    expect(await service.previewWindowMayHaveAnnotations!("video", firstSec, firstSec)).toBe(false);
     const mine = uuidv4();
     const triangle = [
       { x: 0.5, y: 0.5 },
@@ -593,6 +647,10 @@ describe("live annotation service", () => {
         fromTimeline: true,
       },
     });
+    // A first observation in a formerly empty window is visible on returning to preview.
+    expect(await service.previewWindowMayHaveAnnotations!("video", firstSec, firstSec)).toBe(true);
+    expect(await service.previewWindowMayHaveAnnotations!("video", 20, 30)).toBe(false);
+    expect(server.timelineReads).toBe(reads + 1);
   });
 
   it("drops an older timeline answer that arrives after a newer one", async () => {

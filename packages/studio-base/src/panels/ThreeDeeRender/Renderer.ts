@@ -49,6 +49,7 @@ import type {
 } from "@foxglove/studio-base/segmentation/imageSource";
 import IAnalytics from "@foxglove/studio-base/services/IAnalytics";
 import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import type { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import { palette, fontMonospace } from "@foxglove/theme";
 import { LabelMaterial } from "@foxglove/three-text";
 
@@ -252,6 +253,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   public subscribeMessageRange: SubscribeMessageRange | undefined;
   public getPlaybackIsPlaying?: () => boolean;
   public diagnostics?: PanelDiagnostics;
+  public syncCoordinator?: SyncPresentationCoordinator;
+  public syncPanelId?: string;
+  public activePresentationCommitId?: number;
   public acquireKeyframeSearchLock?: () => () => void;
   public endTime?: bigint;
 
@@ -271,6 +275,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   #prevResolution = new THREE.Vector2();
   #pickingEnabled = false;
   #rendering = false;
+  #contextLost = false;
   #disposed = false;
   #animationFrame?: number;
   #cameraSyncError: undefined | string;
@@ -290,8 +295,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     fetchAsset: BuiltinPanelExtensionContext["unstable_fetchAsset"];
     displayTemporaryError?: (message: string) => void;
     testOptions: TestOptions;
+    syncCoordinator?: SyncPresentationCoordinator;
+    syncPanelId?: string;
   }) {
     super();
+    this.syncCoordinator = args.syncCoordinator;
+    this.syncPanelId = args.syncPanelId;
     this.displayTemporaryError = args.displayTemporaryError;
     // NOTE: Global side effect
     THREE.Object3D.DEFAULT_UP = new THREE.Vector3(0, 0, 1);
@@ -321,6 +330,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     if (!this.gl.capabilities.isWebGL2) {
       throw new Error("WebGL2 is not supported");
     }
+    canvas.addEventListener("webglcontextlost", this.#onWebGLContextLost);
+    canvas.addEventListener("webglcontextrestored", this.#onWebGLContextRestored);
     this.gl.toneMapping = THREE.NoToneMapping;
     this.gl.autoClear = false;
     this.gl.info.autoReset = false;
@@ -360,8 +371,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.#hemiLight = new THREE.HemisphereLight(0xffffff, 0xffffff, 0.5 * Math.PI);
     this.#hemiLight.layers.enableAll();
 
-    this.#scene.add(this.#dirLight);
-    this.#scene.add(this.#hemiLight);
+    // Pure uncalibrated Image panels only render an unlit ShaderMaterial quad + 2D annotations;
+    // skip attaching 3D lights until 3D overlays / calibration are active.
+    if (!(interfaceMode === "image" && config.imageMode.calibrationTopic == undefined)) {
+      this.#scene.add(this.#dirLight);
+      this.#scene.add(this.#hemiLight);
+    }
 
     this.input = new Input(canvas, () => this.cameraHandler.getActiveCamera());
     this.input.on("resize", (size) => {
@@ -453,6 +468,18 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     }
   };
 
+  #onWebGLContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.#contextLost = true;
+    log.warn("WebGL context lost");
+  };
+
+  #onWebGLContextRestored = (): void => {
+    this.#contextLost = false;
+    log.info("WebGL context restored");
+    this.queueAnimationFrame();
+  };
+
   #onDevicePixelRatioChange = () => {
     log.debug(`devicePixelRatio changed to ${window.devicePixelRatio}`);
     this.#resizeHandler(this.input.canvasSize);
@@ -479,6 +506,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     }
 
     document.removeEventListener("visibilitychange", this.#onVisibilityChange);
+    this.#canvas.removeEventListener("webglcontextlost", this.#onWebGLContextLost);
+    this.#canvas.removeEventListener("webglcontextrestored", this.#onWebGLContextRestored);
     log.warn(`Disposing renderer`);
     this.#devicePixelRatioMediaQuery?.removeEventListener("change", this.#onDevicePixelRatioChange);
     this.removeAllListeners();
@@ -844,6 +873,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   public disableImageOnlySubscriptionMode = (): void => {
     // .clear() will clean up remaining errors on topics
     this.settings.removeNodeValidator(this.#imageOnlyModeTopicSettingsValidator);
+    if (this.#dirLight.parent == undefined) {
+      this.#scene.add(this.#dirLight);
+    }
+    if (this.#hemiLight.parent == undefined) {
+      this.#scene.add(this.#hemiLight);
+    }
     this.clear({
       clearTransforms: true,
       resetAllFramesCursor: true,
@@ -1301,6 +1336,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   }
 
   #frameHandler = (currentTime: bigint): void => {
+    if (this.#contextLost) {
+      return;
+    }
     this.#updateFrameErrors();
     this.#updateFixedFrameId();
     this.#updateResolution();
@@ -1425,6 +1463,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   };
 
   #clickHandler = (cursorCoords: THREE.Vector2): void => {
+    if (this.#contextLost) {
+      return;
+    }
     if (!this.#pickingEnabled) {
       this.setSelectedRenderable(undefined);
       return;

@@ -26,12 +26,16 @@ import type {
   SetCompressedVideoFramesOptions,
 } from "./ImageRenderable";
 import { CompressedVideo } from "./ImageTypes";
+import type { VideoFrameMetadata } from "./WorkerImageDecoder";
 import { normalizeCompressedVideo } from "./imageNormalizers";
 import {
   VideoGopCache,
+  computeVideoGopCacheMaxBytes,
   parseVideoFrameInfo,
   sameVideoFrameMessage,
+  type PreParsedVideoFrameInfo,
   type VideoFrameInfo,
+  type VideoFrameInfoLookup,
 } from "./videoGopCache";
 import { filterCompressedVideoQueue } from "./videoMessageQueue";
 import { IRenderer } from "../../IRenderer";
@@ -64,7 +68,7 @@ type ControllerRenderer = Pick<
 export class CompressedVideoController {
   readonly #topic: string;
   readonly #renderer: ControllerRenderer;
-  readonly #cache = new VideoGopCache();
+  readonly #cache = new VideoGopCache({ maxBytes: computeVideoGopCacheMaxBytes() });
   #displayFrames: CompressedVideoDisplayFrames;
   #resetDecoder?: () => void;
   #cancelLateTarget?: () => void;
@@ -161,6 +165,31 @@ export class CompressedVideoController {
       await this.#work;
       return;
     }
+    const preParsedByFrame = new Map<MessageEvent, PreParsedVideoFrameInfo | false>();
+    const lookupFrameInfo: VideoFrameInfoLookup = (msg) => {
+      const cached = preParsedByFrame.get(msg);
+      if (cached != undefined) {
+        return cached === false ? undefined : cached;
+      }
+      const fromGop = this.#cache.getFrameInfo(msg);
+      if (fromGop != undefined) {
+        preParsedByFrame.set(msg, fromGop);
+        return fromGop;
+      }
+      const parsed = parseVideoFrameInfo(msg);
+      preParsedByFrame.set(
+        msg,
+        parsed != undefined
+          ? {
+              isKeyframe: parsed.isKeyframe,
+              mayNeedRewrite: parsed.mayNeedRewrite,
+              byteLength: parsed.byteLength,
+            }
+          : false,
+      );
+      return parsed;
+    };
+
     const diagnostics = this.#renderer.diagnostics?.session;
     const run = diagnostics?.claimRun(
       this.#topic,
@@ -171,9 +200,26 @@ export class CompressedVideoController {
     this.#lastDeliveryTime = toNanoSec(frames[frames.length - 1]!.receiveTime);
     if (diagnostics && run) {
       this.#diagnosticRun = run;
+      let frameIdx = 0;
       for (const event of input) {
         if (event.topic === this.#topic) {
-          diagnostics.inspect(this.#topic, event, this.#diagnosticRun);
+          const info = diagnostics.inspect(this.#topic, event, this.#diagnosticRun);
+          const correspondingFrame = frames[frameIdx++];
+          if (
+            correspondingFrame != undefined &&
+            info != undefined &&
+            info.problem == undefined &&
+            hasIntegerTime(correspondingFrame.message.timestamp) &&
+            correspondingFrame.message.data.length > 0
+          ) {
+            preParsedByFrame.set(correspondingFrame, {
+              isKeyframe: info.key,
+              mayNeedRewrite: info.mayNeedRewrite,
+              byteLength: correspondingFrame.message.data.length,
+            });
+          } else if (correspondingFrame != undefined && info?.problem != undefined) {
+            preParsedByFrame.set(correspondingFrame, false);
+          }
         }
       }
     }
@@ -205,7 +251,7 @@ export class CompressedVideoController {
     if (
       this.#seekTargetNs != undefined &&
       toNanoSec(target.receiveTime) <= this.#seekTargetNs &&
-      parseVideoFrameInfo(target) != undefined
+      lookupFrameInfo(target) != undefined
     ) {
       // Check continuity before inserting the backfill: appending an uncached delta can
       // make an incomplete GOP appear to reach the target when publish timestamps repeat.
@@ -213,19 +259,16 @@ export class CompressedVideoController {
       const cachedTarget = cached?.at(-1);
       if (cachedTarget != undefined && sameVideoFrameMessage(cachedTarget, target)) {
         this.#seekReplayFrames = cached;
-        this.#cache.addFrames(frames);
+        this.#cache.addFrames(frames, lookupFrameInfo);
       } else {
         let keyframeIndex = frames.length - 1;
-        while (
-          keyframeIndex >= 0 &&
-          parseVideoFrameInfo(frames[keyframeIndex]!)?.isKeyframe !== true
-        ) {
+        while (keyframeIndex >= 0 && lookupFrameInfo(frames[keyframeIndex]!)?.isKeyframe !== true) {
           keyframeIndex--;
         }
         if (keyframeIndex >= 0) {
           this.#seekReplayFrames = frames.slice(keyframeIndex);
           // The first post-seek frame must truncate the stale cached suffix before replay.
-          this.#cache.addFrames(this.#seekReplayFrames);
+          this.#cache.addFrames(this.#seekReplayFrames, lookupFrameInfo);
         }
         // Do not cache an isolated delta, even if lookback fails: a later seek must
         // not mistake that same incomplete sequence for a warm GOP.
@@ -233,21 +276,34 @@ export class CompressedVideoController {
     } else if (this.#cacheNeedsKeyframe) {
       // An unrecovered seek leaves a gap. Resume caching only at a self-contained GOP,
       // rather than joining later deltas to an older range with overlapping timestamps.
-      const suffix = filterCompressedVideoQueue(frames);
-      if (parseVideoFrameInfo(suffix[0]!)?.isKeyframe === true) {
-        this.#cache.addFrameRange(suffix);
+      const suffix = filterCompressedVideoQueue(frames, lookupFrameInfo);
+      if (lookupFrameInfo(suffix[0]!)?.isKeyframe === true) {
+        this.#cache.addFrameRange(suffix, lookupFrameInfo);
         this.#cacheNeedsKeyframe = false;
       }
     } else {
-      this.#cache.addFrames(frames);
+      this.#cache.addFrames(frames, lookupFrameInfo);
     }
     this.#desiredTarget = target;
     if (this.#seekTargetNs != undefined) {
       await this.#work;
       return;
     }
-    const selected = filterCompressedVideoQueue(frames) as VideoInputEvent[];
-    const keyframe = parseVideoFrameInfo(selected[0]!)?.isKeyframe === true;
+    const selected = filterCompressedVideoQueue<VideoInputEvent>(frames, lookupFrameInfo);
+    const keyframe = lookupFrameInfo(selected[0]!)?.isKeyframe === true;
+    const normalizedFrames: CompressedVideoFrameEvent[] = [];
+    const metadataByNormalized = new WeakMap<CompressedVideoFrameEvent, VideoFrameMetadata>();
+    for (const frame of selected) {
+      const normalized = normalizeVideoMessageEvent(frame);
+      normalizedFrames.push(normalized);
+      const info = lookupFrameInfo(frame);
+      if (info != undefined) {
+        metadataByNormalized.set(normalized, {
+          type: info.isKeyframe ? "key" : "delta",
+          mayNeedRewrite: info.mayNeedRewrite,
+        });
+      }
+    }
     await this.#serialize(async (generation) => {
       if (this.#renderer.isPlaybackStopped() && playbackBoundary !== "end") {
         this.#continuous = false;
@@ -263,20 +319,17 @@ export class CompressedVideoController {
       }
       this.#cancelLateTarget?.();
       try {
-        const result = await this.#displayFrames(
-          selected.map(normalizeVideoMessageEvent),
-          "playback",
-          {
-            ...options,
-            retainLateTarget: true,
-            targetFrameTimeoutMs: 30,
-            anyFrameTimeoutMs: keyframe ? 100 : undefined,
-            isVideoFrameRequestCurrent: () =>
-              generation === this.#generation &&
-              (!this.#renderer.isPlaybackStopped() || this.#desiredTarget === target) &&
-              options.isVideoFrameRequestCurrent?.() !== false,
-          },
-        );
+        const result = await this.#displayFrames(normalizedFrames, "playback", {
+          ...options,
+          retainLateTarget: true,
+          targetFrameTimeoutMs: 30,
+          anyFrameTimeoutMs: keyframe ? 100 : undefined,
+          getFrameInfo: (event) => metadataByNormalized.get(event) ?? options.getFrameInfo?.(event),
+          isVideoFrameRequestCurrent: () =>
+            generation === this.#generation &&
+            (!this.#renderer.isPlaybackStopped() || this.#desiredTarget === target) &&
+            options.isVideoFrameRequestCurrent?.() !== false,
+        });
         if (generation === this.#generation) {
           this.#continuous = result.ok || result.reason === "timeout";
           this.#decoderFrontier = this.#continuous ? target : undefined;
@@ -419,13 +472,23 @@ export class CompressedVideoController {
         }
       }
       this.#lastDeliveryTime = toNanoSec(frames[frames.length - 1]!.receiveTime);
-      const normalized = frames.map((frame) =>
-        normalizeVideoMessageEvent(frame as MessageEvent<CompressedVideo>),
-      );
+      const metadataByNormalized = new WeakMap<CompressedVideoFrameEvent, VideoFrameMetadata>();
+      const normalized = frames.map((frame) => {
+        const normalizedFrame = normalizeVideoMessageEvent(frame as MessageEvent<CompressedVideo>);
+        const cachedInfo = this.#cache.getFrameInfo(frame);
+        if (cachedInfo != undefined) {
+          metadataByNormalized.set(normalizedFrame, {
+            type: cachedInfo.isKeyframe ? "key" : "delta",
+            mayNeedRewrite: cachedInfo.mayNeedRewrite,
+          });
+        }
+        return normalizedFrame;
+      });
       const result = await this.#displayFrames(normalized, "seek", {
         retainLateTarget: true,
         targetFrameTimeoutMs: 200,
         anyFrameTimeoutMs: 2000,
+        getFrameInfo: (event) => metadataByNormalized.get(event),
         isVideoFrameRequestCurrent: () =>
           generation === this.#generation && this.#renderer.currentTime === targetNs,
       });
@@ -471,6 +534,8 @@ export class CompressedVideoController {
       ];
       let collected: MessageEvent[] = [];
       let coveredStart: Time | undefined;
+      const parsedLookback = new Map<MessageEvent, VideoFrameInfo>();
+      const lookbackLookup: VideoFrameInfoLookup = (event) => parsedLookback.get(event);
       for (const requestedStart of starts) {
         if (!this.#isCurrentLookback(generation)) {
           return undefined;
@@ -498,12 +563,19 @@ export class CompressedVideoController {
         if (diag) {
           windows.push({ start, events: slice });
         }
-        const decodable = slice.filter((event) => parseVideoFrameInfo(event) != undefined);
+        const decodable: MessageEvent[] = [];
+        for (const event of slice) {
+          const info = parseVideoFrameInfo(event);
+          if (info != undefined) {
+            parsedLookback.set(event, info);
+            decodable.push(event);
+          }
+        }
         collected = mergeFramesByReceiveTime(decodable, collected);
         coveredStart = start;
-        const gop = gopEndingAt(collected, this.#topic, targetTime);
+        const gop = gopEndingAt(collected, this.#topic, targetTime, lookbackLookup);
         if (gop.length > 0) {
-          this.#cache.addFrameRange(collected);
+          this.#cache.addFrameRange(collected, lookbackLookup);
           found = true;
           return gop;
         }
@@ -716,6 +788,7 @@ function gopEndingAt(
   frames: readonly MessageEvent[],
   topic: string,
   seekTime: Time,
+  lookupFrameInfo?: VideoFrameInfoLookup,
 ): MessageEvent[] {
   let currentGop: MessageEvent[] = [];
   for (const messageEvent of frames) {
@@ -725,7 +798,7 @@ function gopEndingAt(
     if (compare(messageEvent.receiveTime, seekTime) > 0) {
       break;
     }
-    const frameInfo = parseVideoFrameInfo(messageEvent);
+    const frameInfo = lookupFrameInfo?.(messageEvent) ?? parseVideoFrameInfo(messageEvent);
     if (frameInfo == undefined) {
       continue;
     }

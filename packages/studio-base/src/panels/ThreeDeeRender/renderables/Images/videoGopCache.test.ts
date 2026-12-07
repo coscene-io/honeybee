@@ -5,11 +5,17 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { H264 } from "@foxglove/den/video";
 import { Time } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
 
 import { CompressedVideo } from "./ImageTypes";
-import { VideoGopCache } from "./videoGopCache";
+import {
+  DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES,
+  MIN_VIDEO_GOP_CACHE_MAX_BYTES,
+  VideoGopCache,
+  computeVideoGopCacheMaxBytes,
+} from "./videoGopCache";
 
 const TOPIC = "/camera";
 
@@ -811,5 +817,64 @@ describe("VideoGopCache", () => {
     // ...but its keyframe location survives, so a later seek can read exactly that GOP.
     expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(2))).toEqual(t(1));
     expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(4))).toEqual(t(3));
+  });
+
+  it("reuses pre-parsed frameInfo across addFrame, addFrames, and addFrameRange and exposes getFrameInfo", () => {
+    const getFrameInfoSpy = jest.spyOn(H264, "GetFrameInfo");
+    const isAnnexBSpy = jest.spyOn(H264, "IsAnnexB");
+    try {
+      const cache = new VideoGopCache();
+      const key1 = h264Frame(1, 10, "key");
+      const delta1 = h264Frame(2, 11, "delta");
+      const key2 = h264Frame(3, 12, "key");
+      const delta2 = h264Frame(4, 13, "delta");
+
+      const metaMap = new Map<MessageEvent, { isKeyframe: boolean; mayNeedRewrite: boolean }>([
+        [key1, { isKeyframe: true, mayNeedRewrite: true }],
+        [delta1, { isKeyframe: false, mayNeedRewrite: false }],
+        [key2, { isKeyframe: true, mayNeedRewrite: false }],
+        [delta2, { isKeyframe: false, mayNeedRewrite: false }],
+      ]);
+
+      expect(cache.addFrame(key1, metaMap.get(key1))).toBe(true);
+      cache.addFrames([delta1], (msg) => metaMap.get(msg));
+      cache.addFrameRange([key2, delta2], (msg) => metaMap.get(msg));
+
+      expect(getFrameInfoSpy).not.toHaveBeenCalled();
+      expect(isAnnexBSpy).not.toHaveBeenCalled();
+
+      expect(cache.getFrameInfo(key1)).toEqual({ isKeyframe: true, mayNeedRewrite: true });
+      expect(cache.getFrameInfo(delta1)).toEqual({ isKeyframe: false, mayNeedRewrite: false });
+      expect(cache.getFrameInfo(key2)).toEqual({ isKeyframe: true, mayNeedRewrite: false });
+      expect(cache.getFrameInfo(delta2)).toEqual({ isKeyframe: false, mayNeedRewrite: false });
+      expect(cache.framesForReceiveTime(TOPIC, t(4))).toEqual([key2, delta2]);
+    } finally {
+      getFrameInfoSpy.mockRestore();
+      isAnnexBSpy.mockRestore();
+    }
+  });
+
+  it("computes heap-aware GOP cache byte budgets clamped to [16 MiB, 64 MiB]", () => {
+    const MiB = 1024 * 1024;
+    expect(computeVideoGopCacheMaxBytes(undefined)).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
+    expect(computeVideoGopCacheMaxBytes({} as Performance)).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
+    // Low free heap (50 MiB free -> 10% = 5 MiB -> clamped up to 16 MiB).
+    expect(
+      computeVideoGopCacheMaxBytes({
+        memory: { jsHeapSizeLimit: 200 * MiB, usedJSHeapSize: 150 * MiB },
+      } as unknown as Performance),
+    ).toBe(MIN_VIDEO_GOP_CACHE_MAX_BYTES);
+    // Mid free heap (320 MiB free -> 10% = 32 MiB).
+    expect(
+      computeVideoGopCacheMaxBytes({
+        memory: { jsHeapSizeLimit: 520 * MiB, usedJSHeapSize: 200 * MiB },
+      } as unknown as Performance),
+    ).toBe(32 * MiB);
+    // High free heap (2048 MiB free -> 10% = 204.8 MiB -> clamped down to 64 MiB).
+    expect(
+      computeVideoGopCacheMaxBytes({
+        memory: { jsHeapSizeLimit: 4096 * MiB, usedJSHeapSize: 2048 * MiB },
+      } as unknown as Performance),
+    ).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
   });
 });

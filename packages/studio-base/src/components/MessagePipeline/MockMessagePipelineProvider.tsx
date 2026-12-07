@@ -49,6 +49,7 @@ import { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiag
 import type { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 
 import { ContextInternal } from "./index";
+import { createPresentedTimeStore } from "./presentedTimeStore";
 import type { MessagePipelineInternalState, MessagePipelineStateAction } from "./store";
 import { reducer } from "./store";
 import { makeSubscriptionMemoizer } from "./subscriptions";
@@ -317,6 +318,7 @@ export default function MockMessagePipelineProvider(
         mockProps,
         player: undefined,
         diagnostics: new PlaybackDiagnostics(),
+        presentedTimeStore: createPresentedTimeStore(),
         dispatch,
         reset,
         subscriptionMemoizer: makeSubscriptionMemoizer(),

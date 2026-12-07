@@ -153,7 +153,7 @@ export function ToolbarTab(props: Props): React.JSX.Element {
     } else {
       setEditingTitle(true);
 
-      setImmediate(() => {
+      queueMicrotask(() => {
         if (inputRef.current) {
           const inputEl: HTMLInputElement = inputRef.current;
           inputEl.focus();

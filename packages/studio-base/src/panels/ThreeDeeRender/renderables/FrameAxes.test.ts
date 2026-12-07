@@ -326,4 +326,111 @@ describe("FrameAxes unified @foxglove/three-text labels", () => {
     expect(renderer.labelPool.scaleFactor).toBe(DEFAULT_LABEL_SCALE_FACTOR);
     renderer.dispose();
   });
+
+  it("skips settingsTreeChange in image mode when no coordinate frames exist", () => {
+    jest.useFakeTimers();
+    const renderer = new Renderer({
+      canvas,
+      config: createDefaultConfig(),
+      interfaceMode: "image",
+      fetchAsset,
+      sceneExtensionConfig: DEFAULT_SCENE_EXTENSION_CONFIG,
+      testOptions: {},
+    });
+    try {
+      // Flush deferred initial SceneExtension constructor settings tree registrations.
+      jest.advanceTimersByTime(1_000);
+      const frameAxes = renderer.sceneExtensions.get(FrameAxes.extensionId) as FrameAxes;
+      const settingsNodesSpy = jest.spyOn(frameAxes, "settingsNodes");
+      const onSettingsTreeChange = jest.fn();
+      renderer.on("settingsTreeChange", onSettingsTreeChange);
+
+      expect(renderer.coordinateFrameList).toHaveLength(0);
+      renderer.setCurrentTime(1_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+      renderer.setCurrentTime(2_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      expect(settingsNodesSpy).not.toHaveBeenCalled();
+      expect(onSettingsTreeChange).not.toHaveBeenCalled();
+    } finally {
+      renderer.dispose();
+      jest.useRealTimers();
+    }
+  });
+
+  it("only updates transform settings tree in 3d mode when currentTime changes", () => {
+    jest.useFakeTimers();
+    const renderer = createRenderer();
+    try {
+      renderer.addCoordinateFrame("world");
+      renderer.addTransform("world", "base", 0n, { x: 1, y: 0, z: 0 }, { x: 0, y: 0, z: 0, w: 1 });
+      // Flush initial settings tree updates from frame additions.
+      renderer.setCurrentTime(1_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      const onSettingsTreeChange = jest.fn();
+      renderer.on("settingsTreeChange", onSettingsTreeChange);
+
+      // Re-rendering at the same currentTime should not trigger another settingsTreeChange.
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+      expect(onSettingsTreeChange).not.toHaveBeenCalled();
+
+      // Advancing currentTime triggers a throttled settingsTreeChange.
+      renderer.setCurrentTime(2_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(600);
+      expect(onSettingsTreeChange).toHaveBeenCalledTimes(1);
+
+      // Staying at the new currentTime skips subsequent updates.
+      onSettingsTreeChange.mockClear();
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+      expect(onSettingsTreeChange).not.toHaveBeenCalled();
+    } finally {
+      renderer.dispose();
+      jest.useRealTimers();
+    }
+  });
+
+  it("skips throttled transform settings tree rebuilds in image mode even when coordinate frames exist", () => {
+    jest.useFakeTimers();
+    const renderer = new Renderer({
+      canvas,
+      config: createDefaultConfig(),
+      interfaceMode: "image",
+      fetchAsset,
+      sceneExtensionConfig: DEFAULT_SCENE_EXTENSION_CONFIG,
+      testOptions: {},
+    });
+    try {
+      renderer.addCoordinateFrame("camera_front");
+      renderer.setCurrentTime(1_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      const frameAxes = renderer.sceneExtensions.get(FrameAxes.extensionId) as FrameAxes;
+      const settingsNodesSpy = jest.spyOn(frameAxes, "settingsNodes");
+      const onSettingsTreeChange = jest.fn();
+      renderer.on("settingsTreeChange", onSettingsTreeChange);
+
+      renderer.setCurrentTime(2_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      renderer.setCurrentTime(3_000_000_000n);
+      renderer.animationFrame();
+      jest.advanceTimersByTime(1_000);
+
+      expect(settingsNodesSpy).not.toHaveBeenCalled();
+      expect(onSettingsTreeChange).not.toHaveBeenCalled();
+    } finally {
+      renderer.dispose();
+      jest.useRealTimers();
+    }
+  });
 });

@@ -219,7 +219,6 @@ export function makeConfig(
         // the buffer module exposes the Buffer class as a property
         Buffer: ["buffer", "Buffer"],
         process: ["@foxglove/studio-base/util/process", "default"],
-        setImmediate: ["@foxglove/studio-base/util/setImmediate", "default"],
       }),
       new rspack.DefinePlugin({
         // Should match webpack-defines.d.ts
