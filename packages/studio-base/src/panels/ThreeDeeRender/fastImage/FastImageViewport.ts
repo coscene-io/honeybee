@@ -166,8 +166,7 @@ function closeSafe(resource: VideoFrame | ImageBitmap): void {
  * Tier 1 (Zero-WebGL Canvas2D) + Tier 2 (Shared single-GPU compositor) Image Panel Viewport.
  *
  * - Scales to 32-64 simultaneous camera panels with 0 per-panel WebGL contexts.
- * - Strictly honors borrowed-frame zero-pinning discipline: never closes borrowed VideoFrames,
- *   immediately closes owned VideoFrames during playback, and retains at most 1 frame when paused.
+ * - Borrows synchronized frames for one draw. Keeps only the latest owned source for redraw/export.
  * - Uses display-size + adaptive DPR backing store (caps DPR to 1.0 during multi-camera / >1x
  *   playback and snaps instantaneously to full Retina DPR on pause or zoom > 1.5x).
  * - Decouples Layer 1 annotations into a dirty-flagged 2D overlay with analytical hit-testing.
@@ -409,16 +408,10 @@ export class FastImageViewport implements IFastImageViewport {
   // eslint-disable-next-line @coscene-io/no-boolean-parameters
   public setPlaybackActive(isPlaying: boolean, activePanelCount: number, speed: number): void {
     const prevDpr = this.cachedEffectiveDpr;
-    const wasPlaying = this.isPlaying;
 
     this.isPlaying = isPlaying;
     this.activePanelCount = Math.max(1, activePanelCount);
     this.playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
-
-    // Entering playback: never pin a hardware VideoFrame surface across frames.
-    if (isPlaying && !wasPlaying && this.retainedFrame?.kind === "video-frame") {
-      this.releaseRetainedFrame();
-    }
 
     const nextDpr = this.computeEffectiveDpr();
     this.cachedEffectiveDpr = nextDpr;
@@ -502,21 +495,10 @@ export class FastImageViewport implements IFastImageViewport {
     this.drawInputFrame(input);
     this.renderOverlayIfDirty();
 
-    // Enforce borrowed-frame zero-pinning lifecycle discipline.
-    if (input.kind === "video-frame") {
-      if (input.borrowed) {
-        // Coordinator owns borrowed frame lifetime; never close or retain it.
-        this.releaseRetainedFrame();
-      } else if (this.isPlaying) {
-        // Unmanaged/owned VideoFrame during playback: release immediately post-draw.
-        this.releaseRetainedFrame();
-        closeSafe(input.frame);
-      } else {
-        // Paused: retain at most 1 frame for crisp pan/zoom/resize/export.
-        this.replaceRetainedFrame(input);
-      }
+    if (input.kind === "video-frame" && input.borrowed) {
+      this.releaseRetainedFrame();
     } else {
-      // ImageBitmap / ImageData: replace previously retained frame (closing prior bitmap).
+      // This is the only full-resolution source for unmanaged video and still images.
       this.replaceRetainedFrame(input);
     }
 
@@ -662,10 +644,6 @@ export class FastImageViewport implements IFastImageViewport {
       return await canvasToPngBlob(outCanvas, width, height);
     }
 
-    if (this.canvas && this.canvas.width > 0 && this.canvas.height > 0) {
-      return await canvasToPngBlob(this.canvas, this.canvas.width, this.canvas.height);
-    }
-
     throw new Error("No displayed image frame available for export");
   }
 
@@ -689,10 +667,6 @@ export class FastImageViewport implements IFastImageViewport {
         ctx.drawImage(rawSource, 0, 0);
       }
       return canvas.toDataURL("image/png");
-    }
-
-    if (this.canvas && this.canvas.width > 0 && this.canvas.height > 0) {
-      return this.canvas.toDataURL("image/png");
     }
 
     return "";

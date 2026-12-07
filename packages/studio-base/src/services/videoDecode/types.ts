@@ -120,7 +120,11 @@ export interface TopicDecoderSession {
    * Re-decode a single full-resolution frame (e.g. Download PNG / Segmentation) from the
    * worker-side GOP slab ring without disturbing the live streaming decoder's DPB frontier.
    */
-  decodeSnapshot(epoch: number, targetReceiveTimeNs: bigint): Promise<VideoFrame | undefined>;
+  decodeSnapshot(
+    epoch: number,
+    targetReceiveTimeNs: bigint,
+    match?: "exact",
+  ): Promise<VideoFrame | undefined>;
   /**
    * Optional worker-local GOP replay (e.g. after codec reclamation) without re-transferring bytes.
    */

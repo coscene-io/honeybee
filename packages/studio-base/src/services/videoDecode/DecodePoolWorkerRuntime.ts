@@ -532,7 +532,7 @@ export class DecodePoolWorkerRuntime {
         this.recreateDecoder(msg.topicId, msg.epoch, msg.hwAccel);
         break;
       case "decode-snapshot":
-        void this.decodeSnapshot(msg.topicId, msg.requestId, msg.epoch, msg.targetReceiveTimeNs);
+        void this.decodeSnapshot(msg.topicId, msg.requestId, msg.targetReceiveTimeNs, msg.match);
         break;
       case "replay-gop":
         this.enqueueReplayGop(msg.topicId, msg.epoch, msg.targetReceiveTimeNs, msg.hwAccel);
@@ -1537,8 +1537,8 @@ export class DecodePoolWorkerRuntime {
   private async decodeSnapshot(
     topicId: number,
     requestId: number,
-    _epoch: number,
     targetReceiveTimeNs: bigint,
+    match?: "exact",
   ): Promise<void> {
     const session = this.sessions.get(topicId);
     if (session == undefined || session.closed) {
@@ -1547,7 +1547,11 @@ export class DecodePoolWorkerRuntime {
     }
 
     const prefix = this.findGopPrefixForTarget(session, targetReceiveTimeNs);
-    if (prefix == undefined || prefix.length === 0) {
+    // A pruned frame can fall inside a cached GOP without being in its chunk list.
+    if (
+      prefix == undefined ||
+      (match === "exact" && prefix.at(-1)?.receiveTimeNs !== targetReceiveTimeNs)
+    ) {
       this.postSnapshotResult(topicId, requestId, undefined);
       return;
     }

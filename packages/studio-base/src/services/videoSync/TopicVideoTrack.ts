@@ -487,7 +487,7 @@ export class TopicVideoTrack {
     const expectedEpoch = this.trackEpoch;
     const hydrationGen = ++this.pausedHydrationGen;
     void this.session
-      .decodeSnapshot(expectedEpoch, record.receiveTimeNs)
+      .decodeSnapshot(expectedEpoch, record.receiveTimeNs, "exact")
       .then((frame) => {
         if (frame == undefined) {
           return;
@@ -587,7 +587,11 @@ export class TopicVideoTrack {
     if (targetNs == undefined) {
       return undefined;
     }
-    const frame = await this.session.decodeSnapshot(this.trackEpoch, targetNs);
+    const record = this.findLatestKnownAtOrBefore(targetNs) ?? this.lastCommitted;
+    if (record == undefined || record.receiveTimeNs > targetNs) {
+      return undefined;
+    }
+    const frame = await this.session.decodeSnapshot(this.trackEpoch, record.receiveTimeNs, "exact");
     if (frame == undefined) {
       return undefined;
     }
@@ -598,11 +602,9 @@ export class TopicVideoTrack {
       return undefined;
     }
     this.tracker.acquired();
-    const matchingEvent =
-      this.findLatestKnownAtOrBefore(targetNs)?.event ?? this.lastCommitted?.event;
     return {
       frame,
-      event: matchingEvent,
+      event: record.event,
       onFrameClosed: this.makeOnceCloseCallback(),
     };
   }

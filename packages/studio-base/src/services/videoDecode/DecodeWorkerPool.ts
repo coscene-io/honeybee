@@ -171,7 +171,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
         const msg: PoolWorkerInMessage = { type: "recreate-decoder", topicId, epoch, hwAccel };
         slot.port.postMessage(msg);
       },
-      decodeSnapshot: async (epoch, targetReceiveTimeNs) => {
+      decodeSnapshot: async (epoch, targetReceiveTimeNs, match) => {
         if (record.closed || this.disposed) {
           return undefined;
         }
@@ -184,6 +184,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
             requestId,
             epoch,
             targetReceiveTimeNs,
+            match,
           };
           slot.port.postMessage(msg);
         });

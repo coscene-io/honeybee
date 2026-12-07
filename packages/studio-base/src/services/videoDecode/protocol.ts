@@ -57,6 +57,7 @@ export type PoolWorkerInMessage =
       requestId: number;
       epoch: number;
       targetReceiveTimeNs: bigint;
+      match?: "exact";
     }
   | {
       type: "replay-gop";

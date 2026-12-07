@@ -8,6 +8,8 @@
 
 import { act, render, screen } from "@testing-library/react";
 
+import { AppSetting } from "@foxglove/studio-base/AppSetting";
+import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import { CoreDataContext } from "@foxglove/studio-base/context/CoreDataContext";
 import { SEGMENTATION_FEATURE_FLAG } from "@foxglove/studio-base/segmentation/featureFlag";
 import { createSegmentationHost } from "@foxglove/studio-base/segmentation/segmentationHost";
@@ -64,6 +66,13 @@ jest.mock("@foxglove/studio-base/segmentation/components/SegmentationPropagateBu
   SegmentationPropagateButton: () => <div data-testid="segmentation-propagate" />,
 }));
 
+const appConfig = {
+  get: jest.fn<boolean | undefined, [string]>(),
+  set: jest.fn(),
+  addChangeListener: jest.fn(),
+  removeChangeListener: jest.fn(),
+};
+
 const Image = ImagePanel as unknown as (props: {
   config: Record<string, unknown>;
   saveConfig: () => void;
@@ -80,20 +89,32 @@ function renderOnSource(
     hostStatus === "available" && window.cosConfig ? createSegmentationHost() : undefined;
   const core = createCoreDataSourceStore(source);
   render(
-    <CoreDataContext.Provider value={core}>
-      <SegmentationHostContext.Provider value={host}>
-        <Image config={config} saveConfig={jest.fn()} />
-      </SegmentationHostContext.Provider>
-    </CoreDataContext.Provider>,
+    <AppConfigurationContext.Provider value={appConfig}>
+      <CoreDataContext.Provider value={core}>
+        <SegmentationHostContext.Provider value={host}>
+          <Image config={config} saveConfig={jest.fn()} />
+        </SegmentationHostContext.Provider>
+      </CoreDataContext.Provider>
+    </AppConfigurationContext.Provider>,
   );
   return { host };
 }
 
 describe("Image panel rollout gate", () => {
   afterEach(() => {
+    appConfig.get.mockReset();
     window.cosConfig = undefined;
     mockAdapterProps.mockClear();
     mockFastImagePanelProps.mockClear();
+  });
+
+  it("restores the previous Image renderer when synchronized playback is disabled", () => {
+    appConfig.get.mockImplementation((key) =>
+      key === AppSetting.SYNC_PLAYBACK_PIPELINE_ENABLED ? false : undefined,
+    );
+    renderOnSource();
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("image-renderer")).toBeNull();
   });
 
   it("stays the plain Image panel while the flag is off", () => {

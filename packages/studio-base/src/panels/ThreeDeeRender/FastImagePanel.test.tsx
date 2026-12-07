@@ -649,6 +649,20 @@ describe("FastImagePanel", () => {
     expect(harness.diagnostics.panel("Image!test", "/cam0").status).toBe("waiting");
   });
 
+  it("keeps an existing viewport at its playback speed when another panel mounts or closes", () => {
+    const first = setupHarness();
+    act(() => {
+      first.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ isPlaying: true, speed: 4 }),
+      });
+    });
+    const second = setupHarness({ panelId: "Image!second" });
+    expect(first.getViewport().setPlaybackActive).toHaveBeenLastCalledWith(true, 2, 4);
+    second.unmount();
+    expect(first.getViewport().setPlaybackActive).toHaveBeenLastCalledWith(true, 1, 4);
+  });
+
   it("propagates TabVisibilityContext changes to FastImageViewport and syncCoordinator.setParticipantViewport", () => {
     const harness = setupHarness({ tabVisible: true });
     const viewport = harness.getViewport();
@@ -948,7 +962,7 @@ describe("FastImagePanel", () => {
     );
   });
 
-  it("downloads PNG via clonePausedFrame when paused and requestFullResSnapshot when playing, always closing clones", async () => {
+  it("exports the displayed native frame while paused or playing and rejects a different frame", async () => {
     const onDownloadImage = jest.fn();
     const harness = setupHarness({ onDownloadImage });
     const viewport = harness.getViewport();
@@ -988,7 +1002,7 @@ describe("FastImagePanel", () => {
 
     const pausedClone = createMockVideoFrame();
     const pausedOnClosed = jest.fn();
-    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce({
+    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
       frame: pausedClone,
       event: makeCompressedVideoEvent("/cam0", 123, 456),
       onFrameClosed: pausedOnClosed,
@@ -1000,7 +1014,10 @@ describe("FastImagePanel", () => {
       await items[0]!.onclick!();
     });
 
-    expect(harness.syncCoordinator.clonePausedFrame).toHaveBeenCalledWith("/cam0");
+    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledWith(
+      "/cam0",
+      123_000_000_456n,
+    );
     expect(viewport.exportPngBlob).toHaveBeenCalledWith(pausedClone);
     expect(pausedClone.close).toHaveBeenCalledTimes(1);
     expect(pausedOnClosed).toHaveBeenCalledTimes(1);
@@ -1012,6 +1029,7 @@ describe("FastImagePanel", () => {
     const playOnClosed = jest.fn();
     harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
       frame: playSnap,
+      event: makeCompressedVideoEvent("/cam0", 123, 456),
       onFrameClosed: playOnClosed,
     });
     act(() => {
@@ -1031,29 +1049,26 @@ describe("FastImagePanel", () => {
     expect(playSnap.close).toHaveBeenCalledTimes(1);
     expect(playOnClosed).toHaveBeenCalledTimes(1);
 
-    // While paused with clonePausedFrame returning undefined (e.g. immediately after Play -> Pause),
-    // Download PNG MUST fall back to requestFullResSnapshot instead of exporting the scaled canvas!
-    const fallbackSnap = createMockVideoFrame();
-    const fallbackOnClosed = jest.fn();
-    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce(undefined);
+    const previousFrame = createMockVideoFrame();
+    const onFrameClosed = jest.fn();
     harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
-      frame: fallbackSnap,
-      onFrameClosed: fallbackOnClosed,
-    });
-    act(() => {
-      harness.store.getState().dispatch({
-        type: "update-player-state",
-        playerState: makePlayerState({ currentTimeSec: 124, isPlaying: false }),
-      });
+      frame: previousFrame,
+      event: makeCompressedVideoEvent("/cam0", 122),
+      onFrameClosed,
     });
     await act(async () => {
       await latestContextMenuGetItems!()[0]!.onclick!();
     });
-    expect(harness.syncCoordinator.clonePausedFrame).toHaveBeenCalledTimes(2);
-    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledTimes(2);
-    expect(viewport.exportPngBlob).toHaveBeenLastCalledWith(fallbackSnap);
-    expect(fallbackSnap.close).toHaveBeenCalledTimes(1);
-    expect(fallbackOnClosed).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/no longer available for export/)).toBeTruthy();
+    expect(console.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining("no longer available for export"),
+      }),
+    );
+    jest.mocked(console.error).mockClear();
+    expect(onDownloadImage).toHaveBeenCalledTimes(2);
+    expect(previousFrame.close).toHaveBeenCalledTimes(1);
+    expect(onFrameClosed).toHaveBeenCalledTimes(1);
   });
 
   it("registers with SyncPresentationCoordinator even when isTopicManaged() is initially false on mount and supports borrowPausedFrame + hover Interactions", () => {
@@ -1150,6 +1165,7 @@ describe("FastImagePanel", () => {
     expect(publishedSources!.cachedFrames()).toEqual([cachedEv]);
 
     // Pause and present frame -> notifyFrame fires and imageMetadata returns fresh decodedIdentity.
+    const displayedFrame = createMockVideoFrame();
     act(() => {
       harness.store.getState().dispatch({
         type: "update-player-state",
@@ -1166,7 +1182,7 @@ describe("FastImagePanel", () => {
             "/cam0",
             {
               status: "ready",
-              frame: createMockVideoFrame(),
+              frame: displayedFrame,
               frameSeq: 1,
               event: makeCompressedVideoEvent("/cam0", 10),
               receiveTimeNs: 10_000_000_000n,
@@ -1183,19 +1199,11 @@ describe("FastImagePanel", () => {
     expect(img).toBeDefined();
     expect(img!.topic).toBe("/cam0");
 
-    // Synchronous paused encodeImageUrl clones paused frame, encodes via viewport, closes clone, and memoizes.
-    const pausedClone = createMockVideoFrame();
-    const pausedOnClosed = jest.fn();
-    harness.syncCoordinator.clonePausedFrame.mockReturnValueOnce({
-      frame: pausedClone,
-      event: makeCompressedVideoEvent("/cam0", 10),
-      onFrameClosed: pausedOnClosed,
-    });
+    expect(displayedFrame.clone).toHaveBeenCalledTimes(1);
+    expect(viewport.lastInput).toMatchObject({ borrowed: false, frame: displayedFrame.clones[0] });
     expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
     expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
-    expect(harness.syncCoordinator.clonePausedFrame).toHaveBeenCalledTimes(1);
-    expect(pausedClone.close).toHaveBeenCalledTimes(1);
-    expect(pausedOnClosed).toHaveBeenCalledTimes(1);
+    expect(viewport.encodeDataUrlSync).toHaveBeenCalledTimes(1);
 
     // Zero-sized canvas suppresses metadata.
     viewport.canvas.width = 0;

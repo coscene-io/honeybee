@@ -569,6 +569,8 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     // decodeSnapshot decodes target from worker GOP ring using a separate ephemeral VideoDecoder
     const liveDecoder = MockVideoDecoder.instances[0]!;
     MockVideoDecoder.autoEmitOnFlush = true;
+    // The GOP spans this timestamp but contains no such source frame.
+    await expect(session.decodeSnapshot(1, 1_010_000_000n, "exact")).resolves.toBeUndefined();
     const snapFrame = await session.decodeSnapshot(1, 1_033_000_000n);
     expect(snapFrame).toBeDefined();
     expect(MockVideoDecoder.instances).toHaveLength(2);

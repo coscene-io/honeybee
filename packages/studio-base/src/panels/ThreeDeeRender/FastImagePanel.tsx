@@ -64,7 +64,6 @@ import {
 import { PanelConfigVersionError } from "@foxglove/studio-base/components/PanelExtensionAdapter/PanelConfigVersionError";
 import { VERSION_CONFIG_KEY } from "@foxglove/studio-base/components/PanelExtensionAdapter/PanelExtensionAdapter";
 import PanelToolbar from "@foxglove/studio-base/components/PanelToolbar";
-import { SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import { useAnalytics } from "@foxglove/studio-base/context/AnalyticsContext";
 import CurrentLayoutContext from "@foxglove/studio-base/context/CurrentLayoutContext";
 import { ExtensionCatalogContext } from "@foxglove/studio-base/context/ExtensionCatalogContext";
@@ -286,7 +285,7 @@ type PendingNonVideoDecode = {
 };
 
 /** Tracks active FastImagePanel instances app-wide so FastImageViewport can cap DPR on multi-camera playback. */
-const activeFastImageViewports = new Map<string, IFastImageViewport>();
+const viewportCountListeners = new Set<() => void>();
 
 type DeferredSyncCandidate = {
   frame: VideoFrame;
@@ -642,14 +641,6 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   const acquireKeyframeSearchLock = usePlaybackInteractionState(selectAcquireKeyframeSearchLock);
 
   const [timezone] = useAppConfigurationValue<string>(AppSetting.TIMEZONE);
-  const [syncPipelineSetting] = useAppConfigurationValue<boolean>(
-    AppSetting.SYNC_PLAYBACK_PIPELINE_ENABLED,
-  );
-  const syncPipelineEnabled =
-    typeof syncPipelineSetting === "boolean"
-      ? syncPipelineSetting
-      : SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT;
-
   // Low-frequency structural MessagePipeline selectors ONLY (never currentTime or messages).
   const sortedTopics = useMessagePipeline(selectSortedTopics);
   const playerId = useMessagePipeline(selectPlayerId);
@@ -713,8 +704,6 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   latestConvertersRef.current = installedMessageConverters;
   const latestSyncCoordinatorRef = useRef(syncCoordinator);
   latestSyncCoordinatorRef.current = syncCoordinator;
-  const syncPipelineEnabledRef = useRef(syncPipelineEnabled);
-  syncPipelineEnabledRef.current = syncPipelineEnabled;
   const canRegisterWithSyncRef = useRef(false);
   const latestDiagnosticsRef = useRef(diagnosticsSession);
   latestDiagnosticsRef.current = diagnosticsSession;
@@ -797,7 +786,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   // (which races with parent MessagePipelineProvider's setAttachedToPlayer("attached") effect).
   const isTopicManagedNow = useCallback(
     (topic: string | undefined, ctx?: MessagePipelineContext): boolean => {
-      if (configTooNew || !syncPipelineEnabledRef.current || topic == undefined) {
+      if (configTooNew || topic == undefined) {
         return false;
       }
       const coord = latestSyncCoordinatorRef.current;
@@ -1241,8 +1230,19 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       lastDisplayedMetaRef.current = meta;
       checkCameraFrameIdMatch(event.message);
 
-      // Draw synchronously (0 .clone() when borrowed === true; coordinator closes post-rAF).
-      viewport.presentFrame({ kind: "video-frame", frame, borrowed, width, height }, meta);
+      // The segmentation editor reads native pixels synchronously, including immediately after Pause.
+      // Keep one owned handle for it. Ordinary video panels only borrow the frame for this draw.
+      const keepForSegmentation = borrowed && latestSegmentationRef.current != undefined;
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          frame: keepForSegmentation ? frame.clone() : frame,
+          borrowed: borrowed && !keepForSegmentation,
+          width,
+          height,
+        },
+        meta,
+      );
       messageHandlerRef.current?.updateImageState(event, event.message);
       latestDiagnosticsRef.current?.displayed(
         panelId,
@@ -1706,6 +1706,11 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         if (cloned == undefined) {
           return undefined;
         }
+        if (toNanoSec(cloned.event.receiveTime) !== toNanoSec(meta.receiveTime)) {
+          closeVideoFrameSafe(cloned.frame);
+          cloned.onFrameClosed();
+          return undefined;
+        }
         return {
           frame: cloned.frame,
           release: () => {
@@ -1720,17 +1725,22 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     viewport.setTabVisible(tabVisible);
     viewport.mount(mountEl);
 
-    activeFastImageViewports.set(panelId, viewport);
-    const panelCount = activeFastImageViewports.size;
-    for (const vp of activeFastImageViewports.values()) {
-      vp.setPlaybackActive(isPlayingRef.current, panelCount, playbackSpeedRef.current);
+    const updatePanelCount = () => {
+      viewport.setPlaybackActive(
+        isPlayingRef.current,
+        viewportCountListeners.size,
+        playbackSpeedRef.current,
+      );
+    };
+    viewportCountListeners.add(updatePanelCount);
+    for (const update of viewportCountListeners) {
+      update();
     }
 
     return () => {
-      activeFastImageViewports.delete(panelId);
-      const remainingCount = activeFastImageViewports.size;
-      for (const vp of activeFastImageViewports.values()) {
-        vp.setPlaybackActive(isPlayingRef.current, remainingCount, playbackSpeedRef.current);
+      viewportCountListeners.delete(updatePanelCount);
+      for (const update of viewportCountListeners) {
+        update();
       }
       clearRemoveImageTimeout();
       clearDeferredSyncCandidate();
@@ -1979,7 +1989,6 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     selectedTopicObj != undefined && COMPRESSED_VIDEO_DATATYPES.has(selectedTopicObj.schemaName);
   const canRegisterWithSync =
     !configTooNew &&
-    syncPipelineEnabled &&
     selectedImageTopic != undefined &&
     isNativeCompressedVideo &&
     syncCoordinator != undefined;
@@ -2039,7 +2048,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         playbackSpeedRef.current = nextSpeed;
         viewportRef.current?.setPlaybackActive(
           nextIsPlaying,
-          Math.max(1, activeFastImageViewports.size),
+          Math.max(1, viewportCountListeners.size),
           nextSpeed,
         );
       }
@@ -3169,20 +3178,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           return cachedUrl;
         }
         const viewport = viewportRef.current;
-        if (!viewport) {
-          return (cachedUrl = "");
-        }
-        if (isTopicManagedNow(metadata.topic) && !isPlayingRef.current) {
-          const cloned = latestSyncCoordinatorRef.current?.clonePausedFrame(metadata.topic);
-          if (cloned != undefined) {
-            try {
-              cachedUrl = viewport.encodeDataUrlSync(cloned.frame);
-              return cachedUrl;
-            } finally {
-              closeVideoFrameSafe(cloned.frame);
-              cloned.onFrameClosed();
-            }
-          }
+        if (viewport?.getDisplayedMetadata()?.decodedIdentity !== metadata.decodedIdentity) {
+          return "";
         }
         cachedUrl = viewport.encodeDataUrlSync();
         return cachedUrl;
@@ -3244,7 +3241,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     };
   }, [configTooNew, isTopicManagedNow, segmentation]);
 
-  // Download PNG context menu callback (clonePausedFrame when paused / requestFullResSnapshot when playing).
+  // Export source pixels for the frame shown when the user selected Download PNG.
   const handleDownloadImage = useCallback(async () => {
     const viewport = viewportRef.current;
     const meta = lastDisplayedMetaRef.current;
@@ -3255,28 +3252,17 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     let snapshotFrame: VideoFrame | undefined;
     let onFrameClosed: (() => void) | undefined;
     try {
-      if (isTopicManagedNow(meta.topic)) {
-        const coord = latestSyncCoordinatorRef.current;
-        if (coord != undefined) {
-          if (!isPlayingRef.current) {
-            const paused = coord.clonePausedFrame(meta.topic);
-            if (paused != undefined) {
-              snapshotFrame = paused.frame;
-              onFrameClosed = paused.onFrameClosed;
-            }
-          }
-          // Fall back to requestFullResSnapshot both while playing AND when paused without a
-          // hydrated paused frame (e.g. immediately after Play -> Pause).
-          if (snapshotFrame == undefined) {
-            const snap = await coord.requestFullResSnapshot(
-              meta.topic,
-              toNanoSec(meta.receiveTime),
-            );
-            if (snap != undefined) {
-              snapshotFrame = snap.frame;
-              onFrameClosed = snap.onFrameClosed;
-            }
-          }
+      if (isTopicManagedNow(meta.topic) && latestSegmentationRef.current == undefined) {
+        // The coordinator also serves paused frames, matched to the displayed receive time.
+        const receiveTimeNs = toNanoSec(meta.receiveTime);
+        const snap = await latestSyncCoordinatorRef.current?.requestFullResSnapshot(
+          meta.topic,
+          receiveTimeNs,
+        );
+        snapshotFrame = snap?.frame;
+        onFrameClosed = snap?.onFrameClosed;
+        if (snap?.event == undefined || toNanoSec(snap.event.receiveTime) !== receiveTimeNs) {
+          throw new Error("The displayed video frame is no longer available for export");
         }
       }
 

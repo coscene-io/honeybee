@@ -292,7 +292,7 @@ describe("FastImageViewport", () => {
     expect(borrowedFrame.close).not.toHaveBeenCalled();
   });
 
-  it("closes non-borrowed VideoFrames immediately during playback and retains at most 1 when paused", () => {
+  it("keeps one owned source frame for native-size export across pause and resume", async () => {
     const container = document.createElement("div");
     jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
     jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
@@ -300,8 +300,8 @@ describe("FastImageViewport", () => {
     const viewport = new FastImageViewport();
     viewport.mount(container);
 
-    // Active playback: owned VideoFrame closed immediately after blit (0 pinned HW surfaces)
-    viewport.setPlaybackActive(true, 1, 1);
+    // At high speed the panel has fewer pixels than the source.
+    viewport.setPlaybackActive(true, 1, 4);
     const playingFrame = new MockVideoFrame(1280, 720);
     viewport.presentFrame(
       {
@@ -313,7 +313,10 @@ describe("FastImageViewport", () => {
       },
       makeMeta("/cam/front", 1),
     );
-    expect(playingFrame.close).toHaveBeenCalledTimes(1);
+    expect(playingFrame.close).not.toHaveBeenCalled();
+    expect(viewport.getCanvasElement()?.width).toBe(640);
+    await viewport.exportPngBlob();
+    expect(toBlobSpy.mock.instances[0]).toMatchObject({ width: 1280, height: 720 });
 
     // Paused: retains latest owned VideoFrame so pan/zoom/export work, closing previous on replace
     viewport.setPlaybackActive(false, 1, 1);
@@ -328,6 +331,7 @@ describe("FastImageViewport", () => {
       },
       makeMeta("/cam/front", 2),
     );
+    expect(playingFrame.close).toHaveBeenCalledTimes(1);
     expect(pausedFrame1.close).not.toHaveBeenCalled();
 
     const pausedFrame2 = new MockVideoFrame(1280, 720);
@@ -344,11 +348,11 @@ describe("FastImageViewport", () => {
     expect(pausedFrame1.close).toHaveBeenCalledTimes(1);
     expect(pausedFrame2.close).not.toHaveBeenCalled();
 
-    // Resuming playback immediately releases retained paused VideoFrame
-    viewport.setPlaybackActive(true, 1, 1);
-    expect(pausedFrame2.close).toHaveBeenCalledTimes(1);
-
+    // Resuming without a replacement must keep the frame available.
+    viewport.setPlaybackActive(true, 1, 4);
+    expect(pausedFrame2.close).not.toHaveBeenCalled();
     viewport.dispose();
+    expect(pausedFrame2.close).toHaveBeenCalledTimes(1);
   });
 
   it("caps backing store to display size with adaptive DPR=1.0 during multi-camera/high-speed playback and snaps to full DPR on pause or zoom >1.5x", () => {

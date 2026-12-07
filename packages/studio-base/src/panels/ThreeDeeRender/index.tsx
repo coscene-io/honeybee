@@ -22,6 +22,7 @@ import {
 import { DeepPartial } from "ts-essentials";
 
 import { useCrash } from "@foxglove/hooks";
+import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { CaptureErrorBoundary } from "@foxglove/studio-base/components/CaptureErrorBoundary";
 import {
   ForwardAnalyticsContextProvider,
@@ -35,7 +36,9 @@ import {
   PanelExtensionAdapter,
 } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import { mountPanel } from "@foxglove/studio-base/components/PanelExtensionAdapter/mountPanel";
+import { SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import { INJECTED_FEATURE_KEYS, useAppContext } from "@foxglove/studio-base/context/AppContext";
+import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopicPublishFrequences";
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
 import { reportError } from "@foxglove/studio-base/reportError";
@@ -337,6 +340,14 @@ function ImagePanelContent(
     setForceThreeDeeOverlay(true);
   }, []);
 
+  const [syncPipelineSetting] = useAppConfigurationValue<boolean>(
+    AppSetting.SYNC_PLAYBACK_PIPELINE_ENABLED,
+  );
+  const syncPipelineEnabled =
+    typeof syncPipelineSetting === "boolean"
+      ? syncPipelineSetting
+      : SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT;
+
   const escalateToThreeDee = shouldUseThreeDeeRenderer({
     config: props.config,
     customSceneExtensions,
@@ -345,7 +356,7 @@ function ImagePanelContent(
     debugPicking: props.debugPicking,
   });
 
-  if (escalateToThreeDee) {
+  if (!syncPipelineEnabled || escalateToThreeDee) {
     return <TierThreeImageAdapterContent {...props} />;
   }
 
