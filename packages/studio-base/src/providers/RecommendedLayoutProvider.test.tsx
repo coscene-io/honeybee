@@ -70,10 +70,11 @@ function descriptor(robot: string, transport: "default" | "h264"): RecommendedLa
   };
 }
 
-function recordState(deviceType: string): CoreDataStore["record"] {
+function recordState(deviceType: string, name?: string): CoreDataStore["record"] {
   return {
     loading: false,
     value: {
+      ...(name != undefined ? { name } : {}),
       customMetadata: {
         attributes: {
           deviceType: { kind: { case: "stringValue", value: deviceType } },
@@ -828,5 +829,139 @@ describe("RecommendedLayoutProvider", () => {
     };
     rerender();
     expect(result.current.status).toBe("loading");
+  });
+
+  it("stays loading through every separate commit when switching from record A to record B without leaking A recommendations", async () => {
+    jest
+      .mocked(hasCompressedVideoTopic)
+      .mockImplementation((topics) =>
+        topics.some((topic) => topic.schemaName === "foxglove.CompressedVideo"),
+      );
+
+    const recordAName = "warehouses/wh-a/projects/proj-a/records/record-a";
+    const recordBName = "warehouses/wh-b/projects/proj-b/records/record-b";
+    const recordA = recordState("RobotA", recordAName);
+    const recordB = recordState("RobotB", recordBName);
+
+    playerSelection = {
+      selectedSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "coScene",
+        initialize: jest.fn(),
+      },
+    };
+    coreData = {
+      dataSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        sessionId: "session-a",
+        params: { key: "key-a" },
+      },
+      externalInitConfig: { warehouseId: "wh-a", projectId: "proj-a", recordId: "record-a" },
+      record: recordA,
+      showtUrlKey: "key-a",
+    };
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "key-a",
+      topics: [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }],
+    });
+
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
+
+    // Commit 1: PlayerManager publishes new dataSource for record B (params.key = "key-b")
+    // while externalInitConfig, showtUrlKey, record, and playerState still hold record A.
+    coreData = {
+      ...coreData,
+      dataSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        sessionId: "session-b",
+        params: { key: "key-b" },
+      },
+    };
+    rerender();
+    expect(result.current).toMatchObject({ status: "loading", layouts: [] });
+    expect(result.current).not.toHaveProperty("automaticLayout");
+    expect(result.current).not.toHaveProperty("robot");
+
+    // Commit 2: CoreDataSyncAdapter publishes record B externalInitConfig before showtUrlKey
+    // updates and before syncRecord marks record.loading = true.
+    coreData = {
+      ...coreData,
+      externalInitConfig: { warehouseId: "wh-b", projectId: "proj-b", recordId: "record-b" },
+    };
+    rerender();
+    expect(result.current).toMatchObject({ status: "loading", layouts: [] });
+    expect(result.current).not.toHaveProperty("automaticLayout");
+
+    // Commit 3: useSetShowtUrlKey publishes showtUrlKey = "key-b" while record.value is still
+    // record A (loading: false) prior to syncRecord's effect running.
+    coreData = {
+      ...coreData,
+      showtUrlKey: "key-b",
+    };
+    rerender();
+    expect(result.current).toMatchObject({ status: "loading", layouts: [] });
+    expect(result.current).not.toHaveProperty("automaticLayout");
+
+    // Even if Player B already emitted topics for "key-b" before GetRecord(recordB) returns,
+    // mismatched record.value.name (still record A) must keep status loading.
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "key-b",
+      topics: [{ name: "/imu", schemaName: "sensor_msgs/Imu" }],
+    });
+    rerender();
+    expect(result.current).toMatchObject({ status: "loading", layouts: [] });
+    expect(result.current).not.toHaveProperty("automaticLayout");
+
+    // Commit 4: syncRecord marks record.loading = true (still holding previous record A value).
+    coreData = {
+      ...coreData,
+      record: { loading: true, value: recordA.value },
+    };
+    rerender();
+    expect(result.current).toMatchObject({ status: "loading", layouts: [] });
+
+    // Commit 5: GetRecord(recordB) resolves with record B's resource name, while playerState is
+    // still emitting record A's key ("key-a").
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "key-a",
+      topics: [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }],
+    });
+    coreData = {
+      ...coreData,
+      record: recordB,
+    };
+    rerender();
+    expect(result.current).toMatchObject({ status: "loading", layouts: [] });
+
+    // Commit 6: Player B emits its own topics with matching key "key-b" -> ready for RobotB!
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "key-b",
+      topics: [{ name: "/imu", schemaName: "sensor_msgs/Imu" }],
+    });
+    rerender();
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotB",
+        automaticLayout: descriptor("RobotB", "default"),
+      });
+    });
   });
 });

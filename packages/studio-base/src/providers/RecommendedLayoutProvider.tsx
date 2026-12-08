@@ -20,7 +20,11 @@ import {
   type MessagePipelineContext,
   useMessagePipeline,
 } from "@foxglove/studio-base/components/MessagePipeline";
-import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
+import {
+  CoreDataStore,
+  type ExternalInitConfig,
+  useCoreData,
+} from "@foxglove/studio-base/context/CoreDataContext";
 import { usePlayerSelection } from "@foxglove/studio-base/context/PlayerSelectionContext";
 import {
   RecommendedLayoutContext,
@@ -43,7 +47,7 @@ import {
 
 const selectRecord = (state: CoreDataStore) => state.record;
 const selectShowtUrlKey = (state: CoreDataStore) => state.showtUrlKey;
-const selectRecordId = (state: CoreDataStore) => state.externalInitConfig?.recordId;
+const selectExternalInitConfig = (state: CoreDataStore) => state.externalInitConfig;
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
 
 const selectPlayerPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
@@ -72,13 +76,46 @@ type ManifestResolutionState =
       layouts: RecommendedLayoutDescriptor[];
     };
 
+function getExpectedRecordName(
+  externalInitConfig: ExternalInitConfig | undefined,
+): string | undefined {
+  if (
+    externalInitConfig?.warehouseId &&
+    externalInitConfig.projectId &&
+    externalInitConfig.recordId
+  ) {
+    return `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}/records/${externalInitConfig.recordId}`;
+  }
+  const firstFile = externalInitConfig?.files?.[0];
+  if (firstFile != undefined && "recordName" in firstFile && firstFile.recordName) {
+    return firstFile.recordName;
+  }
+  return undefined;
+}
+
+function doesRecordMatchConfig(
+  recordValue: { name?: string },
+  externalInitConfig: ExternalInitConfig | undefined,
+): boolean {
+  const expectedRecordName = getExpectedRecordName(externalInitConfig);
+  if (expectedRecordName != undefined) {
+    return recordValue.name === expectedRecordName;
+  }
+  const recordId = externalInitConfig?.recordId;
+  if (recordId != undefined && recordValue.name) {
+    return recordValue.name.endsWith(`/records/${recordId}`);
+  }
+  return true;
+}
+
 export default function RecommendedLayoutProvider({
   children,
   enabled = true,
 }: PropsWithChildren<{ enabled?: boolean }>): React.JSX.Element {
   const record = useCoreData(selectRecord);
   const showtUrlKey = useCoreData(selectShowtUrlKey);
-  const recordId = useCoreData(selectRecordId);
+  const externalInitConfig = useCoreData(selectExternalInitConfig);
+  const recordId = externalInitConfig?.recordId;
   const dataSource = useCoreData(selectDataSource);
   const { selectedSource, sourceError } = usePlayerSelection();
   const playerPresence = useMessagePipeline(selectPlayerPresence);
@@ -91,7 +128,11 @@ export default function RecommendedLayoutProvider({
   const [manifestState, setManifestState] = useState<ManifestResolutionState>({
     status: "idle",
   });
-  const currentRecord = record.loading ? undefined : record.value;
+  const isRecordStale =
+    !record.loading &&
+    record.value != undefined &&
+    !doesRecordMatchConfig(record.value, externalInitConfig);
+  const currentRecord = record.loading || isRecordStale ? undefined : record.value;
   const hasCurrentRecord = currentRecord != undefined;
   const deviceTypeValue = currentRecord?.customMetadata?.attributes["deviceType"];
   const deviceType =
@@ -99,6 +140,9 @@ export default function RecommendedLayoutProvider({
 
   const isRecordPlayback =
     dataSource?.type === "connection" && dataSource.id === "coscene-data-platform";
+  const activeSelectionKey = isRecordPlayback ? dataSource.params?.key : undefined;
+  const isSelectionKeyMismatched =
+    activeSelectionKey != undefined && showtUrlKey !== activeSelectionKey;
   const hasSelectedDataSource =
     hasSelectedDataSourceRef.current || dataSource != undefined || selectedSource != undefined;
   const recordPlaybackSourceError =
@@ -120,6 +164,8 @@ export default function RecommendedLayoutProvider({
       !isRecordPlayback ||
       record.loading ||
       !showtUrlKey ||
+      isSelectionKeyMismatched ||
+      isRecordStale ||
       !hasCurrentRecord ||
       !deviceType
     ) {
@@ -173,6 +219,8 @@ export default function RecommendedLayoutProvider({
     enabled,
     hasCurrentRecord,
     isRecordPlayback,
+    isRecordStale,
+    isSelectionKeyMismatched,
     record.loading,
     recordId,
     recordPlaybackSourceError,
@@ -180,10 +228,12 @@ export default function RecommendedLayoutProvider({
     showtUrlKey,
   ]);
 
+  const expectedPlayerKey = activeSelectionKey ?? showtUrlKey;
   const isMatchingPlayer =
     playerSourceId === "coscene-data-platform" &&
-    showtUrlKey != undefined &&
-    playerUrlKey === showtUrlKey;
+    expectedPlayerKey != undefined &&
+    showtUrlKey === expectedPlayerKey &&
+    playerUrlKey === expectedPlayerKey;
   const playerTopicsReady =
     isMatchingPlayer &&
     playerTopics != undefined &&
@@ -212,7 +262,7 @@ export default function RecommendedLayoutProvider({
         ? { status: "loading", layouts: [] }
         : { status: "ready", layouts: [] };
     }
-    if (record.loading || !showtUrlKey) {
+    if (record.loading || !showtUrlKey || isSelectionKeyMismatched || isRecordStale) {
       return { status: "loading", layouts: [] };
     }
     if (!hasCurrentRecord || !deviceType) {
@@ -258,6 +308,8 @@ export default function RecommendedLayoutProvider({
     hasCurrentRecord,
     isRecordPlayback,
     isRecordPlaybackInitializing,
+    isRecordStale,
+    isSelectionKeyMismatched,
     manifestState,
     playerTopicsStatus,
     record.loading,
