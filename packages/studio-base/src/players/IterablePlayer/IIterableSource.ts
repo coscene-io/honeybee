@@ -252,12 +252,25 @@ export type PersistentCacheSourceInitializeArgs = {
   maxCacheSize?: number;
 };
 
+export type HybridDirectMiniMcapFileArg = {
+  url: string;
+  sizeBytes: number;
+  displayName: string;
+};
+
+export type HybridDirectMiniMcapInitializeArgs = {
+  miniFile: HybridDirectMiniMcapFileArg;
+  pairedRawFile?: HybridDirectMiniMcapFileArg;
+  rawSummaryTimeoutMs?: number;
+};
+
 export type IterableSourceInitializeArgs = {
   file?: File;
   url?: string;
   files?: File[];
   params?: Record<string, string | undefined>;
   requestWindow?: Time;
+  hybridDirectMiniMcap?: HybridDirectMiniMcapInitializeArgs;
 
   api?: {
     baseUrl: string;

@@ -27,6 +27,7 @@ const selectRecord = (state: CoreDataStore) => state.record;
 const selectShowtUrlKey = (state: CoreDataStore) => state.showtUrlKey;
 const selectRecordId = (state: CoreDataStore) => state.externalInitConfig?.recordId;
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
+const selectDirectPlaybackTopics = (state: CoreDataStore) => state.directPlaybackTopics;
 const RECOMMENDED_LAYOUTS_FEATURE_FLAG = "honeybee_recommended_layouts";
 
 export default function RecommendedLayoutProvider({
@@ -38,6 +39,7 @@ export default function RecommendedLayoutProvider({
   const showtUrlKey = useCoreData(selectShowtUrlKey);
   const recordId = useCoreData(selectRecordId);
   const dataSource = useCoreData(selectDataSource);
+  const directPlaybackTopics = useCoreData(selectDirectPlaybackTopics);
   const hasSelectedDataSourceRef = useRef(dataSource != undefined);
   const [state, setState] = useState<RecommendedLayoutState>({ status: "loading", layouts: [] });
   const currentRecord = record.loading ? undefined : record.value;
@@ -88,6 +90,15 @@ export default function RecommendedLayoutProvider({
       return;
     }
 
+    const matchingDirectTopics =
+      directPlaybackTopics?.key === showtUrlKey ? directPlaybackTopics : undefined;
+    if (matchingDirectTopics?.status === "loading") {
+      setState({ status: "loading", layouts: [] });
+      return;
+    }
+    const directTopicsForTransport =
+      matchingDirectTopics?.status === "ready" ? matchingDirectTopics.topics : undefined;
+
     let cancelled = false;
     setState({ status: "loading", layouts: [] });
     const resolve = async () => {
@@ -102,8 +113,9 @@ export default function RecommendedLayoutProvider({
         return { status: "ready", robot: match.robot, layouts } as const;
       }
 
-      const metadata = await consoleApi.topics(showtUrlKey);
-      const transport = hasCompressedVideoTopic(metadata.metaData) ? "h264" : "default";
+      const topicSchemas =
+        directTopicsForTransport ?? (await consoleApi.topics(showtUrlKey)).metaData;
+      const transport = hasCompressedVideoTopic(topicSchemas) ? "h264" : "default";
       const resolvedAutomaticLayout = resolveRecommendedLayout(manifest, match, transport);
       const automaticLayout = resolvedAutomaticLayout
         ? (layouts.find((layout) => layout.id === resolvedAutomaticLayout.id) ??
@@ -143,6 +155,7 @@ export default function RecommendedLayoutProvider({
     consoleApi,
     dataSource,
     deviceType,
+    directPlaybackTopics,
     enabled,
     hasCurrentRecord,
     record.loading,

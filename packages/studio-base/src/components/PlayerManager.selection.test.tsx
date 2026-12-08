@@ -25,15 +25,27 @@ import PlayerManager from "./PlayerManager";
 const mockSetDataSource = jest.fn((dataSource: CoreDataStore["dataSource"]) => {
   mockStore.dataSource = dataSource;
 });
+const mockSetDirectPlaybackTopics = jest.fn(
+  (directPlaybackTopics: CoreDataStore["directPlaybackTopics"]) => {
+    mockStore.directPlaybackTopics = directPlaybackTopics;
+  },
+);
 const mockSetPlayerProperty = jest.fn();
 const mockStore = {
   record: {},
   project: {},
   jobRun: {},
+  externalInitConfig: undefined as CoreDataStore["externalInitConfig"],
   dataSource: undefined as CoreDataStore["dataSource"],
+  directPlaybackTopics: undefined as CoreDataStore["directPlaybackTopics"],
   setDataSource: mockSetDataSource,
+  setDirectPlaybackTopics: mockSetDirectPlaybackTopics,
 };
-const mockConsoleApi = { setType: jest.fn() };
+const mockConsoleApi = {
+  setType: jest.fn(),
+  syncMedia: jest.fn(async () => {}),
+  startSyncMedia: jest.fn(async () => {}),
+};
 const mockEmpty = {};
 const mockRecents = { recents: [], addRecent: jest.fn(() => "recent-id") };
 const mockEnqueueSnackbar = jest.fn();
@@ -56,9 +68,16 @@ jest.mock("@foxglove/studio-base/context/AnalyticsContext", () => ({
 jest.mock("@foxglove/studio-base/context/CoSceneConsoleApiContext", () => ({
   useConsoleApi: () => mockConsoleApi,
 }));
-jest.mock("@foxglove/studio-base/context/CoreDataContext", () => ({
-  useCoreData: (selector: (state: typeof mockStore) => unknown) => selector(mockStore),
-}));
+jest.mock("@foxglove/studio-base/context/CoreDataContext", () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const React = require("react") as typeof import("react");
+  return {
+    CoreDataContext: React.createContext({
+      getState: () => mockStore,
+    }),
+    useCoreData: (selector: (state: typeof mockStore) => unknown) => selector(mockStore),
+  };
+});
 jest.mock("@foxglove/studio-base/context/CurrentLayoutContext", () => ({
   __esModule: true,
   default: jest.requireActual<typeof import("@foxglove/studio-base/context/CurrentLayoutContext")>(
@@ -183,6 +202,10 @@ describe("PlayerManager source selection", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockStore.dataSource = undefined;
+    mockStore.directPlaybackTopics = undefined;
+    mockStore.externalInitConfig = undefined;
+    mockConsoleApi.syncMedia.mockResolvedValue(undefined);
+    mockConsoleApi.startSyncMedia.mockResolvedValue(undefined);
     localStorage.clear();
     sessionStorage.clear();
     jest.mocked(getBrowserSession).mockReturnValue(undefined);
@@ -804,6 +827,89 @@ describe("PlayerManager source selection", () => {
       expect(initialize).toHaveBeenCalledWith(expect.objectContaining({ file }));
       expect(player.setListener).toHaveBeenCalled();
     } finally {
+      view.unmount();
+    }
+  });
+
+  it("starts syncMedia in the background without blocking initialize when directMiniMcap is enabled", async () => {
+    const syncGate = deferred<void>();
+    mockConsoleApi.startSyncMedia.mockReturnValue(syncGate.promise);
+    const player = makePlayer();
+    const initialize = jest.fn(async (initArgs) => {
+      initArgs.onDirectPlaybackTopics?.({
+        key: "short-key",
+        status: "ready",
+        topics: [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }],
+      });
+      return player as unknown as Player;
+    });
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      await act(async () => {
+        await view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "short-key", directMiniMcap: "1" },
+        });
+      });
+
+      // initialize finished even though syncMedia has not settled yet
+      expect(mockConsoleApi.startSyncMedia).toHaveBeenCalledWith({ key: "short-key" });
+      expect(mockConsoleApi.syncMedia).not.toHaveBeenCalled();
+      expect(initialize).toHaveBeenCalledTimes(1);
+      expect(player.setListener).toHaveBeenCalled();
+      expect(mockStore.directPlaybackTopics).toEqual({
+        key: "short-key",
+        status: "ready",
+        topics: [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }],
+      });
+    } finally {
+      syncGate.resolve();
+      view.unmount();
+    }
+  });
+
+  it("awaits syncMedia before initialize when directMiniMcap is disabled or profile=raw", async () => {
+    const syncGate = deferred<void>();
+    mockConsoleApi.syncMedia.mockReturnValue(syncGate.promise);
+    const player = makePlayer();
+    const initialize = jest.fn(() => player as unknown as Player);
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    let pending: Promise<void> | undefined;
+    try {
+      await act(async () => {
+        pending = view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "short-key", directMiniMcap: "1", profile: "raw" },
+        });
+      });
+
+      expect(mockConsoleApi.syncMedia).toHaveBeenCalledWith({ key: "short-key" });
+      expect(mockConsoleApi.startSyncMedia).not.toHaveBeenCalled();
+      expect(initialize).not.toHaveBeenCalled();
+
+      await act(async () => {
+        syncGate.resolve();
+        await pending;
+      });
+      expect(initialize).toHaveBeenCalledTimes(1);
+      expect(player.setListener).toHaveBeenCalled();
+    } finally {
+      syncGate.resolve();
+      await pending;
       view.unmount();
     }
   });

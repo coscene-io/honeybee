@@ -147,4 +147,51 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("cancels and rejects partial range reads when the server responds with HTTP 200", async () => {
+    const cancel = jest.fn().mockResolvedValue(undefined);
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: { cancel },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+      await expect(readable.read(0n, 4n)).rejects.toThrow("HTTP 206");
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("supports adjusting readAheadBytes after initialization", async () => {
+    const rangeHeaders: string[] = [];
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const range = headers.get("range") ?? "";
+      rangeHeaders.push(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const length = match ? Number(match[2]) - Number(match[1]) + 1 : 0;
+      const bytes = new Uint8Array(length);
+      return {
+        ok: true,
+        status: 206,
+        arrayBuffer: async () => bytes.buffer,
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 64);
+      await readable.read(0n, 2n);
+      readable.setReadAheadBytes(16);
+      await readable.read(16n, 2n);
+
+      expect(rangeHeaders).toEqual(["bytes=0-3", "bytes=16-31"]);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

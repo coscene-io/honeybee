@@ -159,6 +159,9 @@ export function PlaylistSyncAdapter(): ReactNull {
     try {
       if (baseInfoKey && startTime && endTime) {
         setBagFiles({ loading: true });
+        if (typeof consoleApi.waitForSyncMedia === "function") {
+          await consoleApi.waitForSyncMedia(baseInfoKey);
+        }
         return await consoleApi.getPlaylist(baseInfoKey);
       }
     } catch (error) {

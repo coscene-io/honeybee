@@ -418,6 +418,8 @@ export function resolveRecommendedLayout(
   );
 }
 
-export function hasCompressedVideoTopic(topics: readonly { schemaName: string }[]): boolean {
-  return topics.some((topic) => COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName));
+export function hasCompressedVideoTopic(topics: readonly { schemaName?: string }[]): boolean {
+  return topics.some(
+    (topic) => topic.schemaName != undefined && COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName),
+  );
 }

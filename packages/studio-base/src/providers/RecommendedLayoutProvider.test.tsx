@@ -73,7 +73,10 @@ function recordState(deviceType: string): CoreDataStore["record"] {
 }
 
 describe("RecommendedLayoutProvider", () => {
-  let coreData: Pick<CoreDataStore, "dataSource" | "externalInitConfig" | "record" | "showtUrlKey">;
+  let coreData: Pick<
+    CoreDataStore,
+    "dataSource" | "directPlaybackTopics" | "externalInitConfig" | "record" | "showtUrlKey"
+  >;
   let topics: jest.Mock;
   let manifest: RecommendedLayoutManifest;
   const robotALayouts = [descriptor("RobotA", "default"), descriptor("RobotA", "h264")];
@@ -517,5 +520,61 @@ describe("RecommendedLayoutProvider", () => {
     });
     await expect(result.current.loadLayout(robotALayouts[0]!)).resolves.toBe(layoutData);
     expect(loadRecommendedLayoutData).toHaveBeenCalledWith(robotALayouts[0]);
+  });
+
+  it("defers metadata while directPlaybackTopics is loading and resolves h264 transport without calling consoleApi.topics once ready", async () => {
+    coreData = {
+      ...coreData,
+      directPlaybackTopics: { key: "records/record-a", status: "loading" },
+    };
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    expect(result.current.status).toBe("loading");
+    expect(topics).not.toHaveBeenCalled();
+
+    const directTopics = [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }];
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
+    coreData = {
+      ...coreData,
+      directPlaybackTopics: {
+        key: "records/record-a",
+        status: "ready",
+        topics: directTopics,
+      },
+    };
+    rerender();
+
+    await waitFor(() => {
+      expect(result.current.status).toBe("ready");
+    });
+    expect(topics).not.toHaveBeenCalled();
+    expect(hasCompressedVideoTopic).toHaveBeenCalledWith(directTopics);
+    expect(resolveRecommendedLayout).toHaveBeenCalledWith(
+      manifest,
+      { robot: "RobotA", config: "_default" },
+      "h264",
+    );
+    expect(result.current).toMatchObject({
+      status: "ready",
+      robot: "RobotA",
+      automaticLayout: descriptor("RobotA", "h264"),
+    });
+  });
+
+  it("falls back to consoleApi.topics when directPlaybackTopics settles as fallback", async () => {
+    coreData = {
+      ...coreData,
+      directPlaybackTopics: { key: "records/record-a", status: "fallback" },
+    };
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current.status).toBe("ready");
+    });
+    expect(topics).toHaveBeenCalledWith("records/record-a");
   });
 });

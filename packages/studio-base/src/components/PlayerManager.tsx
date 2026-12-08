@@ -60,12 +60,14 @@ import {
   UserScriptStore,
   useUserScriptState,
 } from "@foxglove/studio-base/context/UserScriptStateContext";
+import { isDirectMiniMcapEnabled } from "@foxglove/studio-base/dataSources/createDirectMiniMcapPlayer";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks";
 import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
 import { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
 import useIndexedDbRecents, { RecentRecord } from "@foxglove/studio-base/hooks/useIndexedDbRecents";
 import { IndexedDbMessageStore } from "@foxglove/studio-base/persistence/IndexedDbMessageStore";
 import AnalyticsMetricsCollector from "@foxglove/studio-base/players/AnalyticsMetricsCollector";
+import { RAW_PROFILE } from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/profilePreference";
 import {
   TopicAliasFunctions,
   TopicAliasingPlayer,
@@ -74,6 +76,7 @@ import UserScriptPlayer from "@foxglove/studio-base/players/UserScriptPlayer";
 import { Player } from "@foxglove/studio-base/players/types";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { UserScripts } from "@foxglove/studio-base/types/panels";
+import { getAppConfig } from "@foxglove/studio-base/util/appConfig";
 import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 import { SHARE_MANIFEST_DATA_SOURCE_ID } from "@foxglove/studio-base/util/shareManifest";
 
@@ -95,7 +98,24 @@ const selectUserScriptActions = (store: UserScriptStore) => store.actions;
 
 const selectSetCurrentFile = (store: UploadFilesStore) => store.setCurrentFile;
 const selectSetDataSource = (store: CoreDataStore) => store.setDataSource;
+const selectSetDirectPlaybackTopics = (store: CoreDataStore) => store.setDirectPlaybackTopics;
 const selectSetIsReadyForSyncLayout = (store: CoreDataStore) => store.setIsReadyForSyncLayout;
+
+function shouldUseDirectMiniMcapFastPath(
+  sourceId: string,
+  params: Record<string, string | undefined> | undefined,
+): boolean {
+  return (
+    sourceId === "coscene-data-platform" &&
+    params?.key != undefined &&
+    params.key.length > 0 &&
+    params.profile !== RAW_PROFILE &&
+    isDirectMiniMcapEnabled({
+      params,
+      configEnabled: getAppConfig().DIRECT_MINI_MCAP_ENABLED,
+    })
+  );
+}
 
 const selectRecord = (store: CoreDataStore) => store.record;
 const selectProject = (store: CoreDataStore) => store.project;
@@ -164,7 +184,17 @@ function useBeforeConnectionSource(): (
             return false;
           }
           // notify honeybeeServer to sync media
-          await consoleApi.syncMedia({ key: params.key });
+          if (shouldUseDirectMiniMcapFastPath(sourceId, params)) {
+            const syncPromise =
+              typeof consoleApi.startSyncMedia === "function"
+                ? consoleApi.startSyncMedia({ key: params.key })
+                : consoleApi.syncMedia({ key: params.key });
+            void syncPromise.catch((error: unknown) => {
+              log.warn("Background syncMedia failed during direct mini.mcap startup:", error);
+            });
+          } else {
+            await consoleApi.syncMedia({ key: params.key });
+          }
           if (!isCurrent()) {
             return false;
           }
@@ -277,6 +307,7 @@ export default function PlayerManager(
     dataSource: NonNullable<CoreDataStore["dataSource"]>;
   }>(undefined);
   const setDataSource = useCoreData(selectSetDataSource);
+  const setDirectPlaybackTopics = useCoreData(selectSetDirectPlaybackTopics);
 
   const { recents, addRecent } = useIndexedDbRecents();
 
@@ -459,6 +490,7 @@ export default function PlayerManager(
         setSelectedSource(undefined);
         setCurrentSourceArgs(undefined);
         setCurrentSourceParams(undefined);
+        setDirectPlaybackTopics(undefined);
         installPlayer(undefined, undefined);
         return;
       }
@@ -562,6 +594,7 @@ export default function PlayerManager(
 
       const commitFailedSource = () => {
         commitSourceState();
+        setDirectPlaybackTopics(undefined);
         installPlayer(undefined, undefined);
       };
 
@@ -593,6 +626,7 @@ export default function PlayerManager(
 
       try {
         if (foundSource.type === "sample") {
+          setDirectPlaybackTopics(undefined);
           const newPlayer = await foundSource.initialize({ metricsCollector });
           if (!isCurrentSelection()) {
             await closePlayerForSourceSwitch(newPlayer);
@@ -612,6 +646,12 @@ export default function PlayerManager(
         switch (args.type) {
           case "connection": {
             const sessionId = uuidv4();
+            const usesDirectFastPath = shouldUseDirectMiniMcapFastPath(sourceId, args.params);
+            setDirectPlaybackTopics(
+              usesDirectFastPath && args.params?.key != undefined
+                ? { key: args.params.key, status: "loading" }
+                : undefined,
+            );
             setDataSource({ id: sourceId, type: "connection", sessionId, params: args.params });
 
             const isReady = await beforeConnectionSource(
@@ -657,6 +697,11 @@ export default function PlayerManager(
               manifestStorageSource,
               autoConnectToLan,
               checkOutboundTrafficEntitlement,
+              onDirectPlaybackTopics: (state) => {
+                if (isCurrentSelection()) {
+                  setDirectPlaybackTopics(state);
+                }
+              },
             });
             if (!isCurrentSelection()) {
               await closePlayerForSourceSwitch(newPlayer);
@@ -665,6 +710,15 @@ export default function PlayerManager(
 
             if (newPlayer == undefined) {
               throw new Error("Unable to initialize connection player");
+            }
+
+            if (
+              usesDirectFastPath &&
+              args.params?.key != undefined &&
+              coreDataStore.getState().directPlaybackTopics?.key === args.params.key &&
+              coreDataStore.getState().directPlaybackTopics?.status === "loading"
+            ) {
+              setDirectPlaybackTopics({ key: args.params.key, status: "fallback" });
             }
 
             commitSourceState();
@@ -691,6 +745,7 @@ export default function PlayerManager(
           }
 
           case "persistent-cache": {
+            setDirectPlaybackTopics(undefined);
             const newPlayer = await foundSource.initialize({
               metricsCollector,
               confirm,
@@ -720,6 +775,7 @@ export default function PlayerManager(
           }
 
           case "file": {
+            setDirectPlaybackTopics(undefined);
             const handle = args.handle;
             const files = args.files;
 
@@ -826,6 +882,7 @@ export default function PlayerManager(
       metricsCollector,
       installPlayer,
       setDataSource,
+      setDirectPlaybackTopics,
       enqueueSnackbar,
       beforeConnectionSource,
       confirm,

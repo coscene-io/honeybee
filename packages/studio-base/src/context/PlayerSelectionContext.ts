@@ -8,7 +8,10 @@
 import { createContext, useContext } from "react";
 
 import type { Time } from "@foxglove/rostime";
-import type { ExternalInitConfig } from "@foxglove/studio-base/context/CoreDataContext";
+import type {
+  DirectPlaybackTopicsState,
+  ExternalInitConfig,
+} from "@foxglove/studio-base/context/CoreDataContext";
 import type { LayoutData } from "@foxglove/studio-base/context/CurrentLayoutContext/actions";
 import type { confirmTypes } from "@foxglove/studio-base/hooks/useConfirm";
 import type AnalyticsMetricsCollector from "@foxglove/studio-base/players/AnalyticsMetricsCollector";
@@ -31,6 +34,7 @@ export type DataSourceFactoryInitializeArgs = {
   manifestStorageSource?: string;
   autoConnectToLan?: boolean;
   checkOutboundTrafficEntitlement?: () => boolean;
+  onDirectPlaybackTopics?: (state: DirectPlaybackTopicsState | undefined) => void;
 } & PersistentCacheSourceInitializeArgs;
 
 export type DataSourceFactoryType = "file" | "connection" | "sample" | "persistent-cache";

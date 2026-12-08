@@ -421,4 +421,67 @@ describe("CoSceneConsoleApi", () => {
     expect(result.metaData[0]).not.toHaveProperty("schema");
     expect(Array.from(result.metaData[1]?.schema ?? [])).toEqual([1, 2]);
   });
+
+  it("shares background startSyncMedia promise across getPlaylist and ensureSyncMedia without duplicate PATCH calls", async () => {
+    const api = await createApi(completeBaseInfo);
+    let resolveSync!: () => void;
+    const calledUrls: string[] = [];
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      calledUrls.push(url);
+      if (url.endsWith("/v1/data/sync")) {
+        await new Promise<void>((resolve) => {
+          resolveSync = resolve;
+        });
+        return jsonResponse({});
+      }
+      if (url.endsWith("/v1/data/getPlaylist")) {
+        return jsonResponse({ fileList: [] });
+      }
+      return jsonResponse({});
+    });
+
+    const syncPromise = api.startSyncMedia({ key: "sync-key" });
+    const playlistPromise = api.getPlaylist("sync-key");
+    const ensurePromise = api.ensureSyncMedia("sync-key");
+
+    // getPlaylist must wait for in-flight syncMedia before issuing POST /v1/data/getPlaylist
+    await Promise.resolve();
+    expect(calledUrls).toEqual(["https://console.example.com/v1/data/sync"]);
+
+    resolveSync();
+    await Promise.all([syncPromise, playlistPromise, ensurePromise]);
+
+    expect(calledUrls).toEqual([
+      "https://console.example.com/v1/data/sync",
+      "https://console.example.com/v1/data/getPlaylist",
+    ]);
+
+    // Subsequent ensureSyncMedia after completion reuses fulfilled state with 0 extra requests
+    await api.ensureSyncMedia("sync-key");
+    expect(calledUrls).toHaveLength(2);
+  });
+
+  it("retries syncMedia once when waitForSyncMedia runs after a failed background startSyncMedia", async () => {
+    const api = await createApi(completeBaseInfo);
+    let syncAttempts = 0;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        syncAttempts += 1;
+        if (syncAttempts === 1) {
+          return new Response("server error", { status: 500 });
+        }
+        return jsonResponse({});
+      }
+      return jsonResponse({ fileList: [] });
+    });
+
+    await expect(api.startSyncMedia({ key: "retry-key" })).rejects.toThrow();
+    await api.getPlaylist("retry-key");
+
+    expect(syncAttempts).toBe(2);
+  });
 });

@@ -79,6 +79,10 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     this.#abortSignal = abortSignal;
   }
 
+  public setReadAheadBytes(readAheadBytes: number): void {
+    this.#readAhead = BigInt(Math.max(0, Math.floor(readAheadBytes)));
+  }
+
   public async open(): Promise<void> {
     return;
   }
@@ -166,7 +170,8 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     }
 
     const end = offset + size - 1n;
-    void runFetch(this.#url, offset, end, sizeNum, abortController.signal, state);
+    const rangeMode = offset > 0n || offset + size < this.#fileSize ? "partial" : "full";
+    void runFetch(this.#url, offset, end, sizeNum, rangeMode, abortController.signal, state);
     return state;
   }
 }
@@ -224,6 +229,7 @@ async function runFetch(
   offset: bigint,
   end: bigint,
   sizeNum: number,
+  rangeMode: "partial" | "full",
   signal: AbortSignal,
   state: ActiveFetch,
 ): Promise<void> {
@@ -234,6 +240,12 @@ async function runFetch(
     });
     if (!resp.ok && resp.status !== 206) {
       throw new Error(`Range ${offset}-${end} on ${url} failed: ${resp.status} ${resp.statusText}`);
+    }
+    if (rangeMode === "partial" && resp.status !== 206) {
+      void resp.body?.cancel().catch(() => {});
+      throw new Error(
+        `Range ${offset}-${end} on ${url} expected HTTP 206 Partial Content, got ${resp.status}`,
+      );
     }
     const body = resp.body;
     if (body == undefined) {
@@ -259,6 +271,7 @@ async function runFetch(
         break;
       }
       if (state.bytesDownloaded + value.byteLength > sizeNum) {
+        void reader.cancel().catch(() => {});
         throw new Error(
           `Range ${offset}-${end} returned more bytes than requested (got ${
             state.bytesDownloaded + value.byteLength

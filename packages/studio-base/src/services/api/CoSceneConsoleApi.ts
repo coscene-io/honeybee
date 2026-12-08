@@ -475,6 +475,10 @@ class CoSceneConsoleApi {
     orgDenyList: [],
     projectDenyList: [],
   };
+  #syncMediaStates = new Map<
+    string,
+    { status: "pending" | "fulfilled" | "rejected"; promise: Promise<void> }
+  >();
 
   public constructor(baseUrl: string, bffUrl: string, jwt: string) {
     this.#baseUrl = baseUrl;
@@ -1041,6 +1045,7 @@ class CoSceneConsoleApi {
   }
 
   public async getPlaylist(key: string): Promise<getPlaylistResponse> {
+    await this.waitForSyncMedia(key);
     return await this.#post<getPlaylistResponse>(
       "/v1/data/getPlaylist",
       {
@@ -1475,6 +1480,78 @@ class CoSceneConsoleApi {
 
   public async syncMedia({ key }: { key: string }): Promise<void> {
     await this.#patch("/v1/data/sync", { id: key });
+  }
+
+  /**
+   * Starts `syncMedia` in the background and retains a shared per-key Promise so
+   * dependent endpoints (`getPlaylist`, lazy `getStreams` fallback) can await it
+   * without blocking direct object-storage playback startup.
+   */
+  public async startSyncMedia({ key }: { key: string }): Promise<void> {
+    const existing = this.#syncMediaStates.get(key);
+    if (existing?.status === "pending") {
+      await existing.promise;
+      return;
+    }
+
+    const state: { status: "pending" | "fulfilled" | "rejected"; promise: Promise<void> } = {
+      status: "pending",
+      promise: Promise.resolve(),
+    };
+
+    const promise = this.syncMedia({ key }).then(
+      () => {
+        if (this.#syncMediaStates.get(key) === state) {
+          state.status = "fulfilled";
+        }
+      },
+      (error: unknown) => {
+        if (this.#syncMediaStates.get(key) === state) {
+          state.status = "rejected";
+        }
+        throw error;
+      },
+    );
+
+    // Prevent unhandled rejection noise when callers start syncMedia in the background
+    // and only await it later on demand.
+    promise.catch(() => {});
+
+    state.promise = promise;
+    this.#syncMediaStates.set(key, state);
+    await promise;
+  }
+
+  /**
+   * Waits for any background `startSyncMedia` started for `key` (retrying once if the
+   * background call previously failed). No-op when no background sync was registered.
+   */
+  public async waitForSyncMedia(key: string): Promise<void> {
+    const state = this.#syncMediaStates.get(key);
+    if (state == undefined || state.status === "fulfilled") {
+      return;
+    }
+    if (state.status === "pending") {
+      await state.promise;
+      return;
+    }
+    await this.startSyncMedia({ key });
+  }
+
+  /**
+   * Ensures `syncMedia` has completed for `key`, reusing any in-flight/fulfilled
+   * background sync or starting a new one if needed.
+   */
+  public async ensureSyncMedia(key: string): Promise<void> {
+    const state = this.#syncMediaStates.get(key);
+    if (state?.status === "fulfilled") {
+      return;
+    }
+    if (state?.status === "pending") {
+      await state.promise;
+      return;
+    }
+    await this.startSyncMedia({ key });
   }
 
   public async listUserRoles({
