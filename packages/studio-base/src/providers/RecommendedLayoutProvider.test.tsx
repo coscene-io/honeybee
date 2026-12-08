@@ -765,4 +765,68 @@ describe("RecommendedLayoutProvider", () => {
     await expect(result.current.loadLayout(robotALayouts[0]!)).resolves.toBe(layoutData);
     expect(loadRecommendedLayoutData).toHaveBeenCalledWith(robotALayouts[0]);
   });
+
+  it("synchronously transitions to loading without a 1-render stale ready state when record context commits and deviceType arrives", async () => {
+    let resolveManifest: ((value: RecommendedLayoutManifest) => void) | undefined;
+    jest.mocked(loadRecommendedLayoutManifest).mockImplementation(
+      async () =>
+        await new Promise<RecommendedLayoutManifest>((resolve) => {
+          resolveManifest = resolve;
+        }),
+    );
+
+    // Initial mount before record context exists settles as ready with no layouts.
+    coreData = {
+      dataSource: undefined,
+      externalInitConfig: undefined,
+      record: { loading: true, value: undefined },
+      showtUrlKey: undefined,
+    };
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+    expect(result.current).toMatchObject({ status: "ready", layouts: [] });
+
+    // Atomic commit introduces coscene-data-platform playback with recordId while record is still loading.
+    // Must immediately return "loading" synchronously on this exact render (no 1-render stale "ready").
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-a" },
+      record: { loading: true, value: undefined },
+      showtUrlKey: undefined,
+    };
+    rerender();
+    expect(result.current.status).toBe("loading");
+
+    // Once record finishes loading with deviceType: "RobotA" and showtUrlKey is set,
+    // must still synchronously report "loading" while manifest resolution for RobotA is in flight.
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-a" },
+      record: recordState("RobotA"),
+      showtUrlKey: "records/record-a",
+    };
+    rerender();
+    expect(result.current.status).toBe("loading");
+
+    resolveManifest?.(manifest);
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        automaticLayout: descriptor("RobotA", "default"),
+      });
+    });
+
+    // Switching deviceType from RobotA to RobotB must also synchronously enter "loading"
+    // without leaking RobotA's previous ready state for a single render.
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-b" },
+      record: recordState("RobotB"),
+      showtUrlKey: "records/record-b",
+    };
+    rerender();
+    expect(result.current.status).toBe("loading");
+  });
 });

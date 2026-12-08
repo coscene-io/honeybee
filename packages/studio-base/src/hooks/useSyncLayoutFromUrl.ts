@@ -53,6 +53,7 @@ export function useSyncLayoutFromUrl(
   const { t } = useTranslation("layout");
 
   const isLayoutIdProcessed = useRef(false);
+  const syncRunIdRef = useRef(0);
   const appliedRemoteMp4TopicRef = useRef<string | undefined>(undefined);
   const hasSeenDataSourceRef = useRef(false);
   if (dataSource != undefined) {
@@ -63,6 +64,8 @@ export function useSyncLayoutFromUrl(
   });
 
   useAsync(async () => {
+    const syncRunId = ++syncRunIdRef.current;
+
     // 只有在 isReadyForSyncLayout 为 true 时才处理 layout
     if (isReadyForSyncLayout !== true) {
       return;
@@ -126,6 +129,9 @@ export function useSyncLayoutFromUrl(
         if (descriptor) {
           try {
             const data = await recommendedLayouts.loadLayout(descriptor);
+            if (syncRunId !== syncRunIdRef.current) {
+              return;
+            }
             if (
               !recommendedLayoutsRef.current.layouts.some(
                 (layout) => layout.id === descriptor.id && layout.url === descriptor.url,
@@ -149,6 +155,9 @@ export function useSyncLayoutFromUrl(
             isLayoutIdProcessed.current = true;
             return;
           } catch (error) {
+            if (syncRunId !== syncRunIdRef.current) {
+              return;
+            }
             if (
               !recommendedLayoutsRef.current.layouts.some(
                 (layout) => layout.id === descriptor.id && layout.url === descriptor.url,
@@ -167,6 +176,9 @@ export function useSyncLayoutFromUrl(
         }
       } else {
         const urlLayout = await layoutManager.getLayout({ id: layoutId });
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
         if (getCurrentLayoutState().selectedLayout != undefined) {
           setUnappliedLayoutArgs({ layoutId: undefined });
           isLayoutIdProcessed.current = true;
@@ -183,6 +195,9 @@ export function useSyncLayoutFromUrl(
 
     // 尝试从历史记录中恢复 layout
     const layout = await layoutManager.getHistory();
+    if (syncRunId !== syncRunIdRef.current) {
+      return;
+    }
     if (getCurrentLayoutState().selectedLayout != undefined) {
       setUnappliedLayoutArgs({ layoutId: undefined });
       isLayoutIdProcessed.current = true;
@@ -195,22 +210,26 @@ export function useSyncLayoutFromUrl(
       return;
     }
 
-    if (recommendedLayouts.status === "loading") {
+    const latestRecommendedLayouts = recommendedLayoutsRef.current;
+    if (latestRecommendedLayouts.status === "loading") {
       return;
     }
 
-    if (recommendedLayouts.status === "ready" && recommendedLayouts.automaticLayout) {
-      const descriptor = recommendedLayouts.automaticLayout;
+    if (latestRecommendedLayouts.status === "ready" && latestRecommendedLayouts.automaticLayout) {
+      const descriptor = latestRecommendedLayouts.automaticLayout;
       try {
-        const data = await recommendedLayouts.loadLayout(descriptor);
-        const latestRecommendedLayouts = recommendedLayoutsRef.current;
-        const latestAutomaticLayout =
-          latestRecommendedLayouts.status === "ready"
-            ? latestRecommendedLayouts.automaticLayout
+        const data = await latestRecommendedLayouts.loadLayout(descriptor);
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
+        const currentRecommendedLayouts = recommendedLayoutsRef.current;
+        const currentAutomaticLayout =
+          currentRecommendedLayouts.status === "ready"
+            ? currentRecommendedLayouts.automaticLayout
             : undefined;
         if (
-          latestAutomaticLayout?.id !== descriptor.id ||
-          latestAutomaticLayout.url !== descriptor.url
+          currentAutomaticLayout?.id !== descriptor.id ||
+          currentAutomaticLayout.url !== descriptor.url
         ) {
           return;
         }
@@ -230,14 +249,17 @@ export function useSyncLayoutFromUrl(
         isLayoutIdProcessed.current = true;
         return;
       } catch (error) {
-        const latestRecommendedLayouts = recommendedLayoutsRef.current;
-        const latestAutomaticLayout =
-          latestRecommendedLayouts.status === "ready"
-            ? latestRecommendedLayouts.automaticLayout
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
+        const currentRecommendedLayouts = recommendedLayoutsRef.current;
+        const currentAutomaticLayout =
+          currentRecommendedLayouts.status === "ready"
+            ? currentRecommendedLayouts.automaticLayout
             : undefined;
         if (
-          latestAutomaticLayout?.id !== descriptor.id ||
-          latestAutomaticLayout.url !== descriptor.url
+          currentAutomaticLayout?.id !== descriptor.id ||
+          currentAutomaticLayout.url !== descriptor.url
         ) {
           return;
         }
