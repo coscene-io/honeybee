@@ -25,11 +25,6 @@ import PlayerManager from "./PlayerManager";
 const mockSetDataSource = jest.fn((dataSource: CoreDataStore["dataSource"]) => {
   mockStore.dataSource = dataSource;
 });
-const mockSetDirectPlaybackTopics = jest.fn(
-  (directPlaybackTopics: CoreDataStore["directPlaybackTopics"]) => {
-    mockStore.directPlaybackTopics = directPlaybackTopics;
-  },
-);
 const mockSetPlayerProperty = jest.fn();
 const mockStore = {
   record: {},
@@ -37,15 +32,23 @@ const mockStore = {
   jobRun: {},
   externalInitConfig: undefined as CoreDataStore["externalInitConfig"],
   dataSource: undefined as CoreDataStore["dataSource"],
-  directPlaybackTopics: undefined as CoreDataStore["directPlaybackTopics"],
   setDataSource: mockSetDataSource,
-  setDirectPlaybackTopics: mockSetDirectPlaybackTopics,
 };
 const mockConsoleApi = {
   setType: jest.fn(),
   syncMedia: jest.fn(async () => {}),
   startSyncMedia: jest.fn(async () => {}),
+  getApiBaseInfoGeneration: jest.fn(() => 0),
 };
+const mockSetShowtUrlKey = jest.fn(
+  async (
+    _key: string,
+    _options?: {
+      isCurrent?: () => boolean;
+      onApiBaseInfoCommitted?: (generation: number) => void;
+    },
+  ) => true,
+);
 const mockEmpty = {};
 const mockRecents = { recents: [], addRecent: jest.fn(() => "recent-id") };
 const mockEnqueueSnackbar = jest.fn();
@@ -113,7 +116,7 @@ jest.mock("@foxglove/studio-base/players/UserScriptPlayer", () => ({
   default: jest.fn((player: Player) => player),
 }));
 jest.mock("@foxglove/studio-base/components/CoreDataSyncAdapter", () => ({
-  useSetShowtUrlKey: () => jest.fn(),
+  useSetShowtUrlKey: () => mockSetShowtUrlKey,
 }));
 jest.mock("@foxglove/studio-base/context/SubscriptionEntitlementContext", () => ({
   useEntitlementWithDialog: () => [undefined, jest.fn()],
@@ -201,8 +204,9 @@ function renderManager(
 describe("PlayerManager source selection", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockConsoleApi.getApiBaseInfoGeneration.mockReturnValue(0);
+    mockSetShowtUrlKey.mockReset().mockResolvedValue(true);
     mockStore.dataSource = undefined;
-    mockStore.directPlaybackTopics = undefined;
     mockStore.externalInitConfig = undefined;
     mockConsoleApi.syncMedia.mockResolvedValue(undefined);
     mockConsoleApi.startSyncMedia.mockResolvedValue(undefined);
@@ -349,6 +353,7 @@ describe("PlayerManager source selection", () => {
           await view.selection().selectSource("replacement", args);
         });
         expect(view.selection().selectedSource?.id).toBe("replacement");
+        expect(view.selection().sourceError).toBeInstanceOf(Error);
         expect(mockStore.dataSource).toBeUndefined();
         expect(mockSetPlayerProperty).toHaveBeenLastCalledWith("player", "replacement", args);
         expect(view.live.close).toHaveBeenCalled();
@@ -363,6 +368,7 @@ describe("PlayerManager source selection", () => {
           }
         });
         expect(replacement.setListener).toHaveBeenCalled();
+        expect(view.selection().sourceError).toBeUndefined();
         expect(mockStore.dataSource?.id).toBe("replacement");
       } finally {
         view.unmount();
@@ -831,18 +837,11 @@ describe("PlayerManager source selection", () => {
     }
   });
 
-  it("starts syncMedia in the background without blocking initialize when directMiniMcap is enabled", async () => {
+  it("starts coscene-data-platform syncMedia in the background without blocking source initialization", async () => {
     const syncGate = deferred<void>();
-    mockConsoleApi.startSyncMedia.mockReturnValue(syncGate.promise);
+    mockConsoleApi.startSyncMedia.mockReturnValueOnce(syncGate.promise);
     const player = makePlayer();
-    const initialize = jest.fn(async (initArgs) => {
-      initArgs.onDirectPlaybackTopics?.({
-        key: "short-key",
-        status: "ready",
-        topics: [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }],
-      });
-      return player as unknown as Player;
-    });
+    const initialize = jest.fn(() => player as unknown as Player);
     const view = renderManager([
       {
         id: "coscene-data-platform",
@@ -855,31 +854,23 @@ describe("PlayerManager source selection", () => {
       await act(async () => {
         await view.selection().selectSource("coscene-data-platform", {
           type: "connection",
-          params: { key: "short-key", directMiniMcap: "1" },
+          params: { key: "record-key" },
         });
       });
 
       // initialize finished even though syncMedia has not settled yet
-      expect(mockConsoleApi.startSyncMedia).toHaveBeenCalledWith({ key: "short-key" });
+      expect(mockConsoleApi.startSyncMedia).toHaveBeenCalledWith({ key: "record-key" });
       expect(mockConsoleApi.syncMedia).not.toHaveBeenCalled();
       expect(initialize).toHaveBeenCalledTimes(1);
       expect(player.setListener).toHaveBeenCalled();
-      expect(mockStore.directPlaybackTopics).toEqual({
-        key: "short-key",
-        status: "ready",
-        topics: [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }],
-      });
     } finally {
       syncGate.resolve();
       view.unmount();
     }
   });
 
-  it("awaits syncMedia before initialize when directMiniMcap is disabled or profile=raw", async () => {
-    const syncGate = deferred<void>();
-    mockConsoleApi.syncMedia.mockReturnValue(syncGate.promise);
-    const player = makePlayer();
-    const initialize = jest.fn(() => player as unknown as Player);
+  it("exposes sourceError when coscene-data-platform factory returns undefined (e.g. entitlement denied)", async () => {
+    const initialize = jest.fn(() => undefined);
     const view = renderManager([
       {
         id: "coscene-data-platform",
@@ -888,28 +879,188 @@ describe("PlayerManager source selection", () => {
         initialize,
       },
     ]);
-    let pending: Promise<void> | undefined;
     try {
       await act(async () => {
-        pending = view.selection().selectSource("coscene-data-platform", {
+        await view.selection().selectSource("coscene-data-platform", {
           type: "connection",
-          params: { key: "short-key", directMiniMcap: "1", profile: "raw" },
+          params: { key: "record-key" },
         });
       });
 
-      expect(mockConsoleApi.syncMedia).toHaveBeenCalledWith({ key: "short-key" });
-      expect(mockConsoleApi.startSyncMedia).not.toHaveBeenCalled();
-      expect(initialize).not.toHaveBeenCalled();
-
-      await act(async () => {
-        syncGate.resolve();
-        await pending;
-      });
-      expect(initialize).toHaveBeenCalledTimes(1);
-      expect(player.setListener).toHaveBeenCalled();
+      expect(view.selection().selectedSource?.id).toBe("coscene-data-platform");
+      expect(view.selection().sourceError?.message).toBe("Unable to initialize connection player");
+      expect(mockStore.dataSource).toBeUndefined();
     } finally {
-      syncGate.resolve();
-      await pending;
+      view.unmount();
+    }
+  });
+
+  it("aborts syncMedia and player initialization when apiBaseInfoGeneration changes before initialization", async () => {
+    let apiGeneration = 1;
+    mockConsoleApi.getApiBaseInfoGeneration.mockImplementation(() => apiGeneration);
+    mockSetShowtUrlKey.mockImplementationOnce(async (_key, options) => {
+      options?.onApiBaseInfoCommitted?.(1);
+      // Simulate an independent setApiBaseInfo call superseding generation before syncMedia runs.
+      apiGeneration = 2;
+      return true;
+    });
+
+    const initialize = jest.fn(() => makePlayer() as unknown as Player);
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      await act(async () => {
+        await view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-key" },
+        });
+      });
+
+      expect(mockConsoleApi.startSyncMedia).not.toHaveBeenCalled();
+      expect(mockConsoleApi.syncMedia).not.toHaveBeenCalled();
+      expect(initialize).not.toHaveBeenCalled();
+      expect(mockStore.dataSource).toBeUndefined();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("closes and discards a newly initialized player if apiBaseInfoGeneration changes during initialize", async () => {
+    let apiGeneration = 1;
+    mockConsoleApi.getApiBaseInfoGeneration.mockImplementation(() => apiGeneration);
+    mockSetShowtUrlKey.mockImplementationOnce(async (_key, options) => {
+      options?.onApiBaseInfoCommitted?.(1);
+      return true;
+    });
+
+    const initGate = deferred<void>();
+    const player = makePlayer();
+    const initialize = jest.fn(async () => {
+      await initGate.promise;
+      return player as unknown as Player;
+    });
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      let pendingSelection: Promise<void> | undefined;
+      await act(async () => {
+        pendingSelection = view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-key" },
+        });
+      });
+
+      expect(initialize).toHaveBeenCalledTimes(1);
+      // Simulate DataCollection switching project while initialize is awaiting manifest/syncMedia.
+      apiGeneration = 2;
+      await act(async () => {
+        initGate.resolve();
+        await pendingSelection;
+      });
+
+      expect(player.close).toHaveBeenCalledTimes(1);
+      expect(player.setListener).not.toHaveBeenCalled();
+      expect(mockStore.dataSource).toBeUndefined();
+    } finally {
+      initGate.resolve();
+      view.unmount();
+    }
+  });
+
+  it("keeps a newer live player intact when deferred close() of an api-superseded player resolves later", async () => {
+    let apiGeneration = 1;
+    mockConsoleApi.getApiBaseInfoGeneration.mockImplementation(() => apiGeneration);
+    mockSetShowtUrlKey.mockImplementation(async (key, options) => {
+      if (key === "record-old") {
+        options?.onApiBaseInfoCommitted?.(1);
+      } else {
+        options?.onApiBaseInfoCommitted?.(apiGeneration);
+      }
+      return true;
+    });
+
+    const oldInitGate = deferred<void>();
+    const oldCloseGate = deferred<void>();
+    const oldPlayer = makePlayer();
+    oldPlayer.close.mockImplementation(async () => {
+      await oldCloseGate.promise;
+    });
+    const newPlayer = makePlayer();
+
+    const initialize = jest.fn(async (args: { params?: Record<string, string | undefined> }) => {
+      if (args.params?.key === "record-old") {
+        await oldInitGate.promise;
+        return oldPlayer as unknown as Player;
+      }
+      return newPlayer as unknown as Player;
+    });
+
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      let oldSelection: Promise<void> | undefined;
+      await act(async () => {
+        oldSelection = view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-old" },
+        });
+      });
+
+      expect(initialize).toHaveBeenCalledTimes(1);
+
+      // Supersede apiBaseInfo generation while oldPlayer is initializing, then let initialize return
+      // so the old selection enters deferred closePlayerForSourceSwitch(oldPlayer).
+      apiGeneration = 2;
+      await act(async () => {
+        oldInitGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(oldPlayer.close).toHaveBeenCalledTimes(1);
+
+      // While oldPlayer.close() is still pending, a newer source selection succeeds.
+      await act(async () => {
+        await view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-new" },
+        });
+      });
+      expect(newPlayer.setListener).toHaveBeenCalledTimes(1);
+      expect(mockStore.dataSource?.params?.key).toBe("record-new");
+      expect(view.selection().sourceError).toBeUndefined();
+
+      // Now let the discarded oldPlayer.close() finish; it must NOT clobber the newer live player.
+      await act(async () => {
+        oldCloseGate.resolve();
+        await oldSelection;
+      });
+
+      expect(newPlayer.close).not.toHaveBeenCalled();
+      expect(newPlayer.setListener).toHaveBeenCalledTimes(1);
+      expect(mockStore.dataSource?.params?.key).toBe("record-new");
+      expect(view.selection().selectedSource?.id).toBe("coscene-data-platform");
+      expect(view.selection().sourceError).toBeUndefined();
+    } finally {
+      oldInitGate.resolve();
+      oldCloseGate.resolve();
       view.unmount();
     }
   });

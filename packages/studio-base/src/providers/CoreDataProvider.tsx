@@ -22,7 +22,6 @@ import {
   CoreDataContext,
   CoreDataStore,
   DataSource,
-  DirectPlaybackTopicsState,
   ExternalInitConfig,
   CoordinatorConfig,
 } from "@foxglove/studio-base/context/CoreDataContext";
@@ -39,7 +38,6 @@ const defaultCoreDataStore = {
   externalInitConfig: undefined,
   isReadyForSyncLayout: undefined,
   dataSource: undefined,
-  directPlaybackTopics: undefined,
 
   organization: { loading: true, value: undefined },
   project: { loading: true, value: undefined },
@@ -89,9 +87,6 @@ function CreateCoreDataStore() {
     },
     setDataSource: (dataSource: DataSource | undefined) => {
       set({ dataSource });
-    },
-    setDirectPlaybackTopics: (directPlaybackTopics: DirectPlaybackTopicsState | undefined) => {
-      set({ directPlaybackTopics });
     },
     setOrganization: (organization: AsyncState<Organization>) => {
       set({ organization });

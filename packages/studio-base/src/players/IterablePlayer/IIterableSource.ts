@@ -34,6 +34,12 @@ export type Initalization = {
   /** Publisher names by topic **/
   publishersByTopic: Map<string, Set<string>>;
 
+  /**
+   * Whether the raw source metadata declares any compressed video topic, including channels
+   * omitted from `topics` due to missing or unparseable schemas.
+   */
+  hasCompressedVideoTopic?: boolean;
+
   problems: PlayerProblem[];
 };
 

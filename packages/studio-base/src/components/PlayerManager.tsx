@@ -60,14 +60,12 @@ import {
   UserScriptStore,
   useUserScriptState,
 } from "@foxglove/studio-base/context/UserScriptStateContext";
-import { isDirectMiniMcapEnabled } from "@foxglove/studio-base/dataSources/createDirectMiniMcapPlayer";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks";
 import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
 import { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
 import useIndexedDbRecents, { RecentRecord } from "@foxglove/studio-base/hooks/useIndexedDbRecents";
 import { IndexedDbMessageStore } from "@foxglove/studio-base/persistence/IndexedDbMessageStore";
 import AnalyticsMetricsCollector from "@foxglove/studio-base/players/AnalyticsMetricsCollector";
-import { RAW_PROFILE } from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/profilePreference";
 import {
   TopicAliasFunctions,
   TopicAliasingPlayer,
@@ -76,7 +74,6 @@ import UserScriptPlayer from "@foxglove/studio-base/players/UserScriptPlayer";
 import { Player } from "@foxglove/studio-base/players/types";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { UserScripts } from "@foxglove/studio-base/types/panels";
-import { getAppConfig } from "@foxglove/studio-base/util/appConfig";
 import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 import { SHARE_MANIFEST_DATA_SOURCE_ID } from "@foxglove/studio-base/util/shareManifest";
 
@@ -98,24 +95,7 @@ const selectUserScriptActions = (store: UserScriptStore) => store.actions;
 
 const selectSetCurrentFile = (store: UploadFilesStore) => store.setCurrentFile;
 const selectSetDataSource = (store: CoreDataStore) => store.setDataSource;
-const selectSetDirectPlaybackTopics = (store: CoreDataStore) => store.setDirectPlaybackTopics;
 const selectSetIsReadyForSyncLayout = (store: CoreDataStore) => store.setIsReadyForSyncLayout;
-
-function shouldUseDirectMiniMcapFastPath(
-  sourceId: string,
-  params: Record<string, string | undefined> | undefined,
-): boolean {
-  return (
-    sourceId === "coscene-data-platform" &&
-    params?.key != undefined &&
-    params.key.length > 0 &&
-    params.profile !== RAW_PROFILE &&
-    isDirectMiniMcapEnabled({
-      params,
-      configEnabled: getAppConfig().DIRECT_MINI_MCAP_ENABLED,
-    })
-  );
-}
 
 const selectRecord = (store: CoreDataStore) => store.record;
 const selectProject = (store: CoreDataStore) => store.project;
@@ -144,18 +124,23 @@ function useBeforeConnectionSource(): (
   sourceId: string,
   params: Record<string, string | undefined>,
   isCurrent?: () => boolean,
+  onApiBaseInfoCommitted?: (generation: number) => void,
 ) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useSetShowtUrlKey();
   const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
 
   const syncBaseInfo = useCallback(
-    async (baseInfoKey: string, isCurrent: () => boolean) => {
+    async (
+      baseInfoKey: string,
+      isCurrent: () => boolean,
+      onApiBaseInfoCommitted?: (generation: number) => void,
+    ): Promise<boolean> => {
       if (!isCurrent()) {
-        return;
+        return false;
       }
       consoleApi.setType("playback");
-      await setShowtUrlKey(baseInfoKey, { isCurrent });
+      return await setShowtUrlKey(baseInfoKey, { isCurrent, onApiBaseInfoCommitted });
     },
     [consoleApi, setShowtUrlKey],
   );
@@ -164,59 +149,73 @@ function useBeforeConnectionSource(): (
     sourceId: string,
     params: Record<string, string | undefined>,
     isCurrent?: () => boolean,
+    onApiBaseInfoCommitted?: (generation: number) => void,
   ) => Promise<boolean> = useCallback(
     async (
       sourceId: string,
       params: Record<string, string | undefined>,
       isCurrent = () => true,
+      onApiBaseInfoCommitted,
     ) => {
       if (!isCurrent()) {
         return false;
       }
+      let committedApiBaseInfoGeneration: number | undefined;
+      const recordCommittedGeneration = (generation: number) => {
+        committedApiBaseInfoGeneration = generation;
+        onApiBaseInfoCommitted?.(generation);
+      };
+      const isApiBaseInfoCurrent = () =>
+        committedApiBaseInfoGeneration == undefined ||
+        consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
+
       switch (sourceId) {
         case "coscene-data-platform":
           if (!params.key) {
             throw new Error("coscene-data-platform params.key is required");
           }
           // sync base info from bff to state manager
-          await syncBaseInfo(params.key, isCurrent);
-          if (!isCurrent()) {
+          if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
             return false;
           }
-          // notify honeybeeServer to sync media
-          if (shouldUseDirectMiniMcapFastPath(sourceId, params)) {
-            const syncPromise =
-              typeof consoleApi.startSyncMedia === "function"
-                ? consoleApi.startSyncMedia({ key: params.key })
-                : consoleApi.syncMedia({ key: params.key });
-            void syncPromise.catch((error: unknown) => {
-              log.warn("Background syncMedia failed during direct mini.mcap startup:", error);
-            });
-          } else {
-            await consoleApi.syncMedia({ key: params.key });
-          }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
+          // Start honeybeeServer media sync in the background so direct-read sources
+          // (ShardManifest, direct/hybrid mini.mcap) are not blocked, while overlapping with
+          // manifestExists HEAD probing and file discovery. DataPlatform fallback, raw profile,
+          // getPlaylist, and lazy raw-topic getStreams await this shared sync.
+          void (
+            typeof consoleApi.startSyncMedia === "function"
+              ? consoleApi.startSyncMedia({ key: params.key })
+              : consoleApi.syncMedia({ key: params.key, force: true })
+          ).catch((error: unknown) => {
+            log.warn("Background syncMedia failed:", error);
+          });
           break;
         case "coscene-websocket":
-          if (params.key) {
-            await syncBaseInfo(params.key, isCurrent);
+          if (
+            params.key &&
+            !(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))
+          ) {
+            return false;
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           consoleApi.setType("realtime");
           break;
         case "remote-mp4":
           if (params.key) {
-            await syncBaseInfo(params.key, isCurrent);
+            if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
+              return false;
+            }
           } else {
             // Standalone remote-mp4 only needs a URL. Without a key there is no
             // project context to load, but layout sync still waits on this flag.
             setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           consoleApi.setType(undefined);
@@ -226,7 +225,7 @@ function useBeforeConnectionSource(): (
           break;
       }
 
-      return isCurrent();
+      return isCurrent() && isApiBaseInfoCurrent();
     },
     [consoleApi, setIsReadyForSyncLayout, syncBaseInfo],
   );
@@ -307,7 +306,6 @@ export default function PlayerManager(
     dataSource: NonNullable<CoreDataStore["dataSource"]>;
   }>(undefined);
   const setDataSource = useCoreData(selectSetDataSource);
-  const setDirectPlaybackTopics = useCoreData(selectSetDirectPlaybackTopics);
 
   const { recents, addRecent } = useIndexedDbRecents();
 
@@ -424,6 +422,7 @@ export default function PlayerManager(
   const { enqueueSnackbar } = useSnackbar();
 
   const [selectedSource, setSelectedSource] = useState<IDataSourceFactory | undefined>();
+  const [sourceError, setSourceError] = useState<Error | undefined>();
 
   const [retentionWindowMs] = useAppConfigurationValue<number>(AppSetting.RETENTION_WINDOW_MS);
   const [requestWindow] = useAppConfigurationValue<number>(AppSetting.REQUEST_WINDOW);
@@ -488,9 +487,9 @@ export default function PlayerManager(
         playbackPerformanceMetrics.handlePlayerChange();
         setCurrentSourceId(undefined);
         setSelectedSource(undefined);
+        setSourceError(undefined);
         setCurrentSourceArgs(undefined);
         setCurrentSourceParams(undefined);
-        setDirectPlaybackTopics(undefined);
         installPlayer(undefined, undefined);
         return;
       }
@@ -563,6 +562,7 @@ export default function PlayerManager(
       }
 
       const selectionGeneration = ++sourceSelectionGenerationRef.current;
+      setSourceError(undefined);
       const isCurrentSelection = () => {
         const session = getBrowserSession();
         session?.reconcile();
@@ -592,9 +592,12 @@ export default function PlayerManager(
         }
       };
 
-      const commitFailedSource = () => {
+      const commitFailedSource = (error?: Error) => {
+        if (!isCurrentSelection()) {
+          return;
+        }
         commitSourceState();
-        setDirectPlaybackTopics(undefined);
+        setSourceError(error ?? new Error("Unable to initialize player"));
         installPlayer(undefined, undefined);
       };
 
@@ -626,7 +629,6 @@ export default function PlayerManager(
 
       try {
         if (foundSource.type === "sample") {
-          setDirectPlaybackTopics(undefined);
           const newPlayer = await foundSource.initialize({ metricsCollector });
           if (!isCurrentSelection()) {
             await closePlayerForSourceSwitch(newPlayer);
@@ -646,23 +648,24 @@ export default function PlayerManager(
         switch (args.type) {
           case "connection": {
             const sessionId = uuidv4();
-            const usesDirectFastPath = shouldUseDirectMiniMcapFastPath(sourceId, args.params);
-            setDirectPlaybackTopics(
-              usesDirectFastPath && args.params?.key != undefined
-                ? { key: args.params.key, status: "loading" }
-                : undefined,
-            );
             setDataSource({ id: sourceId, type: "connection", sessionId, params: args.params });
 
+            let committedApiBaseInfoGeneration: number | undefined;
             const isReady = await beforeConnectionSource(
               sourceId,
               args.params ?? {},
               isCurrentSelection,
+              (generation) => {
+                committedApiBaseInfoGeneration = generation;
+              },
             );
+            const isApiBaseInfoCurrent = () =>
+              committedApiBaseInfoGeneration == undefined ||
+              consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
             if (!isCurrentSelection()) {
               return;
             }
-            if (!isReady) {
+            if (!isReady || !isApiBaseInfoCurrent()) {
               commitFailedSource();
               return;
             }
@@ -697,28 +700,22 @@ export default function PlayerManager(
               manifestStorageSource,
               autoConnectToLan,
               checkOutboundTrafficEntitlement,
-              onDirectPlaybackTopics: (state) => {
-                if (isCurrentSelection()) {
-                  setDirectPlaybackTopics(state);
-                }
-              },
             });
             if (!isCurrentSelection()) {
               await closePlayerForSourceSwitch(newPlayer);
               return;
             }
+            if (!isApiBaseInfoCurrent()) {
+              await closePlayerForSourceSwitch(newPlayer);
+              if (!isCurrentSelection()) {
+                return;
+              }
+              commitFailedSource();
+              return;
+            }
 
             if (newPlayer == undefined) {
               throw new Error("Unable to initialize connection player");
-            }
-
-            if (
-              usesDirectFastPath &&
-              args.params?.key != undefined &&
-              coreDataStore.getState().directPlaybackTopics?.key === args.params.key &&
-              coreDataStore.getState().directPlaybackTopics?.status === "loading"
-            ) {
-              setDirectPlaybackTopics({ key: args.params.key, status: "fallback" });
             }
 
             commitSourceState();
@@ -745,7 +742,6 @@ export default function PlayerManager(
           }
 
           case "persistent-cache": {
-            setDirectPlaybackTopics(undefined);
             const newPlayer = await foundSource.initialize({
               metricsCollector,
               confirm,
@@ -775,7 +771,6 @@ export default function PlayerManager(
           }
 
           case "file": {
-            setDirectPlaybackTopics(undefined);
             const handle = args.handle;
             const files = args.files;
 
@@ -870,7 +865,9 @@ export default function PlayerManager(
           previousPlayer.player.reOpen();
           setDataSource(previousPlayer.dataSource);
         } else {
-          commitFailedSource();
+          commitFailedSource(
+            error instanceof Error ? error : new Error("Unable to initialize player"),
+          );
         }
         enqueueSnackbar(error instanceof Error ? error.message : "Unable to initialize player", {
           variant: "error",
@@ -882,7 +879,6 @@ export default function PlayerManager(
       metricsCollector,
       installPlayer,
       setDataSource,
-      setDirectPlaybackTopics,
       enqueueSnackbar,
       beforeConnectionSource,
       confirm,
@@ -951,6 +947,7 @@ export default function PlayerManager(
     selectSource,
     selectRecent,
     selectedSource,
+    sourceError,
     availableSources: playerSources,
     recentSources,
     reloadCurrentSource,

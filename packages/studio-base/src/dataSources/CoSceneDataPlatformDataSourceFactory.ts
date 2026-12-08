@@ -82,13 +82,6 @@ function withProfile(
   return { ...args, params: { ...args.params, profile } };
 }
 
-function notifyDirectPlaybackTopicsFallback(args: DataSourceFactoryInitializeArgs): void {
-  const key = args.params?.key;
-  if (key != undefined && key.length > 0) {
-    args.onDirectPlaybackTopics?.({ key, status: "fallback" });
-  }
-}
-
 class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
   public id = "coscene-data-platform";
   public type: IDataSourceFactory["type"] = "connection";
@@ -165,7 +158,6 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
         : undefined;
 
     if (requestedProfile === RAW_PROFILE) {
-      notifyDirectPlaybackTopicsFallback(args);
       return await this.#createDataPlatformPlayer(args, manifestUrl);
     }
 
@@ -190,7 +182,6 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
 
     if (manifestUrl != undefined && manifestExistsPromise != undefined) {
       if (await manifestExistsPromise) {
-        notifyDirectPlaybackTopicsFallback(args);
         const profile = await this.#resolveManifestProfile(manifestUrl, requestedProfile);
         if (profile === RAW_PROFILE) {
           return await this.#createDataPlatformPlayer(withProfile(args, profile), manifestUrl);
@@ -208,7 +199,6 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
       }
     }
 
-    notifyDirectPlaybackTopicsFallback(args);
     return await this.#createDataPlatformPlayer(args);
   }
 
@@ -260,7 +250,6 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
     }
 
     if (args.checkOutboundTrafficEntitlement?.() === false) {
-      notifyDirectPlaybackTopicsFallback(args);
       return { handled: true, player: undefined };
     }
 
@@ -311,7 +300,7 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
         : undefined;
 
     try {
-      const { player, initResult } = await createDirectMiniMcapPlayer({
+      const { player } = await createDirectMiniMcapPlayer({
         metricsCollector: args.metricsCollector,
         sourceId: this.id,
         target: resolution.target,
@@ -329,17 +318,6 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
         refreshMiniUrl,
         refreshPairedRawUrl,
       });
-
-      if (key != undefined && key.length > 0) {
-        args.onDirectPlaybackTopics?.({
-          key,
-          status: "ready",
-          topics: initResult.topics.map((topic) => ({
-            name: topic.name,
-            schemaName: topic.schemaName,
-          })),
-        });
-      }
 
       log.info(
         resolution.target.pairedRawFile != undefined
@@ -404,8 +382,12 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
     }
 
     const key = args.params?.key;
-    if (key != undefined && key.length > 0 && typeof consoleApi.waitForSyncMedia === "function") {
-      await consoleApi.waitForSyncMedia(key);
+    if (key != undefined && key.length > 0) {
+      if (typeof consoleApi.waitForSyncMedia === "function") {
+        await consoleApi.waitForSyncMedia(key);
+      } else if (typeof consoleApi.syncMedia === "function") {
+        await consoleApi.syncMedia({ key });
+      }
     }
 
     const baseUrl = consoleApi.getBaseUrl();

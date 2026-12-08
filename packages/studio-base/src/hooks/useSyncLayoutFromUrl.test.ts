@@ -561,4 +561,44 @@ describe("useSyncLayoutFromUrl", () => {
     expect(setSelectedLayoutId).not.toHaveBeenCalled();
     expect(layoutManager.getLayouts).not.toHaveBeenCalled();
   });
+
+  it("waits for isUserContextReady before resolving remote URL or history layouts", async () => {
+    const urlLayout = layout("users/u/layouts/url");
+    jest.mocked(layoutManager.getLayout).mockResolvedValue(urlLayout);
+
+    const { rerender } = renderHook(
+      ({ isUserContextReady }: { isUserContextReady: boolean }) => {
+        useSyncLayoutFromUrl({ layoutId: urlLayout.id }, { isUserContextReady });
+      },
+      { initialProps: { isUserContextReady: false } },
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(layoutManager.getLayout).not.toHaveBeenCalled();
+    expect(layoutManager.getHistory).not.toHaveBeenCalled();
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+
+    rerender({ isUserContextReady: true });
+
+    await waitFor(() => {
+      expect(setSelectedLayoutId).toHaveBeenCalledWith(urlLayout.id);
+    });
+  });
+
+  it("applies the built-in remote-mp4 layout even before isUserContextReady becomes true", async () => {
+    renderHook(() => {
+      useSyncLayoutFromUrl({ ds: "remote-mp4" }, { isUserContextReady: false });
+    });
+
+    await waitFor(() => {
+      expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith({
+        id: REMOTE_MP4_DEFAULT_LAYOUT_ID,
+        name: REMOTE_MP4_DEFAULT_LAYOUT_NAME,
+        data: defaultRemoteMp4Layout,
+        transient: true,
+      });
+    });
+  });
 });

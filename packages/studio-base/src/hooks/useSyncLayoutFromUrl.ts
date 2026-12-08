@@ -34,7 +34,11 @@ const selectDataSource = (state: CoreDataStore) => state.dataSource;
 /**
  * Synchronizes the layout from URL state after isReadyForSyncLayout is true
  */
-export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): void {
+export function useSyncLayoutFromUrl(
+  targetUrlState: AppURLState | undefined,
+  options?: { isUserContextReady?: boolean },
+): void {
+  const isUserContextReady = options?.isUserContextReady ?? true;
   const currentLayoutId = useCurrentLayoutSelector(selectedLayoutIdSelector);
   const { getCurrentLayoutState, setCurrentLayout, setSelectedLayoutId } =
     useCurrentLayoutActions();
@@ -99,6 +103,12 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
       appliedRemoteMp4TopicRef.current = remoteMp4Topic;
       setUnappliedLayoutArgs({ layoutId: undefined });
       isLayoutIdProcessed.current = true;
+      return;
+    }
+
+    // When logged in, wait until currentUser.userId is loaded so RemoteLayoutStorage
+    // is attached to layoutManager before resolving URL or history layouts.
+    if (!isUserContextReady) {
       return;
     }
 
@@ -254,6 +264,7 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
     layoutManager,
     layoutDrawer,
     isReadyForSyncLayout,
+    isUserContextReady,
     recommendedLayouts,
     enqueueSnackbar,
     t,

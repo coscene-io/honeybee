@@ -312,6 +312,96 @@ describe("CoSceneDataPlatformDataSourceFactory manifest storage selection", () =
       initArgs: { params: { url: manifestUrl, profile: "hd15" } },
     });
   });
+
+  it("initializes ShardManifest playback without waiting for consoleApi.syncMedia", async () => {
+    const syncMedia = jest.fn(async () => {
+      await new Promise<void>(() => {});
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const player = await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "record-key" },
+      consoleApi: {
+        getApiBaseInfo: () => ({ projectId: "project-id", recordId: "record-id" }),
+        getAuthHeader: () => "Bearer token",
+        getBaseUrl: () => "https://api.example.com",
+        getBffUrl: () => "https://bff.example.com",
+        syncMedia,
+      } as never,
+    });
+
+    expect(player).toBeDefined();
+    expect(mockWorkerSerializedIterableSource).toHaveBeenCalledTimes(1);
+    expect(syncMedia).not.toHaveBeenCalled();
+  });
+
+  it("waits for consoleApi.syncMedia before spawning the DataPlatform worker on manifest fallback", async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: false });
+    let resolveSync: (() => void) | undefined;
+    const syncMedia = jest.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      });
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const pendingPlayer = factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "record-key" },
+      consoleApi: {
+        getApiBaseInfo: () => ({ projectId: "project-id", recordId: "record-id" }),
+        getAuthHeader: () => "Bearer token",
+        getBaseUrl: () => "https://api.example.com",
+        getBffUrl: () => "https://bff.example.com",
+        syncMedia,
+      } as never,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(syncMedia).toHaveBeenCalledWith({ key: "record-key" });
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+
+    resolveSync?.();
+    const player = await pendingPlayer;
+
+    expect(player).toBeDefined();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for consoleApi.syncMedia when raw profile bypasses ShardManifest", async () => {
+    let resolveSync: (() => void) | undefined;
+    const syncMedia = jest.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      });
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const pendingPlayer = factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "record-key", profile: "raw" },
+      consoleApi: {
+        getApiBaseInfo: () => ({ projectId: "project-id", recordId: "record-id" }),
+        getAuthHeader: () => "Bearer token",
+        getBaseUrl: () => "https://api.example.com",
+        getBffUrl: () => "https://bff.example.com",
+        syncMedia,
+      } as never,
+    });
+
+    await Promise.resolve();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(syncMedia).toHaveBeenCalledWith({ key: "record-key" });
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+
+    resolveSync?.();
+    const player = await pendingPlayer;
+
+    expect(player).toBeDefined();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () => {
@@ -388,9 +478,8 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     };
   }
 
-  it("routes a single mini.mcap record directly via HybridDirectMiniMcap worker and publishes ready topics", async () => {
+  it("routes a single mini.mcap record directly via HybridDirectMiniMcap worker", async () => {
     const consoleApi = makeConsoleApi();
-    const onDirectPlaybackTopics = jest.fn();
     const factory = new CoSceneDataPlatformDataSourceFactory();
 
     await factory.initialize({
@@ -404,7 +493,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
         files: [{ recordName }],
       },
       enablePlaybackSpillCache: true,
-      onDirectPlaybackTopics,
     });
 
     expect(mockWorkerSerializedIterableSource).not.toHaveBeenCalled();
@@ -429,11 +517,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
       enablePlaybackSpillCache: true,
     });
     expect(mockIterablePlayer.mock.calls[0]?.[0]?.urlParams).not.toHaveProperty("url");
-    expect(onDirectPlaybackTopics).toHaveBeenCalledWith({
-      key: "short-key",
-      status: "ready",
-      topics: [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }],
-    });
     // Fast path never awaits waitForSyncMedia up front
     expect(consoleApi.waitForSyncMedia).not.toHaveBeenCalled();
   });
@@ -605,7 +688,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     // Case 1: Record-level key on a paired record with ds.profile=raw -> bypasses both ShardManifest
     // and direct/Hybrid and delegates the exact record key to backend DataPlatformIterableSource.
     const recordConsoleApi = makeConsoleApi();
-    const onRecordTopics = jest.fn();
     await factory.initialize({
       metricsCollector: undefined as never,
       params: { key: "record-key", profile: "raw" },
@@ -616,7 +698,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
         recordId: "record-id",
         files: [{ recordName }],
       },
-      onDirectPlaybackTopics: onRecordTopics,
     });
 
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -630,7 +711,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     expect(recordWorkerCall.initArgs.hybridDirectMiniMcap).toBeUndefined();
     expect(recordWorkerCall.initArgs.params?.key).toBe("record-key");
     expect(recordConsoleApi.waitForSyncMedia).toHaveBeenCalledWith("record-key");
-    expect(onRecordTopics).toHaveBeenCalledWith({ key: "record-key", status: "fallback" });
 
     // Confirm backend DataPlatformIterableSource receives the record key and exposes raw-only topics
     const topicsMock = jest.fn(async (key: string) => ({
@@ -670,7 +750,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     // and hands the exact requested key to backend DataPlatformIterableSource without rewriting it.
     mockWorkerIterableSource.mockClear();
     const singleMiniConsoleApi = { ...makeConsoleApi(), getFile: jest.fn() };
-    const onSingleTopics = jest.fn();
     await factory.initialize({
       metricsCollector: undefined as never,
       params: { key: "single-mini-key", profile: "raw" },
@@ -681,7 +760,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
         recordId: "record-id",
         files: [{ filename: "drive.mini.mcap" }],
       },
-      onDirectPlaybackTopics: onSingleTopics,
     });
 
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -696,7 +774,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     expect(singleWorkerCall.initArgs.hybridDirectMiniMcap).toBeUndefined();
     expect(singleWorkerCall.initArgs.params?.key).toBe("single-mini-key");
     expect(singleMiniConsoleApi.waitForSyncMedia).toHaveBeenCalledWith("single-mini-key");
-    expect(onSingleTopics).toHaveBeenCalledWith({ key: "single-mini-key", status: "fallback" });
   });
 
   it("falls back to getStreams when record contains unpaired .mcap and .mini.mcap", async () => {
@@ -789,7 +866,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
 
     mockWorkerIterableSource.mockClear();
     mockPreinitialize.mockRejectedValueOnce(new Error("Range HTTP 206 required"));
-    const onDirectPlaybackTopics = jest.fn();
     const consoleApiPreinitFail = makeConsoleApi();
 
     await factory.initialize({
@@ -797,7 +873,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
       params: { key: "short-key" },
       consoleApi: consoleApiPreinitFail as never,
       externalInitConfig: { files: [{ recordName }] },
-      onDirectPlaybackTopics,
     });
 
     expect(mockPreinitialize).toHaveBeenCalledTimes(1);
@@ -808,7 +883,6 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
       "hybridDirectMiniMcap",
     );
     expect(consoleApiPreinitFail.waitForSyncMedia).toHaveBeenCalledWith("short-key");
-    expect(onDirectPlaybackTopics).toHaveBeenCalledWith({ key: "short-key", status: "fallback" });
     expect(console.warn).toHaveBeenCalled();
     jest.mocked(console.warn).mockClear();
   });

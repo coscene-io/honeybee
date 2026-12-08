@@ -2714,4 +2714,90 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     expect(console.warn).toHaveBeenCalled();
     jest.mocked(console.warn).mockClear();
   });
+
+  it("reports hasCompressedVideoTopic accurately from mini and paired raw MCAP channels", async () => {
+    const miniWithVideo = await buildIndexedMcap([
+      {
+        topic: "/cam/h264",
+        schemaName: "foxglove.CompressedVideo",
+        messages: [{ timeNs: 1_000_000_000n, text: "frame" }],
+      },
+    ]);
+    const miniWithoutVideo = await buildIndexedMcap([
+      {
+        topic: "/imu",
+        schemaName: "std_msgs/msg/String",
+        messages: [
+          { timeNs: 1_000_000_000n, text: "imu-1" },
+          { timeNs: 2_000_000_000n, text: "imu-2" },
+        ],
+      },
+    ]);
+    const rawWithVideo = await buildIndexedMcap([
+      {
+        topic: "/imu",
+        schemaName: "std_msgs/msg/String",
+        messages: [
+          { timeNs: 1_000_000_000n, text: "imu-1" },
+          { timeNs: 2_000_000_000n, text: "imu-2" },
+        ],
+      },
+      {
+        topic: "/raw_cam/h264",
+        schemaName: "foxglove.CompressedVideo",
+        messages: [{ timeNs: 1_500_000_000n, text: "frame" }],
+      },
+    ]);
+    const rawWithoutVideo = await buildIndexedMcap([
+      {
+        topic: "/imu",
+        schemaName: "std_msgs/msg/String",
+        messages: [
+          { timeNs: 1_000_000_000n, text: "imu-1" },
+          { timeNs: 2_000_000_000n, text: "imu-2" },
+        ],
+      },
+      {
+        topic: "/lidar/points",
+        schemaName: "std_msgs/msg/String",
+        messages: [{ timeNs: 1_500_000_000n, text: "pts" }],
+      },
+    ]);
+
+    // 1. Mini has CompressedVideo -> true
+    global.fetch = makeRangeFetch({ [miniUrl]: miniWithVideo }).fetchMock;
+    const miniVideoSource = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniWithVideo.byteLength, displayName: "mini.mcap" },
+    });
+    expect((await miniVideoSource.initialize()).hasCompressedVideoTopic).toBe(true);
+    await miniVideoSource.terminate();
+
+    // 2. Only paired raw has CompressedVideo -> true
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniWithoutVideo,
+      [rawUrl]: rawWithVideo,
+    }).fetchMock;
+    const rawVideoSource = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniWithoutVideo.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawWithVideo.byteLength, displayName: "raw.mcap" },
+    });
+    expect((await rawVideoSource.initialize()).hasCompressedVideoTopic).toBe(true);
+    await rawVideoSource.terminate();
+
+    // 3. Neither mini nor raw has CompressedVideo -> false
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniWithoutVideo,
+      [rawUrl]: rawWithoutVideo,
+    }).fetchMock;
+    const noVideoSource = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniWithoutVideo.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: {
+        url: rawUrl,
+        sizeBytes: rawWithoutVideo.byteLength,
+        displayName: "raw.mcap",
+      },
+    });
+    expect((await noVideoSource.initialize()).hasCompressedVideoTopic).toBe(false);
+    await noVideoSource.terminate();
+  });
 });

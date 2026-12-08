@@ -9,12 +9,21 @@
 
 import { renderHook, waitFor } from "@testing-library/react";
 
-import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
+import {
+  type MessagePipelineContext,
+  useMessagePipeline,
+} from "@foxglove/studio-base/components/MessagePipeline";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
+import {
+  usePlayerSelection,
+  type PlayerSelection,
+} from "@foxglove/studio-base/context/PlayerSelectionContext";
 import { useRecommendedLayouts } from "@foxglove/studio-base/context/RecommendedLayoutContext";
+import { PlayerPresence, type Topic } from "@foxglove/studio-base/players/types";
 import { useFeatureIsOnWithConfig } from "@foxglove/studio-base/providers/GrowthBookProvider";
 import RecommendedLayoutProvider, {
   GrowthBookRecommendedLayoutProvider,
+  RecommendedLayoutEnabledOverrideContext,
 } from "@foxglove/studio-base/providers/RecommendedLayoutProvider";
 import {
   hasCompressedVideoTopic,
@@ -26,13 +35,15 @@ import {
   type RecommendedLayoutDescriptor,
   type RecommendedLayoutManifest,
 } from "@foxglove/studio-base/services/RecommendedLayouts";
-import type ConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 
-jest.mock("@foxglove/studio-base/context/CoSceneConsoleApiContext", () => ({
-  useConsoleApi: jest.fn(),
+jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
+  useMessagePipeline: jest.fn(),
 }));
 jest.mock("@foxglove/studio-base/context/CoreDataContext", () => ({
   useCoreData: jest.fn(),
+}));
+jest.mock("@foxglove/studio-base/context/PlayerSelectionContext", () => ({
+  usePlayerSelection: jest.fn(),
 }));
 jest.mock("@foxglove/studio-base/providers/GrowthBookProvider", () => ({
   useFeatureIsOnWithConfig: jest.fn(),
@@ -72,12 +83,32 @@ function recordState(deviceType: string): CoreDataStore["record"] {
   } as unknown as CoreDataStore["record"];
 }
 
+function makeMessagePipelineContext({
+  presence = PlayerPresence.PRESENT,
+  sourceId = "coscene-data-platform",
+  key = "records/record-a",
+  topics = [],
+  hasCompressedVideoTopic: rawHasCompressedVideoTopic,
+}: {
+  presence?: PlayerPresence;
+  sourceId?: string;
+  key?: string;
+  topics?: Topic[];
+  hasCompressedVideoTopic?: boolean;
+} = {}): MessagePipelineContext {
+  return {
+    playerState: {
+      presence,
+      urlState: { sourceId, parameters: { key } },
+      activeData: { topics, hasCompressedVideoTopic: rawHasCompressedVideoTopic },
+    },
+  } as unknown as MessagePipelineContext;
+}
+
 describe("RecommendedLayoutProvider", () => {
-  let coreData: Pick<
-    CoreDataStore,
-    "dataSource" | "directPlaybackTopics" | "externalInitConfig" | "record" | "showtUrlKey"
-  >;
-  let topics: jest.Mock;
+  let coreData: Pick<CoreDataStore, "dataSource" | "externalInitConfig" | "record" | "showtUrlKey">;
+  let pipelineContext: MessagePipelineContext;
+  let playerSelection: Partial<PlayerSelection>;
   let manifest: RecommendedLayoutManifest;
   const robotALayouts = [descriptor("RobotA", "default"), descriptor("RobotA", "h264")];
 
@@ -89,7 +120,8 @@ describe("RecommendedLayoutProvider", () => {
       record: recordState("RobotA"),
       showtUrlKey: "records/record-a",
     };
-    topics = jest.fn().mockResolvedValue({ metaData: [] });
+    pipelineContext = makeMessagePipelineContext();
+    playerSelection = {};
     manifest = {
       robots: {
         RobotA: { device_type_match: {}, resolution: {} },
@@ -98,7 +130,8 @@ describe("RecommendedLayoutProvider", () => {
     };
 
     jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData as CoreDataStore));
-    jest.mocked(useConsoleApi).mockReturnValue({ topics } as unknown as ConsoleApi);
+    jest.mocked(usePlayerSelection).mockImplementation(() => playerSelection as PlayerSelection);
+    jest.mocked(useMessagePipeline).mockImplementation((selector) => selector(pipelineContext));
     jest.mocked(loadRecommendedLayoutManifest).mockResolvedValue(manifest);
     jest
       .mocked(matchRecommendedLayoutDeviceType)
@@ -135,7 +168,6 @@ describe("RecommendedLayoutProvider", () => {
       expect(result.current).toMatchObject({ status: "ready", layouts: [] });
     });
     expect(loadRecommendedLayoutManifest).not.toHaveBeenCalled();
-    expect(topics).not.toHaveBeenCalled();
     expect(useFeatureIsOnWithConfig).toHaveBeenCalledWith("honeybee_recommended_layouts", {
       fallback: false,
     });
@@ -189,6 +221,24 @@ describe("RecommendedLayoutProvider", () => {
     expect(loadRecommendedLayoutManifest).not.toHaveBeenCalled();
   });
 
+  it("honors the SharedProviders override context when enabled prop is omitted", async () => {
+    jest.mocked(useFeatureIsOnWithConfig).mockReturnValue(false);
+
+    function Wrapper({ children }: React.PropsWithChildren): React.JSX.Element {
+      return (
+        <RecommendedLayoutEnabledOverrideContext.Provider value={true}>
+          <GrowthBookRecommendedLayoutProvider>{children}</GrowthBookRecommendedLayoutProvider>
+        </RecommendedLayoutEnabledOverrideContext.Provider>
+      );
+    }
+
+    const { result } = renderHook(() => useRecommendedLayouts(), { wrapper: Wrapper });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({ status: "ready", robot: "RobotA" });
+    });
+  });
+
   it("waits for the Record and showtUrlKey before loading recommendations", async () => {
     coreData = {
       dataSource: { id: "coscene-data-platform", type: "connection" },
@@ -214,7 +264,76 @@ describe("RecommendedLayoutProvider", () => {
       expect(result.current.status).toBe("ready");
     });
     expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
-    expect(topics).toHaveBeenCalledWith("records/record-a");
+  });
+
+  it("stays loading until active player topics are ready instead of prematurely guessing default", async () => {
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.INITIALIZING,
+      topics: [],
+    });
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
+    });
+    // Must stay loading while player is initializing so it does not misclassify h264 as default.
+    expect(result.current.status).toBe("loading");
+    expect(resolveRecommendedLayout).not.toHaveBeenCalled();
+
+    const h264Topics: Topic[] = [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }];
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      topics: h264Topics,
+    });
+    rerender();
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        layouts: robotALayouts,
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
+    expect(hasCompressedVideoTopic).toHaveBeenCalledWith(h264Topics);
+    expect(resolveRecommendedLayout).toHaveBeenCalledWith(
+      manifest,
+      { robot: "RobotA", config: "_default" },
+      "h264",
+    );
+  });
+
+  it("keeps recommendations ready without flashing loading during PRESENT <-> BUFFERING transitions", async () => {
+    const h264Topics: Topic[] = [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }];
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      topics: h264Topics,
+    });
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
+
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.BUFFERING,
+      topics: h264Topics,
+    });
+    rerender();
+
+    expect(result.current).toMatchObject({
+      status: "ready",
+      automaticLayout: descriptor("RobotA", "h264"),
+    });
   });
 
   it("waits for the Record playback source to finish initializing", async () => {
@@ -291,10 +410,9 @@ describe("RecommendedLayoutProvider", () => {
     });
     expect(result.current.layouts).toEqual([]);
     expect(loadRecommendedLayoutManifest).not.toHaveBeenCalled();
-    expect(topics).not.toHaveBeenCalled();
   });
 
-  it("uses the exact deviceType and metadata transport", async () => {
+  it("uses the exact deviceType and player topics transport", async () => {
     jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
     const { result } = renderHook(() => useRecommendedLayouts(), {
       wrapper: RecommendedLayoutProvider,
@@ -322,13 +440,40 @@ describe("RecommendedLayoutProvider", () => {
     });
   });
 
-  it("hides recommendations without an exact robot match and skips metadata", async () => {
+  it("uses raw activeData.hasCompressedVideoTopic even when broken video channels were filtered from topics", async () => {
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(false);
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      topics: [],
+      hasCompressedVideoTopic: true,
+    });
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        layouts: robotALayouts,
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
+    expect(resolveRecommendedLayout).toHaveBeenCalledWith(
+      manifest,
+      { robot: "RobotA", config: "_default" },
+      "h264",
+    );
+  });
+
+  it("hides recommendations without an exact robot match even while player is still initializing", async () => {
     coreData = {
       dataSource: { id: "coscene-data-platform", type: "connection" },
       externalInitConfig: { recordId: "record-a" },
       record: recordState("robota"),
       showtUrlKey: "records/record-a",
     };
+    pipelineContext = makeMessagePipelineContext({ presence: PlayerPresence.INITIALIZING });
     const { result } = renderHook(() => useRecommendedLayouts(), {
       wrapper: RecommendedLayoutProvider,
     });
@@ -339,7 +484,6 @@ describe("RecommendedLayoutProvider", () => {
     expect(result.current.layouts).toEqual([]);
     expect(matchRecommendedLayoutDeviceType).toHaveBeenCalledWith(manifest, "robota");
     expect(listRecommendedLayouts).not.toHaveBeenCalled();
-    expect(topics).not.toHaveBeenCalled();
   });
 
   it("passes a display-name deviceType into the matcher", async () => {
@@ -395,7 +539,10 @@ describe("RecommendedLayoutProvider", () => {
     jest.mocked(listRecommendedLayouts).mockImplementation(service.listRecommendedLayouts);
     jest.mocked(resolveRecommendedLayout).mockImplementation(service.resolveRecommendedLayout);
     jest.mocked(hasCompressedVideoTopic).mockImplementation(service.hasCompressedVideoTopic);
-    topics.mockResolvedValue({ metaData: [{ schemaName: "foxglove.CompressedVideo" }] });
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      topics: [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }],
+    });
 
     const { result } = renderHook(() => useRecommendedLayouts(), {
       wrapper: RecommendedLayoutProvider,
@@ -421,8 +568,8 @@ describe("RecommendedLayoutProvider", () => {
     expect(state.automaticLayout).toBe(state.layouts[0]);
   });
 
-  it("retries metadata once, then hides the entire recommendation capability", async () => {
-    topics.mockRejectedValue(new Error("metadata unavailable"));
+  it("retries manifest loading once, then hides the entire recommendation capability", async () => {
+    jest.mocked(loadRecommendedLayoutManifest).mockRejectedValue(new Error("manifest unavailable"));
     const { result } = renderHook(() => useRecommendedLayouts(), {
       wrapper: RecommendedLayoutProvider,
     });
@@ -430,8 +577,87 @@ describe("RecommendedLayoutProvider", () => {
     await waitFor(() => {
       expect(result.current.status).toBe("error");
     });
-    expect(topics).toHaveBeenCalledTimes(2);
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(2);
     expect(result.current.layouts).toEqual([]);
+  });
+
+  it("unblocks with error status when the active player enters PlayerPresence.ERROR", async () => {
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.ERROR,
+      topics: [],
+    });
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current.status).toBe("error");
+    });
+    expect(result.current.layouts).toEqual([]);
+  });
+
+  it("unblocks with error status when factory initialization fails before installing a player", async () => {
+    // Simulate PlayerManager.commitFailedSource(): dataSource cleared, selectedSource committed,
+    // sourceError populated, and MessagePipeline has PlayerPresence.NOT_PRESENT with no urlState.
+    coreData = {
+      dataSource: undefined,
+      externalInitConfig: { recordId: "record-a" },
+      record: recordState("RobotA"),
+      showtUrlKey: "records/record-a",
+    };
+    playerSelection = {
+      selectedSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "coScene",
+        initialize: jest.fn(),
+      },
+      sourceError: new Error("syncMedia failed"),
+    };
+    pipelineContext = {
+      playerState: {
+        presence: PlayerPresence.NOT_PRESENT,
+        urlState: undefined,
+        activeData: undefined,
+      },
+    } as unknown as MessagePipelineContext;
+
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "error",
+        layouts: [],
+        error: expect.objectContaining({ message: "syncMedia failed" }),
+      });
+    });
+
+    // When the user retries and factory initialization succeeds, recommendations recover.
+    coreData = {
+      ...coreData,
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+    };
+    playerSelection = {
+      selectedSource: playerSelection.selectedSource,
+      sourceError: undefined,
+    };
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "records/record-a",
+      topics: [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }],
+    });
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
+    rerender();
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
   });
 
   it("hides stale recommendations after leaving Record playback", async () => {
@@ -475,23 +701,30 @@ describe("RecommendedLayoutProvider", () => {
     });
   });
 
-  it("ignores stale results after switching Records", async () => {
-    let resolveRecordA: ((value: { metaData: [] }) => void) | undefined;
-    topics.mockImplementation(async (key: string) => {
-      if (key === "records/record-a") {
-        return await new Promise((resolve) => {
-          resolveRecordA = resolve;
-        });
-      }
-      return { metaData: [] };
+  it("does not apply stale topics from the previous record while switching records", async () => {
+    jest
+      .mocked(hasCompressedVideoTopic)
+      .mockImplementation((topics) =>
+        topics.some((topic) => topic.schemaName === "foxglove.CompressedVideo"),
+      );
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "records/record-a",
+      topics: [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }],
     });
     const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
       wrapper: RecommendedLayoutProvider,
     });
 
     await waitFor(() => {
-      expect(topics).toHaveBeenCalledWith("records/record-a");
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
     });
+
+    // Switch to Record B while playerState still reflects Record A.
     coreData = {
       dataSource: { id: "coscene-data-platform", type: "connection" },
       externalInitConfig: { recordId: "record-b" },
@@ -500,12 +733,23 @@ describe("RecommendedLayoutProvider", () => {
     };
     rerender();
 
-    await waitFor(() => {
-      expect(result.current).toMatchObject({ status: "ready", robot: "RobotB" });
+    expect(result.current.status).toBe("loading");
+
+    // Once Player B emits its own topics (without H.264), resolve default for Record B.
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "records/record-b",
+      topics: [{ name: "/imu", schemaName: "sensor_msgs/Imu" }],
     });
-    resolveRecordA?.({ metaData: [] });
-    await Promise.resolve();
-    expect(result.current).toMatchObject({ status: "ready", robot: "RobotB" });
+    rerender();
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotB",
+        automaticLayout: descriptor("RobotB", "default"),
+      });
+    });
   });
 
   it("delegates layout loading to the validated layout service", async () => {
@@ -522,55 +766,12 @@ describe("RecommendedLayoutProvider", () => {
     expect(loadRecommendedLayoutData).toHaveBeenCalledWith(robotALayouts[0]);
   });
 
-  it("warms manifest fetch immediately while directPlaybackTopics is loading and resolves h264 transport without calling consoleApi.topics once ready", async () => {
-    coreData = {
-      ...coreData,
-      directPlaybackTopics: { key: "records/record-a", status: "loading" },
-    };
-    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
-      wrapper: RecommendedLayoutProvider,
-    });
-
-    expect(result.current.status).toBe("loading");
-    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
-    expect(topics).not.toHaveBeenCalled();
-
-    const directTopics = [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }];
-    jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
-    coreData = {
-      ...coreData,
-      directPlaybackTopics: {
-        key: "records/record-a",
-        status: "ready",
-        topics: directTopics,
-      },
-    };
-    rerender();
-
-    await waitFor(() => {
-      expect(result.current.status).toBe("ready");
-    });
-    expect(topics).not.toHaveBeenCalled();
-    expect(hasCompressedVideoTopic).toHaveBeenCalledWith(directTopics);
-    expect(resolveRecommendedLayout).toHaveBeenCalledWith(
-      manifest,
-      { robot: "RobotA", config: "_default" },
-      "h264",
-    );
-    expect(result.current).toMatchObject({
-      status: "ready",
-      robot: "RobotA",
-      automaticLayout: descriptor("RobotA", "h264"),
-    });
-  });
-
   it("warms the static manifest fetch before the Record / deviceType finishes loading", () => {
     coreData = {
       dataSource: { id: "coscene-data-platform", type: "connection" },
       externalInitConfig: { recordId: "record-a" },
       record: { loading: true },
       showtUrlKey: "records/record-a",
-      directPlaybackTopics: { key: "records/record-a", status: "loading" },
     };
 
     const { result } = renderHook(() => useRecommendedLayouts(), {
@@ -579,53 +780,6 @@ describe("RecommendedLayoutProvider", () => {
 
     expect(result.current.status).toBe("loading");
     expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
-    expect(topics).not.toHaveBeenCalled();
-  });
-
-  it("ignores stale directPlaybackTopics from a previous record after switching records", async () => {
-    const recordATopics = [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }];
-    jest.mocked(hasCompressedVideoTopic).mockImplementation((list) => list.length > 0);
-    coreData = {
-      ...coreData,
-      directPlaybackTopics: {
-        key: "records/record-a",
-        status: "ready",
-        topics: recordATopics,
-      },
-    };
-    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
-      wrapper: RecommendedLayoutProvider,
-    });
-
-    await waitFor(() => {
-      expect(result.current).toMatchObject({ status: "ready", robot: "RobotA" });
-    });
-    expect(topics).not.toHaveBeenCalled();
-
-    // Switch to Record B while stale directPlaybackTopics still references Record A
-    coreData = {
-      dataSource: { id: "coscene-data-platform", type: "connection" },
-      externalInitConfig: { recordId: "record-b" },
-      record: recordState("RobotB"),
-      showtUrlKey: "records/record-b",
-      directPlaybackTopics: {
-        key: "records/record-a",
-        status: "ready",
-        topics: recordATopics,
-      },
-    };
-    rerender();
-
-    await waitFor(() => {
-      expect(result.current).toMatchObject({ status: "ready", robot: "RobotB" });
-    });
-    // Record B must NOT reuse Record A's direct topics
-    expect(topics).toHaveBeenCalledWith("records/record-b");
-    expect(resolveRecommendedLayout).toHaveBeenLastCalledWith(
-      manifest,
-      { robot: "RobotB", config: "_default" },
-      "default",
-    );
   });
 
   it("warms the static manifest fetch before externalInitConfig.recordId arrives when a record playback key is already selected", () => {
@@ -644,21 +798,5 @@ describe("RecommendedLayoutProvider", () => {
 
     expect(result.current).toMatchObject({ status: "ready", layouts: [] });
     expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
-    expect(topics).not.toHaveBeenCalled();
-  });
-
-  it("falls back to consoleApi.topics when directPlaybackTopics settles as fallback", async () => {
-    coreData = {
-      ...coreData,
-      directPlaybackTopics: { key: "records/record-a", status: "fallback" },
-    };
-    const { result } = renderHook(() => useRecommendedLayouts(), {
-      wrapper: RecommendedLayoutProvider,
-    });
-
-    await waitFor(() => {
-      expect(result.current.status).toBe("ready");
-    });
-    expect(topics).toHaveBeenCalledWith("records/record-a");
   });
 });

@@ -477,4 +477,137 @@ describe("ShardManifestIterableSource", () => {
 
     expect(mockInitializeReader).toHaveBeenCalledTimes(2);
   });
+
+  it("reports hasCompressedVideoTopic as true even when preferredProfile excludes the compressed video shard", async () => {
+    const manifestWithExcludedVideo: Manifest = {
+      version: 1,
+      sourceFiles: [
+        {
+          name: "record",
+          sha256: "0".repeat(64),
+          sizeBytes: 2048,
+          timeRange: { startNs: "0", endNs: "1000000000" },
+        },
+      ],
+      profiles: [
+        { id: "480p10", modality: "video", label: "480p", params: { h: 480, fps: 10 } },
+        { id: "720p15", modality: "video", label: "720p", params: { h: 720, fps: 15 } },
+      ],
+      shards: [
+        {
+          id: "tail-0",
+          kind: "tail",
+          filename: "tail.mcap",
+          sizeBytes: 512,
+          sha256: "0".repeat(64),
+          timeRange: { startNs: "0", endNs: "1000000000" },
+          topics: [{ name: "/imu", schema: "sensor_msgs/Imu", messageCount: 1 }],
+        },
+        {
+          id: "cam-480p",
+          kind: "topic",
+          topic: "/cam/h264",
+          schema: "foxglove.CompressedVideo",
+          profile: "480p10",
+          filename: "cam-480p.mcap",
+          sizeBytes: 1024,
+          sha256: "0".repeat(64),
+          timeRange: { startNs: "0", endNs: "1000000000" },
+          topics: [{ name: "/cam/h264", schema: "foxglove.CompressedVideo", messageCount: 1 }],
+          messageCount: 1,
+        },
+      ],
+    };
+    global.fetch = jest.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        ({
+          ok: true,
+          json: async () => manifestWithExcludedVideo,
+        }) as Response,
+    );
+    mockMcapIndexedIterableSource.mockImplementation(
+      () =>
+        ({
+          sourceType: "serialized",
+          initialize: jest.fn(async () => ({
+            ...initResult(),
+            topics: [{ name: "/imu", schemaName: "sensor_msgs/Imu" }],
+          })),
+          messageIterator: jest.fn(async function* () {
+            yield* [];
+          }),
+          getBackfillMessages: jest.fn(async () => []),
+        }) as unknown as McapIndexedIterableSource,
+    );
+
+    const source = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+      preferredProfile: "720p15",
+    });
+    const init = await source.initialize();
+
+    expect(init.topics).toEqual([{ name: "/imu", schemaName: "sensor_msgs/Imu" }]);
+    expect(init.hasCompressedVideoTopic).toBe(true);
+  });
+
+  it("reports hasCompressedVideoTopic as true when a compressed video channel has an unparseable schema", async () => {
+    const manifestWithBrokenVideo: Manifest = {
+      version: 1,
+      sourceFiles: [
+        {
+          name: "record",
+          sha256: "0".repeat(64),
+          sizeBytes: 2048,
+          timeRange: { startNs: "0", endNs: "1000000000" },
+        },
+      ],
+      profiles: [{ id: "480p10", modality: "video", label: "480p", params: { h: 480, fps: 10 } }],
+      shards: [
+        {
+          id: "cam-broken",
+          kind: "topic",
+          topic: "/cam/h264",
+          schema: "foxglove.CompressedVideo",
+          profile: "480p10",
+          filename: "cam-broken.mcap",
+          sizeBytes: 1024,
+          sha256: "0".repeat(64),
+          timeRange: { startNs: "0", endNs: "1000000000" },
+          topics: [{ name: "/cam/h264", schema: "foxglove.CompressedVideo", messageCount: 1 }],
+          messageCount: 1,
+        },
+      ],
+    };
+    global.fetch = jest.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        ({
+          ok: true,
+          json: async () => manifestWithBrokenVideo,
+        }) as Response,
+    );
+    mockMcapIndexedIterableSource.mockImplementation(
+      () =>
+        ({
+          sourceType: "serialized",
+          initialize: jest.fn(async () => ({
+            ...initResult(),
+            topics: [],
+            problems: [{ severity: "error", message: "Failed to parse schema" }],
+          })),
+          messageIterator: jest.fn(async function* () {
+            yield* [];
+          }),
+          getBackfillMessages: jest.fn(async () => []),
+        }) as unknown as McapIndexedIterableSource,
+    );
+
+    const source = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+    });
+    const init = await source.initialize();
+
+    expect(init.topics).toEqual([]);
+    expect(init.problems).toHaveLength(1);
+    expect(init.hasCompressedVideoTopic).toBe(true);
+  });
 });

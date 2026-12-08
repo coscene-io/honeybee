@@ -13,6 +13,7 @@ import Logger from "@foxglove/log";
 import { loadDecompressHandlers } from "@foxglove/mcap-support";
 import { compare, Time } from "@foxglove/rostime";
 import { Immutable, MessageEvent } from "@foxglove/studio";
+import { COMPRESSED_VIDEO_DATATYPES } from "@foxglove/studio-base/panels/ThreeDeeRender/foxglove";
 import { DeserializingIterableSource } from "@foxglove/studio-base/players/IterablePlayer/DeserializingIterableSource";
 import {
   GetBackfillMessagesArgs,
@@ -709,6 +710,24 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       rawAbortController.abort();
     }
 
+    const readerHasCompressedVideoTopic = (reader: McapIndexedReader): boolean => {
+      for (const channel of reader.channelsById.values()) {
+        const schema = reader.schemasById.get(channel.schemaId);
+        if (schema != undefined && COMPRESSED_VIDEO_DATATYPES.has(schema.name)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const hasCompressedVideoTopic =
+      topics.some(
+        (topic) =>
+          topic.schemaName != undefined && COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName),
+      ) ||
+      readerHasCompressedVideoTopic(miniReader) ||
+      (rawSummary != undefined && readerHasCompressedVideoTopic(rawSummary.reader));
+
     return {
       ...miniInit,
       start,
@@ -718,6 +737,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       datatypes,
       publishersByTopic,
       problems,
+      hasCompressedVideoTopic,
       name: this.#miniFile.displayName,
     };
   }

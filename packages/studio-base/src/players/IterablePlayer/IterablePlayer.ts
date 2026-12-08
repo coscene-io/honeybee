@@ -158,6 +158,7 @@ export class IterablePlayer implements Player {
   #lastSeekEmitTime: number = Date.now();
 
   #providerTopics: Topic[] = [];
+  #hasCompressedVideoTopic?: boolean;
   #providerTopicStats = new Map<string, TopicStats>();
   #providerDatatypes: RosDatatypes = new Map();
 
@@ -957,6 +958,7 @@ export class IterablePlayer implements Player {
         publishersByTopic,
         datatypes,
         name,
+        hasCompressedVideoTopic,
       } = initResult;
 
       // Prior to initialization, the seekTarget may have been set to an out-of-bounds value
@@ -1001,6 +1003,7 @@ export class IterablePlayer implements Player {
       }
 
       this.#providerTopics = Array.from(uniqueTopics.values());
+      this.#hasCompressedVideoTopic = hasCompressedVideoTopic;
       this.#providerTopicStats = topicStats;
 
       let idx = 0;
@@ -1351,6 +1354,7 @@ export class IterablePlayer implements Player {
             : this.#acceptedSeek,
         presentationCommitId,
         topics: this.#providerTopics,
+        hasCompressedVideoTopic: this.#hasCompressedVideoTopic,
         topicStats: this.#providerTopicStats,
         datatypes: this.#providerDatatypes,
         publishedTopics: this.#publishedTopics,

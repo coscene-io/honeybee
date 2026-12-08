@@ -318,6 +318,12 @@ export type PlayerStateActiveData = {
   // 最后，每个主题都必须有一个实际存在于 `datatypes` 字段中的 `datatype`（见下文）。
   topics: Topic[];
 
+  /**
+   * Whether the raw source metadata declares any compressed video topic, including channels
+   * omitted from `topics` due to missing or unparseable schemas.
+   */
+  hasCompressedVideoTopic?: boolean;
+
   // A map of topic names to topic statistics, such as message count. This should be treated as a
   // sparse list that may be missing some or all topics, depending on the active data source and its
   // current state.

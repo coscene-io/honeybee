@@ -5,14 +5,28 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { useCallback, useEffect, useMemo, useRef, useState, type PropsWithChildren } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PropsWithChildren,
+} from "react";
 
-import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
+import {
+  type MessagePipelineContext,
+  useMessagePipeline,
+} from "@foxglove/studio-base/components/MessagePipeline";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
+import { usePlayerSelection } from "@foxglove/studio-base/context/PlayerSelectionContext";
 import {
   RecommendedLayoutContext,
   type RecommendedLayoutState,
 } from "@foxglove/studio-base/context/RecommendedLayoutContext";
+import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { useFeatureIsOnWithConfig } from "@foxglove/studio-base/providers/GrowthBookProvider";
 import {
   hasCompressedVideoTopic,
@@ -21,27 +35,58 @@ import {
   loadRecommendedLayoutManifest,
   matchRecommendedLayoutDeviceType,
   resolveRecommendedLayout,
+  type RecommendedLayoutDescriptor,
+  type RecommendedLayoutManifest,
+  type RecommendedLayoutMatch,
+  type RecommendedLayoutTransport,
 } from "@foxglove/studio-base/services/RecommendedLayouts";
 
 const selectRecord = (state: CoreDataStore) => state.record;
 const selectShowtUrlKey = (state: CoreDataStore) => state.showtUrlKey;
 const selectRecordId = (state: CoreDataStore) => state.externalInitConfig?.recordId;
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
-const selectDirectPlaybackTopics = (state: CoreDataStore) => state.directPlaybackTopics;
+const selectPlayerPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
+const selectPlayerSourceId = (ctx: MessagePipelineContext) => ctx.playerState.urlState?.sourceId;
+const selectPlayerUrlKey = (ctx: MessagePipelineContext) =>
+  ctx.playerState.urlState?.parameters?.key;
+const selectPlayerTopics = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.topics;
+const selectPlayerHasCompressedVideoTopic = (ctx: MessagePipelineContext) =>
+  ctx.playerState.activeData?.hasCompressedVideoTopic;
 const RECOMMENDED_LAYOUTS_FEATURE_FLAG = "honeybee_recommended_layouts";
+
+export const RecommendedLayoutEnabledOverrideContext = createContext<boolean | undefined>(
+  undefined,
+);
+
+type ManifestResolutionState =
+  | { status: "loading" }
+  | { status: "error"; error: Error }
+  | {
+      status: "ready";
+      manifest?: RecommendedLayoutManifest;
+      match?: RecommendedLayoutMatch;
+      layouts: RecommendedLayoutDescriptor[];
+    };
 
 export default function RecommendedLayoutProvider({
   children,
   enabled = true,
 }: PropsWithChildren<{ enabled?: boolean }>): React.JSX.Element {
-  const consoleApi = useConsoleApi();
   const record = useCoreData(selectRecord);
   const showtUrlKey = useCoreData(selectShowtUrlKey);
   const recordId = useCoreData(selectRecordId);
   const dataSource = useCoreData(selectDataSource);
-  const directPlaybackTopics = useCoreData(selectDirectPlaybackTopics);
-  const hasSelectedDataSourceRef = useRef(dataSource != undefined);
-  const [state, setState] = useState<RecommendedLayoutState>({ status: "loading", layouts: [] });
+  const { selectedSource, sourceError } = usePlayerSelection();
+  const playerPresence = useMessagePipeline(selectPlayerPresence);
+  const playerSourceId = useMessagePipeline(selectPlayerSourceId);
+  const playerUrlKey = useMessagePipeline(selectPlayerUrlKey);
+  const playerTopics = useMessagePipeline(selectPlayerTopics);
+  const playerHasCompressedVideoTopic = useMessagePipeline(selectPlayerHasCompressedVideoTopic);
+
+  const hasSelectedDataSourceRef = useRef(dataSource != undefined || selectedSource != undefined);
+  const [manifestState, setManifestState] = useState<ManifestResolutionState>({
+    status: "loading",
+  });
   const currentRecord = record.loading ? undefined : record.value;
   const hasCurrentRecord = currentRecord != undefined;
   const deviceTypeValue = currentRecord?.customMetadata?.attributes["deviceType"];
@@ -50,11 +95,11 @@ export default function RecommendedLayoutProvider({
 
   useEffect(() => {
     if (!enabled) {
-      setState({ status: "ready", layouts: [] });
+      setManifestState({ status: "ready", layouts: [] });
       return;
     }
 
-    if (dataSource != undefined) {
+    if (dataSource != undefined || selectedSource != undefined) {
       hasSelectedDataSourceRef.current = true;
     }
     const isRecordPlayback =
@@ -63,8 +108,7 @@ export default function RecommendedLayoutProvider({
       typeof dataSource?.params?.key === "string" && dataSource.params.key.length > 0
         ? dataSource.params.key
         : undefined;
-    const hasPlaybackKey =
-      showtUrlKey != undefined || directPlaybackTopics != undefined || dataSourceKey != undefined;
+    const hasPlaybackKey = showtUrlKey != undefined || dataSourceKey != undefined;
 
     if (!recordId) {
       if (isRecordPlayback && hasPlaybackKey) {
@@ -72,7 +116,14 @@ export default function RecommendedLayoutProvider({
         // warm and cache it immediately once a record playback source and key are selected.
         void loadRecommendedLayoutManifest().catch(() => {});
       }
-      setState({ status: "ready", layouts: [] });
+      setManifestState({ status: "ready", layouts: [] });
+      return;
+    }
+    if (
+      sourceError != undefined &&
+      (isRecordPlayback || selectedSource?.id === "coscene-data-platform")
+    ) {
+      setManifestState({ status: "error", error: sourceError });
       return;
     }
     if (!isRecordPlayback) {
@@ -80,10 +131,8 @@ export default function RecommendedLayoutProvider({
         dataSource == undefined &&
         !hasSelectedDataSourceRef.current &&
         (record.loading || showtUrlKey != undefined);
-      setState(
-        isRecordPlaybackInitializing
-          ? { status: "loading", layouts: [] }
-          : { status: "ready", layouts: [] },
+      setManifestState(
+        isRecordPlaybackInitializing ? { status: "loading" } : { status: "ready", layouts: [] },
       );
       return;
     }
@@ -94,73 +143,50 @@ export default function RecommendedLayoutProvider({
       if (hasPlaybackKey) {
         void loadRecommendedLayoutManifest().catch(() => {});
       }
-      setState({ status: "loading", layouts: [] });
+      setManifestState({ status: "loading" });
       return;
     }
     if (!hasCurrentRecord) {
-      setState({ status: "ready", layouts: [] });
+      setManifestState({ status: "ready", layouts: [] });
       return;
     }
 
     if (!deviceType) {
-      setState({ status: "ready", layouts: [] });
+      setManifestState({ status: "ready", layouts: [] });
       return;
     }
-
-    const matchingDirectTopics =
-      directPlaybackTopics?.key === showtUrlKey ? directPlaybackTopics : undefined;
-    if (matchingDirectTopics?.status === "loading") {
-      void loadRecommendedLayoutManifest().catch(() => {});
-      setState({ status: "loading", layouts: [] });
-      return;
-    }
-    const directTopicsForTransport =
-      matchingDirectTopics?.status === "ready" ? matchingDirectTopics.topics : undefined;
 
     let cancelled = false;
-    setState({ status: "loading", layouts: [] });
-    const resolve = async () => {
+    setManifestState({ status: "loading" });
+    const resolveManifest = async (): Promise<ManifestResolutionState> => {
       const manifest = await loadRecommendedLayoutManifest();
       const match = matchRecommendedLayoutDeviceType(manifest, deviceType);
       if (!match) {
-        return { status: "ready", layouts: [] } as const;
+        return { status: "ready", layouts: [] };
       }
 
       const layouts = listRecommendedLayouts(manifest, match);
-      if (layouts.length === 0) {
-        return { status: "ready", robot: match.robot, layouts } as const;
-      }
-
-      const topicSchemas =
-        directTopicsForTransport ?? (await consoleApi.topics(showtUrlKey)).metaData;
-      const transport = hasCompressedVideoTopic(topicSchemas) ? "h264" : "default";
-      const resolvedAutomaticLayout = resolveRecommendedLayout(manifest, match, transport);
-      const automaticLayout = resolvedAutomaticLayout
-        ? (layouts.find((layout) => layout.id === resolvedAutomaticLayout.id) ??
-          resolvedAutomaticLayout)
-        : undefined;
-      return { status: "ready", robot: match.robot, layouts, automaticLayout } as const;
+      return { status: "ready", manifest, match, layouts };
     };
 
     const resolveWithRetry = async () => {
       try {
-        return await resolve();
+        return await resolveManifest();
       } catch {
-        return await resolve();
+        return await resolveManifest();
       }
     };
 
     void resolveWithRetry()
       .then((nextState) => {
         if (!cancelled) {
-          setState(nextState);
+          setManifestState(nextState);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setState({
+          setManifestState({
             status: "error",
-            layouts: [],
             error: error instanceof Error ? error : new Error(String(error)),
           });
         }
@@ -170,16 +196,69 @@ export default function RecommendedLayoutProvider({
       cancelled = true;
     };
   }, [
-    consoleApi,
     dataSource,
     deviceType,
-    directPlaybackTopics,
     enabled,
     hasCurrentRecord,
     record.loading,
     recordId,
+    selectedSource,
     showtUrlKey,
+    sourceError,
   ]);
+
+  const isMatchingPlayer =
+    playerSourceId === "coscene-data-platform" &&
+    showtUrlKey != undefined &&
+    playerUrlKey === showtUrlKey;
+  const playerTopicsReady =
+    isMatchingPlayer &&
+    playerTopics != undefined &&
+    (playerPresence === PlayerPresence.PRESENT ||
+      playerPresence === PlayerPresence.BUFFERING ||
+      playerPresence === PlayerPresence.RECONNECTING);
+  const playerTopicsStatus: "loading" | "error" | RecommendedLayoutTransport = !isMatchingPlayer
+    ? "loading"
+    : playerPresence === PlayerPresence.ERROR
+      ? "error"
+      : playerTopicsReady
+        ? (playerHasCompressedVideoTopic ?? hasCompressedVideoTopic(playerTopics))
+          ? "h264"
+          : "default"
+        : "loading";
+
+  const state = useMemo<RecommendedLayoutState>(() => {
+    if (manifestState.status === "loading") {
+      return { status: "loading", layouts: [] };
+    }
+    if (manifestState.status === "error") {
+      return { status: "error", layouts: [], error: manifestState.error };
+    }
+    const { manifest, match, layouts } = manifestState;
+    if (!manifest || !match) {
+      return { status: "ready", layouts: [] };
+    }
+    if (layouts.length === 0) {
+      return { status: "ready", robot: match.robot, layouts };
+    }
+    if (playerTopicsStatus === "loading") {
+      return { status: "loading", layouts: [] };
+    }
+    if (playerTopicsStatus === "error") {
+      return {
+        status: "error",
+        layouts: [],
+        error: new Error("Failed to load record topics from active player"),
+      };
+    }
+
+    const resolvedAutomaticLayout = resolveRecommendedLayout(manifest, match, playerTopicsStatus);
+    const automaticLayout = resolvedAutomaticLayout
+      ? (layouts.find((layout) => layout.id === resolvedAutomaticLayout.id) ??
+        resolvedAutomaticLayout)
+      : undefined;
+    return { status: "ready", robot: match.robot, layouts, automaticLayout };
+  }, [manifestState, playerTopicsStatus]);
 
   const loadLayout = useCallback(loadRecommendedLayoutData, []);
   const value = useMemo(() => ({ ...state, loadLayout }), [loadLayout, state]);
@@ -192,12 +271,13 @@ export function GrowthBookRecommendedLayoutProvider({
   children,
   enabled,
 }: PropsWithChildren<{ enabled?: boolean }>): React.JSX.Element {
+  const enabledOverride = useContext(RecommendedLayoutEnabledOverrideContext);
   const growthBookEnabled = useFeatureIsOnWithConfig(RECOMMENDED_LAYOUTS_FEATURE_FLAG, {
     fallback: false,
   });
 
   return (
-    <RecommendedLayoutProvider enabled={enabled ?? growthBookEnabled}>
+    <RecommendedLayoutProvider enabled={enabled ?? enabledOverride ?? growthBookEnabled}>
       {children}
     </RecommendedLayoutProvider>
   );

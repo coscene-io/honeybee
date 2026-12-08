@@ -44,12 +44,6 @@ export type ExternalInitConfigUpdate = {
   isCurrent: () => boolean;
 };
 
-export type DirectPlaybackTopicsState = {
-  key: string;
-  status: "loading" | "ready" | "fallback";
-  topics?: readonly { name: string; schemaName?: string }[];
-};
-
 export type DataSource = {
   id: string;
   type: "connection" | "persistent-cache" | "file" | "sample";
@@ -90,7 +84,6 @@ export type CoreDataStore = {
   isReadyForSyncLayout?: boolean;
 
   dataSource?: DataSource;
-  directPlaybackTopics?: DirectPlaybackTopicsState;
 
   organization: AsyncState<Organization>;
   project: AsyncState<Project>;
@@ -124,7 +117,6 @@ export type CoreDataStore = {
 
   setIsReadyForSyncLayout: (options: { isReadyForSyncLayout: boolean }) => void;
   setDataSource: (dataSource: DataSource | undefined) => void;
-  setDirectPlaybackTopics: (directPlaybackTopics: DirectPlaybackTopicsState | undefined) => void;
   setRecord: (record: AsyncState<Record>) => void;
   setDevice: (device: AsyncState<Device>) => void;
   setJobRun: (jobRun: AsyncState<JobRun>) => void;
