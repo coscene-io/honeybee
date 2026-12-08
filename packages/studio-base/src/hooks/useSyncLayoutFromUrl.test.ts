@@ -602,42 +602,34 @@ describe("useSyncLayoutFromUrl", () => {
     });
   });
 
-  it("does not open the drawer when recommendedLayouts transitions to loading while getHistory is in flight and later applies automaticLayout", async () => {
+  it("does not open layout drawer or lock out automatic layout when recommendedLayouts transitions to loading while getHistory is in flight", async () => {
     const descriptor = recommendedLayout("h264");
-    const data = { layout: "Panel!1", configById: {}, globalVariables: {}, userNodes: {} };
-    const loadLayout = jest.fn().mockResolvedValue(data);
+    const layoutData = { layout: "Panel!1", configById: {}, globalVariables: {}, userNodes: {} };
+    const loadLayout = jest.fn().mockResolvedValue(layoutData);
 
-    let resolveFirstHistory!: (value: Layout | undefined) => void;
-    let resolveSecondHistory!: (value: Layout | undefined) => void;
-    jest
-      .mocked(layoutManager.getHistory)
-      .mockImplementationOnce(
-        async () =>
-          await new Promise<Layout | undefined>((resolve) => {
-            resolveFirstHistory = resolve;
-          }),
-      )
-      .mockImplementationOnce(
-        async () =>
-          await new Promise<Layout | undefined>((resolve) => {
-            resolveSecondHistory = resolve;
-          }),
-      )
-      .mockResolvedValue(undefined);
+    const historyResolvers: Array<(value: Layout | undefined) => void> = [];
+    jest.mocked(layoutManager.getHistory).mockImplementation(
+      async () =>
+        await new Promise<Layout | undefined>((resolve) => {
+          historyResolvers.push(resolve);
+        }),
+    );
 
+    // Initial render starts getHistory() with a stale { status: "ready", layouts: [] } closure.
     recommendedLayoutState = {
       status: "ready",
       layouts: [],
       loadLayout,
     };
-
     const { rerender } = renderHook(() => {
       useSyncLayoutFromUrl(undefined);
     });
 
-    expect(layoutManager.getHistory).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(layoutManager.getHistory).toHaveBeenCalledTimes(1);
+    });
 
-    // While the first getHistory() is still pending, recommendedLayouts switches to "loading".
+    // While the first getHistory() is still pending, recommendedLayouts transitions to loading.
     recommendedLayoutState = {
       status: "loading",
       layouts: [],
@@ -645,18 +637,23 @@ describe("useSyncLayoutFromUrl", () => {
     };
     rerender();
 
-    expect(layoutManager.getHistory).toHaveBeenCalledTimes(2);
+    await waitFor(() => {
+      expect(layoutManager.getHistory).toHaveBeenCalledTimes(2);
+    });
 
-    // Resolving both in-flight getHistory() calls with undefined must NOT open the layout drawer
-    // or lock out subsequent automatic layout resolution.
+    // Resolve both in-flight getHistory() calls with undefined: neither the superseded first run
+    // nor the loading second run may open the drawer or mark layout initialization processed.
     await act(async () => {
-      resolveFirstHistory(undefined);
-      resolveSecondHistory(undefined);
+      historyResolvers[0]?.(undefined);
+      historyResolvers[1]?.(undefined);
+      await Promise.resolve();
       await Promise.resolve();
     });
-    expect(openLayoutDrawer).not.toHaveBeenCalled();
 
-    // Once recommendedLayouts settles with an automaticLayout, it is loaded and applied cleanly.
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+    expect(currentLayoutActions.setCurrentLayout).not.toHaveBeenCalled();
+
+    // Once recommendedLayouts resolves with the automatic layout, it must load and apply cleanly.
     recommendedLayoutState = {
       status: "ready",
       layouts: [descriptor],
@@ -666,10 +663,18 @@ describe("useSyncLayoutFromUrl", () => {
     rerender();
 
     await waitFor(() => {
+      expect(layoutManager.getHistory).toHaveBeenCalledTimes(3);
+    });
+    await act(async () => {
+      historyResolvers[2]?.(undefined);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
       expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith({
         id: descriptor.id,
         name: descriptor.name,
-        data,
+        data: layoutData,
         source: "recommended",
         recommendedLayout: descriptor,
       });

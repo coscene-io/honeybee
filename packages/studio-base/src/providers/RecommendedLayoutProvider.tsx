@@ -45,6 +45,7 @@ const selectRecord = (state: CoreDataStore) => state.record;
 const selectShowtUrlKey = (state: CoreDataStore) => state.showtUrlKey;
 const selectRecordId = (state: CoreDataStore) => state.externalInitConfig?.recordId;
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
+
 const selectPlayerPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 const selectPlayerSourceId = (ctx: MessagePipelineContext) => ctx.playerState.urlState?.sourceId;
 const selectPlayerUrlKey = (ctx: MessagePipelineContext) =>
@@ -52,6 +53,7 @@ const selectPlayerUrlKey = (ctx: MessagePipelineContext) =>
 const selectPlayerTopics = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.topics;
 const selectPlayerHasCompressedVideoTopic = (ctx: MessagePipelineContext) =>
   ctx.playerState.activeData?.hasCompressedVideoTopic;
+
 const RECOMMENDED_LAYOUTS_FEATURE_FLAG = "honeybee_recommended_layouts";
 
 export const RecommendedLayoutEnabledOverrideContext = createContext<boolean | undefined>(
@@ -70,8 +72,6 @@ type ManifestResolutionState =
       layouts: RecommendedLayoutDescriptor[];
     };
 
-const IDLE_MANIFEST_STATE: ManifestResolutionState = { status: "idle" };
-
 export default function RecommendedLayoutProvider({
   children,
   enabled = true,
@@ -88,7 +88,9 @@ export default function RecommendedLayoutProvider({
   const playerHasCompressedVideoTopic = useMessagePipeline(selectPlayerHasCompressedVideoTopic);
 
   const hasSelectedDataSourceRef = useRef(dataSource != undefined || selectedSource != undefined);
-  const [manifestState, setManifestState] = useState<ManifestResolutionState>(IDLE_MANIFEST_STATE);
+  const [manifestState, setManifestState] = useState<ManifestResolutionState>({
+    status: "idle",
+  });
   const currentRecord = record.loading ? undefined : record.value;
   const hasCurrentRecord = currentRecord != undefined;
   const deviceTypeValue = currentRecord?.customMetadata?.attributes["deviceType"];
@@ -99,9 +101,8 @@ export default function RecommendedLayoutProvider({
     dataSource?.type === "connection" && dataSource.id === "coscene-data-platform";
   const hasSelectedDataSource =
     hasSelectedDataSourceRef.current || dataSource != undefined || selectedSource != undefined;
-  const isRecordPlaybackSourceError =
-    sourceError != undefined &&
-    (isRecordPlayback || selectedSource?.id === "coscene-data-platform");
+  const recordPlaybackSourceError =
+    isRecordPlayback || selectedSource?.id === "coscene-data-platform" ? sourceError : undefined;
   const isRecordPlaybackInitializing =
     dataSource == undefined &&
     !hasSelectedDataSource &&
@@ -113,40 +114,33 @@ export default function RecommendedLayoutProvider({
   const hasPlaybackKey = showtUrlKey != undefined || dataSourceKey != undefined;
 
   useEffect(() => {
-    if (!enabled) {
-      setManifestState(IDLE_MANIFEST_STATE);
-      return;
-    }
-
     if (dataSource != undefined || selectedSource != undefined) {
       hasSelectedDataSourceRef.current = true;
     }
 
-    if (!recordId) {
-      if (isRecordPlayback && hasPlaybackKey) {
-        // The static recommended-layouts manifest does not depend on externalInitConfig.recordId;
-        // warm and cache it immediately once a record playback source and key are selected.
+    if (
+      !enabled ||
+      !recordId ||
+      recordPlaybackSourceError != undefined ||
+      !isRecordPlayback ||
+      record.loading ||
+      !showtUrlKey ||
+      !hasCurrentRecord ||
+      !deviceType
+    ) {
+      // The static recommended-layouts manifest does not depend on externalInitConfig.recordId,
+      // record metadata, or topics. Warm and cache it immediately once a record playback source
+      // and key are selected so it overlaps with syncBaseInfo and getRecord().
+      if (
+        enabled &&
+        isRecordPlayback &&
+        hasPlaybackKey &&
+        recordPlaybackSourceError == undefined &&
+        (!recordId || record.loading || !showtUrlKey)
+      ) {
         void loadRecommendedLayoutManifest().catch(() => {});
       }
-      setManifestState(IDLE_MANIFEST_STATE);
-      return;
-    }
-    if (isRecordPlaybackSourceError || !isRecordPlayback) {
-      setManifestState(IDLE_MANIFEST_STATE);
-      return;
-    }
-
-    if (record.loading || !showtUrlKey) {
-      // The static recommended-layouts manifest does not depend on record metadata or topics.
-      // Warm and cache it immediately once the record key is known so it overlaps with getRecord().
-      if (hasPlaybackKey) {
-        void loadRecommendedLayoutManifest().catch(() => {});
-      }
-      setManifestState(IDLE_MANIFEST_STATE);
-      return;
-    }
-    if (!hasCurrentRecord || !deviceType) {
-      setManifestState(IDLE_MANIFEST_STATE);
+      setManifestState((prev) => (prev.status === "idle" ? prev : { status: "idle" }));
       return;
     }
 
@@ -197,9 +191,9 @@ export default function RecommendedLayoutProvider({
     hasCurrentRecord,
     hasPlaybackKey,
     isRecordPlayback,
-    isRecordPlaybackSourceError,
     record.loading,
     recordId,
+    recordPlaybackSourceError,
     selectedSource,
     showtUrlKey,
   ]);
@@ -228,8 +222,8 @@ export default function RecommendedLayoutProvider({
     if (!enabled || !recordId) {
       return { status: "ready", layouts: [] };
     }
-    if (isRecordPlaybackSourceError) {
-      return { status: "error", layouts: [], error: sourceError };
+    if (recordPlaybackSourceError != undefined) {
+      return { status: "error", layouts: [], error: recordPlaybackSourceError };
     }
     if (!isRecordPlayback) {
       return isRecordPlaybackInitializing
@@ -282,13 +276,12 @@ export default function RecommendedLayoutProvider({
     hasCurrentRecord,
     isRecordPlayback,
     isRecordPlaybackInitializing,
-    isRecordPlaybackSourceError,
     manifestState,
     playerTopicsStatus,
     record.loading,
     recordId,
+    recordPlaybackSourceError,
     showtUrlKey,
-    sourceError,
   ]);
 
   const loadLayout = useCallback(loadRecommendedLayoutData, []);

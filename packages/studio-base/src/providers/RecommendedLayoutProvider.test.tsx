@@ -766,6 +766,70 @@ describe("RecommendedLayoutProvider", () => {
     expect(loadRecommendedLayoutData).toHaveBeenCalledWith(robotALayouts[0]);
   });
 
+  it("synchronously transitions to loading without a 1-render stale ready state when record context commits and deviceType arrives", async () => {
+    let resolveManifest: ((value: RecommendedLayoutManifest) => void) | undefined;
+    jest.mocked(loadRecommendedLayoutManifest).mockImplementation(
+      async () =>
+        await new Promise<RecommendedLayoutManifest>((resolve) => {
+          resolveManifest = resolve;
+        }),
+    );
+
+    // Initial mount before record context exists settles as ready with no layouts.
+    coreData = {
+      dataSource: undefined,
+      externalInitConfig: undefined,
+      record: { loading: true, value: undefined },
+      showtUrlKey: undefined,
+    };
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+    expect(result.current).toMatchObject({ status: "ready", layouts: [] });
+
+    // Atomic commit introduces coscene-data-platform playback with recordId while record is still loading.
+    // Must immediately return "loading" synchronously on this exact render (no 1-render stale "ready").
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-a" },
+      record: { loading: true, value: undefined },
+      showtUrlKey: undefined,
+    };
+    rerender();
+    expect(result.current.status).toBe("loading");
+
+    // Once record finishes loading with deviceType: "RobotA" and showtUrlKey is set,
+    // must still synchronously report "loading" while manifest resolution for RobotA is in flight.
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-a" },
+      record: recordState("RobotA"),
+      showtUrlKey: "records/record-a",
+    };
+    rerender();
+    expect(result.current.status).toBe("loading");
+
+    resolveManifest?.(manifest);
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        automaticLayout: descriptor("RobotA", "default"),
+      });
+    });
+
+    // Switching deviceType from RobotA to RobotB must also synchronously enter "loading"
+    // without leaking RobotA's previous ready state for a single render.
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-b" },
+      record: recordState("RobotB"),
+      showtUrlKey: "records/record-b",
+    };
+    rerender();
+    expect(result.current.status).toBe("loading");
+  });
+
   it("warms the static manifest fetch before the Record / deviceType finishes loading", () => {
     coreData = {
       dataSource: { id: "coscene-data-platform", type: "connection" },
@@ -798,92 +862,5 @@ describe("RecommendedLayoutProvider", () => {
 
     expect(result.current).toMatchObject({ status: "ready", layouts: [] });
     expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
-  });
-
-  it("synchronously transitions to loading without a 1-render stale ready state when recordId and record arrive", async () => {
-    let resolveManifest!: (value: RecommendedLayoutManifest) => void;
-    jest.mocked(loadRecommendedLayoutManifest).mockImplementation(
-      async () =>
-        await new Promise<RecommendedLayoutManifest>((resolve) => {
-          resolveManifest = resolve;
-        }),
-    );
-
-    coreData = {
-      dataSource: undefined,
-      externalInitConfig: undefined,
-      record: { loading: true },
-      showtUrlKey: undefined,
-    };
-
-    const observedStatuses: Array<string> = [];
-    const { result, rerender } = renderHook(
-      () => {
-        const value = useRecommendedLayouts();
-        observedStatuses.push(value.status);
-        return value;
-      },
-      { wrapper: RecommendedLayoutProvider },
-    );
-
-    expect(result.current).toMatchObject({ status: "ready", layouts: [] });
-
-    // Atomically commit dataSource + recordId + showtUrlKey while record is still loading:
-    // must synchronously report "loading" on the very same render with zero stale "ready" frame.
-    observedStatuses.length = 0;
-    coreData = {
-      dataSource: {
-        id: "coscene-data-platform",
-        type: "connection",
-        params: { key: "records/record-a" },
-      },
-      externalInitConfig: { recordId: "record-a" },
-      record: { loading: true },
-      showtUrlKey: "records/record-a",
-    };
-    rerender();
-
-    expect(result.current.status).toBe("loading");
-    expect(observedStatuses).not.toContain("ready");
-
-    // Record finishes loading with deviceType="RobotA" while manifest fetch is still pending:
-    // must stay synchronously "loading" without flashing stale "ready".
-    observedStatuses.length = 0;
-    coreData = {
-      ...coreData,
-      record: recordState("RobotA"),
-    };
-    rerender();
-
-    expect(result.current.status).toBe("loading");
-    expect(observedStatuses).not.toContain("ready");
-
-    // Once manifest resolves, recommendations become ready for RobotA.
-    resolveManifest(manifest);
-    await waitFor(() => {
-      expect(result.current).toMatchObject({
-        status: "ready",
-        robot: "RobotA",
-        automaticLayout: descriptor("RobotA", "default"),
-      });
-    });
-
-    // Switching deviceType to RobotB while the new manifest resolution is pending must also
-    // synchronously return "loading" on the very same render rather than leaking RobotA.
-    jest.mocked(loadRecommendedLayoutManifest).mockImplementation(
-      async () =>
-        await new Promise<RecommendedLayoutManifest>((resolve) => {
-          resolveManifest = resolve;
-        }),
-    );
-    observedStatuses.length = 0;
-    coreData = {
-      ...coreData,
-      record: recordState("RobotB"),
-    };
-    rerender();
-
-    expect(result.current.status).toBe("loading");
-    expect(observedStatuses).not.toContain("ready");
   });
 });

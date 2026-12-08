@@ -129,6 +129,9 @@ export function useSyncLayoutFromUrl(
         if (descriptor) {
           try {
             const data = await recommendedLayouts.loadLayout(descriptor);
+            if (syncRunId !== syncRunIdRef.current) {
+              return;
+            }
             if (
               !recommendedLayoutsRef.current.layouts.some(
                 (layout) => layout.id === descriptor.id && layout.url === descriptor.url,
@@ -152,6 +155,9 @@ export function useSyncLayoutFromUrl(
             isLayoutIdProcessed.current = true;
             return;
           } catch (error) {
+            if (syncRunId !== syncRunIdRef.current) {
+              return;
+            }
             if (
               !recommendedLayoutsRef.current.layouts.some(
                 (layout) => layout.id === descriptor.id && layout.url === descriptor.url,
@@ -204,26 +210,26 @@ export function useSyncLayoutFromUrl(
       return;
     }
 
-    const currentRecommendedLayouts = recommendedLayoutsRef.current;
-    if (currentRecommendedLayouts.status === "loading") {
+    const latestRecommendedLayouts = recommendedLayoutsRef.current;
+    if (latestRecommendedLayouts.status === "loading") {
       return;
     }
 
-    if (
-      currentRecommendedLayouts.status === "ready" &&
-      currentRecommendedLayouts.automaticLayout != undefined
-    ) {
-      const descriptor = currentRecommendedLayouts.automaticLayout;
+    if (latestRecommendedLayouts.status === "ready" && latestRecommendedLayouts.automaticLayout) {
+      const descriptor = latestRecommendedLayouts.automaticLayout;
       try {
-        const data = await currentRecommendedLayouts.loadLayout(descriptor);
-        const latestRecommendedLayouts = recommendedLayoutsRef.current;
-        const latestAutomaticLayout =
-          latestRecommendedLayouts.status === "ready"
-            ? latestRecommendedLayouts.automaticLayout
+        const data = await latestRecommendedLayouts.loadLayout(descriptor);
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
+        const currentRecommendedLayouts = recommendedLayoutsRef.current;
+        const currentAutomaticLayout =
+          currentRecommendedLayouts.status === "ready"
+            ? currentRecommendedLayouts.automaticLayout
             : undefined;
         if (
-          latestAutomaticLayout?.id !== descriptor.id ||
-          latestAutomaticLayout.url !== descriptor.url
+          currentAutomaticLayout?.id !== descriptor.id ||
+          currentAutomaticLayout.url !== descriptor.url
         ) {
           return;
         }
@@ -243,14 +249,17 @@ export function useSyncLayoutFromUrl(
         isLayoutIdProcessed.current = true;
         return;
       } catch (error) {
-        const latestRecommendedLayouts = recommendedLayoutsRef.current;
-        const latestAutomaticLayout =
-          latestRecommendedLayouts.status === "ready"
-            ? latestRecommendedLayouts.automaticLayout
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
+        const currentRecommendedLayouts = recommendedLayoutsRef.current;
+        const currentAutomaticLayout =
+          currentRecommendedLayouts.status === "ready"
+            ? currentRecommendedLayouts.automaticLayout
             : undefined;
         if (
-          latestAutomaticLayout?.id !== descriptor.id ||
-          latestAutomaticLayout.url !== descriptor.url
+          currentAutomaticLayout?.id !== descriptor.id ||
+          currentAutomaticLayout.url !== descriptor.url
         ) {
           return;
         }
