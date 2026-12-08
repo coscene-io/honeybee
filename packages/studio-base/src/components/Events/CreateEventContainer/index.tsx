@@ -57,7 +57,7 @@ import { CreateEventForm, CreateTaskForm } from "./types";
 const useStyles = makeStyles()((theme) => ({
   form: {
     width: "min(500px, calc(100vw - 40px))",
-    maxHeight: "min(560px, 70dvh)",
+    maxHeight: "calc(100dvh - 100px)",
   },
   title: {
     paddingInline: theme.spacing(3),
