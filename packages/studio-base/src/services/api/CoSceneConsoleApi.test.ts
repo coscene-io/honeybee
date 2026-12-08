@@ -422,7 +422,7 @@ describe("CoSceneConsoleApi", () => {
     expect(Array.from(result.metaData[1]?.schema ?? [])).toEqual([1, 2]);
   });
 
-  it("fetches org and project roles in parallel and deduplicates repeated listUserRoles calls", async () => {
+  it("fetches org and project roles in parallel, deduplicates within one setApiBaseInfo cycle, and refreshes on reopen", async () => {
     let resolveOrgRoles: ((value: { userRoles: [] }) => void) | undefined;
     let resolveProjectRoles: ((value: { userRoles: [] }) => void) | undefined;
     listUserRolesMock.mockImplementation(async ({ parent }: { parent?: string }) => {
@@ -449,7 +449,7 @@ describe("CoSceneConsoleApi", () => {
     expect(resolveOrgRoles).toBeDefined();
     expect(resolveProjectRoles).toBeDefined();
 
-    // Concurrent/subsequent callers for the same org/project share the in-flight/cached promises.
+    // Concurrent callers for the same org/project share the in-flight promises.
     const duplicateProjectPromise = api.listUserRoles({
       isProjectRole: true,
       baseInfo: completeBaseInfo,
@@ -464,16 +464,139 @@ describe("CoSceneConsoleApi", () => {
     resolveProjectRoles?.({ userRoles: [] });
     await Promise.all([setBaseInfoPromise, duplicateProjectPromise, duplicateOrgPromise]);
 
-    // Subsequent calls after resolution reuse the cached promises.
+    // Subsequent calls within the same setApiBaseInfo cycle reuse the snapshot (0 extra RPCs).
     await api.listUserRoles({ isProjectRole: true });
     await api.listUserRoles({ isProjectRole: false });
     expect(listUserRolesMock).toHaveBeenCalledTimes(2);
 
-    // Updating the auth header invalidates the role cache.
+    // Updating the auth header invalidates the role snapshot.
     listUserRolesMock.mockResolvedValue({ userRoles: [] });
     api.setAuthHeader("Bearer next-token");
     await api.listUserRoles({ isProjectRole: false });
     expect(listUserRolesMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes server permissions when reopening the same project after roles change", async () => {
+    const allowRuleConfig = {
+      userRoles: [
+        {
+          code: "PROJECT_ADMIN",
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [EndpointDataplatformV1alph3.SetMomentCustomFieldRules],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const revokedRuleConfig = {
+      userRoles: [
+        {
+          code: "PROJECT_READER",
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [],
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    listUserRolesMock.mockResolvedValue(allowRuleConfig);
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    await api.setApiBaseInfo(completeBaseInfo);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(true);
+    expect((await api.listUserRoles({ isProjectRole: true })).userRoles[0]?.code).toBe(
+      "PROJECT_ADMIN",
+    );
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+
+    // Simulate server revoking permissions before the user reopens the same project.
+    listUserRolesMock.mockResolvedValue(revokedRuleConfig);
+    await api.setApiBaseInfo(completeBaseInfo);
+
+    expect(listUserRolesMock).toHaveBeenCalledTimes(4);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+    expect((await api.listUserRoles({ isProjectRole: true })).userRoles[0]?.code).toBe(
+      "PROJECT_READER",
+    );
+    expect(listUserRolesMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not indefinitely cache direct listUserRoles calls outside setApiBaseInfo", async () => {
+    listUserRolesMock
+      .mockResolvedValueOnce({ userRoles: [{ code: "ORGANIZATION_READER" }] })
+      .mockResolvedValueOnce({ userRoles: [{ code: "ORGANIZATION_ADMIN" }] });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    expect((await api.listUserRoles({ isProjectRole: false })).userRoles[0]?.code).toBe(
+      "ORGANIZATION_READER",
+    );
+    expect((await api.listUserRoles({ isProjectRole: false })).userRoles[0]?.code).toBe(
+      "ORGANIZATION_ADMIN",
+    );
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not commit base info or permissions when commitAfter rejects", async () => {
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+    await api.setApiBaseInfo(completeBaseInfo, { fetchPermissionList: false });
+
+    listUserRolesMock.mockResolvedValue({
+      userRoles: [
+        {
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [EndpointDataplatformV1alph3.SetMomentCustomFieldRules],
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    let rejectCommit!: (error: Error) => void;
+    const commitAfter = new Promise<void>((_resolve, reject) => {
+      rejectCommit = reject;
+    });
+    const pending = api.setApiBaseInfo(
+      { warehouseId: "warehouse-id", projectId: "project-b", recordId: "record-b" },
+      { commitAfter },
+    );
+
+    // Permissions resolve first, but base info and permissions must wait for commitAfter.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(api.getApiBaseInfo()).toEqual(completeBaseInfo);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+
+    rejectCommit(new Error("project lookup failed"));
+    await expect(pending).rejects.toThrow("project lookup failed");
+
+    expect(api.getApiBaseInfo()).toEqual(completeBaseInfo);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
   });
 
   it("evicts failed listUserRoles requests from cache so retries succeed", async () => {
@@ -494,7 +617,7 @@ describe("CoSceneConsoleApi", () => {
     expect(listUserRolesMock).toHaveBeenCalledTimes(2);
   });
 
-  it("deduplicates syncMedia per key and ensures getPlaylist waits for in-flight syncMedia", async () => {
+  it("shares in-flight syncMedia even with force: true and refreshes only after settlement", async () => {
     const api = await createApi(completeBaseInfo);
     const callOrder: string[] = [];
     let resolveSync: ((value: Response) => void) | undefined;
@@ -518,6 +641,9 @@ describe("CoSceneConsoleApi", () => {
     });
 
     const firstSync = api.syncMedia({ key: "record-key", force: true });
+    // A concurrent force: true call while the first sync is still in flight must reuse it
+    // instead of firing a second PATCH that could race with a 409 response.
+    const concurrentForcedSync = api.syncMedia({ key: "record-key", force: true });
     const sharedSync = api.syncMedia({ key: "record-key" });
     const playlistPromise = api.getPlaylist("record-key");
 
@@ -526,17 +652,22 @@ describe("CoSceneConsoleApi", () => {
     expect(callOrder).toEqual(["sync:start"]);
 
     resolveSync?.(jsonResponse({}));
-    const [, , playlist] = await Promise.all([firstSync, sharedSync, playlistPromise]);
+    const [, , , playlist] = await Promise.all([
+      firstSync,
+      concurrentForcedSync,
+      sharedSync,
+      playlistPromise,
+    ]);
 
     expect(playlist).toEqual({ fileList: [] });
     expect(callOrder).toEqual(["sync:start", "sync:end", "playlist:start"]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Calling syncMedia again with force: true triggers a fresh sync request.
-    const forcedSync = api.syncMedia({ key: "record-key", force: true });
+    // Calling syncMedia again with force: true AFTER settlement triggers a fresh sync request.
+    const refreshedSync = api.syncMedia({ key: "record-key", force: true });
     expect(fetchMock).toHaveBeenCalledTimes(3);
     resolveSync?.(jsonResponse({}));
-    await forcedSync;
+    await refreshedSync;
   });
 
   it("evicts failed syncMedia requests from cache so subsequent calls retry", async () => {

@@ -389,6 +389,7 @@ export default function PlayerManager(
   const { enqueueSnackbar } = useSnackbar();
 
   const [selectedSource, setSelectedSource] = useState<IDataSourceFactory | undefined>();
+  const [sourceError, setSourceError] = useState<Error | undefined>();
 
   const [retentionWindowMs] = useAppConfigurationValue<number>(AppSetting.RETENTION_WINDOW_MS);
   const [requestWindow] = useAppConfigurationValue<number>(AppSetting.REQUEST_WINDOW);
@@ -453,6 +454,7 @@ export default function PlayerManager(
         playbackPerformanceMetrics.handlePlayerChange();
         setCurrentSourceId(undefined);
         setSelectedSource(undefined);
+        setSourceError(undefined);
         setCurrentSourceArgs(undefined);
         setCurrentSourceParams(undefined);
         installPlayer(undefined, undefined);
@@ -527,6 +529,7 @@ export default function PlayerManager(
       }
 
       const selectionGeneration = ++sourceSelectionGenerationRef.current;
+      setSourceError(undefined);
       const isCurrentSelection = () => {
         const session = getBrowserSession();
         session?.reconcile();
@@ -556,8 +559,9 @@ export default function PlayerManager(
         }
       };
 
-      const commitFailedSource = () => {
+      const commitFailedSource = (error?: Error) => {
         commitSourceState();
+        setSourceError(error ?? new Error("Unable to initialize player"));
         installPlayer(undefined, undefined);
       };
 
@@ -809,7 +813,9 @@ export default function PlayerManager(
           previousPlayer.player.reOpen();
           setDataSource(previousPlayer.dataSource);
         } else {
-          commitFailedSource();
+          commitFailedSource(
+            error instanceof Error ? error : new Error("Unable to initialize player"),
+          );
         }
         enqueueSnackbar(error instanceof Error ? error.message : "Unable to initialize player", {
           variant: "error",
@@ -888,6 +894,7 @@ export default function PlayerManager(
     selectSource,
     selectRecent,
     selectedSource,
+    sourceError,
     availableSources: playerSources,
     recentSources,
     reloadCurrentSource,

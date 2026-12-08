@@ -29,15 +29,24 @@ jest.mock("@foxglove/studio-base/hooks", () => ({
   useAppConfigurationValue: jest.fn(),
 }));
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
+function deferred(): {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: Error) => void;
+} {
   let resolve: (() => void) | undefined;
-  const promise = new Promise<void>((done) => {
+  let reject: ((error: Error) => void) | undefined;
+  const promise = new Promise<void>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
   return {
     promise,
     resolve: () => {
       resolve?.();
+    },
+    reject: (error: Error) => {
+      reject?.(error);
     },
   };
 }
@@ -190,21 +199,20 @@ describe("useSetShowtUrlKey", () => {
       expect(getProject).toHaveBeenCalledTimes(1);
       expect(getStorageCluster).toHaveBeenCalledTimes(1);
     });
-    // Permissions have not loaded yet, so externalInitConfig and project are not committed yet.
+    // Neither externalInitConfig nor project is committed until both parallel branches succeed.
     expect(setExternalInitConfig).not.toHaveBeenCalled();
     expect(setProject).not.toHaveBeenCalled();
 
-    // Once setApiBaseInfo finishes, externalInitConfig is published immediately even while
-    // GetStorageCluster is still in flight.
     permissionGate.resolve();
-    await waitFor(() => {
-      expect(setExternalInitConfig).toHaveBeenCalledTimes(1);
-    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setExternalInitConfig).not.toHaveBeenCalled();
     expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
 
     storageClusterGate.resolve();
     await pending;
 
+    expect(setExternalInitConfig).toHaveBeenCalledTimes(1);
     expect(setProject).toHaveBeenCalledWith({
       loading: false,
       value: {
@@ -216,5 +224,165 @@ describe("useSetShowtUrlKey", () => {
     expect(setConsoleBaseUrl).toHaveBeenCalledWith("https://viz.example.com");
     expect(setIsReadyForSyncLayout).toHaveBeenCalledWith({ isReadyForSyncLayout: true });
     expect(setShowtUrlKey).toHaveBeenCalledWith("record-a");
+  });
+
+  it("commits no partial state when GetProject/GetStorageCluster fails before setApiBaseInfo resolves", async () => {
+    const setExternalInitConfig = jest.fn();
+    const setIsReadyForSyncLayout = jest.fn();
+    const setProject = jest.fn();
+    const setBaseUrl = jest.fn();
+    const setShowtUrlKey = jest.fn();
+    const setFocusedTask = jest.fn();
+    const setLastExternalInitConfig = jest.fn();
+    const coreData = {
+      project: { loading: false, value: { name: "warehouses/old/projects/old" } },
+      beginExternalInitConfigUpdate: jest.fn(() => ({ isCurrent: () => true })),
+      setExternalInitConfig,
+      setIsReadyForSyncLayout,
+      setProject,
+      setBaseUrl,
+      setShowtUrlKey,
+    } as unknown as CoreDataStore;
+    jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData));
+    jest.mocked(useTasks).mockImplementation((selector) => selector({ setFocusedTask } as never));
+    jest
+      .mocked(useAppConfigurationValue)
+      .mockReturnValue([undefined, setLastExternalInitConfig] as never);
+
+    const permissionGate = deferred();
+    const clusterGate = deferred();
+    let baseInfoCommitted = false;
+    const setApiBaseInfo = jest.fn(
+      async (
+        _baseInfo: unknown,
+        options?: { isCurrent?: () => boolean; commitAfter?: Promise<unknown> },
+      ) => {
+        options?.commitAfter?.catch(() => {});
+        await permissionGate.promise;
+        if (options?.commitAfter != undefined) {
+          await options.commitAfter;
+        }
+        if (options?.isCurrent && !options.isCurrent()) {
+          return;
+        }
+        baseInfoCommitted = true;
+      },
+    );
+    const consoleApi = {
+      getExternalInitConfig: jest.fn(async () => ({
+        warehouseId: "warehouse",
+        projectId: "project",
+        recordId: "record-a",
+      })),
+      setApiBaseInfo,
+      getBaseUrl: jest.fn(() => "https://old.example.com"),
+      setBaseUrl: jest.fn(),
+      getProject: jest.fn(async () => ({
+        name: "warehouses/warehouse/projects/project",
+        storageCluster: "clusters/cluster",
+      })),
+      getStorageCluster: jest.fn(async () => {
+        await clusterGate.promise;
+        return { endpoints: [{ honeybeeAddress: "https://new.example.com" }] };
+      }),
+    } as unknown as ConsoleApi;
+    jest.mocked(useConsoleApi).mockReturnValue(consoleApi);
+
+    const { result } = renderHook(() => useSetShowtUrlKey());
+    const pending = result.current("record-a");
+
+    await waitFor(() => {
+      expect(setApiBaseInfo).toHaveBeenCalledTimes(1);
+      expect(consoleApi.getStorageCluster).toHaveBeenCalledTimes(1);
+    });
+
+    clusterGate.reject(new Error("storage cluster unavailable"));
+    await expect(pending).rejects.toThrow("storage cluster unavailable");
+
+    // Even when the slower permission branch resolves afterwards, nothing is committed.
+    permissionGate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(baseInfoCommitted).toBe(false);
+    expect(setExternalInitConfig).not.toHaveBeenCalled();
+    expect(setLastExternalInitConfig).not.toHaveBeenCalled();
+    expect(setProject).not.toHaveBeenCalled();
+    expect(setBaseUrl).not.toHaveBeenCalled();
+    expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
+    expect(setShowtUrlKey).not.toHaveBeenCalled();
+  });
+
+  it("commits no partial state when setApiBaseInfo fails before GetStorageCluster resolves", async () => {
+    const setExternalInitConfig = jest.fn();
+    const setIsReadyForSyncLayout = jest.fn();
+    const setProject = jest.fn();
+    const setBaseUrl = jest.fn();
+    const setShowtUrlKey = jest.fn();
+    const setFocusedTask = jest.fn();
+    const setLastExternalInitConfig = jest.fn();
+    const coreData = {
+      project: { loading: false, value: undefined },
+      beginExternalInitConfigUpdate: jest.fn(() => ({ isCurrent: () => true })),
+      setExternalInitConfig,
+      setIsReadyForSyncLayout,
+      setProject,
+      setBaseUrl,
+      setShowtUrlKey,
+    } as unknown as CoreDataStore;
+    jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData));
+    jest.mocked(useTasks).mockImplementation((selector) => selector({ setFocusedTask } as never));
+    jest
+      .mocked(useAppConfigurationValue)
+      .mockReturnValue([undefined, setLastExternalInitConfig] as never);
+
+    const permissionGate = deferred();
+    const clusterGate = deferred();
+    const setApiBaseInfo = jest.fn(async () => {
+      await permissionGate.promise;
+    });
+    const setConsoleBaseUrl = jest.fn();
+    const consoleApi = {
+      getExternalInitConfig: jest.fn(async () => ({
+        warehouseId: "warehouse",
+        projectId: "project",
+        recordId: "record-a",
+      })),
+      setApiBaseInfo,
+      getBaseUrl: jest.fn(() => undefined),
+      setBaseUrl: setConsoleBaseUrl,
+      getProject: jest.fn(async () => ({
+        name: "warehouses/warehouse/projects/project",
+        storageCluster: "clusters/cluster",
+      })),
+      getStorageCluster: jest.fn(async () => {
+        await clusterGate.promise;
+        return { endpoints: [{ honeybeeAddress: "https://new.example.com" }] };
+      }),
+    } as unknown as ConsoleApi;
+    jest.mocked(useConsoleApi).mockReturnValue(consoleApi);
+
+    const { result } = renderHook(() => useSetShowtUrlKey());
+    const pending = result.current("record-a");
+
+    await waitFor(() => {
+      expect(setApiBaseInfo).toHaveBeenCalledTimes(1);
+      expect(consoleApi.getStorageCluster).toHaveBeenCalledTimes(1);
+    });
+
+    permissionGate.reject(new Error("roles unavailable"));
+    await expect(pending).rejects.toThrow("roles unavailable");
+
+    clusterGate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(setExternalInitConfig).not.toHaveBeenCalled();
+    expect(setLastExternalInitConfig).not.toHaveBeenCalled();
+    expect(setProject).not.toHaveBeenCalled();
+    expect(setBaseUrl).not.toHaveBeenCalled();
+    expect(setConsoleBaseUrl).not.toHaveBeenCalled();
+    expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
+    expect(setShowtUrlKey).not.toHaveBeenCalled();
   });
 });

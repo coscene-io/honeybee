@@ -183,12 +183,20 @@ export function useSetExternalInitConfig(): (
       return;
     }
 
-    // Start permission loading and project/storage cluster resolution in parallel so
-    // ListUserRoles does not block GetProject -> GetStorageCluster on the startup critical path.
-    const projectName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`;
-    if (project.value != undefined && project.value.name !== projectName) {
-      setProject({ loading: false, value: undefined });
-    }
+    // Start permission loading and project/storage cluster resolution in parallel,
+    // committing apiBaseInfo/externalInitConfig/project/baseUrl atomically only if both succeed.
+    let failed = false;
+    const isActive = () => !failed && isCurrent();
+
+    const projectPromise = fetchProjectAndBaseUrl({
+      consoleApi,
+      project,
+      externalInitConfig,
+      isCurrent: isActive,
+    }).catch((error: unknown) => {
+      failed = true;
+      throw error;
+    });
 
     const baseInfoPromise = consoleApi
       .setApiBaseInfo(
@@ -197,28 +205,20 @@ export function useSetExternalInitConfig(): (
           warehouseId: externalInitConfig.warehouseId,
           recordId: externalInitConfig.recordId,
         },
-        { isCurrent },
+        { isCurrent: isActive, commitAfter: projectPromise },
       )
-      .then(() => {
-        if (!isCurrent()) {
-          return;
-        }
-        void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
-        setExternalInitConfig(externalInitConfig);
+      .catch((error: unknown) => {
+        failed = true;
+        throw error;
       });
 
-    const projectPromise = fetchProjectAndBaseUrl({
-      consoleApi,
-      project,
-      externalInitConfig,
-      isCurrent,
-    });
-
     const [, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
-    if (!isCurrent()) {
+    if (!isActive()) {
       return;
     }
 
+    void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
+    setExternalInitConfig(externalInitConfig);
     if (projectResult) {
       setProject({ loading: false, value: projectResult.project });
       if (projectResult.honeybeeAddress) {

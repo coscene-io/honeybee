@@ -14,6 +14,10 @@ import {
   useMessagePipeline,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
+import {
+  usePlayerSelection,
+  type PlayerSelection,
+} from "@foxglove/studio-base/context/PlayerSelectionContext";
 import { useRecommendedLayouts } from "@foxglove/studio-base/context/RecommendedLayoutContext";
 import { PlayerPresence, type Topic } from "@foxglove/studio-base/players/types";
 import { useFeatureIsOnWithConfig } from "@foxglove/studio-base/providers/GrowthBookProvider";
@@ -37,6 +41,9 @@ jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
 }));
 jest.mock("@foxglove/studio-base/context/CoreDataContext", () => ({
   useCoreData: jest.fn(),
+}));
+jest.mock("@foxglove/studio-base/context/PlayerSelectionContext", () => ({
+  usePlayerSelection: jest.fn(),
 }));
 jest.mock("@foxglove/studio-base/providers/GrowthBookProvider", () => ({
   useFeatureIsOnWithConfig: jest.fn(),
@@ -99,6 +106,7 @@ function makeMessagePipelineContext({
 describe("RecommendedLayoutProvider", () => {
   let coreData: Pick<CoreDataStore, "dataSource" | "externalInitConfig" | "record" | "showtUrlKey">;
   let pipelineContext: MessagePipelineContext;
+  let playerSelection: Partial<PlayerSelection>;
   let manifest: RecommendedLayoutManifest;
   const robotALayouts = [descriptor("RobotA", "default"), descriptor("RobotA", "h264")];
 
@@ -111,6 +119,7 @@ describe("RecommendedLayoutProvider", () => {
       showtUrlKey: "records/record-a",
     };
     pipelineContext = makeMessagePipelineContext();
+    playerSelection = {};
     manifest = {
       robots: {
         RobotA: { device_type_match: {}, resolution: {} },
@@ -119,6 +128,7 @@ describe("RecommendedLayoutProvider", () => {
     };
 
     jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData as CoreDataStore));
+    jest.mocked(usePlayerSelection).mockImplementation(() => playerSelection as PlayerSelection);
     jest.mocked(useMessagePipeline).mockImplementation((selector) => selector(pipelineContext));
     jest.mocked(loadRecommendedLayoutManifest).mockResolvedValue(manifest);
     jest
@@ -556,6 +566,70 @@ describe("RecommendedLayoutProvider", () => {
       expect(result.current.status).toBe("error");
     });
     expect(result.current.layouts).toEqual([]);
+  });
+
+  it("unblocks with error status when factory initialization fails before installing a player", async () => {
+    // Simulate PlayerManager.commitFailedSource(): dataSource cleared, selectedSource committed,
+    // sourceError populated, and MessagePipeline has PlayerPresence.NOT_PRESENT with no urlState.
+    coreData = {
+      dataSource: undefined,
+      externalInitConfig: { recordId: "record-a" },
+      record: recordState("RobotA"),
+      showtUrlKey: "records/record-a",
+    };
+    playerSelection = {
+      selectedSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "coScene",
+        initialize: jest.fn(),
+      },
+      sourceError: new Error("syncMedia failed"),
+    };
+    pipelineContext = {
+      playerState: {
+        presence: PlayerPresence.NOT_PRESENT,
+        urlState: undefined,
+        activeData: undefined,
+      },
+    } as unknown as MessagePipelineContext;
+
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "error",
+        layouts: [],
+        error: expect.objectContaining({ message: "syncMedia failed" }),
+      });
+    });
+
+    // When the user retries and factory initialization succeeds, recommendations recover.
+    coreData = {
+      ...coreData,
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+    };
+    playerSelection = {
+      selectedSource: playerSelection.selectedSource,
+      sourceError: undefined,
+    };
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      key: "records/record-a",
+      topics: [{ name: "/camera/video", schemaName: "foxglove.CompressedVideo" }],
+    });
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(true);
+    rerender();
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
   });
 
   it("hides stale recommendations after leaving Record playback", async () => {

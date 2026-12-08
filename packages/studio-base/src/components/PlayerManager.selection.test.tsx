@@ -329,6 +329,7 @@ describe("PlayerManager source selection", () => {
           await view.selection().selectSource("replacement", args);
         });
         expect(view.selection().selectedSource?.id).toBe("replacement");
+        expect(view.selection().sourceError).toBeInstanceOf(Error);
         expect(mockStore.dataSource).toBeUndefined();
         expect(mockSetPlayerProperty).toHaveBeenLastCalledWith("player", "replacement", args);
         expect(view.live.close).toHaveBeenCalled();
@@ -343,6 +344,7 @@ describe("PlayerManager source selection", () => {
           }
         });
         expect(replacement.setListener).toHaveBeenCalled();
+        expect(view.selection().sourceError).toBeUndefined();
         expect(mockStore.dataSource?.id).toBe("replacement");
       } finally {
         view.unmount();
@@ -839,6 +841,32 @@ describe("PlayerManager source selection", () => {
       expect(player.setListener).toHaveBeenCalled();
     } finally {
       syncGate.resolve();
+      view.unmount();
+    }
+  });
+
+  it("exposes sourceError when coscene-data-platform factory returns undefined (e.g. entitlement denied)", async () => {
+    const initialize = jest.fn(() => undefined);
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      await act(async () => {
+        await view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-key" },
+        });
+      });
+
+      expect(view.selection().selectedSource?.id).toBe("coscene-data-platform");
+      expect(view.selection().sourceError?.message).toBe("Unable to initialize connection player");
+      expect(mockStore.dataSource).toBeUndefined();
+    } finally {
       view.unmount();
     }
   });

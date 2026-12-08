@@ -21,6 +21,7 @@ import {
   useMessagePipeline,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
+import { usePlayerSelection } from "@foxglove/studio-base/context/PlayerSelectionContext";
 import {
   RecommendedLayoutContext,
   type RecommendedLayoutState,
@@ -75,12 +76,13 @@ export default function RecommendedLayoutProvider({
   const showtUrlKey = useCoreData(selectShowtUrlKey);
   const recordId = useCoreData(selectRecordId);
   const dataSource = useCoreData(selectDataSource);
+  const { selectedSource, sourceError } = usePlayerSelection();
   const playerPresence = useMessagePipeline(selectPlayerPresence);
   const playerSourceId = useMessagePipeline(selectPlayerSourceId);
   const playerUrlKey = useMessagePipeline(selectPlayerUrlKey);
   const playerTopics = useMessagePipeline(selectPlayerTopics);
 
-  const hasSelectedDataSourceRef = useRef(dataSource != undefined);
+  const hasSelectedDataSourceRef = useRef(dataSource != undefined || selectedSource != undefined);
   const [manifestState, setManifestState] = useState<ManifestResolutionState>({
     status: "loading",
   });
@@ -96,7 +98,7 @@ export default function RecommendedLayoutProvider({
       return;
     }
 
-    if (dataSource != undefined) {
+    if (dataSource != undefined || selectedSource != undefined) {
       hasSelectedDataSourceRef.current = true;
     }
     const isRecordPlayback =
@@ -104,6 +106,13 @@ export default function RecommendedLayoutProvider({
 
     if (!recordId) {
       setManifestState({ status: "ready", layouts: [] });
+      return;
+    }
+    if (
+      sourceError != undefined &&
+      (isRecordPlayback || selectedSource?.id === "coscene-data-platform")
+    ) {
+      setManifestState({ status: "error", error: sourceError });
       return;
     }
     if (!isRecordPlayback) {
@@ -169,7 +178,17 @@ export default function RecommendedLayoutProvider({
     return () => {
       cancelled = true;
     };
-  }, [dataSource, deviceType, enabled, hasCurrentRecord, record.loading, recordId, showtUrlKey]);
+  }, [
+    dataSource,
+    deviceType,
+    enabled,
+    hasCurrentRecord,
+    record.loading,
+    recordId,
+    selectedSource,
+    showtUrlKey,
+    sourceError,
+  ]);
 
   const isMatchingPlayer =
     playerSourceId === "coscene-data-platform" &&
