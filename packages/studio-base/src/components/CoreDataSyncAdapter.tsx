@@ -224,8 +224,10 @@ export function useSetExternalInitConfig(): (
 
     const taskPromise = taskName
       ? consoleApi.getTask({ taskName }).catch((error: unknown) => {
-          failed = true;
-          throw error;
+          // Optional task lookup (e.g. direct record links with a deleted or inaccessible taskId)
+          // must not block layout readiness or record playback.
+          log.warn("Failed to load focused task during initialization:", error);
+          return undefined;
         })
       : Promise.resolve(undefined);
 

@@ -651,7 +651,7 @@ describe("useSetShowtUrlKey", () => {
     expect(realConsoleApi.getTask.permission()).toBe(true);
   });
 
-  it("commits no partial state when getTask fails", async () => {
+  it("treats direct-link GetTask failure as non-fatal so layout readiness and playback still commit cleanly", async () => {
     const projectAConfig = {
       warehouseId: "warehouse-a",
       projectId: "project-a",
@@ -679,19 +679,22 @@ describe("useSetShowtUrlKey", () => {
       .mockReturnValue([undefined, setLastExternalInitConfig] as never);
 
     const taskGate = deferred();
+    const projectB = {
+      name: "warehouses/warehouse-b/projects/project-b",
+      storageCluster: "clusters/cluster-b",
+    };
+    const getStorageCluster = jest.fn(async () => ({
+      endpoints: [{ honeybeeAddress: "https://cluster-b.example.com" }],
+    }));
+    const getTask = jest.fn(async () => {
+      await taskGate.promise;
+      return { name: "warehouses/warehouse-b/projects/project-b/tasks/deleted-task" };
+    });
     jest.mocked(getPromiseClient).mockReturnValue({
       listUserRoles: jest.fn(async () => ({ userRoles: [] })),
-      getProject: jest.fn(async () => ({
-        name: "warehouses/warehouse-b/projects/project-b",
-        storageCluster: "clusters/cluster-b",
-      })),
-      getStorageCluster: jest.fn(async () => ({
-        endpoints: [{ honeybeeAddress: "https://cluster-b.example.com" }],
-      })),
-      getTask: jest.fn(async () => {
-        await taskGate.promise;
-        return { name: "warehouses/warehouse-b/projects/project-b/tasks/task-b" };
-      }),
+      getProject: jest.fn(async () => projectB),
+      getStorageCluster,
+      getTask,
     } as never);
 
     const realConsoleApi = new CoSceneConsoleApi(
@@ -700,27 +703,43 @@ describe("useSetShowtUrlKey", () => {
       "Bearer test-token",
     );
     await realConsoleApi.setApiBaseInfo(projectAConfig);
-    jest.spyOn(realConsoleApi, "getExternalInitConfig").mockResolvedValue({
+    const recordInitConfig = {
       warehouseId: "warehouse-b",
       projectId: "project-b",
       recordId: "record-b",
-      taskId: "task-b",
-    });
+      taskId: "deleted-task",
+    };
+    jest.spyOn(realConsoleApi, "getExternalInitConfig").mockResolvedValue(recordInitConfig);
     jest.mocked(useConsoleApi).mockReturnValue(realConsoleApi);
 
     const { result } = renderHook(() => useSetShowtUrlKey());
-    const pending = result.current("record-with-task");
-    taskGate.reject(new Error("task lookup failed"));
+    const pending = result.current("record-with-deleted-task");
 
-    await expect(pending).rejects.toThrow("task lookup failed");
-    expect(realConsoleApi.getApiBaseInfo()).toEqual(projectAConfig);
-    expect(realConsoleApi.getBaseUrl()).toBe("https://cluster-a.example.com");
-    expect(setExternalInitConfig).not.toHaveBeenCalled();
-    expect(setLastExternalInitConfig).not.toHaveBeenCalled();
-    expect(setProject).not.toHaveBeenCalled();
-    expect(setBaseUrl).not.toHaveBeenCalled();
-    expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
+    // Simulate getTask remaining slow after GetProject/GetStorageCluster resolve, then rejecting.
+    await waitFor(() => {
+      expect(getStorageCluster).toHaveBeenCalledTimes(1);
+      expect(getTask).toHaveBeenCalledTimes(1);
+    });
+    taskGate.reject(new Error("task not found"));
+
+    await expect(pending).resolves.toBe(true);
+    expect(console.warn).toHaveBeenCalledWith(
+      "Failed to load focused task during initialization:",
+      expect.any(Error),
+    );
+    (console.warn as jest.Mock).mockClear();
+    expect(realConsoleApi.getApiBaseInfo()).toEqual({
+      warehouseId: "warehouse-b",
+      projectId: "project-b",
+      recordId: "record-b",
+    });
+    expect(realConsoleApi.getBaseUrl()).toBe("https://cluster-b.example.com");
+    expect(setExternalInitConfig).toHaveBeenCalledWith(recordInitConfig);
+    expect(setLastExternalInitConfig).toHaveBeenCalledWith(JSON.stringify(recordInitConfig));
+    expect(setProject).toHaveBeenCalledWith({ loading: false, value: projectB });
+    expect(setBaseUrl).toHaveBeenCalledWith("https://cluster-b.example.com");
+    expect(setIsReadyForSyncLayout).toHaveBeenCalledWith({ isReadyForSyncLayout: true });
+    expect(setShowtUrlKey).toHaveBeenCalledWith("record-with-deleted-task");
     expect(setFocusedTask).not.toHaveBeenCalled();
-    expect(setShowtUrlKey).not.toHaveBeenCalled();
   });
 });
