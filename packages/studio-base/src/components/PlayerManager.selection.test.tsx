@@ -965,4 +965,90 @@ describe("PlayerManager source selection", () => {
       view.unmount();
     }
   });
+
+  it("keeps a newer live player intact when deferred close() of an api-superseded player resolves later", async () => {
+    let apiGeneration = 1;
+    mockConsoleApi.getApiBaseInfoGeneration.mockImplementation(() => apiGeneration);
+    mockSetShowtUrlKey.mockImplementation(async (key, options) => {
+      if (key === "record-old") {
+        options?.onApiBaseInfoCommitted?.(1);
+      } else {
+        options?.onApiBaseInfoCommitted?.(apiGeneration);
+      }
+      return true;
+    });
+
+    const oldInitGate = deferred<void>();
+    const oldCloseGate = deferred<void>();
+    const oldPlayer = makePlayer();
+    oldPlayer.close.mockImplementation(async () => {
+      await oldCloseGate.promise;
+    });
+    const newPlayer = makePlayer();
+
+    const initialize = jest.fn(async (args: { params?: Record<string, string | undefined> }) => {
+      if (args.params?.key === "record-old") {
+        await oldInitGate.promise;
+        return oldPlayer as unknown as Player;
+      }
+      return newPlayer as unknown as Player;
+    });
+
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      let oldSelection: Promise<void> | undefined;
+      await act(async () => {
+        oldSelection = view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-old" },
+        });
+      });
+
+      expect(initialize).toHaveBeenCalledTimes(1);
+
+      // Supersede apiBaseInfo generation while oldPlayer is initializing, then let initialize return
+      // so the old selection enters deferred closePlayerForSourceSwitch(oldPlayer).
+      apiGeneration = 2;
+      await act(async () => {
+        oldInitGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(oldPlayer.close).toHaveBeenCalledTimes(1);
+
+      // While oldPlayer.close() is still pending, a newer source selection succeeds.
+      await act(async () => {
+        await view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-new" },
+        });
+      });
+      expect(newPlayer.setListener).toHaveBeenCalledTimes(1);
+      expect(mockStore.dataSource?.params?.key).toBe("record-new");
+      expect(view.selection().sourceError).toBeUndefined();
+
+      // Now let the discarded oldPlayer.close() finish; it must NOT clobber the newer live player.
+      await act(async () => {
+        oldCloseGate.resolve();
+        await oldSelection;
+      });
+
+      expect(newPlayer.close).not.toHaveBeenCalled();
+      expect(newPlayer.setListener).toHaveBeenCalledTimes(1);
+      expect(mockStore.dataSource?.params?.key).toBe("record-new");
+      expect(view.selection().selectedSource?.id).toBe("coscene-data-platform");
+      expect(view.selection().sourceError).toBeUndefined();
+    } finally {
+      oldInitGate.resolve();
+      oldCloseGate.resolve();
+      view.unmount();
+    }
+  });
 });

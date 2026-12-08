@@ -201,8 +201,14 @@ export function useSetExternalInitConfig(): (
       return false;
     }
 
-    // Start permission loading and project/storage cluster resolution in parallel,
-    // committing apiBaseInfo/externalInitConfig/project/baseUrl atomically only if both succeed.
+    const taskName =
+      externalInitConfig.warehouseId && externalInitConfig.projectId && externalInitConfig.taskId
+        ? `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}/tasks/${externalInitConfig.taskId}`
+        : undefined;
+
+    // Start permission loading, project/storage cluster resolution, and optional task lookup
+    // in parallel, committing apiBaseInfo/CoreData/project/baseUrl/focusedTask atomically
+    // only after every branch succeeds and both CoreData and apiBaseInfo generations still match.
     let failed = false;
     const isActive = () => !failed && isCurrent();
 
@@ -216,6 +222,15 @@ export function useSetExternalInitConfig(): (
       throw error;
     });
 
+    const taskPromise = taskName
+      ? consoleApi.getTask({ taskName }).catch((error: unknown) => {
+          failed = true;
+          throw error;
+        })
+      : Promise.resolve(undefined);
+
+    const prerequisitesPromise = Promise.all([projectPromise, taskPromise]);
+
     const baseInfoPromise = consoleApi
       .setApiBaseInfo(
         {
@@ -223,7 +238,7 @@ export function useSetExternalInitConfig(): (
           warehouseId: externalInitConfig.warehouseId,
           recordId: externalInitConfig.recordId,
         },
-        { isCurrent: isActive, commitAfter: projectPromise },
+        { isCurrent: isActive, commitAfter: prerequisitesPromise },
       )
       .catch((error: unknown) => {
         failed = true;
@@ -234,7 +249,10 @@ export function useSetExternalInitConfig(): (
     const isApiBaseInfoCurrent = () =>
       consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
 
-    const [baseInfoCommitted, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
+    const [baseInfoCommitted, [projectResult, focusedTask]] = await Promise.all([
+      baseInfoPromise,
+      prerequisitesPromise,
+    ]);
     if (!baseInfoCommitted || !isActive() || !isApiBaseInfoCurrent()) {
       return false;
     }
@@ -249,24 +267,14 @@ export function useSetExternalInitConfig(): (
         consoleApi.setBaseUrl(projectResult.honeybeeAddress);
       }
     }
+    if (focusedTask) {
+      setFocusedTask(focusedTask);
+    }
 
     // 设置 isReadyForSyncLayout 标志，表示项目/用户上下文已可用于 layout manager
     setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
 
-    const taskName =
-      externalInitConfig.warehouseId && externalInitConfig.projectId && externalInitConfig.taskId
-        ? `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}/tasks/${externalInitConfig.taskId}`
-        : undefined;
-
-    if (taskName) {
-      const task = await consoleApi.getTask({ taskName });
-      if (!isCurrent() || !isApiBaseInfoCurrent()) {
-        return false;
-      }
-      setFocusedTask(task);
-    }
-
-    return isCurrent() && isApiBaseInfoCurrent();
+    return true;
   };
 }
 

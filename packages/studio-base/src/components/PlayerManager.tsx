@@ -583,6 +583,9 @@ export default function PlayerManager(
       };
 
       const commitFailedSource = (error?: Error) => {
+        if (!isCurrentSelection()) {
+          return;
+        }
         commitSourceState();
         setSourceError(error ?? new Error("Unable to initialize player"));
         installPlayer(undefined, undefined);
@@ -693,6 +696,9 @@ export default function PlayerManager(
             }
             if (!isApiBaseInfoCurrent()) {
               await closePlayerForSourceSwitch(newPlayer);
+              if (!isCurrentSelection()) {
+                return;
+              }
               commitFailedSource();
               return;
             }
