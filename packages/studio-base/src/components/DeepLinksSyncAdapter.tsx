@@ -383,18 +383,13 @@ export function DeepLinksSyncAdapter({
         dialogActions.dataSource.close();
       }
 
-      // 等待用户信息同步完成 (skip for authless data sources where there is
-      // intentionally no logged-in user)
-      if (!authless && currentUser?.userId == undefined) {
-        return;
-      }
-
       const sourceId = unappliedSourceArgs.ds;
       const foundSource = availableSources.find(
         (source) => source.id === sourceId || source.legacyIds?.includes(sourceId) === true,
       );
 
-      // 构建数据源参数
+      // 构建数据源参数 (do not block source initialization on GetUser when already logged in;
+      // remote layout sync separately waits for currentUser.userId via isUserContextReady)
       const sourceParams: DataSourceArgs = {
         type: foundSource?.type === "persistent-cache" ? "persistent-cache" : "connection",
         params: {
@@ -444,11 +439,19 @@ export function DeepLinksSyncAdapter({
     }
   }, [loginStatus, setLastExternalInitConfig]);
 
+  const isUserContextReady =
+    targetShareManifest?.status === "valid" ||
+    isAuthlessDataSource() ||
+    loginStatus !== "alreadyLogin" ||
+    currentUser?.userId != undefined;
+
   /**
    * 同步 layout 和播放时间
    * 这些 hooks 会等待 isReadyForSyncLayout 标志后再执行
    */
-  useSyncLayoutFromUrl(shareManifestExpired ? undefined : targetUrlState);
+  useSyncLayoutFromUrl(shareManifestExpired ? undefined : targetUrlState, {
+    isUserContextReady,
+  });
   useSyncTimeFromUrl(shareManifestExpired ? undefined : targetUrlState);
 
   return shareManifestExpired ? <ExpiredShareManifestDialog /> : ReactNull;

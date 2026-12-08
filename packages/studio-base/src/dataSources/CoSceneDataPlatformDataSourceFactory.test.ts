@@ -292,4 +292,94 @@ describe("CoSceneDataPlatformDataSourceFactory manifest storage selection", () =
       initArgs: { params: { url: manifestUrl, profile: "hd15" } },
     });
   });
+
+  it("initializes ShardManifest playback without waiting for consoleApi.syncMedia", async () => {
+    const syncMedia = jest.fn(async () => {
+      await new Promise<void>(() => {});
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const player = await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "record-key" },
+      consoleApi: {
+        getApiBaseInfo: () => ({ projectId: "project-id", recordId: "record-id" }),
+        getAuthHeader: () => "Bearer token",
+        getBaseUrl: () => "https://api.example.com",
+        getBffUrl: () => "https://bff.example.com",
+        syncMedia,
+      } as never,
+    });
+
+    expect(player).toBeDefined();
+    expect(mockWorkerSerializedIterableSource).toHaveBeenCalledTimes(1);
+    expect(syncMedia).not.toHaveBeenCalled();
+  });
+
+  it("waits for consoleApi.syncMedia before spawning the DataPlatform worker on manifest fallback", async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: false });
+    let resolveSync: (() => void) | undefined;
+    const syncMedia = jest.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      });
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const pendingPlayer = factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "record-key" },
+      consoleApi: {
+        getApiBaseInfo: () => ({ projectId: "project-id", recordId: "record-id" }),
+        getAuthHeader: () => "Bearer token",
+        getBaseUrl: () => "https://api.example.com",
+        getBffUrl: () => "https://bff.example.com",
+        syncMedia,
+      } as never,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(syncMedia).toHaveBeenCalledWith({ key: "record-key" });
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+
+    resolveSync?.();
+    const player = await pendingPlayer;
+
+    expect(player).toBeDefined();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for consoleApi.syncMedia when raw profile bypasses ShardManifest", async () => {
+    let resolveSync: (() => void) | undefined;
+    const syncMedia = jest.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      });
+    });
+    const factory = new CoSceneDataPlatformDataSourceFactory();
+
+    const pendingPlayer = factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "record-key", profile: "raw" },
+      consoleApi: {
+        getApiBaseInfo: () => ({ projectId: "project-id", recordId: "record-id" }),
+        getAuthHeader: () => "Bearer token",
+        getBaseUrl: () => "https://api.example.com",
+        getBffUrl: () => "https://bff.example.com",
+        syncMedia,
+      } as never,
+    });
+
+    await Promise.resolve();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(syncMedia).toHaveBeenCalledWith({ key: "record-key" });
+    expect(mockWorkerIterableSource).not.toHaveBeenCalled();
+
+    resolveSync?.();
+    const player = await pendingPlayer;
+
+    expect(player).toBeDefined();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+  });
 });

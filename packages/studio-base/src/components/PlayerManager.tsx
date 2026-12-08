@@ -159,11 +159,12 @@ function useBeforeConnectionSource(): (
           if (!isCurrent()) {
             return false;
           }
-          // notify honeybeeServer to sync media
-          await consoleApi.syncMedia({ key: params.key });
-          if (!isCurrent()) {
-            return false;
-          }
+          // Start honeybeeServer media sync in the background so direct-read sources
+          // (e.g. ShardManifest) are not blocked, while overlapping with manifestExists
+          // HEAD probing. DataPlatform fallback and getPlaylist await this shared promise.
+          void consoleApi.syncMedia({ key: params.key, force: true }).catch((error: unknown) => {
+            log.warn("Background syncMedia failed:", error);
+          });
           break;
         case "coscene-websocket":
           if (params.key) {

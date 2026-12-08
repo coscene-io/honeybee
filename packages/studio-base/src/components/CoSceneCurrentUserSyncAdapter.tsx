@@ -49,9 +49,10 @@ export function CoSceneCurrentUserSyncAdapter(): ReactNull {
 
   const [_userRole, syncUserRole] = useAsyncFn(async () => {
     if (currentUser != undefined) {
-      const projectRoles = await consoleApi.listUserRoles({ isProjectRole: true });
-
-      const orgRoles = await consoleApi.listUserRoles({ isProjectRole: false });
+      const [projectRoles, orgRoles] = await Promise.all([
+        consoleApi.listUserRoles({ isProjectRole: true, baseInfo: externalInitConfig }),
+        consoleApi.listUserRoles({ isProjectRole: false, baseInfo: externalInitConfig }),
+      ]);
 
       const projectRoleCode = projectRoles.userRoles[0] ?? create(RoleSchema);
 
@@ -62,7 +63,7 @@ export function CoSceneCurrentUserSyncAdapter(): ReactNull {
         ProjectRoleWeight[projectRoleCode.code as ProjectRoleEnum],
       );
     }
-  }, [consoleApi, currentUser, setUserRole]);
+  }, [consoleApi, currentUser, externalInitConfig, setUserRole]);
 
   const [_userInfo, syncUserInfo] = useAsyncFn(async () => {
     if (loginStatus === "alreadyLogin") {

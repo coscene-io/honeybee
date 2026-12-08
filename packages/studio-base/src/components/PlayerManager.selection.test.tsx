@@ -33,7 +33,10 @@ const mockStore = {
   dataSource: undefined as CoreDataStore["dataSource"],
   setDataSource: mockSetDataSource,
 };
-const mockConsoleApi = { setType: jest.fn() };
+const mockConsoleApi = {
+  setType: jest.fn(),
+  syncMedia: jest.fn(async () => {}),
+};
 const mockEmpty = {};
 const mockRecents = { recents: [], addRecent: jest.fn(() => "recent-id") };
 const mockEnqueueSnackbar = jest.fn();
@@ -804,6 +807,38 @@ describe("PlayerManager source selection", () => {
       expect(initialize).toHaveBeenCalledWith(expect.objectContaining({ file }));
       expect(player.setListener).toHaveBeenCalled();
     } finally {
+      view.unmount();
+    }
+  });
+
+  it("starts coscene-data-platform syncMedia in the background without blocking source initialization", async () => {
+    const syncGate = deferred<void>();
+    mockConsoleApi.syncMedia.mockImplementationOnce(async () => {
+      await syncGate.promise;
+    });
+    const player = makePlayer();
+    const initialize = jest.fn(() => player as unknown as Player);
+    const view = renderManager([
+      {
+        id: "coscene-data-platform",
+        type: "connection",
+        displayName: "Platform",
+        initialize,
+      },
+    ]);
+    try {
+      await act(async () => {
+        await view.selection().selectSource("coscene-data-platform", {
+          type: "connection",
+          params: { key: "record-key" },
+        });
+      });
+
+      expect(mockConsoleApi.syncMedia).toHaveBeenCalledWith({ key: "record-key", force: true });
+      expect(initialize).toHaveBeenCalledTimes(1);
+      expect(player.setListener).toHaveBeenCalled();
+    } finally {
+      syncGate.resolve();
       view.unmount();
     }
   });

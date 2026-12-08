@@ -71,6 +71,48 @@ const selectPaid = (store: SubscriptionEntitlementStore) => store.paid;
 
 const log = Logger.getLogger(__filename);
 
+type ProjectAndBaseUrlResult = {
+  project: Project;
+  honeybeeAddress?: string;
+};
+
+async function fetchProjectAndBaseUrl({
+  consoleApi,
+  project,
+  externalInitConfig,
+  isCurrent = () => true,
+}: {
+  consoleApi: ReturnType<typeof useConsoleApi>;
+  project: AsyncState<Project>;
+  externalInitConfig: ExternalInitConfig;
+  isCurrent?: () => boolean;
+}): Promise<ProjectAndBaseUrlResult | undefined> {
+  const projectName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`;
+
+  const baseReady = project.value?.name === projectName && !!consoleApi.getBaseUrl();
+  if (baseReady) {
+    return undefined;
+  }
+
+  if (!isCurrent()) {
+    return undefined;
+  }
+
+  const targetProject = await consoleApi.getProject({ projectName });
+  if (!isCurrent()) {
+    return undefined;
+  }
+
+  const storageClusterId = targetProject.storageCluster;
+  const storageCluster = await consoleApi.getStorageCluster({ name: storageClusterId });
+  if (!isCurrent()) {
+    return undefined;
+  }
+  const honeybeeAddress = storageCluster.endpoints[0]?.honeybeeAddress;
+
+  return { project: targetProject, honeybeeAddress };
+}
+
 async function ensureProjectAndBaseUrl({
   consoleApi,
   project,
@@ -98,23 +140,20 @@ async function ensureProjectAndBaseUrl({
   }
   setProject({ loading: false, value: undefined });
 
-  const targetProject = await consoleApi.getProject({ projectName });
-  if (!isCurrent()) {
+  const result = await fetchProjectAndBaseUrl({
+    consoleApi,
+    project,
+    externalInitConfig,
+    isCurrent,
+  });
+  if (!result || !isCurrent()) {
     return;
   }
 
-  setProject({ loading: false, value: targetProject });
-
-  const storageClusterId = targetProject.storageCluster;
-  const storageCluster = await consoleApi.getStorageCluster({ name: storageClusterId });
-  if (!isCurrent()) {
-    return;
-  }
-  const honeybeeAddress = storageCluster.endpoints[0]?.honeybeeAddress;
-
-  if (honeybeeAddress) {
-    setBaseUrl(honeybeeAddress);
-    consoleApi.setBaseUrl(honeybeeAddress);
+  setProject({ loading: false, value: result.project });
+  if (result.honeybeeAddress) {
+    setBaseUrl(result.honeybeeAddress);
+    consoleApi.setBaseUrl(result.honeybeeAddress);
   }
 }
 
@@ -144,32 +183,48 @@ export function useSetExternalInitConfig(): (
       return;
     }
 
-    // set base info and init user permission List
-    await consoleApi.setApiBaseInfo(
-      {
-        projectId: externalInitConfig.projectId,
-        warehouseId: externalInitConfig.warehouseId,
-        recordId: externalInitConfig.recordId,
-      },
-      { isCurrent },
-    );
+    // Start permission loading and project/storage cluster resolution in parallel so
+    // ListUserRoles does not block GetProject -> GetStorageCluster on the startup critical path.
+    const projectName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`;
+    if (project.value != undefined && project.value.name !== projectName) {
+      setProject({ loading: false, value: undefined });
+    }
+
+    const baseInfoPromise = consoleApi
+      .setApiBaseInfo(
+        {
+          projectId: externalInitConfig.projectId,
+          warehouseId: externalInitConfig.warehouseId,
+          recordId: externalInitConfig.recordId,
+        },
+        { isCurrent },
+      )
+      .then(() => {
+        if (!isCurrent()) {
+          return;
+        }
+        void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
+        setExternalInitConfig(externalInitConfig);
+      });
+
+    const projectPromise = fetchProjectAndBaseUrl({
+      consoleApi,
+      project,
+      externalInitConfig,
+      isCurrent,
+    });
+
+    const [, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
     if (!isCurrent()) {
       return;
     }
 
-    void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
-    setExternalInitConfig(externalInitConfig);
-
-    await ensureProjectAndBaseUrl({
-      consoleApi,
-      project,
-      externalInitConfig,
-      setProject,
-      setBaseUrl,
-      isCurrent,
-    });
-    if (!isCurrent()) {
-      return;
+    if (projectResult) {
+      setProject({ loading: false, value: projectResult.project });
+      if (projectResult.honeybeeAddress) {
+        setBaseUrl(projectResult.honeybeeAddress);
+        consoleApi.setBaseUrl(projectResult.honeybeeAddress);
+      }
     }
 
     // 设置 isReadyForSyncLayout 标志，表示项目/用户上下文已可用于 layout manager

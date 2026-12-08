@@ -475,6 +475,8 @@ class CoSceneConsoleApi {
     orgDenyList: [],
     projectDenyList: [],
   };
+  #userRolesCache = new Map<string, Promise<ListUserRolesResponse>>();
+  #syncMediaPromises = new Map<string, Promise<void>>();
 
   public constructor(baseUrl: string, bffUrl: string, jwt: string) {
     this.#baseUrl = baseUrl;
@@ -484,6 +486,8 @@ class CoSceneConsoleApi {
       "abort",
       () => {
         this.#authHeader = "";
+        this.#userRolesCache.clear();
+        this.#syncMediaPromises.clear();
       },
       { once: true },
     );
@@ -551,7 +555,10 @@ class CoSceneConsoleApi {
   }
 
   public setBaseUrl(baseUrl: string): void {
-    this.#baseUrl = baseUrl;
+    if (this.#baseUrl !== baseUrl) {
+      this.#baseUrl = baseUrl;
+      this.#syncMediaPromises.clear();
+    }
   }
 
   public getBffUrl(): string {
@@ -560,7 +567,11 @@ class CoSceneConsoleApi {
 
   public setAuthHeader(header: string): void {
     (getBrowserSession() ?? this.#desktopSession)?.assertCurrent(header);
-    this.#authHeader = header;
+    if (this.#authHeader !== header) {
+      this.#authHeader = header;
+      this.#userRolesCache.clear();
+      this.#syncMediaPromises.clear();
+    }
   }
 
   public getAuthHeader(): string | undefined {
@@ -1041,6 +1052,7 @@ class CoSceneConsoleApi {
   }
 
   public async getPlaylist(key: string): Promise<getPlaylistResponse> {
+    await this.syncMedia({ key });
     return await this.#post<getPlaylistResponse>(
       "/v1/data/getPlaylist",
       {
@@ -1473,8 +1485,26 @@ class CoSceneConsoleApi {
     return await this.#getPromiseClient(DiagnosisService).getDiagnosisRule(req);
   }
 
-  public async syncMedia({ key }: { key: string }): Promise<void> {
-    await this.#patch("/v1/data/sync", { id: key });
+  public async syncMedia({ key, force = false }: { key: string; force?: boolean }): Promise<void> {
+    const cacheKey = `${this.#baseUrl}\0${this.#authHeader ?? ""}\0${key}`;
+    if (!force) {
+      const existing = this.#syncMediaPromises.get(cacheKey);
+      if (existing != undefined) {
+        await existing;
+        return;
+      }
+    }
+
+    const promise = this.#patch("/v1/data/sync", { id: key })
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        if (this.#syncMediaPromises.get(cacheKey) === promise) {
+          this.#syncMediaPromises.delete(cacheKey);
+        }
+        throw error;
+      });
+    this.#syncMediaPromises.set(cacheKey, promise);
+    await promise;
   }
 
   public async listUserRoles({
@@ -1487,14 +1517,30 @@ class CoSceneConsoleApi {
     const parent = isProjectRole
       ? `warehouses/${baseInfo.warehouseId}/projects/${baseInfo.projectId}`
       : undefined;
+    const cacheKey = `${this.#authHeader ?? ""}\0${parent ?? ""}`;
+    const cached = this.#userRolesCache.get(cacheKey);
+    if (cached != undefined) {
+      return await cached;
+    }
 
     const req = create(ListUserRolesRequestSchema, { parent });
-    return await this.#getPromiseClient(RoleService).listUserRoles(req);
+    const promise = Promise.resolve(this.#getPromiseClient(RoleService).listUserRoles(req)).catch(
+      (error: unknown) => {
+        if (this.#userRolesCache.get(cacheKey) === promise) {
+          this.#userRolesCache.delete(cacheKey);
+        }
+        throw error;
+      },
+    );
+    this.#userRolesCache.set(cacheKey, promise);
+    return await promise;
   }
 
   async #getPermissionList(baseInfo: ApiBaseInfo): Promise<PermissionList> {
-    const userOrgRole = await this.listUserRoles({ isProjectRole: false, baseInfo });
-    const userProjectRole = await this.listUserRoles({ isProjectRole: true, baseInfo });
+    const [userOrgRole, userProjectRole] = await Promise.all([
+      this.listUserRoles({ isProjectRole: false, baseInfo }),
+      this.listUserRoles({ isProjectRole: true, baseInfo }),
+    ]);
 
     const orgRole: Role | undefined = userOrgRole.userRoles[0];
     const projectRole: Role | undefined = userProjectRole.userRoles[0];

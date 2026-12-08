@@ -13,6 +13,7 @@ import {
   DeepLinksSyncAdapter,
   getWebLoginRedirectUrl,
 } from "@foxglove/studio-base/components/DeepLinksSyncAdapter";
+import { useSyncLayoutFromUrl } from "@foxglove/studio-base/hooks/useSyncLayoutFromUrl";
 import { SHARE_MANIFEST_DATA_SOURCE_ID } from "@foxglove/studio-base/util/shareManifest";
 
 const mockSources = [
@@ -358,5 +359,39 @@ describe("<DeepLinksSyncAdapter /> share manifest handling", () => {
     await screen.findByText("分享链接已过期");
     expect(mockSelectSource).not.toHaveBeenCalled();
     expect(mockSetIsReadyForSyncLayout).not.toHaveBeenCalled();
+  });
+
+  it("starts logged-in data-platform source selection before GetUser resolves while gating remote layout sync", async () => {
+    mockLoginStatus = "alreadyLogin";
+    mockCurrentUser = undefined;
+    const url = `${window.location.origin}/viz?ds=coscene-data-platform&ds.key=record-key`;
+    const deepLinks = [url];
+
+    const view = render(<DeepLinksSyncAdapter deepLinks={deepLinks} />);
+
+    // selectSource runs immediately without blocking on currentUser.userId.
+    await waitFor(() => {
+      expect(mockSelectSource).toHaveBeenCalledTimes(1);
+    });
+    expect(mockSelectSource).toHaveBeenCalledWith("coscene-data-platform", {
+      type: "connection",
+      params: { key: "record-key" },
+    });
+    expect(useSyncLayoutFromUrl).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ds: "coscene-data-platform" }),
+      { isUserContextReady: false },
+    );
+
+    mockCurrentUser = { userId: "users/current-user" };
+    view.rerender(<DeepLinksSyncAdapter deepLinks={deepLinks} />);
+
+    await waitFor(() => {
+      expect(useSyncLayoutFromUrl).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ds: "coscene-data-platform" }),
+        { isUserContextReady: true },
+      );
+    });
+    expect(mockSelectSource).toHaveBeenCalledTimes(1);
+    view.unmount();
   });
 });

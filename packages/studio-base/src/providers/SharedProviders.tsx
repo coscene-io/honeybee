@@ -20,7 +20,7 @@ import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
 import CurrentLayoutProvider from "@foxglove/studio-base/providers/CurrentLayoutProvider";
 import DialogsProvider from "@foxglove/studio-base/providers/DialogsProvider";
 import GrowthBookUserProvider from "@foxglove/studio-base/providers/GrowthBookUserProvider";
-import { GrowthBookRecommendedLayoutProvider } from "@foxglove/studio-base/providers/RecommendedLayoutProvider";
+import { RecommendedLayoutEnabledOverrideContext } from "@foxglove/studio-base/providers/RecommendedLayoutProvider";
 import { IdbLayoutStorage } from "@foxglove/studio-base/services/CoSceneIdbLayoutStorage";
 import { IdbUrdfStorage } from "@foxglove/studio-base/services/IdbUrdfStorage";
 import { S3FileService } from "@foxglove/studio-base/services/S3FileService";
@@ -59,9 +59,9 @@ export function SharedProviders({
       <CoSceneLayoutManagerProvider key="CoSceneLayoutManagerProvider" />,
       <CurrentLayoutProvider key="CurrentLayoutProvider" />,
       <CoScenePlaylistProvider key="CoScenePlaylistProvider" />,
-      <GrowthBookRecommendedLayoutProvider
-        key="GrowthBookRecommendedLayoutProvider"
-        enabled={recommendedLayoutsEnabled}
+      <RecommendedLayoutEnabledOverrideContext.Provider
+        key="RecommendedLayoutEnabledOverrideContext"
+        value={recommendedLayoutsEnabled}
       />,
     ],
     [

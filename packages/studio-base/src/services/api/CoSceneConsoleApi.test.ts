@@ -421,4 +421,132 @@ describe("CoSceneConsoleApi", () => {
     expect(result.metaData[0]).not.toHaveProperty("schema");
     expect(Array.from(result.metaData[1]?.schema ?? [])).toEqual([1, 2]);
   });
+
+  it("fetches org and project roles in parallel and deduplicates repeated listUserRoles calls", async () => {
+    let resolveOrgRoles: ((value: { userRoles: [] }) => void) | undefined;
+    let resolveProjectRoles: ((value: { userRoles: [] }) => void) | undefined;
+    listUserRolesMock.mockImplementation(async ({ parent }: { parent?: string }) => {
+      if (!parent) {
+        return await new Promise<{ userRoles: [] }>((resolve) => {
+          resolveOrgRoles = resolve;
+        });
+      }
+      return await new Promise<{ userRoles: [] }>((resolve) => {
+        resolveProjectRoles = resolve;
+      });
+    });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    const setBaseInfoPromise = api.setApiBaseInfo(completeBaseInfo);
+
+    // Both org and project ListUserRoles RPCs should be in flight concurrently.
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+    expect(resolveOrgRoles).toBeDefined();
+    expect(resolveProjectRoles).toBeDefined();
+
+    // Concurrent/subsequent callers for the same org/project share the in-flight/cached promises.
+    const duplicateProjectPromise = api.listUserRoles({
+      isProjectRole: true,
+      baseInfo: completeBaseInfo,
+    });
+    const duplicateOrgPromise = api.listUserRoles({
+      isProjectRole: false,
+      baseInfo: completeBaseInfo,
+    });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+
+    resolveOrgRoles?.({ userRoles: [] });
+    resolveProjectRoles?.({ userRoles: [] });
+    await Promise.all([setBaseInfoPromise, duplicateProjectPromise, duplicateOrgPromise]);
+
+    // Subsequent calls after resolution reuse the cached promises.
+    await api.listUserRoles({ isProjectRole: true });
+    await api.listUserRoles({ isProjectRole: false });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+
+    // Updating the auth header invalidates the role cache.
+    listUserRolesMock.mockResolvedValue({ userRoles: [] });
+    api.setAuthHeader("Bearer next-token");
+    await api.listUserRoles({ isProjectRole: false });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("evicts failed listUserRoles requests from cache so retries succeed", async () => {
+    listUserRolesMock
+      .mockRejectedValueOnce(new Error("transient role error"))
+      .mockResolvedValueOnce({ userRoles: [] });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    await expect(api.listUserRoles({ isProjectRole: false })).rejects.toThrow(
+      "transient role error",
+    );
+    await expect(api.listUserRoles({ isProjectRole: false })).resolves.toEqual({ userRoles: [] });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("deduplicates syncMedia per key and ensures getPlaylist waits for in-flight syncMedia", async () => {
+    const api = await createApi(completeBaseInfo);
+    const callOrder: string[] = [];
+    let resolveSync: ((value: Response) => void) | undefined;
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        callOrder.push("sync:start");
+        return await new Promise<Response>((resolve) => {
+          resolveSync = (response) => {
+            callOrder.push("sync:end");
+            resolve(response);
+          };
+        });
+      }
+      if (url.endsWith("/v1/data/getPlaylist")) {
+        callOrder.push("playlist:start");
+        return jsonResponse({ fileList: [] });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const firstSync = api.syncMedia({ key: "record-key", force: true });
+    const sharedSync = api.syncMedia({ key: "record-key" });
+    const playlistPromise = api.getPlaylist("record-key");
+
+    // Only one PATCH /v1/data/sync is sent, and getPlaylist has not started yet.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(callOrder).toEqual(["sync:start"]);
+
+    resolveSync?.(jsonResponse({}));
+    const [, , playlist] = await Promise.all([firstSync, sharedSync, playlistPromise]);
+
+    expect(playlist).toEqual({ fileList: [] });
+    expect(callOrder).toEqual(["sync:start", "sync:end", "playlist:start"]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Calling syncMedia again with force: true triggers a fresh sync request.
+    const forcedSync = api.syncMedia({ key: "record-key", force: true });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    resolveSync?.(jsonResponse({}));
+    await forcedSync;
+  });
+
+  it("evicts failed syncMedia requests from cache so subsequent calls retry", async () => {
+    const api = await createApi(completeBaseInfo);
+    fetchMock
+      .mockRejectedValueOnce(new Error("sync network failure"))
+      .mockResolvedValueOnce(jsonResponse({}));
+
+    await expect(api.syncMedia({ key: "record-key" })).rejects.toThrow("sync network failure");
+    await expect(api.syncMedia({ key: "record-key" })).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });
