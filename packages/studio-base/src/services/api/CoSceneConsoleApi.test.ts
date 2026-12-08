@@ -934,25 +934,37 @@ describe("CoSceneConsoleApi", () => {
     await expect(playlist).rejects.toThrow("session reset");
   });
 
-  it("evicts rejected and fulfilled syncMedia entries immediately across many distinct keys while preserving concurrent single-flight failure retry", async () => {
+  it("evicts rejected and bounded settled syncMedia entries across many distinct keys while preserving concurrent single-flight failure retry", async () => {
     const api = await createApi(completeBaseInfo);
 
-    // 1. Many distinct failing keys must not accumulate rejected states in #syncMediaStates.
+    // 1. Many distinct failing keys must not retain cached rejected promises: once the server
+    //    recovers, waiting on an earlier failed key immediately starts a fresh PATCH and succeeds.
     fetchMock.mockImplementation(async () => new Response("server error", { status: 500 }));
     for (let i = 0; i < 40; i++) {
       await expect(api.startSyncMedia({ key: `failing-key-${i}` })).rejects.toThrow();
     }
-    expect(api.getPendingSyncMediaCount()).toBe(0);
-
-    // 2. Many distinct succeeding keys also leave 0 settled entries in #syncMediaStates.
+    fetchMock.mockClear();
     fetchMock.mockImplementation(async () => jsonResponse({}));
+    await api.waitForSyncMedia("failing-key-0");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2. Settled synced-key tracking is bounded (oldest keys evicted beyond cap while recent keys
+    //    still deduplicate within the same session).
+    fetchMock.mockClear();
     for (let i = 0; i < 40; i++) {
       await api.startSyncMedia({ key: `ok-key-${i}` });
     }
-    expect(api.getPendingSyncMediaCount()).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(40);
+
+    fetchMock.mockClear();
+    await api.ensureSyncMedia("ok-key-39");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await api.ensureSyncMedia("ok-key-0");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
     // 3. Concurrent waiters observing an in-flight failure still share a single retry cleanly
-    //    and leave 0 entries in #syncMediaStates once settled (whether retry succeeds or fails).
+    //    and deduplicate subsequent ensureSyncMedia calls once settled.
     let syncAttempts = 0;
     let releaseFirstFailure!: () => void;
     let releaseRetry!: () => void;
@@ -978,17 +990,18 @@ describe("CoSceneConsoleApi", () => {
     const waiterA = api.ensureSyncMedia("shared-retry-evict-key");
     const waiterB = api.getPlaylist("shared-retry-evict-key");
     await Promise.resolve();
-    expect(api.getPendingSyncMediaCount()).toBe(1);
+    expect(syncAttempts).toBe(1);
 
     releaseFirstFailure();
     await expect(bg).rejects.toThrow();
     await Promise.resolve();
     expect(syncAttempts).toBe(2);
-    expect(api.getPendingSyncMediaCount()).toBe(1);
 
     releaseRetry();
     await expect(Promise.all([waiterA, waiterB])).resolves.toBeDefined();
     expect(syncAttempts).toBe(2);
-    expect(api.getPendingSyncMediaCount()).toBe(0);
+
+    await api.ensureSyncMedia("shared-retry-evict-key");
+    expect(syncAttempts).toBe(2);
   });
 });
