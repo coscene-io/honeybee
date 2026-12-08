@@ -54,12 +54,22 @@ type DataPlatformIterableSourceOptions = {
   api: DataPlatformInterableSourceConsoleApi;
   params: DataPlatformSourceParameters;
   requestWindow?: Time;
-  onBackfillProblem?: (problem: PlayerProblem, topics: readonly string[]) => void;
+  onBackfillProblem?: (
+    problem: PlayerProblem,
+    topic: string | undefined,
+    requestedTopics: readonly string[],
+    abortSignal?: AbortSignal,
+  ) => void;
 };
 
 export class DataPlatformIterableSource implements IIterableSource {
   readonly #consoleApi: DataPlatformInterableSourceConsoleApi;
-  readonly #onBackfillProblem?: (problem: PlayerProblem, topics: readonly string[]) => void;
+  readonly #onBackfillProblem?: (
+    problem: PlayerProblem,
+    topic: string | undefined,
+    requestedTopics: readonly string[],
+    abortSignal?: AbortSignal,
+  ) => void;
 
   #knownTopicNames: string[] = [];
   #params: DataPlatformSourceParameters;
@@ -85,9 +95,12 @@ export class DataPlatformIterableSource implements IIterableSource {
     this.#requestWindow = options.requestWindow ?? getRequestWindowDefaultTime();
   }
 
-  public async initialize(): Promise<Initalization> {
+  public async initialize(abortSignal?: AbortSignal): Promise<Initalization> {
     // get topics
-    const originalTopics = await this.#consoleApi.topics(this.#params.key);
+    const originalTopics =
+      abortSignal != undefined
+        ? await this.#consoleApi.topics(this.#params.key, { abortSignal })
+        : await this.#consoleApi.topics(this.#params.key);
 
     const rawTopics = originalTopics.metaData;
 
@@ -400,10 +413,11 @@ export class DataPlatformIterableSource implements IIterableSource {
           log.warn(`Problem during backfill: ${message.problem.message}`, {
             severity: message.problem.severity,
             tip: message.problem.tip,
+            topic: message.topic,
             topics: requestedTopics,
             time,
           });
-          this.#onBackfillProblem?.(message.problem, requestedTopics);
+          this.#onBackfillProblem?.(message.problem, message.topic, requestedTopics, abortSignal);
         }
       }
     }

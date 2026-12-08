@@ -20,6 +20,7 @@ import { IterablePlayer } from "@foxglove/studio-base/players/IterablePlayer/Ite
 import { PlayerPresence, PlayerProblem, PlayerState } from "@foxglove/studio-base/players/types";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
+import { DataPlatformIterableSource } from "./DataPlatformIterableSource";
 import {
   HYBRID_RAW_FALLBACK_PROBLEM_ID,
   HybridDirectMiniMcapIterableSource,
@@ -61,7 +62,12 @@ type FixtureChannel = {
 
 async function buildIndexedMcap(
   channels: FixtureChannel[],
-  options?: { useSummary?: boolean },
+  options?: {
+    useSummary?: boolean;
+    useStatistics?: boolean;
+    useMessageIndex?: boolean;
+    chunkSize?: number;
+  },
 ): Promise<Uint8Array> {
   const buffer = new TempBuffer();
   const useSummary = options?.useSummary !== false;
@@ -69,9 +75,10 @@ async function buildIndexedMcap(
     writable: buffer,
     useChunks: useSummary,
     useSummaryOffsets: useSummary,
-    useStatistics: useSummary,
-    useMessageIndex: useSummary,
+    useStatistics: options?.useStatistics ?? useSummary,
+    useMessageIndex: options?.useMessageIndex ?? useSummary,
     useChunkIndex: useSummary,
+    chunkSize: options?.chunkSize,
   });
   await writer.start({ library: "test", profile: "ros2" });
 
@@ -195,10 +202,21 @@ function makeFakeRawFallbackSource(args: {
     if (args.initError) {
       throw args.initError;
     }
+    const inferredTopicNames = new Set<string>();
+    for (const msg of args.messages ?? []) {
+      inferredTopicNames.add(msg.topic);
+    }
+    for (const msg of args.backfillMessages ?? []) {
+      inferredTopicNames.add(msg.topic);
+    }
+    const defaultTopics = Array.from(inferredTopicNames).map((name) => ({
+      name,
+      schemaName: "std_msgs/msg/String",
+    }));
     return {
       start: { sec: 1, nsec: 0 },
       end: { sec: 10, nsec: 0 },
-      topics: [],
+      topics: defaultTopics,
       topicStats: new Map(),
       datatypes: new Map(),
       profile: "ros2",
@@ -395,7 +413,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       return {
         start: fromNanoSec(1_000_000_000n),
         end: fromNanoSec(2_000_000_000n),
-        topics: [],
+        topics: [{ name: "/cam/compressed", schemaName: "std_msgs/msg/String" }],
         topicStats: new Map(),
         datatypes: new Map(),
         profile: "ros2",
@@ -556,7 +574,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       initialize: jest.fn(async () => ({
         start: fromNanoSec(1_000_000_000n),
         end: fromNanoSec(2_000_000_000n),
-        topics: [],
+        topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }],
         topicStats: new Map(),
         datatypes: new Map(),
         profile: "ros2",
@@ -686,7 +704,10 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       initialize: jest.fn(async () => ({
         start: fromNanoSec(1_000_000_000n),
         end: fromNanoSec(2_000_000_000n),
-        topics: [],
+        topics: [
+          { name: "/topicA", schemaName: "std_msgs/msg/String" },
+          { name: "/topicB", schemaName: "std_msgs/msg/String" },
+        ],
         topicStats: new Map(),
         datatypes: new Map(),
         profile: "ros2",
@@ -703,6 +724,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
           yield {
             type: "problem" as const,
             connectionId: 7,
+            topic: "/topicA",
             problem: { severity: "error" as const, message: "deserialize failed on /topicA" },
           };
           return;
@@ -721,11 +743,16 @@ describe("HybridDirectMiniMcapIterableSource", () => {
         }
       }),
       getBackfillMessages: jest.fn(
-        async (backfillArgs: { topics: ReadonlyMap<string, unknown> }) => {
+        async (backfillArgs: {
+          topics: ReadonlyMap<string, unknown>;
+          abortSignal?: AbortSignal;
+        }) => {
           if (emitUnderlyingBackfillProblem && backfillArgs.topics.has("/topicB")) {
             capturedHooks?.onBackfillProblem(
               { severity: "error", message: "corrupt backfill payload on /topicB" },
+              "/topicB",
               ["/topicB"],
+              backfillArgs.abortSignal,
             );
             return [];
           }
@@ -854,7 +881,10 @@ describe("HybridDirectMiniMcapIterableSource", () => {
 
     // Case A: Stalled raw stream (hangs before first message) times out, aborts raw branch,
     // emits warning, and allows all mini.mcap frames to stream cleanly.
-    const stalledFallback = makeFakeRawFallbackSource({ hangStream: true });
+    const stalledFallback = makeFakeRawFallbackSource({
+      initResult: { topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }] },
+      hangStream: true,
+    });
     const reportedProblems: Array<PlayerProblem | undefined> = [];
     const source = new HybridDirectMiniMcapIterableSource({
       miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
@@ -983,7 +1013,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       initialize: jest.fn(async () => ({
         start: fromNanoSec(1_000_000_000n),
         end: fromNanoSec(2_000_000_000n),
-        topics: [],
+        topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }],
         topicStats: new Map(),
         datatypes: new Map(),
         profile: "ros2",
@@ -1023,7 +1053,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       initialize: jest.fn(async () => ({
         start: fromNanoSec(1_000_000_000n),
         end: fromNanoSec(2_000_000_000n),
-        topics: [],
+        topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }],
         topicStats: new Map(),
         datatypes: new Map(),
         profile: "ros2",
@@ -1089,7 +1119,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
         return {
           start: fromNanoSec(1_000_000_000n),
           end: fromNanoSec(2_000_000_000n),
-          topics: [],
+          topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }],
           topicStats: new Map(),
           datatypes: new Map(),
           profile: "ros2",
@@ -1118,7 +1148,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       initialize: jest.fn(async () => ({
         start: fromNanoSec(1_000_000_000n),
         end: fromNanoSec(2_000_000_000n),
-        topics: [],
+        topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }],
         topicStats: new Map(),
         datatypes: new Map(),
         profile: "ros2",
@@ -1578,5 +1608,693 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     // Allow IterablePlayer's 100ms START_DELAY_MS timer to settle before Jest exits
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(releaseProxy).toHaveBeenCalledTimes(1);
+  });
+
+  it("validates per-topic shared coverage: catches internal gaps, per-topic endpoints inside global mini range, message count drops, and missing statistics/message indexes", async () => {
+    // Topic /clock spans 0..100s in BOTH mini and raw, while /joint_states has gaps/mismatches.
+    // Using chunkSize: 1 puts each message in its own chunk so per-topic chunk intervals are distinct.
+    const miniMultiTopic = await buildIndexedMcap(
+      [
+        {
+          topic: "/clock",
+          messages: [
+            { timeNs: 0n, text: "clk-0" },
+            { timeNs: 100_000_000_000n, text: "clk-100" },
+          ],
+        },
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "j-10" },
+            { timeNs: 90_000_000_000n, text: "j-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+
+    // Case 1: Internal gap at 50s on /joint_states (fewer messages in mini than raw)
+    const rawWithInternalGap = await buildIndexedMcap(
+      [
+        {
+          topic: "/clock",
+          messages: [
+            { timeNs: 0n, text: "clk-0" },
+            { timeNs: 100_000_000_000n, text: "clk-100" },
+          ],
+        },
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "j-10" },
+            { timeNs: 50_000_000_000n, text: "j-50" },
+            { timeNs: 90_000_000_000n, text: "j-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniMultiTopic,
+      [rawUrl]: rawWithInternalGap,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: { url: miniUrl, sizeBytes: miniMultiTopic.byteLength, displayName: "mini.mcap" },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: rawWithInternalGap.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("fewer messages");
+
+    // Case 2: Equal message counts (3 vs 3) but mini has duplicate at 10s and still misses 50s chunk
+    const miniEqualCountGap = await buildIndexedMcap(
+      [
+        {
+          topic: "/clock",
+          messages: [
+            { timeNs: 0n, text: "clk-0" },
+            { timeNs: 100_000_000_000n, text: "clk-100" },
+          ],
+        },
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "j-10a" },
+            { timeNs: 10_000_000_000n, text: "j-10b" },
+            { timeNs: 90_000_000_000n, text: "j-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniEqualCountGap,
+      [rawUrl]: rawWithInternalGap,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: {
+          url: miniUrl,
+          sizeBytes: miniEqualCountGap.byteLength,
+          displayName: "mini.mcap",
+        },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: rawWithInternalGap.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("internal gap");
+
+    // Case 3: Per-topic left endpoint gap inside global [0, 100s] (raw /joint_states at 5s while mini starts at 10s)
+    const rawPerTopicLeftGap = await buildIndexedMcap(
+      [
+        {
+          topic: "/clock",
+          messages: [
+            { timeNs: 0n, text: "clk-0" },
+            { timeNs: 100_000_000_000n, text: "clk-100" },
+          ],
+        },
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 5_000_000_000n, text: "j-5" },
+            { timeNs: 90_000_000_000n, text: "j-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniMultiTopic,
+      [rawUrl]: rawPerTopicLeftGap,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: { url: miniUrl, sizeBytes: miniMultiTopic.byteLength, displayName: "mini.mcap" },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: rawPerTopicLeftGap.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("does not cover shared-topic raw chunk");
+
+    // Case 4: Per-topic right endpoint gap inside global [0, 100s] (raw /joint_states at 95s while mini ends at 90s)
+    const rawPerTopicRightGap = await buildIndexedMcap(
+      [
+        {
+          topic: "/clock",
+          messages: [
+            { timeNs: 0n, text: "clk-0" },
+            { timeNs: 100_000_000_000n, text: "clk-100" },
+          ],
+        },
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "j-10" },
+            { timeNs: 95_000_000_000n, text: "j-95" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniMultiTopic,
+      [rawUrl]: rawPerTopicRightGap,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: { url: miniUrl, sizeBytes: miniMultiTopic.byteLength, displayName: "mini.mcap" },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: rawPerTopicRightGap.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("does not cover shared-topic raw chunk");
+
+    // Case 5: Missing statistics summary -> conservatively fail closed
+    const rawNoStats = await buildIndexedMcap(
+      [
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "j-10" },
+            { timeNs: 90_000_000_000n, text: "j-90" },
+          ],
+        },
+      ],
+      { useStatistics: false, chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniMultiTopic,
+      [rawUrl]: rawNoStats,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: { url: miniUrl, sizeBytes: miniMultiTopic.byteLength, displayName: "mini.mcap" },
+        pairedRawFile: { url: rawUrl, sizeBytes: rawNoStats.byteLength, displayName: "raw.mcap" },
+      }).initialize(),
+    ).rejects.toThrow("missing statistics summary");
+
+    // Case 6: Missing per-channel messageIndexOffsets -> conservatively fail closed
+    const rawNoMsgIndex = await buildIndexedMcap(
+      [
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "j-10" },
+            { timeNs: 90_000_000_000n, text: "j-90" },
+          ],
+        },
+      ],
+      { useMessageIndex: false, chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniMultiTopic,
+      [rawUrl]: rawNoMsgIndex,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: { url: miniUrl, sizeBytes: miniMultiTopic.byteLength, displayName: "mini.mcap" },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: rawNoMsgIndex.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("messageIndexOffsets");
+  });
+
+  it("aborts never-returning DataPlatformIterableSource.initialize(abortSignal) / consoleApi.topics() on both timeout and terminate()", async () => {
+    const miniBytes = await buildIndexedMcap([
+      { topic: "/cam/h264", messages: [{ timeNs: 1_000_000_000n, text: "mini-1.0" }] },
+    ]);
+    const rawBytes = await buildIndexedMcap([
+      { topic: "/lidar/points", messages: [{ timeNs: 1_500_000_000n, text: "raw-1.5" }] },
+    ]);
+    global.fetch = makeRangeFetch({ [miniUrl]: miniBytes, [rawUrl]: rawBytes }).fetchMock;
+
+    // Case 1: Timeout aborts the real consoleApi.topics() AbortSignal immediately
+    const timeoutTopicsSignals: Array<AbortSignal | undefined> = [];
+    const timeoutSource = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      rawInitTimeoutMs: 30,
+      createRawFallbackSource: (hooks) =>
+        new DataPlatformIterableSource({
+          api: {
+            topics: jest.fn(async (_key: string, options?: { abortSignal?: AbortSignal }) => {
+              timeoutTopicsSignals.push(options?.abortSignal);
+              return await new Promise<never>(() => {});
+            }),
+            getStreams: jest.fn(),
+          },
+          params: { key: "k", projectName: "warehouses/w/projects/p" },
+          onBackfillProblem: hooks?.onBackfillProblem,
+        }),
+    });
+    await timeoutSource.initialize();
+
+    await drainIterator(
+      timeoutSource.messageIterator({
+        topics: mockTopicSelection("/lidar/points"),
+        start: fromNanoSec(0n),
+        end: fromNanoSec(2_000_000_000n),
+      }),
+    );
+    expect(timeoutTopicsSignals).toHaveLength(1);
+    expect(timeoutTopicsSignals[0]?.aborted).toBe(true);
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+
+    // Case 2: terminate() aborts an in-flight consoleApi.topics() AbortSignal and terminates the source
+    const terminateTopicsSignals: Array<AbortSignal | undefined> = [];
+    let terminateStartedResolve!: () => void;
+    const terminateStarted = new Promise<void>((resolve) => {
+      terminateStartedResolve = resolve;
+    });
+    const inFlightSourceTerminate = jest.fn(async () => {});
+    const terminateSource = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      rawInitTimeoutMs: 5_000,
+      createRawFallbackSource: (hooks) => {
+        const dpSource: IIterableSource = new DataPlatformIterableSource({
+          api: {
+            topics: jest.fn(async (_key: string, options?: { abortSignal?: AbortSignal }) => {
+              terminateTopicsSignals.push(options?.abortSignal);
+              terminateStartedResolve();
+              return await new Promise<never>(() => {});
+            }),
+            getStreams: jest.fn(),
+          },
+          params: { key: "k", projectName: "warehouses/w/projects/p" },
+          onBackfillProblem: hooks?.onBackfillProblem,
+        });
+        dpSource.terminate = inFlightSourceTerminate;
+        return dpSource;
+      },
+    });
+    await terminateSource.initialize();
+
+    const iter = terminateSource.messageIterator({
+      topics: mockTopicSelection("/lidar/points"),
+      start: fromNanoSec(0n),
+      end: fromNanoSec(2_000_000_000n),
+    });
+    const nextPromise = iter.next();
+    await terminateStarted;
+
+    expect(terminateTopicsSignals[0]?.aborted).toBe(false);
+    await terminateSource.terminate();
+
+    expect(terminateTopicsSignals[0]?.aborted).toBe(true);
+    expect(inFlightSourceTerminate).toHaveBeenCalledTimes(1);
+    await nextPromise;
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+  });
+
+  it("reports per-topic warnings when DataPlatformIterableSource.initialize() omits a raw-only topic or fails schema parsing instead of silently succeeding", async () => {
+    const miniBytes = await buildIndexedMcap([
+      { topic: "/cam/h264", messages: [{ timeNs: 1_000_000_000n, text: "mini-1.0" }] },
+    ]);
+    const rawBytes = await buildIndexedMcap([
+      { topic: "/lidar/good", messages: [{ timeNs: 1_200_000_000n, text: "good" }] },
+      { topic: "/lidar/missing", messages: [{ timeNs: 1_400_000_000n, text: "missing" }] },
+      { topic: "/lidar/bad_schema", messages: [{ timeNs: 1_600_000_000n, text: "bad" }] },
+    ]);
+    global.fetch = makeRangeFetch({ [miniUrl]: miniBytes, [rawUrl]: rawBytes }).fetchMock;
+
+    const rawFallback = makeFakeRawFallbackSource({
+      initResult: {
+        topics: [{ name: "/lidar/good", schemaName: "std_msgs/msg/String" }],
+        problems: [
+          {
+            severity: "error",
+            message: "Failed to parse schema for topic /lidar/bad_schema",
+          },
+        ],
+      },
+      messages: [
+        {
+          topic: "/lidar/good",
+          receiveTime: fromNanoSec(1_200_000_000n),
+          message: { data: "good-stream" },
+          sizeInBytes: 8,
+          schemaName: "std_msgs/msg/String",
+        },
+      ],
+      backfillMessages: [
+        {
+          topic: "/lidar/good",
+          receiveTime: fromNanoSec(1_200_000_000n),
+          message: { data: "good-backfill" },
+          sizeInBytes: 8,
+          schemaName: "std_msgs/msg/String",
+        },
+      ],
+    });
+
+    const activeProblems = new Map<string, PlayerProblem>();
+    const source = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      createRawFallbackSource: () => rawFallback.source,
+      reportProblem: (id, problem) => {
+        if (problem == undefined) {
+          activeProblems.delete(id);
+        } else {
+          activeProblems.set(id, problem);
+        }
+      },
+    });
+    await source.initialize();
+
+    // Stream all 3 raw-only topics: /lidar/good streams cleanly while /lidar/missing and
+    // /lidar/bad_schema immediately surface actionable per-topic warnings.
+    const streamedTopics: string[] = [];
+    for await (const item of source.messageIterator({
+      topics: mockTopicSelection("/lidar/good", "/lidar/missing", "/lidar/bad_schema"),
+      start: fromNanoSec(0n),
+      end: fromNanoSec(2_000_000_000n),
+    })) {
+      if (item.type === "message-event") {
+        streamedTopics.push(item.msgEvent.topic);
+      }
+    }
+    expect(streamedTopics).toEqual(["/lidar/good"]);
+    expect(activeProblems.has(rawFallbackProblemId("stream", "/lidar/good"))).toBe(false);
+    expect(activeProblems.get(rawFallbackProblemId("stream", "/lidar/missing"))?.message).toContain(
+      "not available from data-platform metadata",
+    );
+    expect(
+      activeProblems.get(rawFallbackProblemId("stream", "/lidar/bad_schema"))?.message,
+    ).toContain("Failed to parse schema for topic /lidar/bad_schema");
+
+    // Backfill all 3 raw-only topics: /lidar/good returns backfill messages while unusable topics warn.
+    const backfilled = await source.getBackfillMessages({
+      topics: mockTopicSelection("/lidar/good", "/lidar/missing", "/lidar/bad_schema"),
+      time: fromNanoSec(1_500_000_000n),
+    });
+    expect(backfilled.map((m) => m.topic)).toEqual(["/lidar/good"]);
+    expect(activeProblems.has(rawFallbackProblemId("backfill", "/lidar/good"))).toBe(false);
+    expect(
+      activeProblems.get(rawFallbackProblemId("backfill", "/lidar/missing"))?.message,
+    ).toContain("not available from data-platform metadata");
+    expect(
+      activeProblems.get(rawFallbackProblemId("backfill", "/lidar/bad_schema"))?.message,
+    ).toContain("Failed to parse schema for topic /lidar/bad_schema");
+  });
+
+  it("fences concurrent out-of-order stream and backfill operations by per-(operation, topic) launch generation", async () => {
+    const miniBytes = await buildIndexedMcap([
+      { topic: "/cam/h264", messages: [{ timeNs: 1_000_000_000n, text: "mini-1.0" }] },
+    ]);
+    const rawBytes = await buildIndexedMcap([
+      { topic: "/lidar/points", messages: [{ timeNs: 1_500_000_000n, text: "raw-1.5" }] },
+    ]);
+    global.fetch = makeRangeFetch({ [miniUrl]: miniBytes, [rawUrl]: rawBytes }).fetchMock;
+
+    let streamCall = 0;
+    let releaseStreamA!: () => void;
+    const streamAGate = new Promise<void>((resolve) => {
+      releaseStreamA = resolve;
+    });
+
+    let backfillCall = 0;
+    let releaseBackfillA!: () => void;
+    const backfillAGate = new Promise<void>((resolve) => {
+      releaseBackfillA = resolve;
+    });
+
+    const rawSource: IIterableSource = {
+      initialize: jest.fn(async () => ({
+        start: fromNanoSec(1_000_000_000n),
+        end: fromNanoSec(2_000_000_000n),
+        topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }],
+        topicStats: new Map(),
+        datatypes: new Map(),
+        profile: "ros2",
+        problems: [],
+        publishersByTopic: new Map(),
+      })),
+      messageIterator: jest.fn(async function* () {
+        streamCall += 1;
+        if (streamCall === 1) {
+          // Stream A waits until after Stream B has timed out, then emits a healthy message & completes.
+          await streamAGate;
+          yield {
+            type: "message-event" as const,
+            msgEvent: {
+              topic: "/lidar/points",
+              receiveTime: fromNanoSec(1_500_000_000n),
+              message: { data: "late-stream-a" },
+              sizeInBytes: 8,
+              schemaName: "std_msgs/msg/String",
+            },
+          };
+          return;
+        }
+        // Stream B hangs and times out.
+        await new Promise<void>(() => {});
+      }),
+      getBackfillMessages: jest.fn(async () => {
+        backfillCall += 1;
+        if (backfillCall === 1) {
+          // Backfill A resolves late AFTER Backfill B times out.
+          await backfillAGate;
+          return [
+            {
+              topic: "/lidar/points",
+              receiveTime: fromNanoSec(1_500_000_000n),
+              message: { data: "late-backfill-a" },
+              sizeInBytes: 8,
+              schemaName: "std_msgs/msg/String",
+            },
+          ];
+        }
+        // Backfill B hangs and times out.
+        return await new Promise<MessageEvent[]>(() => {});
+      }),
+    };
+
+    const activeProblems = new Map<string, PlayerProblem>();
+    const source = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      rawStreamTimeoutMs: 40,
+      createRawFallbackSource: () => rawSource,
+      reportProblem: (id, problem) => {
+        if (problem == undefined) {
+          activeProblems.delete(id);
+        } else {
+          activeProblems.set(id, problem);
+        }
+      },
+    });
+    await source.initialize();
+
+    const backfillId = rawFallbackProblemId("backfill", "/lidar/points");
+    const streamId = rawFallbackProblemId("stream", "/lidar/points");
+
+    // 1. Out-of-order concurrent backfill: A starts first (gen=1), B starts second (gen=2) & times out.
+    const backfillA = source.getBackfillMessages({
+      topics: mockTopicSelection("/lidar/points"),
+      time: fromNanoSec(1_500_000_000n),
+    });
+    await Promise.resolve();
+    const backfillB = source.getBackfillMessages({
+      topics: mockTopicSelection("/lidar/points"),
+      time: fromNanoSec(1_500_000_000n),
+    });
+
+    await backfillB;
+    expect(activeProblems.get(backfillId)?.message).toContain("timed out");
+
+    // Now Backfill A completes cleanly — stale gen=1 MUST NOT clear Backfill B's warning!
+    releaseBackfillA();
+    await backfillA;
+    expect(activeProblems.get(backfillId)?.message).toContain("timed out");
+
+    // 2. Out-of-order concurrent stream: A starts first (gen=1), B starts second (gen=2) & times out.
+    const streamA = drainIterator(
+      source.messageIterator({
+        topics: mockTopicSelection("/lidar/points"),
+        start: fromNanoSec(0n),
+        end: fromNanoSec(2_000_000_000n),
+      }),
+    );
+    await Promise.resolve();
+    const streamB = drainIterator(
+      source.messageIterator({
+        topics: mockTopicSelection("/lidar/points"),
+        start: fromNanoSec(0n),
+        end: fromNanoSec(2_000_000_000n),
+      }),
+    );
+
+    await streamB;
+    expect(activeProblems.get(streamId)?.message).toContain("timed out");
+
+    // Now Stream A emits a message and finishes cleanly — stale gen=1 MUST NOT clear Stream B's warning!
+    releaseStreamA();
+    await streamA;
+    expect(activeProblems.get(streamId)?.message).toContain("timed out");
+
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+  });
+
+  it("attributes single-topic stream and backfill problems exclusively to the affected topic without polluting healthy sibling topics", async () => {
+    const miniBytes = await buildIndexedMcap([
+      { topic: "/cam/h264", messages: [{ timeNs: 1_000_000_000n, text: "mini-1.0" }] },
+    ]);
+    const rawBytes = await buildIndexedMcap([
+      { topic: "/topicGood", messages: [{ timeNs: 1_200_000_000n, text: "good" }] },
+      { topic: "/topicBad", messages: [{ timeNs: 1_400_000_000n, text: "bad" }] },
+    ]);
+    global.fetch = makeRangeFetch({ [miniUrl]: miniBytes, [rawUrl]: rawBytes }).fetchMock;
+
+    let failBadInStream = true;
+    let failBadInBackfill = true;
+    let capturedHooks: RawFallbackSourceHooks | undefined;
+
+    const rawSource: IIterableSource = {
+      initialize: jest.fn(async () => ({
+        start: fromNanoSec(1_000_000_000n),
+        end: fromNanoSec(2_000_000_000n),
+        topics: [
+          { name: "/topicGood", schemaName: "std_msgs/msg/String" },
+          { name: "/topicBad", schemaName: "std_msgs/msg/String" },
+        ],
+        topicStats: new Map(),
+        datatypes: new Map(),
+        profile: "ros2",
+        problems: [],
+        publishersByTopic: new Map(),
+      })),
+      messageIterator: jest.fn(async function* (iterArgs: {
+        topics: ReadonlyMap<string, unknown>;
+      }) {
+        if (iterArgs.topics.has("/topicBad") && failBadInStream) {
+          yield {
+            type: "problem" as const,
+            connectionId: 42,
+            topic: "/topicBad",
+            problem: { severity: "error" as const, message: "corrupt frame on /topicBad" },
+          };
+        }
+        for (const topic of iterArgs.topics.keys()) {
+          if (topic === "/topicBad" && failBadInStream) {
+            continue;
+          }
+          yield {
+            type: "message-event" as const,
+            msgEvent: {
+              topic,
+              receiveTime: fromNanoSec(1_200_000_000n),
+              message: { data: `ok-${topic}` },
+              sizeInBytes: 8,
+              schemaName: "std_msgs/msg/String",
+            },
+          };
+        }
+      }),
+      getBackfillMessages: jest.fn(
+        async (backfillArgs: {
+          topics: ReadonlyMap<string, unknown>;
+          abortSignal?: AbortSignal;
+        }) => {
+          const requestedTopics = Array.from(backfillArgs.topics.keys());
+          if (backfillArgs.topics.has("/topicBad") && failBadInBackfill) {
+            capturedHooks?.onBackfillProblem(
+              { severity: "error", message: "corrupt backfill on /topicBad" },
+              "/topicBad",
+              requestedTopics,
+              backfillArgs.abortSignal,
+            );
+          }
+          return requestedTopics
+            .filter((topic) => !(topic === "/topicBad" && failBadInBackfill))
+            .map((topic) => ({
+              topic,
+              receiveTime: fromNanoSec(1_200_000_000n),
+              message: { data: `bf-${topic}` },
+              sizeInBytes: 8,
+              schemaName: "std_msgs/msg/String",
+            }));
+        },
+      ),
+    };
+
+    const activeProblems = new Map<string, PlayerProblem>();
+    const source = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      createRawFallbackSource: (hooks) => {
+        capturedHooks = hooks;
+        return rawSource;
+      },
+      reportProblem: (id, problem) => {
+        if (problem == undefined) {
+          activeProblems.delete(id);
+        } else {
+          activeProblems.set(id, problem);
+        }
+      },
+    });
+    await source.initialize();
+
+    const goodStreamId = rawFallbackProblemId("stream", "/topicGood");
+    const badStreamId = rawFallbackProblemId("stream", "/topicBad");
+    const goodBackfillId = rawFallbackProblemId("backfill", "/topicGood");
+    const badBackfillId = rawFallbackProblemId("backfill", "/topicBad");
+
+    // 1. Mixed stream batch: ONLY /topicBad gets a stream warning; /topicGood stays clean!
+    await drainIterator(
+      source.messageIterator({
+        topics: mockTopicSelection("/topicGood", "/topicBad"),
+        start: fromNanoSec(0n),
+        end: fromNanoSec(2_000_000_000n),
+      }),
+    );
+    expect(activeProblems.has(goodStreamId)).toBe(false);
+    expect(activeProblems.get(badStreamId)?.message).toContain("corrupt frame on /topicBad");
+
+    // 2. Mixed backfill batch: ONLY /topicBad gets a backfill warning; /topicGood stays clean!
+    const mixedBackfill = await source.getBackfillMessages({
+      topics: mockTopicSelection("/topicGood", "/topicBad"),
+      time: fromNanoSec(1_500_000_000n),
+    });
+    expect(mixedBackfill.map((m) => m.topic)).toEqual(["/topicGood"]);
+    expect(activeProblems.has(goodBackfillId)).toBe(false);
+    expect(activeProblems.get(badBackfillId)?.message).toContain("corrupt backfill on /topicBad");
+
+    // 3. /topicBad recovers independently in both stream and backfill
+    failBadInStream = false;
+    await drainIterator(
+      source.messageIterator({
+        topics: mockTopicSelection("/topicGood", "/topicBad"),
+        start: fromNanoSec(0n),
+        end: fromNanoSec(2_000_000_000n),
+      }),
+    );
+    expect(activeProblems.has(badStreamId)).toBe(false);
+
+    failBadInBackfill = false;
+    const recoveredBackfill = await source.getBackfillMessages({
+      topics: mockTopicSelection("/topicGood", "/topicBad"),
+      time: fromNanoSec(1_500_000_000n),
+    });
+    expect(recoveredBackfill.map((m) => m.topic)).toEqual(["/topicGood", "/topicBad"]);
+    expect(activeProblems.has(badBackfillId)).toBe(false);
   });
 });

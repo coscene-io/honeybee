@@ -519,4 +519,29 @@ describe("CoSceneConsoleApi", () => {
     // Concurrent waiters shared exactly one retry (2 total sync attempts, never 3)
     expect(syncAttempts).toBe(2);
   });
+
+  it("forwards abortSignal to fetch for topics() and syncMedia()", async () => {
+    const api = await createApi(completeBaseInfo);
+    const topicsAbort = new AbortController();
+    const syncAbort = new AbortController();
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/getMetadata")) {
+        return jsonResponse({
+          start: "1970-01-01T00:00:00.000Z",
+          end: "1970-01-01T00:00:01.000Z",
+          topics: [],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    await api.topics("abort-key", { abortSignal: topicsAbort.signal });
+    await api.syncMedia({ key: "abort-key", abortSignal: syncAbort.signal });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(topicsAbort.signal);
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(syncAbort.signal);
+  });
 });

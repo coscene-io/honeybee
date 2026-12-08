@@ -59,8 +59,19 @@ export default function RecommendedLayoutProvider({
     }
     const isRecordPlayback =
       dataSource?.type === "connection" && dataSource.id === "coscene-data-platform";
+    const dataSourceKey =
+      typeof dataSource?.params?.key === "string" && dataSource.params.key.length > 0
+        ? dataSource.params.key
+        : undefined;
+    const hasPlaybackKey =
+      showtUrlKey != undefined || directPlaybackTopics != undefined || dataSourceKey != undefined;
 
     if (!recordId) {
+      if (isRecordPlayback && hasPlaybackKey) {
+        // The static recommended-layouts manifest does not depend on externalInitConfig.recordId;
+        // warm and cache it immediately once a record playback source and key are selected.
+        void loadRecommendedLayoutManifest().catch(() => {});
+      }
       setState({ status: "ready", layouts: [] });
       return;
     }
@@ -80,7 +91,7 @@ export default function RecommendedLayoutProvider({
     if (record.loading || !showtUrlKey) {
       // The static recommended-layouts manifest does not depend on record metadata or topics.
       // Warm and cache it immediately once the record key is known so it overlaps with getRecord().
-      if (showtUrlKey != undefined || directPlaybackTopics != undefined) {
+      if (hasPlaybackKey) {
         void loadRecommendedLayoutManifest().catch(() => {});
       }
       setState({ status: "loading", layouts: [] });

@@ -424,4 +424,78 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("releases a stuck URL refresh on timeout so a subsequent 403 starts a fresh refresh and ignores late stale completions", async () => {
+    const originalFetch = global.fetch;
+    const stuckFirstRefresh = deferred<string>();
+    const requestedUrls: string[] = [];
+    let refreshAttempt = 0;
+
+    const refreshUrl = jest.fn(async () => {
+      refreshAttempt += 1;
+      if (refreshAttempt === 1) {
+        return await stuckFirstRefresh.promise;
+      }
+      return "https://example.com/file.mcap?sig=fresh";
+    });
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        requestedUrls.push(url);
+        if (url.includes("sig=expired") || url.includes("sig=stale")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(start + 1);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        {
+          refreshUrl,
+          refreshUrlTimeoutMs: 30,
+        },
+      );
+
+      // First read hits 403 and triggers stuckFirstRefresh, which times out and clears #activeRefresh.
+      await expect(readable.read(0n, 4n)).rejects.toThrow("URL refresh timed out");
+      expect(refreshUrl).toHaveBeenCalledTimes(1);
+
+      // Next read hits 403, starts a fresh refresh #2, and succeeds cleanly.
+      await expect(readable.read(4n, 4n)).resolves.toEqual(new Uint8Array([5, 5, 5, 5]));
+      expect(refreshUrl).toHaveBeenCalledTimes(2);
+
+      // Late completion of stuckFirstRefresh with a stale URL must be ignored and never clobber sig=fresh.
+      stuckFirstRefresh.resolve("https://example.com/file.mcap?sig=stale");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await expect(readable.read(8n, 4n)).resolves.toEqual(new Uint8Array([9, 9, 9, 9]));
+      expect(requestedUrls.at(-1)).toBe("https://example.com/file.mcap?sig=fresh");
+      expect(refreshUrl).toHaveBeenCalledTimes(2);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

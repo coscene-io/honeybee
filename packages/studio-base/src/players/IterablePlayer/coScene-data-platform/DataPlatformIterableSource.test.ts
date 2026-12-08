@@ -161,4 +161,38 @@ describe("DataPlatformIterableSource", () => {
     await expect(iterator.next()).resolves.toEqual({ done: true });
     expect(getStreams).not.toHaveBeenCalled();
   });
+
+  it("forwards abortSignal from initialize() to consoleApi.topics()", async () => {
+    let topicsSignal: AbortSignal | undefined;
+    const topics = jest.fn(async (_key: string, options?: { abortSignal?: AbortSignal }) => {
+      topicsSignal = options?.abortSignal;
+      return await new Promise<
+        Awaited<ReturnType<DataPlatformInterableSourceConsoleApi["topics"]>>
+      >((_resolve, reject) => {
+        options?.abortSignal?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const source = new DataPlatformIterableSource({
+      api: {
+        topics,
+        getStreams: jest.fn(),
+      },
+      params: { key: "record-id", projectName: "warehouses/w/projects/p" },
+    });
+
+    const abortController = new AbortController();
+    const initPromise = source.initialize(abortController.signal);
+    await waitFor(() => topicsSignal != undefined);
+
+    abortController.abort();
+    expect(topicsSignal?.aborted).toBe(true);
+    await expect(initPromise).rejects.toThrow("Aborted");
+  });
 });

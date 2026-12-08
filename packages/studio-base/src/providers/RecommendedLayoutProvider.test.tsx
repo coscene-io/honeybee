@@ -628,6 +628,25 @@ describe("RecommendedLayoutProvider", () => {
     );
   });
 
+  it("warms the static manifest fetch before externalInitConfig.recordId arrives when a record playback key is already selected", () => {
+    coreData = {
+      dataSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        params: { key: "records/record-a" },
+      },
+      record: { loading: true },
+    };
+
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    expect(result.current).toMatchObject({ status: "ready", layouts: [] });
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
+    expect(topics).not.toHaveBeenCalled();
+  });
+
   it("falls back to consoleApi.topics when directPlaybackTopics settles as fallback", async () => {
     coreData = {
       ...coreData,

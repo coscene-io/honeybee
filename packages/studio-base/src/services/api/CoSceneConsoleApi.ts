@@ -957,12 +957,16 @@ class CoSceneConsoleApi {
     ).json;
   }
 
-  async #patch<T>(apiPath: string, body?: unknown): Promise<ApiResponse<T>> {
+  async #patch<T>(apiPath: string, body?: unknown, config?: RequestInit): Promise<ApiResponse<T>> {
     return await this.#request<T>(
       apiPath,
       {
+        ...config,
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...headersToRecord(config?.headers),
+        },
         body: JSON.stringify(body),
       },
       { allowedStatuses: [409] },
@@ -971,7 +975,10 @@ class CoSceneConsoleApi {
 
   // coScene-----------------------------------------------------------
 
-  public async topics(key: string): Promise<customTopicResponse> {
+  public async topics(
+    key: string,
+    options?: { abortSignal?: AbortSignal },
+  ): Promise<customTopicResponse> {
     const topics = await this.#post<topicInterfaceReturns>(
       "/v1/data/getMetadata",
       {
@@ -979,6 +986,7 @@ class CoSceneConsoleApi {
       },
       undefined,
       {
+        signal: options?.abortSignal,
         headers: {
           "Topic-Prefix": "false",
           "Relative-Time": "false",
@@ -1478,8 +1486,14 @@ class CoSceneConsoleApi {
     return await this.#getPromiseClient(DiagnosisService).getDiagnosisRule(req);
   }
 
-  public async syncMedia({ key }: { key: string }): Promise<void> {
-    await this.#patch("/v1/data/sync", { id: key });
+  public async syncMedia({
+    key,
+    abortSignal,
+  }: {
+    key: string;
+    abortSignal?: AbortSignal;
+  }): Promise<void> {
+    await this.#patch("/v1/data/sync", { id: key }, { signal: abortSignal });
   }
 
   /**
