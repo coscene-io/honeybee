@@ -9,6 +9,7 @@ import DeleteForeverIcon from "@mui/icons-material/DeleteForever";
 import RemoveIcon from "@mui/icons-material/Remove";
 import {
   Button,
+  ButtonBase,
   Checkbox,
   FormControlLabel,
   TextField,
@@ -62,10 +63,10 @@ const useStyles = makeStyles()((theme, _params) => ({
     marginRight: "3px",
   },
 
-  addFileButton: {
-    display: "flex",
-    gap: theme.spacing(0.5),
-    whiteSpace: "nowrap",
+  imagePreview: {
+    maxWidth: "100%",
+    "&.Mui-focusVisible": { outline: `2px solid ${theme.palette.primary.main}` },
+    "& img": { maxWidth: "100%", maxHeight: 200, objectFit: "contain" },
   },
 
   layout1: {
@@ -101,6 +102,7 @@ export function EventForm({
   const { control, watch, setValue } = form;
   const watchedValues = watch();
   const [imageObjectUrl, setImageObjectUrl] = useState<string | undefined>(undefined);
+  const previewUrl = watchedValues.imageFile ? imageObjectUrl : watchedValues.imgUrl;
 
   const { startTime, duration } = useTimeRange();
 
@@ -299,7 +301,7 @@ export function EventForm({
         </FormControl>
       </Stack>
 
-      <Stack paddingTop={2}>
+      <Stack paddingTop={2} alignItems="flex-start" gap={0.5}>
         <Controller
           name="description"
           control={control}
@@ -309,6 +311,7 @@ export function EventForm({
               size="small"
               variant="filled"
               id="description"
+              fullWidth
               label={t("description")}
               rows={2}
               error={!!fieldState.error}
@@ -317,56 +320,31 @@ export function EventForm({
             />
           )}
         />
-      </Stack>
-
-      <Stack paddingTop={2} gap={1}>
-        <FormLabel>{t("photo")}</FormLabel>
-        {watchedValues.imageFile && imageObjectUrl ? (
-          <Stack>
-            <img
-              onClick={() => inputRef.current?.click()}
-              src={imageObjectUrl}
-              style={{
-                maxHeight: "200px",
-                objectFit: "contain",
-                cursor: "pointer",
-              }}
-              alt="Event"
-            />
-          </Stack>
-        ) : (
-          watchedValues.imgUrl && (
-            <Stack>
-              <img
-                onClick={() => inputRef.current?.click()}
-                src={watchedValues.imgUrl}
-                style={{
-                  maxHeight: "200px",
-                  objectFit: "contain",
-                  cursor: "pointer",
-                }}
-                alt="Event"
-              />
-            </Stack>
-          )
+        {previewUrl && (
+          <ButtonBase
+            className={classes.imagePreview}
+            aria-label={t("replaceImage")}
+            title={t("replaceImage")}
+            onClick={() => inputRef.current?.click()}
+          >
+            <img src={previewUrl} alt={t("photo")} />
+          </ButtonBase>
         )}
 
         {watchedValues.imgUrl || watchedValues.imageFile ? (
           <Button
-            className={classes.addFileButton}
+            startIcon={<DeleteForeverIcon />}
             onClick={() => {
               setImageObjectUrl(undefined);
               setValue("imgUrl", undefined);
               setValue("imageFile", undefined);
             }}
           >
-            <DeleteForeverIcon />
-            {t("delete", { ns: "general" })}
+            {t("removeImage")}
           </Button>
         ) : (
-          <Button className={classes.addFileButton} onClick={() => inputRef.current?.click()}>
-            <AddIcon />
-            {t("addPhoto")}
+          <Button startIcon={<AddIcon />} onClick={() => inputRef.current?.click()}>
+            {t("addImage")}
           </Button>
         )}
         <input
@@ -509,20 +487,14 @@ export function EventForm({
         </Stack>
       )}
 
-      {!isEditing && (
+      {!isEditing && recordItems.length > 1 && (
         <Stack paddingTop={2}>
           <FormLabel>{t("record")}</FormLabel>
           <Controller
             name="fileName"
             control={control}
             render={({ field, fieldState }) => (
-              <Select
-                {...field}
-                size="small"
-                variant="filled"
-                disabled={recordItems.length <= 1}
-                error={!!fieldState.error}
-              >
+              <Select {...field} size="small" variant="filled" error={!!fieldState.error}>
                 {recordItems.map((bag) => (
                   <MenuItem key={bag.name} value={bag.name}>
                     {bag.recordDisplayName}
