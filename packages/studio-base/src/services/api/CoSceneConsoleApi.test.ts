@@ -524,8 +524,9 @@ describe("CoSceneConsoleApi", () => {
     const api = await createApi(completeBaseInfo);
     const topicsAbort = new AbortController();
     const syncAbort = new AbortController();
+    let syncFetchSignal: AbortSignal | undefined;
 
-    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/v1/data/getMetadata")) {
         return jsonResponse({
@@ -534,15 +535,32 @@ describe("CoSceneConsoleApi", () => {
           topics: [],
         });
       }
+      if (url.endsWith("/v1/data/sync")) {
+        syncFetchSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          syncFetchSignal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }
       return jsonResponse({});
     });
 
     await api.topics("abort-key", { abortSignal: topicsAbort.signal });
-    await api.syncMedia({ key: "abort-key", abortSignal: syncAbort.signal });
+    const syncPromise = api.syncMedia({ key: "abort-key", abortSignal: syncAbort.signal });
+    await Promise.resolve();
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(topicsAbort.signal);
-    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(syncAbort.signal);
+    expect(syncFetchSignal?.aborted).toBe(false);
+
+    syncAbort.abort();
+    await expect(syncPromise).rejects.toThrow("aborted");
+    expect(syncFetchSignal?.aborted).toBe(true);
   });
 
   it("preserves background startSyncMedia when a foreground waiter aborts, aborts foreground-only sync on cancellation, and never lets getPlaylist skip sync after eviction or timeout", async () => {
@@ -797,5 +815,122 @@ describe("CoSceneConsoleApi", () => {
     // Subsequent ensureSyncMedia on the new baseUrl issues a fresh sync cleanly
     await api.ensureSyncMedia("session-key");
     expect(patchSignals).toHaveLength(5);
+  });
+
+  it("does not retry syncMedia or continue getPlaylist across setAuthHeader or setBaseUrl changes", async () => {
+    const api = await createApi(completeBaseInfo);
+    const seenUrls: string[] = [];
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      seenUrls.push(url);
+      if (url.endsWith("/v1/data/sync")) {
+        const signal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }
+      return jsonResponse({ fileList: [] });
+    });
+
+    // Case 1: setAuthHeader changes during pending sync -> ensureSyncMedia & getPlaylist must
+    // immediately reject without retrying PATCH or calling POST /v1/data/getPlaylist.
+    const bg1 = api.startSyncMedia({ key: "old-auth-key" });
+    const ensure1 = api.ensureSyncMedia("old-auth-key");
+    const playlist1 = api.getPlaylist("old-auth-key");
+    await Promise.resolve();
+    expect(seenUrls).toEqual(["https://console.example.com/v1/data/sync"]);
+
+    api.setAuthHeader("Bearer new-session-token");
+    await expect(bg1).rejects.toThrow("session reset");
+    await expect(ensure1).rejects.toThrow("session reset");
+    await expect(playlist1).rejects.toThrow("session reset");
+    expect(seenUrls).toEqual(["https://console.example.com/v1/data/sync"]);
+
+    // Case 2: setBaseUrl changes during pending sync -> ensureSyncMedia & getPlaylist must
+    // immediately reject without retrying PATCH on the new host or calling getPlaylist.
+    seenUrls.length = 0;
+    const bg2 = api.startSyncMedia({ key: "old-host-key" });
+    const ensure2 = api.ensureSyncMedia("old-host-key");
+    const playlist2 = api.getPlaylist("old-host-key");
+    await Promise.resolve();
+    expect(seenUrls).toEqual(["https://console.example.com/v1/data/sync"]);
+
+    api.setBaseUrl("https://other-host.example.com");
+    await expect(bg2).rejects.toThrow("session reset");
+    await expect(ensure2).rejects.toThrow("session reset");
+    await expect(playlist2).rejects.toThrow("session reset");
+    expect(seenUrls).toEqual(["https://console.example.com/v1/data/sync"]);
+  });
+
+  it("forces concurrent getPlaylist to wait when direct syncMedia() reopens an already-synced key", async () => {
+    const api = await createApi(completeBaseInfo);
+    const order: string[] = [];
+    let syncCount = 0;
+    let releaseReopenSync!: () => void;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        syncCount += 1;
+        order.push(`sync-${syncCount}`);
+        if (syncCount === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReopenSync = resolve;
+          });
+        }
+        return jsonResponse({});
+      }
+      if (url.endsWith("/v1/data/getPlaylist")) {
+        order.push("playlist");
+        return jsonResponse({ fileList: [] });
+      }
+      return jsonResponse({});
+    });
+
+    // 1. First open succeeds and marks the key synced.
+    await api.syncMedia({ key: "raw-reopen-key" });
+    expect(order).toEqual(["sync-1"]);
+
+    // 2. Raw reopen starts a delayed direct syncMedia() -> must clear settled state and register
+    //    the in-flight attempt so a concurrent getPlaylist() waits until sync-2 finishes!
+    const reopenSync = api.syncMedia({ key: "raw-reopen-key" });
+    const concurrentPlaylist = api.getPlaylist("raw-reopen-key");
+    await Promise.resolve();
+    expect(order).toEqual(["sync-1", "sync-2"]);
+
+    releaseReopenSync();
+    await expect(Promise.all([reopenSync, concurrentPlaylist])).resolves.toBeDefined();
+    expect(order).toEqual(["sync-1", "sync-2", "playlist"]);
+  });
+
+  it("immediately rejects all pending syncMedia waiters on session reset even when fetch ignores AbortSignal", async () => {
+    const api = await createApi(completeBaseInfo);
+    const signals: Array<AbortSignal | undefined> = [];
+
+    // Abort-ignoring transport: never settles even after signal aborts!
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      signals.push(init?.signal ?? undefined);
+      return await new Promise<Response>(() => {});
+    });
+
+    const bgSync = api.startSyncMedia({ key: "non-cooperative-key" });
+    const ensureSync = api.ensureSyncMedia("non-cooperative-key");
+    const playlist = api.getPlaylist("non-cooperative-key");
+    await Promise.resolve();
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Session reset must reject all waiters immediately without hanging on the abort-ignoring fetch.
+    api.setAuthHeader("Bearer reset-token");
+    expect(signals[0]?.aborted).toBe(true);
+    await expect(bgSync).rejects.toThrow("session reset");
+    await expect(ensureSync).rejects.toThrow("session reset");
+    await expect(playlist).rejects.toThrow("session reset");
   });
 });
