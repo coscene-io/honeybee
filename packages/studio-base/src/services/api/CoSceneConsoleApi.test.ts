@@ -763,4 +763,29 @@ describe("CoSceneConsoleApi", () => {
     await expect(api.syncMedia({ key: "record-key" })).resolves.toBeUndefined();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("exposes a monotonic apiBaseInfoGeneration across setApiBaseInfo and setAuthHeader changes", async () => {
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    expect(api.getApiBaseInfoGeneration()).toBe(0);
+
+    const firstCommit = api.setApiBaseInfo(completeBaseInfo);
+    expect(api.getApiBaseInfoGeneration()).toBe(1);
+    await expect(firstCommit).resolves.toBe(true);
+
+    await expect(
+      api.setApiBaseInfo(
+        { warehouseId: "warehouse-2", projectId: "project-2" },
+        { fetchPermissionList: false },
+      ),
+    ).resolves.toBe(true);
+    expect(api.getApiBaseInfoGeneration()).toBe(2);
+
+    api.setAuthHeader("Bearer next-token");
+    expect(api.getApiBaseInfoGeneration()).toBe(3);
+  });
 });

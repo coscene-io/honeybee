@@ -120,18 +120,23 @@ function useBeforeConnectionSource(): (
   sourceId: string,
   params: Record<string, string | undefined>,
   isCurrent?: () => boolean,
+  onApiBaseInfoCommitted?: (generation: number) => void,
 ) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useSetShowtUrlKey();
   const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
 
   const syncBaseInfo = useCallback(
-    async (baseInfoKey: string, isCurrent: () => boolean): Promise<boolean> => {
+    async (
+      baseInfoKey: string,
+      isCurrent: () => boolean,
+      onApiBaseInfoCommitted?: (generation: number) => void,
+    ): Promise<boolean> => {
       if (!isCurrent()) {
         return false;
       }
       consoleApi.setType("playback");
-      return await setShowtUrlKey(baseInfoKey, { isCurrent });
+      return await setShowtUrlKey(baseInfoKey, { isCurrent, onApiBaseInfoCommitted });
     },
     [consoleApi, setShowtUrlKey],
   );
@@ -140,25 +145,36 @@ function useBeforeConnectionSource(): (
     sourceId: string,
     params: Record<string, string | undefined>,
     isCurrent?: () => boolean,
+    onApiBaseInfoCommitted?: (generation: number) => void,
   ) => Promise<boolean> = useCallback(
     async (
       sourceId: string,
       params: Record<string, string | undefined>,
       isCurrent = () => true,
+      onApiBaseInfoCommitted,
     ) => {
       if (!isCurrent()) {
         return false;
       }
+      let committedApiBaseInfoGeneration: number | undefined;
+      const recordCommittedGeneration = (generation: number) => {
+        committedApiBaseInfoGeneration = generation;
+        onApiBaseInfoCommitted?.(generation);
+      };
+      const isApiBaseInfoCurrent = () =>
+        committedApiBaseInfoGeneration == undefined ||
+        consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
+
       switch (sourceId) {
         case "coscene-data-platform":
           if (!params.key) {
             throw new Error("coscene-data-platform params.key is required");
           }
           // sync base info from bff to state manager
-          if (!(await syncBaseInfo(params.key, isCurrent))) {
+          if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
             return false;
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           // Start honeybeeServer media sync in the background so direct-read sources
@@ -169,17 +185,20 @@ function useBeforeConnectionSource(): (
           });
           break;
         case "coscene-websocket":
-          if (params.key && !(await syncBaseInfo(params.key, isCurrent))) {
+          if (
+            params.key &&
+            !(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))
+          ) {
             return false;
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           consoleApi.setType("realtime");
           break;
         case "remote-mp4":
           if (params.key) {
-            if (!(await syncBaseInfo(params.key, isCurrent))) {
+            if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
               return false;
             }
           } else {
@@ -187,7 +206,7 @@ function useBeforeConnectionSource(): (
             // project context to load, but layout sync still waits on this flag.
             setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           consoleApi.setType(undefined);
@@ -197,7 +216,7 @@ function useBeforeConnectionSource(): (
           break;
       }
 
-      return isCurrent();
+      return isCurrent() && isApiBaseInfoCurrent();
     },
     [consoleApi, setIsReadyForSyncLayout, syncBaseInfo],
   );
@@ -618,15 +637,22 @@ export default function PlayerManager(
             const sessionId = uuidv4();
             setDataSource({ id: sourceId, type: "connection", sessionId, params: args.params });
 
+            let committedApiBaseInfoGeneration: number | undefined;
             const isReady = await beforeConnectionSource(
               sourceId,
               args.params ?? {},
               isCurrentSelection,
+              (generation) => {
+                committedApiBaseInfoGeneration = generation;
+              },
             );
+            const isApiBaseInfoCurrent = () =>
+              committedApiBaseInfoGeneration == undefined ||
+              consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
             if (!isCurrentSelection()) {
               return;
             }
-            if (!isReady) {
+            if (!isReady || !isApiBaseInfoCurrent()) {
               commitFailedSource();
               return;
             }
@@ -663,6 +689,11 @@ export default function PlayerManager(
             });
             if (!isCurrentSelection()) {
               await closePlayerForSourceSwitch(newPlayer);
+              return;
+            }
+            if (!isApiBaseInfoCurrent()) {
+              await closePlayerForSourceSwitch(newPlayer);
+              commitFailedSource();
               return;
             }
 

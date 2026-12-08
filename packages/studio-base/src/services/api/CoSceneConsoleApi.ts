@@ -556,6 +556,10 @@ class CoSceneConsoleApi {
     return this.#baseInfo;
   }
 
+  public getApiBaseInfoGeneration(): number {
+    return this.#apiBaseInfoGeneration;
+  }
+
   public setType(type?: "realtime" | "playback" | "other"): void {
     this.#type = type;
   }

@@ -236,7 +236,13 @@ export function DeepLinksSyncAdapter({
 
       if (targetProject.name) {
         // 项目存在，设置配置（会自动设置 isReadyForSyncLayout）
-        await setExternalInitConfig(parsedConfig, { update });
+        const committed = await setExternalInitConfig(parsedConfig, { update });
+        if (!committed && update.isCurrent()) {
+          // An independent non-CoreData API update (e.g. DataCollection) superseded
+          // setApiBaseInfo without bumping CoreData's update generation; unblock layout
+          // sync so startup layout initialization does not stay deadlocked.
+          setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
+        }
       } else {
         // 项目不存在，清理缓存
         await setLastExternalInitConfig(undefined);

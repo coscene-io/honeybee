@@ -138,6 +138,7 @@ async function ensureProjectAndBaseUrl({
   if (!isCurrent()) {
     return;
   }
+  const initialApiBaseInfoGeneration = consoleApi.getApiBaseInfoGeneration();
   setProject({ loading: false, value: undefined });
 
   const result = await fetchProjectAndBaseUrl({
@@ -152,6 +153,7 @@ async function ensureProjectAndBaseUrl({
 
   const currentBaseInfo = consoleApi.getApiBaseInfo();
   if (
+    consoleApi.getApiBaseInfoGeneration() !== initialApiBaseInfoGeneration ||
     currentBaseInfo.warehouseId !== externalInitConfig.warehouseId ||
     currentBaseInfo.projectId !== externalInitConfig.projectId
   ) {
@@ -167,7 +169,11 @@ async function ensureProjectAndBaseUrl({
 
 export function useSetExternalInitConfig(): (
   externalInitConfig: ExternalInitConfig,
-  options?: { isCurrent?: () => boolean; update?: ExternalInitConfigUpdate },
+  options?: {
+    isCurrent?: () => boolean;
+    update?: ExternalInitConfigUpdate;
+    onApiBaseInfoCommitted?: (generation: number) => void;
+  },
 ) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const project = useCoreData(selectProject);
@@ -182,7 +188,11 @@ export function useSetExternalInitConfig(): (
   );
   return async (
     externalInitConfig: ExternalInitConfig,
-    options?: { isCurrent?: () => boolean; update?: ExternalInitConfigUpdate },
+    options?: {
+      isCurrent?: () => boolean;
+      update?: ExternalInitConfigUpdate;
+      onApiBaseInfoCommitted?: (generation: number) => void;
+    },
   ): Promise<boolean> => {
     const update = options?.update ?? beginExternalInitConfigUpdate();
     const requestIsCurrent = options?.isCurrent ?? (() => true);
@@ -219,12 +229,17 @@ export function useSetExternalInitConfig(): (
         failed = true;
         throw error;
       });
+    // setApiBaseInfo increments #apiBaseInfoGeneration synchronously before its first await.
+    const committedApiBaseInfoGeneration = consoleApi.getApiBaseInfoGeneration();
+    const isApiBaseInfoCurrent = () =>
+      consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
 
     const [baseInfoCommitted, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
-    if (!baseInfoCommitted || !isActive()) {
+    if (!baseInfoCommitted || !isActive() || !isApiBaseInfoCurrent()) {
       return false;
     }
 
+    options?.onApiBaseInfoCommitted?.(committedApiBaseInfoGeneration);
     void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
     setExternalInitConfig(externalInitConfig);
     if (projectResult) {
@@ -245,26 +260,35 @@ export function useSetExternalInitConfig(): (
 
     if (taskName) {
       const task = await consoleApi.getTask({ taskName });
-      if (!isCurrent()) {
+      if (!isCurrent() || !isApiBaseInfoCurrent()) {
         return false;
       }
       setFocusedTask(task);
     }
 
-    return true;
+    return isCurrent() && isApiBaseInfoCurrent();
   };
 }
 
 export function useSetShowtUrlKey(): (
   showtUrlKey: string,
-  options?: { isCurrent?: () => boolean },
+  options?: {
+    isCurrent?: () => boolean;
+    onApiBaseInfoCommitted?: (generation: number) => void;
+  },
 ) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useCoreData(selectSetShowtUrlKey);
   const beginExternalInitConfigUpdate = useCoreData(selectBeginExternalInitConfigUpdate);
   const setExternalInitConfig = useSetExternalInitConfig();
 
-  return async (showtUrlKey: string, options?: { isCurrent?: () => boolean }): Promise<boolean> => {
+  return async (
+    showtUrlKey: string,
+    options?: {
+      isCurrent?: () => boolean;
+      onApiBaseInfoCommitted?: (generation: number) => void;
+    },
+  ): Promise<boolean> => {
     const update = beginExternalInitConfigUpdate();
     const requestIsCurrent = options?.isCurrent ?? (() => true);
     const isCurrent = () => update.isCurrent() && requestIsCurrent();
@@ -273,11 +297,21 @@ export function useSetShowtUrlKey(): (
       return false;
     }
 
+    let committedApiBaseInfoGeneration: number | undefined;
     const committed = await setExternalInitConfig(externalInitConfig, {
       isCurrent: requestIsCurrent,
       update,
+      onApiBaseInfoCommitted: (generation) => {
+        committedApiBaseInfoGeneration = generation;
+        options?.onApiBaseInfoCommitted?.(generation);
+      },
     });
-    if (!committed || !isCurrent()) {
+    if (
+      !committed ||
+      !isCurrent() ||
+      (committedApiBaseInfoGeneration != undefined &&
+        consoleApi.getApiBaseInfoGeneration() !== committedApiBaseInfoGeneration)
+    ) {
       return false;
     }
 

@@ -100,6 +100,7 @@ describe("useSetShowtUrlKey", () => {
         recordId: key,
       })),
       setApiBaseInfo,
+      getApiBaseInfoGeneration: jest.fn(() => 0),
       getBaseUrl: jest.fn(() => undefined),
       getProject: jest.fn(async () => ({
         name: "warehouses/warehouse/projects/project",
@@ -191,6 +192,7 @@ describe("useSetShowtUrlKey", () => {
         recordId: "record-a",
       })),
       setApiBaseInfo,
+      getApiBaseInfoGeneration: jest.fn(() => 0),
       getBaseUrl: jest.fn(() => undefined),
       setBaseUrl: setConsoleBaseUrl,
       getProject,
@@ -284,6 +286,7 @@ describe("useSetShowtUrlKey", () => {
         recordId: "record-a",
       })),
       setApiBaseInfo,
+      getApiBaseInfoGeneration: jest.fn(() => 0),
       getBaseUrl: jest.fn(() => "https://old.example.com"),
       setBaseUrl: jest.fn(),
       getProject: jest.fn(async () => ({
@@ -358,6 +361,7 @@ describe("useSetShowtUrlKey", () => {
         recordId: "record-a",
       })),
       setApiBaseInfo,
+      getApiBaseInfoGeneration: jest.fn(() => 0),
       getBaseUrl: jest.fn(() => undefined),
       setBaseUrl: setConsoleBaseUrl,
       getProject: jest.fn(async () => ({
@@ -504,4 +508,90 @@ describe("useSetShowtUrlKey", () => {
       expect(setShowtUrlKey).not.toHaveBeenCalled();
     },
   );
+
+  it("aborts without publishing showtUrlKey or focusedTask when DataCollection calls setApiBaseInfo(otherProject) while getTask is deferred", async () => {
+    const setExternalInitConfig = jest.fn();
+    const setIsReadyForSyncLayout = jest.fn();
+    const setProject = jest.fn();
+    const setBaseUrl = jest.fn();
+    const setShowtUrlKey = jest.fn();
+    const setFocusedTask = jest.fn();
+    const setLastExternalInitConfig = jest.fn();
+    const coreData = {
+      project: { loading: false, value: undefined },
+      beginExternalInitConfigUpdate: jest.fn(() => ({ isCurrent: () => true })),
+      setExternalInitConfig,
+      setIsReadyForSyncLayout,
+      setProject,
+      setBaseUrl,
+      setShowtUrlKey,
+    } as unknown as CoreDataStore;
+    jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData));
+    jest.mocked(useTasks).mockImplementation((selector) => selector({ setFocusedTask } as never));
+    jest
+      .mocked(useAppConfigurationValue)
+      .mockReturnValue([undefined, setLastExternalInitConfig] as never);
+
+    const taskGate = deferred();
+    const getTask = jest.fn(async () => {
+      await taskGate.promise;
+      return { name: "warehouses/warehouse-b/projects/project-b/tasks/task-b" };
+    });
+    jest.mocked(getPromiseClient).mockReturnValue({
+      listUserRoles: jest.fn(async () => ({ userRoles: [] })),
+      getProject: jest.fn(async () => ({
+        name: "warehouses/warehouse-b/projects/project-b",
+        storageCluster: "clusters/cluster-b",
+      })),
+      getStorageCluster: jest.fn(async () => ({
+        endpoints: [{ honeybeeAddress: "https://cluster-b.example.com" }],
+      })),
+      getTask,
+    } as never);
+
+    const realConsoleApi = new CoSceneConsoleApi(
+      "https://initial.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+    jest.spyOn(realConsoleApi, "getExternalInitConfig").mockResolvedValue({
+      warehouseId: "warehouse-b",
+      projectId: "project-b",
+      recordId: "record-b",
+      taskId: "task-b",
+    });
+    jest.mocked(useConsoleApi).mockReturnValue(realConsoleApi);
+
+    const { result } = renderHook(() => useSetShowtUrlKey());
+    const recordSelection = result.current("record-with-task");
+
+    // Wait until setApiBaseInfo(project-b) has committed and getTask is awaiting.
+    await waitFor(() => {
+      expect(getTask).toHaveBeenCalledTimes(1);
+    });
+    expect(realConsoleApi.getApiBaseInfo()).toEqual({
+      warehouseId: "warehouse-b",
+      projectId: "project-b",
+      recordId: "record-b",
+    });
+    const generationBeforeDataCollection = realConsoleApi.getApiBaseInfoGeneration();
+
+    // DataCollection switches consoleApi to another project without touching CoreData generation.
+    const otherProject = {
+      warehouseId: "warehouse-dc",
+      projectId: "project-dc",
+    };
+    await expect(realConsoleApi.setApiBaseInfo(otherProject)).resolves.toBe(true);
+    expect(realConsoleApi.getApiBaseInfoGeneration()).toBeGreaterThan(
+      generationBeforeDataCollection,
+    );
+
+    // Resolving the deferred getTask must detect the generation change and abort.
+    taskGate.resolve();
+    await expect(recordSelection).resolves.toBe(false);
+
+    expect(setFocusedTask).not.toHaveBeenCalled();
+    expect(setShowtUrlKey).not.toHaveBeenCalled();
+    expect(realConsoleApi.getApiBaseInfo()).toEqual(otherProject);
+  });
 });
