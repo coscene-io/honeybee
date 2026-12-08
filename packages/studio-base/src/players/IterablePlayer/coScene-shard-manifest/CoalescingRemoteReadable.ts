@@ -61,6 +61,7 @@ type ActiveFetch = {
 type ActiveUrlRefresh = {
   generation: number;
   failedUrl: string;
+  abortController: AbortController;
   promise: Promise<string>;
   waiters: number;
   settled: boolean;
@@ -73,8 +74,10 @@ export type CoalescingRemoteReadableOptions = {
   /**
    * Optional single-flight URL refresher invoked once when a Range request receives HTTP 401/403
    * (e.g., when a pre-signed object-storage URL expires during a long playback session).
+   * Receives an `AbortSignal` that aborts if all waiting reads cancel, the readable aborts, or
+   * `refreshUrlTimeoutMs` elapses.
    */
-  refreshUrl?: () => Promise<string>;
+  refreshUrl?: (signal: AbortSignal) => Promise<string>;
   /**
    * Maximum time in milliseconds to wait for an in-flight `refreshUrl()` call before abandoning it
    * so subsequent requests can initiate a fresh refresh attempt. Defaults to 10_000 ms.
@@ -94,7 +97,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
   #readAhead: bigint;
   #fileSize: bigint;
   #abortSignal?: AbortSignal;
-  #refreshUrl?: () => Promise<string>;
+  #refreshUrl?: (signal: AbortSignal) => Promise<string>;
   #refreshUrlTimeoutMs: number;
   #contentRangeValidation: "strict" | "if-present";
   #refreshGeneration = 0;
@@ -151,9 +154,16 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       );
     }
 
-    // Active window covers this read?
+    // Active window covers this read? Never reuse a failed or aborted window so retries at the
+    // same offset can trigger a fresh URL refresh / range fetch.
     const active = this.#active;
-    if (active != undefined && offset >= active.offset && offset + size <= active.end) {
+    if (
+      active != undefined &&
+      active.error == undefined &&
+      !active.abortController.signal.aborted &&
+      offset >= active.offset &&
+      offset + size <= active.end
+    ) {
       const localStart = Number(offset - active.offset);
       const neededBytes = localStart + Number(size);
       await waitForBytes(active, neededBytes);
@@ -166,6 +176,9 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     // turn an internal cache miss into an AbortError.
     if (active != undefined && !active.done && active.waiters.length === 0) {
       active.abortController.abort();
+      if (this.#active === active) {
+        this.#active = undefined;
+      }
     }
 
     const requested = size > this.#readAhead ? size : this.#readAhead;
@@ -228,6 +241,11 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       contentRangeValidation: this.#contentRangeValidation,
       signal: abortController.signal,
       state,
+      onFailure: () => {
+        if (this.#active === state) {
+          this.#active = undefined;
+        }
+      },
     });
     return state;
   }
@@ -248,6 +266,20 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     if (entry == undefined) {
       const generation = ++this.#refreshGeneration;
       const refresher = this.#refreshUrl;
+      const refreshAbortController = new AbortController();
+      const externalAbortSignal = this.#abortSignal;
+      let onExternalAbort: (() => void) | undefined;
+      if (externalAbortSignal != undefined) {
+        onExternalAbort = () => {
+          refreshAbortController.abort();
+        };
+        if (externalAbortSignal.aborted) {
+          refreshAbortController.abort();
+        } else {
+          externalAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const cancelTimeout = () => {
         if (timeoutId != undefined) {
@@ -259,6 +291,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       const nextEntry: ActiveUrlRefresh = {
         generation,
         failedUrl,
+        abortController: refreshAbortController,
         promise: Promise.resolve(""),
         waiters: 0,
         settled: false,
@@ -266,8 +299,8 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       };
 
       const rawRefreshPromise = (async () => {
-        const nextUrl = await refresher();
-        if (isAborted(this.#abortSignal)) {
+        const nextUrl = await refresher(refreshAbortController.signal);
+        if (isAborted(this.#abortSignal) || isAborted(refreshAbortController.signal)) {
           throw abortError();
         }
         if (typeof nextUrl !== "string" || nextUrl.trim().length === 0) {
@@ -293,6 +326,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
                 this.#refreshGeneration++;
                 this.#activeRefresh = undefined;
               }
+              refreshAbortController.abort();
               reject(new Error(`URL refresh timed out after ${this.#refreshUrlTimeoutMs}ms`));
             }, this.#refreshUrlTimeoutMs);
           }),
@@ -302,6 +336,9 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       const boundedPromise = race(racers).finally(() => {
         nextEntry.settled = true;
         cancelTimeout();
+        if (externalAbortSignal != undefined && onExternalAbort != undefined) {
+          externalAbortSignal.removeEventListener("abort", onExternalAbort);
+        }
         if (this.#activeRefresh === nextEntry) {
           this.#activeRefresh = undefined;
         }
@@ -323,6 +360,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
         entry.cancelTimeout();
         this.#refreshGeneration++;
         this.#activeRefresh = undefined;
+        entry.abortController.abort();
       }
     }
   }
@@ -461,6 +499,7 @@ type RunFetchArgs = {
   contentRangeValidation: "strict" | "if-present";
   signal: AbortSignal;
   state: ActiveFetch;
+  onFailure: () => void;
 };
 
 async function runFetch({
@@ -474,6 +513,7 @@ async function runFetch({
   contentRangeValidation,
   signal,
   state,
+  onFailure,
 }: RunFetchArgs): Promise<void> {
   try {
     let url = getUrl();
@@ -580,6 +620,7 @@ async function runFetch({
     notifyWaiters(state);
   } catch (err) {
     state.error = err;
+    onFailure();
     notifyWaiters(state);
   } finally {
     if (state.externalAbortSignal != undefined && state.externalAbortHandler != undefined) {

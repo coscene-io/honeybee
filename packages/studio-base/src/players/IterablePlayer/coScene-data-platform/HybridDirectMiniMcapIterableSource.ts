@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import * as Comlink from "@coscene-io/comlink";
-import { McapIndexedReader, McapTypes } from "@mcap/core";
+import { McapByteReader, McapIndexedReader, McapTypes, parseRecord } from "@mcap/core";
 import race from "race-as-promised";
 
 import Logger from "@foxglove/log";
@@ -204,7 +204,59 @@ type ChunkTimeInterval = {
   end: bigint;
 };
 
-function collectTopicMessageCounts(reader: McapIndexedReader, label: string): Map<string, bigint> {
+const MAX_MESSAGE_INDEX_VERIFY_CHUNKS = 32;
+const MAX_MESSAGE_INDEX_READ_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
+
+function collectTopicChunkIndexes(
+  reader: McapIndexedReader,
+  label: string,
+): {
+  chunksByTopic: Map<string, McapTypes.TypedMcapRecords["ChunkIndex"][]>;
+  channelsSeenInChunks: Set<number>;
+} {
+  const topicByChannelId = new Map<number, string>();
+  for (const channel of reader.channelsById.values()) {
+    topicByChannelId.set(channel.id, channel.topic);
+  }
+  const chunksByTopic = new Map<string, McapTypes.TypedMcapRecords["ChunkIndex"][]>();
+  const channelsSeenInChunks = new Set<number>();
+  for (const chunk of reader.chunkIndexes) {
+    if (chunk.messageIndexOffsets.size === 0) {
+      throw new Error(
+        `${label} chunk [${chunk.messageStartTime}, ${chunk.messageEndTime}] is missing per-channel messageIndexOffsets needed to verify shared-topic coverage`,
+      );
+    }
+    const seenTopicsInChunk = new Set<string>();
+    for (const channelId of chunk.messageIndexOffsets.keys()) {
+      channelsSeenInChunks.add(channelId);
+      const topic = topicByChannelId.get(channelId);
+      if (topic == undefined) {
+        throw new Error(
+          `${label} chunk [${chunk.messageStartTime}, ${chunk.messageEndTime}] references unknown channel ${channelId}`,
+        );
+      }
+      if (seenTopicsInChunk.has(topic)) {
+        continue;
+      }
+      seenTopicsInChunk.add(topic);
+      let list = chunksByTopic.get(topic);
+      if (list == undefined) {
+        list = [];
+        chunksByTopic.set(topic, list);
+      }
+      list.push(chunk);
+    }
+  }
+  return { chunksByTopic, channelsSeenInChunks };
+}
+
+function collectSharedTopicMessageCounts(
+  reader: McapIndexedReader,
+  sharedTopicNames: ReadonlySet<string>,
+  chunksByTopic: ReadonlyMap<string, McapTypes.TypedMcapRecords["ChunkIndex"][]>,
+  channelsSeenInChunks: ReadonlySet<number>,
+  label: string,
+): Map<string, bigint> {
   const statistics = reader.statistics;
   if (statistics == undefined) {
     throw new Error(
@@ -216,148 +268,279 @@ function collectTopicMessageCounts(reader: McapIndexedReader, label: string): Ma
       `${label} statistics summary omits channelMessageCounts needed to verify shared-topic coverage`,
     );
   }
+
   const countsByTopic = new Map<string, bigint>();
   for (const channel of reader.channelsById.values()) {
-    const count = statistics.channelMessageCounts.get(channel.id) ?? 0n;
+    if (!sharedTopicNames.has(channel.topic)) {
+      continue;
+    }
+    const count = statistics.channelMessageCounts.get(channel.id);
+    if (count == undefined || count < 0n) {
+      throw new Error(
+        `${label} statistics.channelMessageCounts is missing explicit count for shared channel ${channel.id} (topic "${channel.topic}")`,
+      );
+    }
+    const appearsInChunks = channelsSeenInChunks.has(channel.id);
+    if (count > 0n && !appearsInChunks) {
+      throw new Error(
+        `${label} statistics reports ${count} messages for shared channel ${channel.id} (topic "${channel.topic}") without indexed chunks`,
+      );
+    }
+    if (count === 0n && appearsInChunks) {
+      throw new Error(
+        `${label} statistics reports 0 messages for shared channel ${channel.id} (topic "${channel.topic}") despite indexed chunk entries`,
+      );
+    }
     countsByTopic.set(channel.topic, (countsByTopic.get(channel.topic) ?? 0n) + count);
   }
+
+  for (const topicName of sharedTopicNames) {
+    const count = countsByTopic.get(topicName);
+    if (count == undefined) {
+      throw new Error(`${label} is missing channel message count for shared topic "${topicName}"`);
+    }
+    const topicChunks = chunksByTopic.get(topicName) ?? [];
+    if (count > 0n && topicChunks.length === 0) {
+      throw new Error(
+        `${label} reports ${count} messages for shared topic "${topicName}" without indexed chunks`,
+      );
+    }
+  }
+
   return countsByTopic;
 }
 
-function collectTopicChunkIntervals(
-  reader: McapIndexedReader,
-  label: string,
-): Map<string, ChunkTimeInterval[]> {
-  const topicByChannelId = new Map<number, string>();
-  for (const channel of reader.channelsById.values()) {
-    topicByChannelId.set(channel.id, channel.topic);
+function mergeChunkIntervals(
+  chunks: readonly McapTypes.TypedMcapRecords["ChunkIndex"][],
+): ChunkTimeInterval[] {
+  if (chunks.length === 0) {
+    return [];
   }
-  const chunksByTopic = new Map<string, ChunkTimeInterval[]>();
-  for (const chunk of reader.chunkIndexes) {
-    if (chunk.messageIndexOffsets.size === 0) {
-      throw new Error(
-        `${label} chunk [${chunk.messageStartTime}, ${chunk.messageEndTime}] is missing per-channel messageIndexOffsets needed to verify shared-topic coverage`,
-      );
-    }
-    const seenTopicsInChunk = new Set<string>();
-    for (const channelId of chunk.messageIndexOffsets.keys()) {
-      const topic = topicByChannelId.get(channelId);
-      if (topic == undefined || seenTopicsInChunk.has(topic)) {
-        continue;
+  const sorted = chunks
+    .map((chunk) => ({ start: chunk.messageStartTime, end: chunk.messageEndTime }))
+    .sort((a, b) =>
+      a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0,
+    );
+  const merged: ChunkTimeInterval[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const current = sorted[i]!;
+    const last = merged[merged.length - 1]!;
+    if (current.start <= last.end) {
+      if (current.end > last.end) {
+        last.end = current.end;
       }
-      seenTopicsInChunk.add(topic);
-      let list = chunksByTopic.get(topic);
-      if (list == undefined) {
-        list = [];
-        chunksByTopic.set(topic, list);
-      }
-      list.push({ start: chunk.messageStartTime, end: chunk.messageEndTime });
+    } else {
+      merged.push(current);
     }
   }
-  return chunksByTopic;
+  return merged;
 }
 
-function validateSharedTopicCoverage(
-  miniReader: McapIndexedReader,
-  rawReader: McapIndexedReader,
-  sharedTopicNames: ReadonlySet<string>,
-): void {
+function collectTopicChannelIds(reader: McapIndexedReader, topicName: string): Set<number> {
+  const ids = new Set<number>();
+  for (const channel of reader.channelsById.values()) {
+    if (channel.topic === topicName) {
+      ids.add(channel.id);
+    }
+  }
+  return ids;
+}
+
+async function readChunkTopicTimestamps(
+  readable: McapTypes.IReadable,
+  chunkIndex: McapTypes.TypedMcapRecords["ChunkIndex"],
+  targetChannelIds: ReadonlySet<number>,
+  label: string,
+): Promise<bigint[]> {
+  if (chunkIndex.messageIndexLength === 0n || chunkIndex.messageIndexOffsets.size === 0) {
+    throw new Error(
+      `${label} chunk [${chunkIndex.messageStartTime}, ${chunkIndex.messageEndTime}] has no MessageIndex records`,
+    );
+  }
+  let minOffset: bigint | undefined;
+  let relevantMinOffset: bigint | undefined;
+  for (const [channelId, offset] of chunkIndex.messageIndexOffsets) {
+    if (minOffset == undefined || offset < minOffset) {
+      minOffset = offset;
+    }
+    if (targetChannelIds.has(channelId)) {
+      if (relevantMinOffset == undefined || offset < relevantMinOffset) {
+        relevantMinOffset = offset;
+      }
+    }
+  }
+  if (minOffset == undefined || relevantMinOffset == undefined) {
+    return [];
+  }
+  const endOffset = minOffset + chunkIndex.messageIndexLength;
+  const length = endOffset - relevantMinOffset;
+  if (length <= 0n || length > BigInt(MAX_MESSAGE_INDEX_READ_BYTES)) {
+    throw new Error(
+      `${label} chunk MessageIndex section size (${length} bytes) exceeds verification limit`,
+    );
+  }
+  const bytes = await readable.read(relevantMinOffset, length);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const byteReader = new McapByteReader(view);
+  const timestamps: bigint[] = [];
+  let record: McapTypes.TypedMcapRecord | undefined;
+  while ((record = parseRecord(byteReader, true)) != undefined) {
+    if (record.type === "MessageIndex" && targetChannelIds.has(record.channelId)) {
+      for (const [logTime] of record.records) {
+        timestamps.push(logTime);
+      }
+    }
+  }
+  if (byteReader.bytesRemaining() !== 0) {
+    throw new Error(
+      `${label} chunk MessageIndex section had ${byteReader.bytesRemaining()} trailing bytes`,
+    );
+  }
+  return timestamps;
+}
+
+async function collectExactTopicTimestamps(
+  readable: McapTypes.IReadable,
+  chunks: readonly McapTypes.TypedMcapRecords["ChunkIndex"][],
+  targetChannelIds: ReadonlySet<number>,
+  label: string,
+): Promise<bigint[]> {
+  const perChunk = await Promise.all(
+    chunks.map(
+      async (chunk) => await readChunkTopicTimestamps(readable, chunk, targetChannelIds, label),
+    ),
+  );
+  const timestamps = perChunk.flat();
+  timestamps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return timestamps;
+}
+
+async function validateSharedTopicCoverage(args: {
+  miniReader: McapIndexedReader;
+  miniReadable: McapTypes.IReadable;
+  rawReader: McapIndexedReader;
+  rawReadable: McapTypes.IReadable;
+  sharedTopicNames: ReadonlySet<string>;
+}): Promise<void> {
+  const { miniReader, miniReadable, rawReader, rawReadable, sharedTopicNames } = args;
   if (sharedTopicNames.size === 0) {
     return;
   }
 
-  const miniCountsByTopic = collectTopicMessageCounts(miniReader, "Mini MCAP");
-  const rawCountsByTopic = collectTopicMessageCounts(rawReader, "Paired raw MCAP");
-  const miniChunksByTopic = collectTopicChunkIntervals(miniReader, "Mini MCAP");
-  const rawChunksByTopic = collectTopicChunkIntervals(rawReader, "Paired raw MCAP");
+  const miniIndex = collectTopicChunkIndexes(miniReader, "Mini MCAP");
+  const rawIndex = collectTopicChunkIndexes(rawReader, "Paired raw MCAP");
+  const miniCountsByTopic = collectSharedTopicMessageCounts(
+    miniReader,
+    sharedTopicNames,
+    miniIndex.chunksByTopic,
+    miniIndex.channelsSeenInChunks,
+    "Mini MCAP",
+  );
+  const rawCountsByTopic = collectSharedTopicMessageCounts(
+    rawReader,
+    sharedTopicNames,
+    rawIndex.chunksByTopic,
+    rawIndex.channelsSeenInChunks,
+    "Paired raw MCAP",
+  );
 
   for (const topicName of sharedTopicNames) {
-    const rawCount = rawCountsByTopic.get(topicName) ?? 0n;
-    const miniCount = miniCountsByTopic.get(topicName) ?? 0n;
-    if (miniCount < rawCount) {
+    const rawCount = rawCountsByTopic.get(topicName)!;
+    const miniCount = miniCountsByTopic.get(topicName)!;
+    if (miniCount !== rawCount) {
       throw new Error(
-        `Shared topic "${topicName}" has fewer messages in mini.mcap (${miniCount}) than in raw .mcap (${rawCount})`,
+        `Shared topic "${topicName}" message count mismatch between mini.mcap (${miniCount}) and raw .mcap (${rawCount})`,
       );
     }
 
-    const rawChunks = rawChunksByTopic.get(topicName) ?? [];
-    if (rawChunks.length === 0) {
-      if (rawCount > 0n) {
-        throw new Error(
-          `Paired raw MCAP reports ${rawCount} messages for shared topic "${topicName}" without indexed chunks`,
-        );
-      }
+    const rawChunks = rawIndex.chunksByTopic.get(topicName) ?? [];
+    if (rawCount === 0n && rawChunks.length === 0) {
       continue;
     }
 
-    const miniChunks = miniChunksByTopic.get(topicName) ?? [];
-    const firstMiniChunk = miniChunks[0];
-    if (firstMiniChunk == undefined) {
+    const miniChunks = miniIndex.chunksByTopic.get(topicName) ?? [];
+    const miniMerged = mergeChunkIntervals(miniChunks);
+    const firstMiniInterval = miniMerged[0];
+    const lastMiniInterval = miniMerged[miniMerged.length - 1];
+    if (firstMiniInterval == undefined || lastMiniInterval == undefined) {
       throw new Error(
         `Paired mini.mcap has no indexed chunks covering shared topic "${topicName}"`,
       );
     }
 
-    let miniTopicStart = firstMiniChunk.start;
-    let miniTopicEnd = firstMiniChunk.end;
-    for (const miniChunk of miniChunks) {
-      if (miniChunk.start < miniTopicStart) {
-        miniTopicStart = miniChunk.start;
+    const miniTopicStart = firstMiniInterval.start;
+    const miniTopicEnd = lastMiniInterval.end;
+    let needsMessageIndexVerification = false;
+
+    for (const rawChunk of rawChunks) {
+      if (rawChunk.messageStartTime < miniTopicStart || rawChunk.messageEndTime > miniTopicEnd) {
+        throw new Error(
+          `Paired mini.mcap time range [${miniTopicStart}, ${miniTopicEnd}] for shared topic "${topicName}" does not cover shared-topic raw chunk [${rawChunk.messageStartTime}, ${rawChunk.messageEndTime}]`,
+        );
       }
-      if (miniChunk.end > miniTopicEnd) {
-        miniTopicEnd = miniChunk.end;
+      const overlapsMiniInterval = miniMerged.some(
+        (interval) =>
+          interval.start <= rawChunk.messageEndTime && interval.end >= rawChunk.messageStartTime,
+      );
+      if (!overlapsMiniInterval) {
+        throw new Error(
+          `Paired mini.mcap chunks for shared topic "${topicName}" have an internal gap and do not cover shared-topic raw chunk [${rawChunk.messageStartTime}, ${rawChunk.messageEndTime}]`,
+        );
+      }
+      const strictlyContainedInSingleMiniInterval = miniMerged.some(
+        (interval) =>
+          interval.start <= rawChunk.messageStartTime && interval.end >= rawChunk.messageEndTime,
+      );
+      if (!strictlyContainedInSingleMiniInterval) {
+        // Raw chunk straddles a gap between disjoint mini chunks (e.g., valid re-chunking or an
+        // equal-count internal gap). Verify exact per-message timestamps via MessageIndex records.
+        needsMessageIndexVerification = true;
       }
     }
 
-    for (const rawChunk of rawChunks) {
-      if (rawChunk.start < miniTopicStart || rawChunk.end > miniTopicEnd) {
+    if (needsMessageIndexVerification) {
+      if (rawChunks.length + miniChunks.length > MAX_MESSAGE_INDEX_VERIFY_CHUNKS) {
         throw new Error(
-          `Paired mini.mcap time range [${miniTopicStart}, ${miniTopicEnd}] for shared topic "${topicName}" does not cover shared-topic raw chunk [${rawChunk.start}, ${rawChunk.end}]`,
+          `Shared topic "${topicName}" spans disjoint mini.mcap chunk gaps across ${
+            rawChunks.length + miniChunks.length
+          } chunks and cannot be verified within summary budget`,
         );
       }
-      const overlapsMiniChunk = miniChunks.some(
-        (miniChunk) => miniChunk.start <= rawChunk.end && miniChunk.end >= rawChunk.start,
-      );
-      if (!overlapsMiniChunk) {
+      const miniChannelIds = collectTopicChannelIds(miniReader, topicName);
+      const rawChannelIds = collectTopicChannelIds(rawReader, topicName);
+      const [miniTimestamps, rawTimestamps] = await Promise.all([
+        collectExactTopicTimestamps(miniReadable, miniChunks, miniChannelIds, "Mini MCAP"),
+        collectExactTopicTimestamps(rawReadable, rawChunks, rawChannelIds, "Paired raw MCAP"),
+      ]);
+      if (
+        rawTimestamps.length !== miniTimestamps.length ||
+        BigInt(rawTimestamps.length) !== rawCount
+      ) {
         throw new Error(
-          `Paired mini.mcap chunks for shared topic "${topicName}" have an internal gap and do not cover shared-topic raw chunk [${rawChunk.start}, ${rawChunk.end}]`,
+          `Shared topic "${topicName}" MessageIndex timestamp count mismatch (mini=${miniTimestamps.length}, raw=${rawTimestamps.length}, expected=${rawCount})`,
         );
+      }
+      for (let i = 0; i < rawTimestamps.length; i++) {
+        if (rawTimestamps[i] !== miniTimestamps[i]) {
+          throw new Error(
+            `Shared topic "${topicName}" MessageIndex timestamps in mini.mcap do not match raw .mcap at index ${i} (mini=${miniTimestamps[i]}, raw=${rawTimestamps[i]})`,
+          );
+        }
       }
     }
   }
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function extractInitProblemsByTopic(
   problems: readonly PlayerProblem[],
-  rawOnlyTopicNames: ReadonlySet<string>,
 ): Map<string, PlayerProblem> {
   const byTopic = new Map<string, PlayerProblem>();
   for (const problem of problems) {
-    if (problem.severity !== "error") {
+    if (problem.severity !== "error" || problem.topic == undefined || problem.topic.length === 0) {
       continue;
     }
-    const missingSchemaMatch = /^Missing schema for (.+)$/.exec(problem.message);
-    if (missingSchemaMatch?.[1] != undefined) {
-      byTopic.set(missingSchemaMatch[1], problem);
-      continue;
-    }
-    const parseSchemaMatch = /^Failed to parse schema for topic (.+)$/.exec(problem.message);
-    if (parseSchemaMatch?.[1] != undefined) {
-      byTopic.set(parseSchemaMatch[1], problem);
-      continue;
-    }
-    for (const topicName of rawOnlyTopicNames) {
-      if (byTopic.has(topicName)) {
-        continue;
-      }
-      const pattern = new RegExp(`(?:^|[\\s"'(\\[,])${escapeRegExp(topicName)}(?:$|[\\s"')\\],:])`);
-      if (pattern.test(problem.message)) {
-        byTopic.set(topicName, problem);
-      }
+    if (!byTopic.has(problem.topic)) {
+      byTopic.set(problem.topic, problem);
     }
   }
   return byTopic;
@@ -380,9 +563,12 @@ type ActiveBackfillRun = {
 };
 
 export type HybridDirectMiniMcapWorkerCallbacks = {
-  ensureSyncMedia: () => Promise<void>;
-  refreshMiniUrl: () => Promise<string>;
-  refreshPairedRawUrl: () => Promise<string>;
+  ensureSyncMedia: (requestId?: string) => Promise<void>;
+  cancelSyncMedia: (requestId: string) => void;
+  refreshMiniUrl: (requestId?: string) => Promise<string>;
+  cancelRefreshMiniUrl: (requestId: string) => void;
+  refreshPairedRawUrl: (requestId?: string) => Promise<string>;
+  cancelRefreshPairedRawUrl: (requestId: string) => void;
   reportProblem: (id: string, problem: PlayerProblem | undefined) => void;
 };
 
@@ -403,8 +589,8 @@ export type HybridDirectMiniMcapIterableSourceOptions = {
   rawStreamTimeoutMs?: number;
   createRawFallbackSource?: (hooks?: RawFallbackSourceHooks) => IIterableSource;
   ensureSyncMedia?: (abortSignal?: AbortSignal) => Promise<void>;
-  refreshMiniUrl?: () => Promise<string>;
-  refreshPairedRawUrl?: () => Promise<string>;
+  refreshMiniUrl?: (abortSignal?: AbortSignal) => Promise<string>;
+  refreshPairedRawUrl?: (abortSignal?: AbortSignal) => Promise<string>;
   reportProblem?: (id: string, problem: PlayerProblem | undefined) => void;
   onTerminate?: () => void | Promise<void>;
 };
@@ -435,12 +621,13 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
   readonly #rawStreamTimeoutMs: number;
   readonly #createRawFallbackSource?: (hooks?: RawFallbackSourceHooks) => IIterableSource;
   readonly #ensureSyncMedia?: (abortSignal?: AbortSignal) => Promise<void>;
-  readonly #refreshMiniUrl?: () => Promise<string>;
-  readonly #refreshPairedRawUrl?: () => Promise<string>;
+  readonly #refreshMiniUrl?: (abortSignal?: AbortSignal) => Promise<string>;
+  readonly #refreshPairedRawUrl?: (abortSignal?: AbortSignal) => Promise<string>;
   readonly #reportProblem?: (id: string, problem: PlayerProblem | undefined) => void;
   readonly #onTerminate?: () => void | Promise<void>;
 
   #miniSource?: DeserializingIterableSource;
+  #miniAbortController?: AbortController;
   #miniTopicNames = new Set<string>();
   #rawOnlyTopicNames = new Set<string>();
 
@@ -473,6 +660,16 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
     const miniInitAbortController = new AbortController();
     const rawAbortController = new AbortController();
+    this.#miniAbortController = miniInitAbortController;
+
+    const rawTimeoutState = { timedOut: false };
+    let rawTimeoutId: ReturnType<typeof setTimeout> | undefined;
+    if (this.#pairedRawFile != undefined && this.#rawSummaryTimeoutMs > 0) {
+      rawTimeoutId = setTimeout(() => {
+        rawTimeoutState.timedOut = true;
+        rawAbortController.abort();
+      }, this.#rawSummaryTimeoutMs);
+    }
 
     const miniPromise = this.#initializeMiniSource(
       decompressHandlers,
@@ -480,16 +677,30 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     );
     const rawSummaryPromise =
       this.#pairedRawFile != undefined
-        ? this.#discoverRawSummary(this.#pairedRawFile, decompressHandlers, rawAbortController)
+        ? this.#discoverRawSummary(
+            this.#pairedRawFile,
+            decompressHandlers,
+            rawAbortController.signal,
+            rawTimeoutState,
+          )
         : Promise.resolve(undefined);
 
-    let miniResult: { reader: McapIndexedReader; init: Initalization };
-    let rawSummary: { reader: McapIndexedReader; init: Initalization } | undefined;
+    let miniResult: {
+      reader: McapIndexedReader;
+      readable: CoalescingRemoteReadable;
+      init: Initalization;
+    };
+    let rawSummary:
+      | { reader: McapIndexedReader; readable: CoalescingRemoteReadable; init: Initalization }
+      | undefined;
     try {
       // Fail fast if either primary mini.mcap OR paired raw.mcap summary discovery fails:
       // never silently drop raw-only topics on a paired record.
       [miniResult, rawSummary] = await Promise.all([miniPromise, rawSummaryPromise]);
     } catch (error) {
+      if (rawTimeoutId != undefined) {
+        clearTimeout(rawTimeoutId);
+      }
       miniInitAbortController.abort();
       rawAbortController.abort();
       void miniPromise.catch(() => {});
@@ -497,7 +708,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       throw error;
     }
 
-    const { reader: miniReader, init: miniInit } = miniResult;
+    const { reader: miniReader, readable: miniReadable, init: miniInit } = miniResult;
     const miniTopicsByName = new Map<string, TopicWithDecodingInfo>();
     for (const topic of miniInit.topics) {
       miniTopicsByName.set(topic.name, topic);
@@ -518,106 +729,131 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     let start: Time = miniInit.start;
     let end: Time = miniInit.end;
 
-    if (rawSummary != undefined) {
-      const { reader: rawReader, init: rawInit } = rawSummary;
+    try {
+      if (rawSummary != undefined) {
+        const { reader: rawReader, readable: rawReadable, init: rawInit } = rawSummary;
 
-      // Fail closed if McapIndexedIterableSource encountered any schema/channel errors on raw.mcap
-      // so broken-schema raw-only topics are never silently dropped from the topic catalog.
-      const rawErrorProblem = rawInit.problems.find((problem) => problem.severity === "error");
-      if (rawErrorProblem != undefined) {
-        throw new Error(`Paired raw MCAP has initialization error: ${rawErrorProblem.message}`);
-      }
-
-      const parsedRawTopicNames = new Set(rawInit.topics.map((topic) => topic.name));
-      for (const channel of rawReader.channelsById.values()) {
-        if (!parsedRawTopicNames.has(channel.topic)) {
-          throw new Error(
-            `Paired raw MCAP channel ${channel.id} (topic "${channel.topic}") was skipped during schema parsing`,
-          );
+        // Fail closed if McapIndexedIterableSource encountered any schema/channel errors on raw.mcap
+        // so broken-schema raw-only topics are never silently dropped from the topic catalog.
+        const rawErrorProblem = rawInit.problems.find((problem) => problem.severity === "error");
+        if (rawErrorProblem != undefined) {
+          throw new Error(`Paired raw MCAP has initialization error: ${rawErrorProblem.message}`);
         }
-      }
 
-      // Compare every channel (including duplicates and raw schema.data bytes) for all shared topics.
-      const miniChannelDefsByTopic = collectChannelDefinitionsByTopic(miniReader, "Mini MCAP");
-      const rawChannelDefsByTopic = collectChannelDefinitionsByTopic(rawReader, "Paired raw MCAP");
-
-      for (const [topicName, rawDefs] of rawChannelDefsByTopic) {
-        const miniDefs = miniChannelDefsByTopic.get(topicName);
-        if (miniDefs == undefined) {
-          continue;
-        }
-        const canonical = miniDefs[0];
-        if (canonical == undefined) {
-          throw new Error(`Mini MCAP has no channel definition for shared topic "${topicName}"`);
-        }
-        for (const miniDef of miniDefs) {
-          if (!channelDefinitionsEqual(canonical, miniDef)) {
+        const parsedRawTopicNames = new Set(rawInit.topics.map((topic) => topic.name));
+        for (const channel of rawReader.channelsById.values()) {
+          if (!parsedRawTopicNames.has(channel.topic)) {
             throw new Error(
-              `Mini MCAP has conflicting duplicate channels on shared topic "${topicName}"`,
+              `Paired raw MCAP channel ${channel.id} (topic "${channel.topic}") was skipped during schema parsing`,
             );
           }
         }
-        for (const rawDef of rawDefs) {
-          if (!channelDefinitionsEqual(canonical, rawDef)) {
-            throw new Error(
-              `Shared topic "${topicName}" has incompatible channel/schema definition between mini.mcap and raw .mcap (channel ${rawDef.channelId})`,
-            );
+
+        // Compare every channel (including duplicates and raw schema.data bytes) for all shared topics.
+        const miniChannelDefsByTopic = collectChannelDefinitionsByTopic(miniReader, "Mini MCAP");
+        const rawChannelDefsByTopic = collectChannelDefinitionsByTopic(
+          rawReader,
+          "Paired raw MCAP",
+        );
+
+        for (const [topicName, rawDefs] of rawChannelDefsByTopic) {
+          const miniDefs = miniChannelDefsByTopic.get(topicName);
+          if (miniDefs == undefined) {
+            continue;
+          }
+          const canonical = miniDefs[0];
+          if (canonical == undefined) {
+            throw new Error(`Mini MCAP has no channel definition for shared topic "${topicName}"`);
+          }
+          for (const miniDef of miniDefs) {
+            if (!channelDefinitionsEqual(canonical, miniDef)) {
+              throw new Error(
+                `Mini MCAP has conflicting duplicate channels on shared topic "${topicName}"`,
+              );
+            }
+          }
+          for (const rawDef of rawDefs) {
+            if (!channelDefinitionsEqual(canonical, rawDef)) {
+              throw new Error(
+                `Shared topic "${topicName}" has incompatible channel/schema definition between mini.mcap and raw .mcap (channel ${rawDef.channelId})`,
+              );
+            }
           }
         }
-      }
 
-      // Verify conservative per-topic coverage for all shared topics: require statistics
-      // channelMessageCounts and per-channel chunk messageIndexOffsets, verify mini.mcap has at
-      // least as many messages as raw.mcap for every shared topic, and verify every shared-topic
-      // raw chunk lies within mini.mcap's per-topic time span and overlaps a mini.mcap chunk for
-      // that same topic. Only chunks containing exclusively raw-only topics may extend the timeline.
-      const sharedTopicNames = new Set<string>();
-      for (const topicName of rawChannelDefsByTopic.keys()) {
-        if (this.#miniTopicNames.has(topicName)) {
-          sharedTopicNames.add(topicName);
-        }
-      }
-      validateSharedTopicCoverage(miniReader, rawReader, sharedTopicNames);
-
-      for (const rawTopic of rawInit.topics) {
-        if (this.#miniTopicNames.has(rawTopic.name)) {
-          continue;
-        }
-        if (this.#rawOnlyTopicNames.has(rawTopic.name)) {
-          continue;
-        }
-
-        this.#rawOnlyTopicNames.add(rawTopic.name);
-        topics.push(rawTopic);
-
-        const rawStats = rawInit.topicStats.get(rawTopic.name);
-        if (rawStats != undefined) {
-          topicStats.set(rawTopic.name, rawStats);
-        }
-
-        const rawPublishers = rawInit.publishersByTopic.get(rawTopic.name);
-        if (rawPublishers != undefined) {
-          publishersByTopic.set(rawTopic.name, new Set(rawPublishers));
-        }
-      }
-
-      if (this.#rawOnlyTopicNames.size > 0) {
-        for (const [name, datatype] of rawInit.datatypes) {
-          if (!datatypes.has(name)) {
-            datatypes.set(name, datatype);
+        // Verify strict per-topic coverage for all shared topics: require explicit
+        // channelMessageCounts and exact message count equality, check strict interval containment
+        // on the fast path (zero extra Range reads), and verify exact MessageIndex timestamp
+        // equality whenever a raw chunk straddles a gap between disjoint mini chunks.
+        const sharedTopicNames = new Set<string>();
+        for (const topicName of rawChannelDefsByTopic.keys()) {
+          if (this.#miniTopicNames.has(topicName)) {
+            sharedTopicNames.add(topicName);
           }
         }
-        if (compare(rawInit.start, start) < 0) {
-          start = rawInit.start;
+        await validateSharedTopicCoverage({
+          miniReader,
+          miniReadable,
+          rawReader,
+          rawReadable,
+          sharedTopicNames,
+        });
+
+        for (const rawTopic of rawInit.topics) {
+          if (this.#miniTopicNames.has(rawTopic.name)) {
+            continue;
+          }
+          if (this.#rawOnlyTopicNames.has(rawTopic.name)) {
+            continue;
+          }
+
+          this.#rawOnlyTopicNames.add(rawTopic.name);
+          topics.push(rawTopic);
+
+          const rawStats = rawInit.topicStats.get(rawTopic.name);
+          if (rawStats != undefined) {
+            topicStats.set(rawTopic.name, rawStats);
+          }
+
+          const rawPublishers = rawInit.publishersByTopic.get(rawTopic.name);
+          if (rawPublishers != undefined) {
+            publishersByTopic.set(rawTopic.name, new Set(rawPublishers));
+          }
         }
-        if (compare(rawInit.end, end) > 0) {
-          end = rawInit.end;
+
+        if (this.#rawOnlyTopicNames.size > 0) {
+          for (const [name, datatype] of rawInit.datatypes) {
+            if (!datatypes.has(name)) {
+              datatypes.set(name, datatype);
+            }
+          }
+          if (compare(rawInit.start, start) < 0) {
+            start = rawInit.start;
+          }
+          if (compare(rawInit.end, end) > 0) {
+            end = rawInit.end;
+          }
         }
+
+        log.info(
+          `Hybrid mini.mcap ready: ${this.#miniTopicNames.size} mini topics, ${this.#rawOnlyTopicNames.size} raw-only topics discovered from ${this.#pairedRawFile?.displayName ?? "paired raw mcap"}`,
+        );
       }
 
-      log.info(
-        `Hybrid mini.mcap ready: ${this.#miniTopicNames.size} mini topics, ${this.#rawOnlyTopicNames.size} raw-only topics discovered from ${this.#pairedRawFile?.displayName ?? "paired raw mcap"}`,
-      );
+      miniReadable.setReadAheadBytes(computePlaybackReadAheadBytes(this.#miniFile.sizeBytes));
+    } catch (error) {
+      miniInitAbortController.abort();
+      if (rawTimeoutState.timedOut && this.#pairedRawFile != undefined) {
+        throw new Error(
+          `Paired raw MCAP summary discovery timed out after ${this.#rawSummaryTimeoutMs}ms for ${this.#pairedRawFile.displayName}`,
+        );
+      }
+      throw error;
+    } finally {
+      if (rawTimeoutId != undefined) {
+        clearTimeout(rawTimeoutId);
+      }
+      rawAbortController.abort();
     }
 
     return {
@@ -636,7 +872,11 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
   async #initializeMiniSource(
     decompressHandlers: McapTypes.DecompressHandlers,
     initAbortSignal: AbortSignal,
-  ): Promise<{ reader: McapIndexedReader; init: Initalization }> {
+  ): Promise<{
+    reader: McapIndexedReader;
+    readable: CoalescingRemoteReadable;
+    init: Initalization;
+  }> {
     const miniReadable = new CoalescingRemoteReadable(
       this.#miniFile.url,
       INIT_READ_AHEAD_BYTES,
@@ -659,32 +899,29 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       );
     }
 
-    miniReadable.setReadAheadBytes(computePlaybackReadAheadBytes(this.#miniFile.sizeBytes));
-
     const miniMcapSource = new McapIndexedIterableSource(miniReader);
     const miniSource = new DeserializingIterableSource(miniMcapSource);
     const miniInit = await miniSource.initialize();
     this.#miniSource = miniSource;
-    return { reader: miniReader, init: miniInit };
+    return { reader: miniReader, readable: miniReadable, init: miniInit };
   }
 
   async #discoverRawSummary(
     rawFile: HybridDirectMiniMcapFileArg,
     decompressHandlers: McapTypes.DecompressHandlers,
-    abortController: AbortController,
-  ): Promise<{ reader: McapIndexedReader; init: Initalization }> {
-    const timeoutState = { timedOut: false };
-    const timeoutId = setTimeout(() => {
-      timeoutState.timedOut = true;
-      abortController.abort();
-    }, this.#rawSummaryTimeoutMs);
-
+    abortSignal: AbortSignal,
+    timeoutState: { timedOut: boolean },
+  ): Promise<{
+    reader: McapIndexedReader;
+    readable: CoalescingRemoteReadable;
+    init: Initalization;
+  }> {
     try {
       const rawReadable = new CoalescingRemoteReadable(
         rawFile.url,
         INIT_READ_AHEAD_BYTES,
         rawFile.sizeBytes,
-        abortController.signal,
+        abortSignal,
         {
           refreshUrl: this.#refreshPairedRawUrl,
           contentRangeValidation: "strict",
@@ -704,7 +941,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
       const rawMetaSource = new McapIndexedIterableSource(rawReader);
       const rawInit = await rawMetaSource.initialize();
-      return { reader: rawReader, init: rawInit };
+      return { reader: rawReader, readable: rawReadable, init: rawInit };
     } catch (error) {
       if (timeoutState.timedOut) {
         throw new Error(
@@ -712,9 +949,6 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         );
       }
       throw error;
-    } finally {
-      clearTimeout(timeoutId);
-      abortController.abort();
     }
   }
 
@@ -927,10 +1161,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
             throw new Error("Raw-only data-platform initialization was superseded");
           }
           const usableTopics = new Set(initResult.topics.map((topic) => topic.name));
-          const initProblemsByTopic = extractInitProblemsByTopic(
-            initResult.problems,
-            this.#rawOnlyTopicNames,
-          );
+          const initProblemsByTopic = extractInitProblemsByTopic(initResult.problems);
           const state: RawFallbackState = {
             source,
             usableTopics,
@@ -1330,6 +1561,8 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
   public async terminate(): Promise<void> {
     this.#terminated = true;
+    this.#miniAbortController?.abort();
+    this.#miniAbortController = undefined;
     this.#rawFallbackGeneration++;
     this.#rawFallbackPromise = undefined;
     const inFlightAttempts = Array.from(this.#inFlightInitAttempts);
@@ -1395,13 +1628,49 @@ export function initialize(
     return workerConsoleApi;
   };
 
+  let nextCallbackRequestSeq = 0;
+  const invokeCancelable = async <T>(
+    invoke: (requestId: string) => Promise<T>,
+    cancel: ((requestId: string) => Promise<void> | void) | undefined,
+    abortSignal: AbortSignal | undefined,
+    abortMessage: string,
+  ): Promise<T> => {
+    if (isAborted(abortSignal)) {
+      throw abortError();
+    }
+    const requestId = `hybrid-cb-${++nextCallbackRequestSeq}`;
+    let onAbort: (() => void) | undefined;
+    if (abortSignal != undefined && cancel != undefined) {
+      onAbort = () => {
+        void Promise.resolve(cancel(requestId)).catch(() => {});
+      };
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      return await raceWithAbortAndTimeout(invoke(requestId), {
+        abortSignal,
+        timeoutMessage: abortMessage,
+      });
+    } finally {
+      if (abortSignal != undefined && onAbort != undefined) {
+        abortSignal.removeEventListener("abort", onAbort);
+      }
+    }
+  };
+
   const ensureSyncMedia =
     callbacks != undefined
       ? async (abortSignal?: AbortSignal) => {
-          await raceWithAbortAndTimeout(callbacks.ensureSyncMedia(), {
+          await invokeCancelable(
+            async (requestId) => {
+              await callbacks.ensureSyncMedia(requestId);
+            },
+            async (requestId) => {
+              await callbacks.cancelSyncMedia(requestId);
+            },
             abortSignal,
-            timeoutMessage: "syncMedia aborted",
-          });
+            "syncMedia aborted",
+          );
         }
       : canCreateDataPlatformFallback
         ? async (abortSignal?: AbortSignal) => {
@@ -1414,22 +1683,36 @@ export function initialize(
 
   const refreshMiniUrl =
     callbacks != undefined
-      ? async (): Promise<string> => {
-          return await callbacks.refreshMiniUrl();
+      ? async (abortSignal?: AbortSignal): Promise<string> => {
+          return await invokeCancelable(
+            async (requestId) => await callbacks.refreshMiniUrl(requestId),
+            async (requestId) => {
+              await callbacks.cancelRefreshMiniUrl(requestId);
+            },
+            abortSignal,
+            "refreshMiniUrl aborted",
+          );
         }
       : undefined;
 
   const refreshPairedRawUrl =
     callbacks != undefined && hybridConfig.pairedRawFile != undefined
-      ? async (): Promise<string> => {
-          return await callbacks.refreshPairedRawUrl();
+      ? async (abortSignal?: AbortSignal): Promise<string> => {
+          return await invokeCancelable(
+            async (requestId) => await callbacks.refreshPairedRawUrl(requestId),
+            async (requestId) => {
+              await callbacks.cancelRefreshPairedRawUrl(requestId);
+            },
+            abortSignal,
+            "refreshPairedRawUrl aborted",
+          );
         }
       : undefined;
 
   const reportProblem =
     callbacks != undefined
       ? (id: string, problem: PlayerProblem | undefined) => {
-          void callbacks.reportProblem(id, problem).catch(() => {});
+          void Promise.resolve(callbacks.reportProblem(id, problem)).catch(() => {});
         }
       : undefined;
 

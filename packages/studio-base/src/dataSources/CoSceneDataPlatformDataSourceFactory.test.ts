@@ -499,9 +499,12 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     const workerCall = mockWorkerIterableSource.mock.calls[0]?.[0] as {
       initArgs: Record<string, unknown>;
       initCallbacks?: {
-        ensureSyncMedia?: () => Promise<void>;
-        refreshMiniUrl?: () => Promise<string>;
-        refreshPairedRawUrl?: () => Promise<string>;
+        ensureSyncMedia?: (requestId?: string) => Promise<void>;
+        cancelSyncMedia?: (requestId: string) => void;
+        refreshMiniUrl?: (requestId?: string) => Promise<string>;
+        cancelRefreshMiniUrl?: (requestId: string) => void;
+        refreshPairedRawUrl?: (requestId?: string) => Promise<string>;
+        cancelRefreshPairedRawUrl?: (requestId: string) => void;
         reportProblem?: (
           id: string,
           problem: { severity: "warn"; message: string } | undefined,
@@ -530,6 +533,51 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     // Verify URL refresh callbacks re-sign the respective FileResource
     await expect(workerCall.initCallbacks?.refreshMiniUrl?.()).resolves.toBe(miniUrl);
     await expect(workerCall.initCallbacks?.refreshPairedRawUrl?.()).resolves.toBe(rawUrl);
+
+    // Verify requestId-based Comlink cancellation aborts main-thread ensureSyncMedia and presign signals
+    let syncSignal: AbortSignal | undefined;
+    consoleApi.ensureSyncMedia.mockImplementationOnce(
+      async (_key: string, options?: { abortSignal?: AbortSignal }) => {
+        syncSignal = options?.abortSignal;
+        await new Promise<void>((_resolve, reject) => {
+          options?.abortSignal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      },
+    );
+    const pendingSync = workerCall.initCallbacks?.ensureSyncMedia?.("req-sync-1");
+    await Promise.resolve();
+    expect(syncSignal?.aborted).toBe(false);
+    workerCall.initCallbacks?.cancelSyncMedia?.("req-sync-1");
+    expect(syncSignal?.aborted).toBe(true);
+    await expect(pendingSync).rejects.toThrow("aborted");
+
+    let presignSignal: AbortSignal | undefined;
+    consoleApi.generateFileDownloadUrl.mockImplementationOnce(
+      async (_payload: unknown, options?: { abortSignal?: AbortSignal }) => {
+        presignSignal = options?.abortSignal;
+        return await new Promise<never>((_resolve, reject) => {
+          options?.abortSignal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      },
+    );
+    const pendingRefresh = workerCall.initCallbacks?.refreshMiniUrl?.("req-mini-1");
+    await Promise.resolve();
+    expect(presignSignal?.aborted).toBe(false);
+    workerCall.initCallbacks?.cancelRefreshMiniUrl?.("req-mini-1");
+    expect(presignSignal?.aborted).toBe(true);
+    await expect(pendingRefresh).rejects.toThrow("aborted");
 
     // Verify clearable problem callback delegates to IterablePlayer.setProblem
     workerCall.initCallbacks?.reportProblem?.("hybrid-raw-fallback", {

@@ -502,11 +502,15 @@ export async function resolveDirectMiniMcapCandidates(args: {
 export async function generateValidatedFileDownloadUrl(
   consoleApi: DirectMiniMcapConsoleApi,
   file: FileResource,
+  options?: { abortSignal?: AbortSignal },
 ): Promise<string> {
   if (typeof consoleApi.generateFileDownloadUrl !== "function") {
     throw new Error("consoleApi.generateFileDownloadUrl is unavailable");
   }
-  const response = await consoleApi.generateFileDownloadUrl({ file });
+  const response =
+    options?.abortSignal != undefined
+      ? await consoleApi.generateFileDownloadUrl({ file }, { abortSignal: options.abortSignal })
+      : await consoleApi.generateFileDownloadUrl({ file });
   if (!isHttpUrl(response.preSignedUrl)) {
     throw new Error("generateFileDownloadUrl returned an invalid or empty URL");
   }
@@ -590,6 +594,43 @@ export async function presignDirectMiniMcapCandidates(args: {
   };
 }
 
+function makeCancelableWorkerCallback<T>(fn: (abortSignal?: AbortSignal) => Promise<T>): {
+  invoke: (requestId?: string) => Promise<T>;
+  cancel: (requestId: string) => void;
+  cancelAll: () => void;
+} {
+  const controllers = new Map<string, AbortController>();
+  const invoke = async (requestId?: string): Promise<T> => {
+    if (requestId == undefined) {
+      return await fn(undefined);
+    }
+    const controller = new AbortController();
+    controllers.get(requestId)?.abort();
+    controllers.set(requestId, controller);
+    try {
+      return await fn(controller.signal);
+    } finally {
+      if (controllers.get(requestId) === controller) {
+        controllers.delete(requestId);
+      }
+    }
+  };
+  const cancel = (requestId: string): void => {
+    const controller = controllers.get(requestId);
+    if (controller != undefined) {
+      controllers.delete(requestId);
+      controller.abort();
+    }
+  };
+  const cancelAll = (): void => {
+    for (const controller of controllers.values()) {
+      controller.abort();
+    }
+    controllers.clear();
+  };
+  return { invoke, cancel, cancelAll };
+}
+
 export async function createDirectMiniMcapPlayer(args: {
   metricsCollector: DataSourceFactoryInitializeArgs["metricsCollector"];
   sourceId: string;
@@ -604,31 +645,47 @@ export async function createDirectMiniMcapPlayer(args: {
     auth?: string;
   };
   dataPlatformParams?: Record<string, string | undefined>;
-  ensureSyncMedia?: () => Promise<void>;
-  refreshMiniUrl?: () => Promise<string>;
-  refreshPairedRawUrl?: () => Promise<string>;
+  ensureSyncMedia?: (abortSignal?: AbortSignal) => Promise<void>;
+  refreshMiniUrl?: (abortSignal?: AbortSignal) => Promise<string>;
+  refreshPairedRawUrl?: (abortSignal?: AbortSignal) => Promise<string>;
   preinitializeTimeoutMs?: number;
   rawSummaryTimeoutMs?: number;
 }): Promise<{ player: Player; initResult: Initalization }> {
   let player: IterablePlayer | undefined;
   const pendingProblems = new Map<string, PlayerProblem | undefined>();
 
-  const initCallbacks: HybridDirectMiniMcapWorkerCallbacks = {
-    ensureSyncMedia:
-      args.ensureSyncMedia ??
+  const syncMediaBridge = makeCancelableWorkerCallback(
+    args.ensureSyncMedia ??
       (async () => {
         // No-op when no syncMedia coordinator is attached
       }),
-    refreshMiniUrl:
-      args.refreshMiniUrl ??
+  );
+  const refreshMiniUrlBridge = makeCancelableWorkerCallback(
+    args.refreshMiniUrl ??
       (async () => {
         throw new Error("Pre-signed URL refresh is unavailable for mini.mcap");
       }),
-    refreshPairedRawUrl:
-      args.refreshPairedRawUrl ??
+  );
+  const refreshPairedRawUrlBridge = makeCancelableWorkerCallback(
+    args.refreshPairedRawUrl ??
       (async () => {
         throw new Error("Pre-signed URL refresh is unavailable for paired raw MCAP");
       }),
+  );
+
+  const cancelAllBridges = () => {
+    syncMediaBridge.cancelAll();
+    refreshMiniUrlBridge.cancelAll();
+    refreshPairedRawUrlBridge.cancelAll();
+  };
+
+  const initCallbacks: HybridDirectMiniMcapWorkerCallbacks = {
+    ensureSyncMedia: syncMediaBridge.invoke,
+    cancelSyncMedia: syncMediaBridge.cancel,
+    refreshMiniUrl: refreshMiniUrlBridge.invoke,
+    cancelRefreshMiniUrl: refreshMiniUrlBridge.cancel,
+    refreshPairedRawUrl: refreshPairedRawUrlBridge.invoke,
+    cancelRefreshPairedRawUrl: refreshPairedRawUrlBridge.cancel,
     reportProblem: (id, problem) => {
       if (player != undefined) {
         player.setProblem(id, problem);
@@ -681,6 +738,7 @@ export async function createDirectMiniMcapPlayer(args: {
       args.preinitializeTimeoutMs ?? DEFAULT_DIRECT_MINI_MCAP_PREINIT_TIMEOUT_MS,
     );
   } catch (error) {
+    cancelAllBridges();
     try {
       await source.terminate();
     } catch {
@@ -705,6 +763,7 @@ export async function createDirectMiniMcapPlayer(args: {
     pendingProblems.clear();
     return { player, initResult };
   } catch (error) {
+    cancelAllBridges();
     try {
       await source.terminate();
     } catch {

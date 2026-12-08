@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import * as Comlink from "@coscene-io/comlink";
-import { McapWriter } from "@mcap/core";
+import { McapChunkBuilder, McapRecordBuilder, McapWriter } from "@mcap/core";
 
 import { TempBuffer } from "@foxglove/mcap-support";
 import { fromNanoSec } from "@foxglove/rostime";
@@ -18,6 +18,7 @@ import {
 } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
 import { IterablePlayer } from "@foxglove/studio-base/players/IterablePlayer/IterablePlayer";
 import { PlayerPresence, PlayerProblem, PlayerState } from "@foxglove/studio-base/players/types";
+import CoSceneConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
 import { DataPlatformIterableSource } from "./DataPlatformIterableSource";
@@ -1534,8 +1535,11 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     const reportProblem = jest.fn(async () => {});
     const callbacks = {
       ensureSyncMedia: jest.fn(async () => {}),
+      cancelSyncMedia: jest.fn(),
       refreshMiniUrl: jest.fn(async () => freshUrl),
+      cancelRefreshMiniUrl: jest.fn(),
       refreshPairedRawUrl: jest.fn(async () => rawUrl),
+      cancelRefreshPairedRawUrl: jest.fn(),
       reportProblem,
       [Comlink.releaseProxy]: releaseProxy,
     } as unknown as Comlink.Remote<HybridDirectMiniMcapWorkerCallbacks>;
@@ -1667,7 +1671,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
           displayName: "raw.mcap",
         },
       }).initialize(),
-    ).rejects.toThrow("fewer messages");
+    ).rejects.toThrow("message count mismatch");
 
     // Case 2: Equal message counts (3 vs 3) but mini has duplicate at 10s and still misses 50s chunk
     const miniEqualCountGap = await buildIndexedMcap(
@@ -1939,7 +1943,8 @@ describe("HybridDirectMiniMcapIterableSource", () => {
         problems: [
           {
             severity: "error",
-            message: "Failed to parse schema for topic /lidar/bad_schema",
+            topic: "/lidar/bad_schema",
+            message: "Unsupported schema format",
           },
         ],
       },
@@ -1997,7 +2002,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     );
     expect(
       activeProblems.get(rawFallbackProblemId("stream", "/lidar/bad_schema"))?.message,
-    ).toContain("Failed to parse schema for topic /lidar/bad_schema");
+    ).toContain("Unsupported schema format");
 
     // Backfill all 3 raw-only topics: /lidar/good returns backfill messages while unusable topics warn.
     const backfilled = await source.getBackfillMessages({
@@ -2011,7 +2016,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     ).toContain("not available from data-platform metadata");
     expect(
       activeProblems.get(rawFallbackProblemId("backfill", "/lidar/bad_schema"))?.message,
-    ).toContain("Failed to parse schema for topic /lidar/bad_schema");
+    ).toContain("Unsupported schema format");
   });
 
   it("fences concurrent out-of-order stream and backfill operations by per-(operation, topic) launch generation", async () => {
@@ -2296,5 +2301,442 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     });
     expect(recoveredBackfill.map((m) => m.topic)).toEqual(["/topicGood", "/topicBad"]);
     expect(activeProblems.has(badBackfillId)).toBe(false);
+  });
+
+  it("rejects equal-count single-raw-chunk vs edge-mini-chunks gap via MessageIndex verification and accepts valid re-chunked paired files", async () => {
+    // Codex counterexample:
+    // Raw has a SINGLE chunk [10..90] containing 3 messages at 10s, 50s, 90s.
+    // Mini has TWO edge chunks [10..10] (two messages at 10s, 10s) and [90..90] (one message at 90s):
+    // same total message count (3 === 3), same min/max [10..90], and raw [10..90] overlaps both mini chunks!
+    const rawSingleChunk = await buildIndexedMcap(
+      [
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "r-10" },
+            { timeNs: 50_000_000_000n, text: "r-50" },
+            { timeNs: 90_000_000_000n, text: "r-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1_000_000 },
+    );
+
+    const miniEdgeChunksGap = await buildIndexedMcap(
+      [
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "m-10a" },
+            { timeNs: 10_000_000_000n, text: "m-10b" },
+            { timeNs: 90_000_000_000n, text: "m-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniEdgeChunksGap,
+      [rawUrl]: rawSingleChunk,
+    }).fetchMock;
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: {
+          url: miniUrl,
+          sizeBytes: miniEdgeChunksGap.byteLength,
+          displayName: "mini.mcap",
+        },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: rawSingleChunk.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("MessageIndex timestamps in mini.mcap do not match raw .mcap");
+
+    // Valid re-chunked paired file: raw has 1 chunk [10..90] (10s, 50s, 90s) while mini splits
+    // the exact same timestamps across separate chunks -> MessageIndex proves exact match!
+    const miniValidRechunked = await buildIndexedMcap(
+      [
+        {
+          topic: "/joint_states",
+          messages: [
+            { timeNs: 10_000_000_000n, text: "m-10" },
+            { timeNs: 50_000_000_000n, text: "m-50" },
+            { timeNs: 90_000_000_000n, text: "m-90" },
+          ],
+        },
+      ],
+      { chunkSize: 1 },
+    );
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniValidRechunked,
+      [rawUrl]: rawSingleChunk,
+    }).fetchMock;
+    const init = await new HybridDirectMiniMcapIterableSource({
+      miniFile: {
+        url: miniUrl,
+        sizeBytes: miniValidRechunked.byteLength,
+        displayName: "mini.mcap",
+      },
+      pairedRawFile: {
+        url: rawUrl,
+        sizeBytes: rawSingleChunk.byteLength,
+        displayName: "raw.mcap",
+      },
+    }).initialize();
+    expect(init.topics.map((t) => t.name)).toEqual(["/joint_states"]);
+  });
+
+  it("rejects paired raw MCAP with partially-populated statistics.channelMessageCounts instead of defaulting missing channels to 0", async () => {
+    const miniBytes = await buildIndexedMcap([
+      { topic: "/clock", messages: [{ timeNs: 1_000_000_000n, text: "c1" }] },
+      { topic: "/joint_states", messages: [{ timeNs: 1_000_000_000n, text: "j1" }] },
+    ]);
+
+    // Manually build a valid indexed MCAP with 2 channels (/clock id=1, /joint_states id=2),
+    // where statistics.channelMessageCounts ONLY includes channel 1 and omits channel 2!
+    const builder = new McapRecordBuilder();
+    builder.writeMagic();
+    builder.writeHeader({ profile: "ros2", library: "test" });
+
+    const schemaData = new TextEncoder().encode("string data\n");
+    const chunk = new McapChunkBuilder({ useMessageIndex: true });
+    chunk.addSchema({
+      id: 1,
+      name: "std_msgs/msg/String",
+      encoding: "ros2msg",
+      data: schemaData,
+    });
+    chunk.addChannel({
+      id: 1,
+      schemaId: 1,
+      topic: "/clock",
+      messageEncoding: "cdr",
+      metadata: new Map(),
+    });
+    chunk.addChannel({
+      id: 2,
+      schemaId: 1,
+      topic: "/joint_states",
+      messageEncoding: "cdr",
+      metadata: new Map(),
+    });
+    chunk.addMessage({
+      channelId: 1,
+      sequence: 1,
+      logTime: 1_000_000_000n,
+      publishTime: 1_000_000_000n,
+      data: encodeCdrString("c1"),
+    });
+    chunk.addMessage({
+      channelId: 2,
+      sequence: 1,
+      logTime: 1_000_000_000n,
+      publishTime: 1_000_000_000n,
+      data: encodeCdrString("j1"),
+    });
+
+    const chunkStartOffset = BigInt(builder.length);
+    const chunkLength = builder.writeChunk({
+      messageStartTime: chunk.messageStartTime,
+      messageEndTime: chunk.messageEndTime,
+      uncompressedSize: BigInt(chunk.buffer.length),
+      uncompressedCrc: 0,
+      compression: "",
+      records: chunk.buffer,
+    });
+    const messageIndexStart = BigInt(builder.length);
+    let messageIndexLength = 0n;
+    const messageIndexOffsets = new Map<number, bigint>();
+    for (const messageIndex of chunk.indices) {
+      messageIndexOffsets.set(messageIndex.channelId, messageIndexStart + messageIndexLength);
+      messageIndexLength += builder.writeMessageIndex(messageIndex);
+    }
+    builder.writeDataEnd({ dataSectionCrc: 0 });
+
+    const summaryStart = BigInt(builder.length);
+    builder.writeSchema({
+      id: 1,
+      name: "std_msgs/msg/String",
+      encoding: "ros2msg",
+      data: schemaData,
+    });
+    builder.writeChannel({
+      id: 1,
+      schemaId: 1,
+      topic: "/clock",
+      messageEncoding: "cdr",
+      metadata: new Map(),
+    });
+    builder.writeChannel({
+      id: 2,
+      schemaId: 1,
+      topic: "/joint_states",
+      messageEncoding: "cdr",
+      metadata: new Map(),
+    });
+    builder.writeChunkIndex({
+      messageStartTime: chunk.messageStartTime,
+      messageEndTime: chunk.messageEndTime,
+      chunkStartOffset,
+      chunkLength,
+      messageIndexOffsets,
+      messageIndexLength,
+      compression: "",
+      compressedSize: BigInt(chunk.buffer.byteLength),
+      uncompressedSize: BigInt(chunk.buffer.byteLength),
+    });
+    // Deliberately omit channel 2 (/joint_states) from channelMessageCounts!
+    builder.writeStatistics({
+      messageCount: 2n,
+      schemaCount: 1,
+      channelCount: 2,
+      attachmentCount: 0,
+      metadataCount: 0,
+      chunkCount: 1,
+      messageStartTime: 1_000_000_000n,
+      messageEndTime: 1_000_000_000n,
+      channelMessageCounts: new Map([[1, 1n]]),
+    });
+    builder.writeFooter({
+      summaryStart,
+      summaryOffsetStart: 0n,
+      summaryCrc: 0,
+    });
+    builder.writeMagic();
+    const partialStatsRaw = builder.buffer;
+
+    global.fetch = makeRangeFetch({
+      [miniUrl]: miniBytes,
+      [rawUrl]: partialStatsRaw,
+    }).fetchMock;
+
+    await expect(
+      new HybridDirectMiniMcapIterableSource({
+        miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+        pairedRawFile: {
+          url: rawUrl,
+          sizeBytes: partialStatsRaw.byteLength,
+          displayName: "raw.mcap",
+        },
+      }).initialize(),
+    ).rejects.toThrow("missing explicit count for shared channel 2");
+  });
+
+  it("cancels underlying PATCH /v1/data/sync across worker callbacks on timeout so retry succeeds, and aborts refreshMiniUrl across worker callbacks", async () => {
+    const miniBytes = await buildIndexedMcap([
+      { topic: "/cam/h264", messages: [{ timeNs: 1_000_000_000n, text: "mini-1.0" }] },
+    ]);
+    const rawBytes = await buildIndexedMcap([
+      { topic: "/lidar/points", messages: [{ timeNs: 1_500_000_000n, text: "raw-1.5" }] },
+    ]);
+
+    const patchSignals: Array<AbortSignal | undefined> = [];
+    let patchCount = 0;
+    const rangeHandler = makeRangeFetch({ [miniUrl]: miniBytes, [rawUrl]: rawBytes }).fetchMock;
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        patchCount += 1;
+        const signal = init?.signal ?? undefined;
+        patchSignals.push(signal);
+        if (patchCount === 1) {
+          // First syncMedia PATCH hangs until cancelled across the worker callback bridge
+          return await new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("signal is aborted without reason", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/data/getMetadata")) {
+        return new Response(
+          JSON.stringify({
+            start: "1970-01-01T00:00:01.000Z",
+            end: "1970-01-01T00:00:02.000Z",
+            topics: [
+              {
+                topic: "/lidar/points",
+                encoding: "json",
+                schemaName: "JsonMsg",
+                schemaEncoding: "jsonschema",
+                schema: Buffer.from('{"type":"object"}').toString("base64"),
+                version: "1",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return await rangeHandler(input, init);
+    });
+
+    // Real main-thread CoSceneConsoleApi wired behind cancelable Comlink callbacks
+    const mainConsoleApi = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test",
+    );
+    await mainConsoleApi.setApiBaseInfo(
+      { warehouseId: "w", projectId: "p", recordId: "r" },
+      { fetchPermissionList: false },
+    );
+
+    const syncControllers = new Map<string, AbortController>();
+    const refreshControllers = new Map<string, AbortController>();
+    const refreshSignals: AbortSignal[] = [];
+    const callbacks = {
+      ensureSyncMedia: jest.fn(async (requestId?: string) => {
+        const controller = new AbortController();
+        if (requestId != undefined) {
+          syncControllers.set(requestId, controller);
+        }
+        try {
+          await mainConsoleApi.ensureSyncMedia("worker-sync-key", {
+            abortSignal: controller.signal,
+          });
+        } finally {
+          if (requestId != undefined) {
+            syncControllers.delete(requestId);
+          }
+        }
+      }),
+      cancelSyncMedia: jest.fn((requestId: string) => {
+        const controller = syncControllers.get(requestId);
+        syncControllers.delete(requestId);
+        controller?.abort();
+      }),
+      refreshMiniUrl: jest.fn(async (requestId?: string) => {
+        const controller = new AbortController();
+        refreshSignals.push(controller.signal);
+        if (requestId != undefined) {
+          refreshControllers.set(requestId, controller);
+        }
+        return await new Promise<string>((_resolve, reject) => {
+          controller.signal.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }),
+      cancelRefreshMiniUrl: jest.fn((requestId: string) => {
+        const controller = refreshControllers.get(requestId);
+        refreshControllers.delete(requestId);
+        controller?.abort();
+      }),
+      refreshPairedRawUrl: jest.fn(async () => rawUrl),
+      cancelRefreshPairedRawUrl: jest.fn(),
+      reportProblem: jest.fn(),
+      [Comlink.releaseProxy]: jest.fn(),
+    } as unknown as Comlink.Remote<HybridDirectMiniMcapWorkerCallbacks>;
+
+    const hybrid = initializeHybridSource(
+      {
+        hybridDirectMiniMcap: {
+          miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+          pairedRawFile: {
+            url: rawUrl,
+            sizeBytes: rawBytes.byteLength,
+            displayName: "raw.mcap",
+          },
+        },
+        api: { baseUrl: "https://console.example.com", bffUrl: "https://bff.example.com" },
+        params: { warehouseId: "w", projectId: "p", key: "worker-sync-key" },
+      },
+      callbacks,
+    );
+    await hybrid.initialize();
+
+    // 1. First raw-only stream through worker initialize() starts PATCH #1 (hung); calling
+    //    terminate() invokes cancelSyncMedia(requestId), aborting PATCH #1 and evicting it from
+    //    mainConsoleApi.#syncMediaStates.
+    const iter1 = hybrid.messageIterator({
+      topics: mockTopicSelection("/lidar/points"),
+      start: fromNanoSec(0n),
+      end: fromNanoSec(2_000_000_000n),
+    });
+    const next1 = iter1.next();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(patchCount).toBe(1);
+    expect(patchSignals[0]?.aborted).toBe(false);
+
+    await hybrid.terminate();
+    await next1;
+    expect(patchSignals[0]?.aborted).toBe(true);
+    expect(callbacks.cancelSyncMedia).toHaveBeenCalledTimes(1);
+
+    // 2. Subsequent retry against the SAME mainConsoleApi starts a brand-new PATCH #2 and succeeds!
+    const hybridRetry = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      ensureSyncMedia: async (abortSignal) => {
+        await mainConsoleApi.ensureSyncMedia("worker-sync-key", { abortSignal });
+      },
+      createRawFallbackSource: () =>
+        makeFakeRawFallbackSource({
+          initResult: { topics: [{ name: "/lidar/points", schemaName: "std_msgs/msg/String" }] },
+          messages: [
+            {
+              topic: "/lidar/points",
+              receiveTime: fromNanoSec(1_500_000_000n),
+              message: { data: "retry-ok" },
+              sizeInBytes: 8,
+              schemaName: "std_msgs/msg/String",
+            },
+          ],
+        }).source,
+    });
+    await hybridRetry.initialize();
+
+    const retryValues: string[] = [];
+    for await (const item of hybridRetry.messageIterator({
+      topics: mockTopicSelection("/lidar/points"),
+      start: fromNanoSec(0n),
+      end: fromNanoSec(2_000_000_000n),
+    })) {
+      if (item.type === "message-event") {
+        retryValues.push((item.msgEvent.message as { data: string }).data);
+      }
+    }
+    expect(patchCount).toBe(2);
+    expect(retryValues).toEqual(["retry-ok"]);
+
+    // 3. Also verify worker initialize() cancels refreshMiniUrl across Comlink on terminate()
+    const expiredMiniUrl = "https://storage.example.com/expired.mini.mcap";
+    global.fetch = makeRangeFetch({ [expiredMiniUrl]: "http403" }).fetchMock;
+    const expiringHybrid = initializeHybridSource(
+      {
+        hybridDirectMiniMcap: {
+          miniFile: { url: expiredMiniUrl, sizeBytes: miniBytes.byteLength, displayName: "m.mcap" },
+        },
+      },
+      callbacks,
+    );
+    const initPromise = expiringHybrid.initialize();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(refreshSignals).toHaveLength(1);
+    expect(refreshSignals[0]?.aborted).toBe(false);
+
+    await expiringHybrid.terminate();
+    await expect(initPromise).rejects.toThrow();
+    expect(refreshSignals[0]?.aborted).toBe(true);
+    expect(callbacks.cancelRefreshMiniUrl).toHaveBeenCalledTimes(1);
+
+    await hybridRetry.terminate();
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
   });
 });

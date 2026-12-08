@@ -267,13 +267,21 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
     const key = args.params?.key;
     const ensureSyncMedia =
       key != undefined && key.length > 0
-        ? async () => {
+        ? async (abortSignal?: AbortSignal) => {
             if (typeof consoleApi.ensureSyncMedia === "function") {
-              await consoleApi.ensureSyncMedia(key);
+              if (abortSignal != undefined) {
+                await consoleApi.ensureSyncMedia(key, { abortSignal });
+              } else {
+                await consoleApi.ensureSyncMedia(key);
+              }
             } else if (typeof consoleApi.waitForSyncMedia === "function") {
-              await consoleApi.waitForSyncMedia(key);
+              if (abortSignal != undefined) {
+                await consoleApi.waitForSyncMedia(key, { abortSignal });
+              } else {
+                await consoleApi.waitForSyncMedia(key);
+              }
             } else if (typeof consoleApi.syncMedia === "function") {
-              await consoleApi.syncMedia({ key });
+              await consoleApi.syncMedia(abortSignal != undefined ? { key, abortSignal } : { key });
             }
           }
         : undefined;
@@ -286,10 +294,20 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
 
     const miniFile = candidatesResolution.candidates.miniFile;
     const pairedRawFile = candidatesResolution.candidates.pairedRawFile;
-    const refreshMiniUrl = async () => await generateValidatedFileDownloadUrl(consoleApi, miniFile);
+    const refreshMiniUrl = async (abortSignal?: AbortSignal) =>
+      await generateValidatedFileDownloadUrl(
+        consoleApi,
+        miniFile,
+        abortSignal != undefined ? { abortSignal } : undefined,
+      );
     const refreshPairedRawUrl =
       pairedRawFile != undefined
-        ? async () => await generateValidatedFileDownloadUrl(consoleApi, pairedRawFile)
+        ? async (abortSignal?: AbortSignal) =>
+            await generateValidatedFileDownloadUrl(
+              consoleApi,
+              pairedRawFile,
+              abortSignal != undefined ? { abortSignal } : undefined,
+            )
         : undefined;
 
     try {

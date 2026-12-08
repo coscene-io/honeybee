@@ -498,4 +498,123 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("evicts failed active windows on timeout and 403 so same-offset retries (including concurrent waiters) trigger a fresh refresh and succeed", async () => {
+    const originalFetch = global.fetch;
+    const stuckFirstRefresh = deferred<string>();
+    const refreshSignals: AbortSignal[] = [];
+    let refreshAttempt = 0;
+
+    const refreshUrl = jest.fn(async (signal: AbortSignal) => {
+      refreshSignals.push(signal);
+      refreshAttempt += 1;
+      if (refreshAttempt === 1) {
+        return await stuckFirstRefresh.promise;
+      }
+      if (refreshAttempt === 2) {
+        throw new Error("transient presign 503");
+      }
+      return "https://example.com/file.mcap?sig=fresh";
+    });
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("sig=expired")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(42);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        8,
+        16,
+        undefined,
+        {
+          refreshUrl,
+          refreshUrlTimeoutMs: 30,
+        },
+      );
+
+      // 1. Two concurrent waiters on the same active window [0..8) both fail when refresh #1 times out,
+      //    and refresh #1's AbortSignal is actually aborted.
+      const firstReadA = readable.read(0n, 4n);
+      const firstReadB = readable.read(0n, 4n);
+      await expect(firstReadA).rejects.toThrow("URL refresh timed out");
+      await expect(firstReadB).rejects.toThrow("URL refresh timed out");
+      expect(refreshSignals[0]?.aborted).toBe(true);
+
+      // 2. Retry at the EXACT SAME offset 0n, 4n must NOT replay the old cached window error:
+      //    it triggers refresh #2 (which fails with transient 503) and evicts the failed window again.
+      await expect(readable.read(0n, 4n)).rejects.toThrow("transient presign 503");
+      expect(refreshUrl).toHaveBeenCalledTimes(2);
+
+      // 3. Retry at the EXACT SAME offset 0n, 4n again triggers refresh #3 and returns fresh bytes!
+      await expect(readable.read(0n, 4n)).resolves.toEqual(new Uint8Array([42, 42, 42, 42]));
+      expect(refreshUrl).toHaveBeenCalledTimes(3);
+    } finally {
+      stuckFirstRefresh.resolve("https://example.com/file.mcap?sig=stale");
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("aborts the AbortSignal passed to refreshUrl when all waiting callers abort", async () => {
+    const originalFetch = global.fetch;
+    const hungRefresh = deferred<string>();
+    const externalAbort = new AbortController();
+    let capturedRefreshSignal: AbortSignal | undefined;
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        externalAbort.signal,
+        {
+          refreshUrl: async (signal: AbortSignal) => {
+            capturedRefreshSignal = signal;
+            return await hungRefresh.promise;
+          },
+        },
+      );
+
+      const readPromise = readable.read(0n, 4n);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedRefreshSignal?.aborted).toBe(false);
+
+      externalAbort.abort();
+      await expect(readPromise).rejects.toThrow("aborted");
+      expect(capturedRefreshSignal?.aborted).toBe(true);
+    } finally {
+      hungRefresh.resolve("https://example.com/file.mcap?sig=late");
+      global.fetch = originalFetch;
+    }
+  });
 });

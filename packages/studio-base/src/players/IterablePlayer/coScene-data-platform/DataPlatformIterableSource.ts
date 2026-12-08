@@ -134,7 +134,7 @@ export class DataPlatformIterableSource implements IIterableSource {
         messageFrequency,
       } = rawTopic;
       if (schema == undefined) {
-        problems.push({ message: `Missing schema for ${topic}`, severity: "error" });
+        problems.push({ message: `Missing schema for ${topic}`, severity: "error", topic });
         continue;
       }
 
@@ -171,6 +171,7 @@ export class DataPlatformIterableSource implements IIterableSource {
         problems.push({
           message: `Failed to parse schema for topic ${topic}`,
           severity: "error",
+          topic,
           error: err,
         });
       }

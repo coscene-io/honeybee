@@ -544,4 +544,100 @@ describe("CoSceneConsoleApi", () => {
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(topicsAbort.signal);
     expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(syncAbort.signal);
   });
+
+  it("aborts and evicts stuck shared PATCH /v1/data/sync when all waiters abort or timeout so a subsequent retry succeeds", async () => {
+    const api = await createApi(completeBaseInfo);
+    const patchSignals: Array<AbortSignal | undefined> = [];
+    let releaseSecondPatch!: () => void;
+    let patchCount = 0;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        patchCount += 1;
+        const signal = init?.signal ?? undefined;
+        patchSignals.push(signal);
+        if (patchCount === 1) {
+          // Hang until aborted
+          return await new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("signal is aborted without reason", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        if (patchCount === 2) {
+          await new Promise<void>((resolve) => {
+            releaseSecondPatch = resolve;
+          });
+          return jsonResponse({});
+        }
+        return jsonResponse({});
+      }
+      return jsonResponse({});
+    });
+
+    // 1. Background startSyncMedia + foreground ensureSyncMedia join the same hung PATCH #1.
+    const bgSync = api.startSyncMedia({ key: "cancel-sync-key" });
+    const waiter1Abort = new AbortController();
+    const ensure1 = api.ensureSyncMedia("cancel-sync-key", { abortSignal: waiter1Abort.signal });
+    await Promise.resolve();
+    expect(patchCount).toBe(1);
+    expect(patchSignals[0]?.aborted).toBe(false);
+
+    // Aborting the sole foreground waiter immediately aborts PATCH #1 and evicts it.
+    waiter1Abort.abort();
+    await expect(ensure1).rejects.toThrow("aborted");
+    await expect(bgSync).rejects.toThrow();
+    expect(patchSignals[0]?.aborted).toBe(true);
+
+    // 2. Concurrent waiters on retry PATCH #2: aborting only waiter A keeps PATCH #2 alive for waiter B.
+    const waiterAAbort = new AbortController();
+    const ensureA = api.ensureSyncMedia("cancel-sync-key", { abortSignal: waiterAAbort.signal });
+    const ensureB = api.ensureSyncMedia("cancel-sync-key");
+    await Promise.resolve();
+    expect(patchCount).toBe(2);
+
+    waiterAAbort.abort();
+    await expect(ensureA).rejects.toThrow("aborted");
+    expect(patchSignals[1]?.aborted).toBe(false);
+
+    releaseSecondPatch();
+    await expect(ensureB).resolves.toBeUndefined();
+
+    // 3. Upper-bound timeoutMs aborts and evicts a stuck syncMedia attempt even without caller abort.
+    fetchMock.mockImplementationOnce(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal ?? undefined;
+      patchSignals.push(signal);
+      return await new Promise<Response>(() => {});
+    });
+    await expect(api.startSyncMedia({ key: "timeout-sync-key", timeoutMs: 30 })).rejects.toThrow(
+      "syncMedia timed out",
+    );
+    expect(patchSignals.at(-1)?.aborted).toBe(true);
+
+    // Retry after timeout starts fresh and succeeds cleanly
+    await expect(api.ensureSyncMedia("timeout-sync-key")).resolves.toBeUndefined();
+  });
+
+  it("forwards abortSignal to FileService.generateFileDownloadUrl", async () => {
+    const api = await createApi(completeBaseInfo);
+    const generateFileDownloadUrl = jest.fn().mockResolvedValue({
+      preSignedUrl: "https://storage.example.com/file.mini.mcap?sig=ok",
+    });
+    mockGetPromiseClient.mockReturnValue({ generateFileDownloadUrl } as never);
+
+    const abortController = new AbortController();
+    await api.generateFileDownloadUrl(
+      { file: { name: "warehouses/w/projects/p/records/r/files/a.mini.mcap" } },
+      { abortSignal: abortController.signal },
+    );
+
+    expect(generateFileDownloadUrl).toHaveBeenCalledWith(expect.anything(), {
+      signal: abortController.signal,
+    });
+  });
 });
