@@ -57,11 +57,21 @@ type ActiveFetch = {
   done: boolean;
 };
 
+export type CoalescingRemoteReadableOptions = {
+  /**
+   * Optional single-flight URL refresher invoked once when a Range request receives HTTP 401/403
+   * (e.g., when a pre-signed object-storage URL expires during a long playback session).
+   */
+  refreshUrl?: () => Promise<string>;
+};
+
 export class CoalescingRemoteReadable implements McapTypes.IReadable {
   #url: string;
   #readAhead: bigint;
   #fileSize: bigint;
   #abortSignal?: AbortSignal;
+  #refreshUrl?: () => Promise<string>;
+  #refreshPromise?: Promise<string>;
   #active?: ActiveFetch;
 
   public constructor(
@@ -69,6 +79,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     readAheadBytes: number,
     fileSizeBytes: number,
     abortSignal?: AbortSignal,
+    options?: CoalescingRemoteReadableOptions,
   ) {
     if (!Number.isFinite(fileSizeBytes) || fileSizeBytes < 0) {
       throw new Error(`CoalescingRemoteReadable invalid file size: ${fileSizeBytes}`);
@@ -77,6 +88,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     this.#readAhead = BigInt(Math.max(0, Math.floor(readAheadBytes)));
     this.#fileSize = BigInt(Math.floor(fileSizeBytes));
     this.#abortSignal = abortSignal;
+    this.#refreshUrl = options?.refreshUrl;
   }
 
   public setReadAheadBytes(readAheadBytes: number): void {
@@ -171,8 +183,46 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
 
     const end = offset + size - 1n;
     const rangeMode = offset > 0n || offset + size < this.#fileSize ? "partial" : "full";
-    void runFetch(this.#url, offset, end, sizeNum, rangeMode, abortController.signal, state);
+    const refreshUrl =
+      this.#refreshUrl != undefined
+        ? async (failedUrl: string) => await this.#refreshUrlSingleFlight(failedUrl)
+        : undefined;
+    void runFetch({
+      getUrl: () => this.#url,
+      refreshUrl,
+      offset,
+      end,
+      fileSize: this.#fileSize,
+      sizeNum,
+      rangeMode,
+      signal: abortController.signal,
+      state,
+    });
     return state;
+  }
+
+  async #refreshUrlSingleFlight(failedUrl: string): Promise<string> {
+    if (this.#refreshUrl == undefined) {
+      throw new Error("URL refresh callback is not configured");
+    }
+    // Another concurrent Range request already refreshed the URL.
+    if (this.#url !== failedUrl) {
+      return this.#url;
+    }
+    if (this.#refreshPromise == undefined) {
+      const refresher = this.#refreshUrl;
+      this.#refreshPromise = (async () => {
+        const nextUrl = await refresher();
+        if (typeof nextUrl !== "string" || nextUrl.trim().length === 0) {
+          throw new Error("URL refresh returned an empty URL");
+        }
+        this.#url = nextUrl;
+        return nextUrl;
+      })().finally(() => {
+        this.#refreshPromise = undefined;
+      });
+    }
+    return await this.#refreshPromise;
   }
 }
 
@@ -224,21 +274,102 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-async function runFetch(
-  url: string,
-  offset: bigint,
-  end: bigint,
-  sizeNum: number,
-  rangeMode: "partial" | "full",
-  signal: AbortSignal,
-  state: ActiveFetch,
-): Promise<void> {
+const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
+
+/**
+ * Validates `Content-Range: bytes <start>-<end>/<total>` whenever the response exposes it.
+ * Note: browsers only expose `Content-Range` on cross-origin responses if the server sets
+ * `Access-Control-Expose-Headers: Content-Range`, so absent headers are allowed for compatibility
+ * with CORS buckets that do not expose it; any exposed header MUST strictly match the request.
+ */
+function validateContentRange(args: {
+  header: string | undefined;
+  expectedStart: bigint;
+  expectedEnd: bigint;
+  expectedFileSize: bigint;
+  url: string;
+}): void {
+  const { header, expectedStart, expectedEnd, expectedFileSize, url } = args;
+  if (header == undefined) {
+    return;
+  }
+  const match = CONTENT_RANGE_PATTERN.exec(header.trim());
+  if (!match) {
+    throw new Error(
+      `Range ${expectedStart}-${expectedEnd} on ${url} returned malformed Content-Range: ${header}`,
+    );
+  }
+  const actualStart = BigInt(match[1]!);
+  const actualEnd = BigInt(match[2]!);
+  const totalPart = match[3]!;
+  if (actualStart !== expectedStart || actualEnd !== expectedEnd) {
+    throw new Error(
+      `Range ${expectedStart}-${expectedEnd} on ${url} returned mismatched Content-Range: ${header}`,
+    );
+  }
+  if (totalPart !== "*" && BigInt(totalPart) !== expectedFileSize) {
+    throw new Error(
+      `Range ${expectedStart}-${expectedEnd} on ${url} returned Content-Range total ${totalPart}, expected ${expectedFileSize}`,
+    );
+  }
+}
+
+type RunFetchArgs = {
+  getUrl: () => string;
+  refreshUrl?: (failedUrl: string) => Promise<string>;
+  offset: bigint;
+  end: bigint;
+  fileSize: bigint;
+  sizeNum: number;
+  rangeMode: "partial" | "full";
+  signal: AbortSignal;
+  state: ActiveFetch;
+};
+
+async function runFetch({
+  getUrl,
+  refreshUrl,
+  offset,
+  end,
+  fileSize,
+  sizeNum,
+  rangeMode,
+  signal,
+  state,
+}: RunFetchArgs): Promise<void> {
   try {
-    const resp = await fetch(url, {
-      headers: { range: `bytes=${offset}-${end}` },
-      signal,
-    });
+    let url = getUrl();
+    let resp: Response | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      url = getUrl();
+      const response = await fetch(url, {
+        headers: { range: `bytes=${offset}-${end}` },
+        signal,
+      });
+      if (
+        attempt === 0 &&
+        (response.status === 401 || response.status === 403) &&
+        refreshUrl != undefined
+      ) {
+        void response.body?.cancel().catch(() => {});
+        if (isAborted(signal)) {
+          throw abortError();
+        }
+        await refreshUrl(url);
+        if (isAborted(signal)) {
+          throw abortError();
+        }
+        continue;
+      }
+      resp = response;
+      break;
+    }
+
+    if (resp == undefined) {
+      throw new Error(`Range ${offset}-${end} on ${url} did not produce a response`);
+    }
     if (!resp.ok && resp.status !== 206) {
+      void resp.body?.cancel().catch(() => {});
       throw new Error(`Range ${offset}-${end} on ${url} failed: ${resp.status} ${resp.statusText}`);
     }
     if (rangeMode === "partial" && resp.status !== 206) {
@@ -246,6 +377,25 @@ async function runFetch(
       throw new Error(
         `Range ${offset}-${end} on ${url} expected HTTP 206 Partial Content, got ${resp.status}`,
       );
+    }
+    if (resp.status === 206) {
+      const headers = resp.headers as Partial<Headers> | undefined;
+      const contentRangeHeader =
+        typeof headers?.get === "function"
+          ? (headers.get("content-range") ?? undefined)
+          : undefined;
+      try {
+        validateContentRange({
+          header: contentRangeHeader,
+          expectedStart: offset,
+          expectedEnd: end,
+          expectedFileSize: fileSize,
+          url,
+        });
+      } catch (err) {
+        void resp.body?.cancel().catch(() => {});
+        throw err;
+      }
     }
     const body = resp.body;
     if (body == undefined) {

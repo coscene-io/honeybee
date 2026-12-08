@@ -1523,8 +1523,9 @@ class CoSceneConsoleApi {
   }
 
   /**
-   * Waits for any background `startSyncMedia` started for `key` (retrying once if the
-   * background call previously failed). No-op when no background sync was registered.
+   * Waits for any background `startSyncMedia` started for `key` (sharing a single retry
+   * across concurrent waiters if the background call fails either before or during the wait).
+   * No-op when no background sync was registered.
    */
   public async waitForSyncMedia(key: string): Promise<void> {
     const state = this.#syncMediaStates.get(key);
@@ -1532,15 +1533,28 @@ class CoSceneConsoleApi {
       return;
     }
     if (state.status === "pending") {
-      await state.promise;
-      return;
+      try {
+        await state.promise;
+        return;
+      } catch {
+        // The background sync rejected while we were awaiting it. Share a single retry
+        // across all concurrent waiters for this failed attempt.
+        const latest = this.#syncMediaStates.get(key);
+        if (latest != undefined && latest !== state) {
+          await latest.promise;
+          return;
+        }
+        await this.startSyncMedia({ key });
+        return;
+      }
     }
     await this.startSyncMedia({ key });
   }
 
   /**
    * Ensures `syncMedia` has completed for `key`, reusing any in-flight/fulfilled
-   * background sync or starting a new one if needed.
+   * background sync (with a single shared retry if an in-flight background sync fails)
+   * or starting a new one if needed.
    */
   public async ensureSyncMedia(key: string): Promise<void> {
     const state = this.#syncMediaStates.get(key);
@@ -1548,8 +1562,18 @@ class CoSceneConsoleApi {
       return;
     }
     if (state?.status === "pending") {
-      await state.promise;
-      return;
+      try {
+        await state.promise;
+        return;
+      } catch {
+        const latest = this.#syncMediaStates.get(key);
+        if (latest != undefined && latest !== state) {
+          await latest.promise;
+          return;
+        }
+        await this.startSyncMedia({ key });
+        return;
+      }
     }
     await this.startSyncMedia({ key });
   }

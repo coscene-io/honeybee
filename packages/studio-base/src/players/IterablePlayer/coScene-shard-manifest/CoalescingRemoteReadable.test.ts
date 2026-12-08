@@ -194,4 +194,135 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("validates Content-Range start, end, total, and syntax on HTTP 206 responses", async () => {
+    const originalFetch = global.fetch;
+
+    const make206 = (contentRange: string, cancel = jest.fn().mockResolvedValue(undefined)) => ({
+      ok: true,
+      status: 206,
+      headers: new Headers({ "content-range": contentRange }),
+      body: { cancel },
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    });
+
+    try {
+      // Exact Content-Range match succeeds
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/16" }),
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+      const okReadable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+      await expect(okReadable.read(4n, 4n)).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+
+      // Wildcard total '*' succeeds when start/end match
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/*" }),
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+      const starReadable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+      await expect(starReadable.read(4n, 4n)).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+
+      // Wrong offset / end / total / malformed header must cancel body and reject
+      for (const badHeader of ["bytes 0-3/16", "bytes 4-8/16", "bytes 4-7/32", "items 4-7/16"]) {
+        const cancel = jest.fn().mockResolvedValue(undefined);
+        global.fetch = jest
+          .fn()
+          .mockResolvedValue(make206(badHeader, cancel)) as jest.MockedFunction<typeof fetch>;
+        const badReadable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+        await expect(badReadable.read(4n, 4n)).rejects.toThrow("Content-Range");
+        expect(cancel).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("refreshes expired URLs once (single-flight across concurrent reads) on HTTP 401/403 and retries", async () => {
+    const originalFetch = global.fetch;
+    const refreshGate = deferred<string>();
+    const refreshUrl = jest.fn(async () => await refreshGate.promise);
+    const requestedUrls: string[] = [];
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        requestedUrls.push(url);
+        if (url.includes("sig=expired")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(start);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        { refreshUrl },
+      );
+
+      // Issue two concurrent misses against the expired URL; both hit 403 and share one refresh.
+      const readA = readable.read(0n, 4n);
+      const readB = readable.read(8n, 4n);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      refreshGate.resolve("https://example.com/file.mcap?sig=fresh");
+
+      await expect(readA).resolves.toEqual(new Uint8Array([0, 0, 0, 0]));
+      await expect(readB).resolves.toEqual(new Uint8Array([8, 8, 8, 8]));
+      expect(refreshUrl).toHaveBeenCalledTimes(1);
+      expect(requestedUrls.filter((u) => u.includes("sig=fresh"))).toHaveLength(2);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("propagates errors when URL refresh fails after HTTP 401/403", async () => {
+    const originalFetch = global.fetch;
+    const refreshUrl = jest.fn().mockRejectedValue(new Error("presign token expired"));
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      statusText: "Unauthorized",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        { refreshUrl },
+      );
+      await expect(readable.read(0n, 4n)).rejects.toThrow("presign token expired");
+      expect(refreshUrl).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

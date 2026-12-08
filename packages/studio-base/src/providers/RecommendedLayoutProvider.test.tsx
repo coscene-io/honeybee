@@ -522,7 +522,7 @@ describe("RecommendedLayoutProvider", () => {
     expect(loadRecommendedLayoutData).toHaveBeenCalledWith(robotALayouts[0]);
   });
 
-  it("defers metadata while directPlaybackTopics is loading and resolves h264 transport without calling consoleApi.topics once ready", async () => {
+  it("warms manifest fetch immediately while directPlaybackTopics is loading and resolves h264 transport without calling consoleApi.topics once ready", async () => {
     coreData = {
       ...coreData,
       directPlaybackTopics: { key: "records/record-a", status: "loading" },
@@ -532,6 +532,7 @@ describe("RecommendedLayoutProvider", () => {
     });
 
     expect(result.current.status).toBe("loading");
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
     expect(topics).not.toHaveBeenCalled();
 
     const directTopics = [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }];
@@ -561,6 +562,52 @@ describe("RecommendedLayoutProvider", () => {
       robot: "RobotA",
       automaticLayout: descriptor("RobotA", "h264"),
     });
+  });
+
+  it("ignores stale directPlaybackTopics from a previous record after switching records", async () => {
+    const recordATopics = [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }];
+    jest.mocked(hasCompressedVideoTopic).mockImplementation((list) => list.length > 0);
+    coreData = {
+      ...coreData,
+      directPlaybackTopics: {
+        key: "records/record-a",
+        status: "ready",
+        topics: recordATopics,
+      },
+    };
+    const { result, rerender } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({ status: "ready", robot: "RobotA" });
+    });
+    expect(topics).not.toHaveBeenCalled();
+
+    // Switch to Record B while stale directPlaybackTopics still references Record A
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-b" },
+      record: recordState("RobotB"),
+      showtUrlKey: "records/record-b",
+      directPlaybackTopics: {
+        key: "records/record-a",
+        status: "ready",
+        topics: recordATopics,
+      },
+    };
+    rerender();
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({ status: "ready", robot: "RobotB" });
+    });
+    // Record B must NOT reuse Record A's direct topics
+    expect(topics).toHaveBeenCalledWith("records/record-b");
+    expect(resolveRecommendedLayout).toHaveBeenLastCalledWith(
+      manifest,
+      { robot: "RobotB", config: "_default" },
+      "default",
+    );
   });
 
   it("falls back to consoleApi.topics when directPlaybackTopics settles as fallback", async () => {

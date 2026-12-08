@@ -93,6 +93,10 @@ export default function RecommendedLayoutProvider({
     const matchingDirectTopics =
       directPlaybackTopics?.key === showtUrlKey ? directPlaybackTopics : undefined;
     if (matchingDirectTopics?.status === "loading") {
+      // Manifest lookup only depends on deviceType, not topics. Warm the cached manifest fetch
+      // immediately so it runs in parallel with direct mini.mcap preinitialization while deferring
+      // only the h264 vs default transport decision until topics arrive.
+      void loadRecommendedLayoutManifest().catch(() => {});
       setState({ status: "loading", layouts: [] });
       return;
     }

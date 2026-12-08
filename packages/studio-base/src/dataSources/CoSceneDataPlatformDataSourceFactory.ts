@@ -42,6 +42,7 @@ import {
 
 import {
   createDirectMiniMcapPlayer,
+  generateValidatedFileDownloadUrl,
   isDirectMiniMcapEnabled,
   presignDirectMiniMcapCandidates,
   resolveDirectMiniMcapCandidates,
@@ -283,6 +284,14 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
     const baseInfo = consoleApi.getApiBaseInfo();
     const requestWindow = args.requestWindow ?? getRequestWindowDefaultTime();
 
+    const miniFile = candidatesResolution.candidates.miniFile;
+    const pairedRawFile = candidatesResolution.candidates.pairedRawFile;
+    const refreshMiniUrl = async () => await generateValidatedFileDownloadUrl(consoleApi, miniFile);
+    const refreshPairedRawUrl =
+      pairedRawFile != undefined
+        ? async () => await generateValidatedFileDownloadUrl(consoleApi, pairedRawFile)
+        : undefined;
+
     try {
       const { player, initResult } = await createDirectMiniMcapPlayer({
         metricsCollector: args.metricsCollector,
@@ -299,6 +308,8 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
         },
         dataPlatformParams: { ...args.params, ...baseInfo },
         ensureSyncMedia,
+        refreshMiniUrl,
+        refreshPairedRawUrl,
       });
 
       if (key != undefined && key.length > 0) {

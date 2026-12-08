@@ -7,22 +7,20 @@
 
 import type { File as FileResource } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/resources/file_pb";
 
-import Logger from "@foxglove/log";
 import type { Time } from "@foxglove/rostime";
 import { getReadAheadDurationDefaultTime } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import type { ExternalInitConfig } from "@foxglove/studio-base/context/CoreDataContext";
 import type { DataSourceFactoryInitializeArgs } from "@foxglove/studio-base/context/PlayerSelectionContext";
 import { IterablePlayer, WorkerIterableSource } from "@foxglove/studio-base/players/IterablePlayer";
 import type { Initalization } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
+import type { HybridDirectMiniMcapWorkerCallbacks } from "@foxglove/studio-base/players/IterablePlayer/coScene-data-platform/HybridDirectMiniMcapIterableSource";
 import { RAW_PROFILE } from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/profilePreference";
-import type { Player } from "@foxglove/studio-base/players/types";
+import type { Player, PlayerProblem } from "@foxglove/studio-base/players/types";
 import type CoSceneConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 import { BinaryOperator, CosQuery, SerializeOption } from "@foxglove/studio-base/util/coscene";
 import { QueryFields } from "@foxglove/studio-base/util/queries";
 
 import { definedUrlParams } from "./createShardManifestPlayer";
-
-const log = Logger.getLogger(__filename);
 
 export const DIRECT_MINI_MCAP_PARAM = "directMiniMcap";
 export const DEFAULT_DIRECT_MINI_MCAP_MAX_BYTES = 500 * 1024 * 1024; // 500 MiB
@@ -60,8 +58,7 @@ export type DirectMiniMcapFallbackReason =
   | "file-size-exceeded"
   | "invalid-file-size"
   | "file-lookup-failed"
-  | "presign-failed"
-  | "preinitialize-failed";
+  | "presign-failed";
 
 export type DirectMiniMcapCandidates = {
   miniFile: FileResource;
@@ -477,16 +474,16 @@ export async function resolveDirectMiniMcapCandidates(args: {
   let pairedRawDisplayName: string | undefined;
   if (pairedRawFile != undefined) {
     const rawSize = Number(pairedRawFile.size);
-    if (Number.isSafeInteger(rawSize) && rawSize >= MCAP_TAIL_BYTES) {
-      pairedRawSizeBytes = rawSize;
-      pairedRawDisplayName = getFileDisplayName(pairedRawFile);
-    } else {
-      // Invalid raw metadata size should not block mini.mcap playback.
-      log.warn(
-        `Ignoring paired raw MCAP ${getFileDisplayName(pairedRawFile)} due to invalid size: ${String(pairedRawFile.size)}`,
-      );
-      pairedRawFile = undefined;
+    if (!Number.isSafeInteger(rawSize) || rawSize < MCAP_TAIL_BYTES) {
+      // Fail closed on paired records so raw-only topics are never silently hidden.
+      return {
+        status: "fallback",
+        reason: "invalid-file-size",
+        detail: `Paired raw MCAP ${getFileDisplayName(pairedRawFile)} has invalid size: ${String(pairedRawFile.size)}`,
+      };
     }
+    pairedRawSizeBytes = rawSize;
+    pairedRawDisplayName = getFileDisplayName(pairedRawFile);
   }
 
   return {
@@ -502,9 +499,24 @@ export async function resolveDirectMiniMcapCandidates(args: {
   };
 }
 
+export async function generateValidatedFileDownloadUrl(
+  consoleApi: DirectMiniMcapConsoleApi,
+  file: FileResource,
+): Promise<string> {
+  if (typeof consoleApi.generateFileDownloadUrl !== "function") {
+    throw new Error("consoleApi.generateFileDownloadUrl is unavailable");
+  }
+  const response = await consoleApi.generateFileDownloadUrl({ file });
+  if (!isHttpUrl(response.preSignedUrl)) {
+    throw new Error("generateFileDownloadUrl returned an invalid or empty URL");
+  }
+  return response.preSignedUrl;
+}
+
 /**
- * Generates pre-signed object-storage URLs for the resolved `.mini.mcap` (required) and its
- * paired raw `.mcap` (optional, best-effort in parallel).
+ * Generates pre-signed object-storage URLs for the resolved `.mini.mcap` and (when paired)
+ * its paired raw `.mcap` in parallel. Fails closed if either file cannot be presigned so
+ * raw-only topics on paired records are never silently hidden.
  */
 export async function presignDirectMiniMcapCandidates(args: {
   consoleApi: DirectMiniMcapConsoleApi;
@@ -519,10 +531,10 @@ export async function presignDirectMiniMcapCandidates(args: {
   }
 
   const { candidates } = args;
-  const miniSignPromise = args.consoleApi.generateFileDownloadUrl({ file: candidates.miniFile });
+  const miniSignPromise = generateValidatedFileDownloadUrl(args.consoleApi, candidates.miniFile);
   const rawSignPromise =
     candidates.pairedRawFile != undefined
-      ? args.consoleApi.generateFileDownloadUrl({ file: candidates.pairedRawFile })
+      ? generateValidatedFileDownloadUrl(args.consoleApi, candidates.pairedRawFile)
       : undefined;
 
   const [miniSettled, rawSettled] = await Promise.allSettled([
@@ -534,16 +546,7 @@ export async function presignDirectMiniMcapCandidates(args: {
     return {
       status: "fallback",
       reason: "presign-failed",
-      detail: `generateFileDownloadUrl failed: ${miniSettled.reason instanceof Error ? miniSettled.reason.message : String(miniSettled.reason)}`,
-    };
-  }
-
-  const miniPreSignedUrl = miniSettled.value.preSignedUrl;
-  if (!isHttpUrl(miniPreSignedUrl)) {
-    return {
-      status: "fallback",
-      reason: "presign-failed",
-      detail: "generateFileDownloadUrl returned an invalid or empty URL",
+      detail: `generateFileDownloadUrl failed for mini.mcap: ${miniSettled.reason instanceof Error ? miniSettled.reason.message : String(miniSettled.reason)}`,
     };
   }
 
@@ -553,26 +556,26 @@ export async function presignDirectMiniMcapCandidates(args: {
     candidates.pairedRawDisplayName != undefined &&
     candidates.pairedRawSizeBytes != undefined
   ) {
-    if (rawSettled.status === "fulfilled" && rawSettled.value != undefined) {
-      const rawUrl = rawSettled.value.preSignedUrl;
-      if (isHttpUrl(rawUrl)) {
-        pairedRawTarget = {
-          fileName: candidates.pairedRawFile.name,
-          displayName: candidates.pairedRawDisplayName,
-          sizeBytes: candidates.pairedRawSizeBytes,
-          preSignedUrl: rawUrl,
-        };
-      } else {
-        log.warn(
-          `Paired raw MCAP ${candidates.pairedRawDisplayName} presign returned invalid URL; continuing with mini.mcap only`,
-        );
-      }
-    } else if (rawSettled.status === "rejected") {
-      log.warn(
-        `Paired raw MCAP ${candidates.pairedRawDisplayName} presign failed; continuing with mini.mcap only:`,
-        rawSettled.reason,
-      );
+    if (rawSettled.status === "rejected" || rawSettled.value == undefined) {
+      const rawError =
+        rawSettled.status === "rejected"
+          ? rawSettled.reason instanceof Error
+            ? rawSettled.reason.message
+            : String(rawSettled.reason)
+          : "empty URL";
+      return {
+        status: "fallback",
+        reason: "presign-failed",
+        detail: `generateFileDownloadUrl failed for paired raw MCAP ${candidates.pairedRawDisplayName}: ${rawError}`,
+      };
     }
+
+    pairedRawTarget = {
+      fileName: candidates.pairedRawFile.name,
+      displayName: candidates.pairedRawDisplayName,
+      sizeBytes: candidates.pairedRawSizeBytes,
+      preSignedUrl: rawSettled.value,
+    };
   }
 
   return {
@@ -581,27 +584,10 @@ export async function presignDirectMiniMcapCandidates(args: {
       fileName: candidates.miniFile.name,
       displayName: candidates.miniDisplayName,
       sizeBytes: candidates.miniSizeBytes,
-      preSignedUrl: miniPreSignedUrl,
+      preSignedUrl: miniSettled.value,
       pairedRawFile: pairedRawTarget,
     },
   };
-}
-
-export async function resolveDirectMiniMcapTarget(args: {
-  consoleApi: DirectMiniMcapConsoleApi;
-  params?: Record<string, string | undefined>;
-  externalInitConfig?: ExternalInitConfig;
-  enabled: boolean;
-  maxFileSizeBytes?: number;
-}): Promise<DirectMiniMcapResolution> {
-  const candidatesResolution = await resolveDirectMiniMcapCandidates(args);
-  if (candidatesResolution.status === "fallback") {
-    return candidatesResolution;
-  }
-  return await presignDirectMiniMcapCandidates({
-    consoleApi: args.consoleApi,
-    candidates: candidatesResolution.candidates,
-  });
 }
 
 export async function createDirectMiniMcapPlayer(args: {
@@ -619,9 +605,39 @@ export async function createDirectMiniMcapPlayer(args: {
   };
   dataPlatformParams?: Record<string, string | undefined>;
   ensureSyncMedia?: () => Promise<void>;
+  refreshMiniUrl?: () => Promise<string>;
+  refreshPairedRawUrl?: () => Promise<string>;
   preinitializeTimeoutMs?: number;
   rawSummaryTimeoutMs?: number;
 }): Promise<{ player: Player; initResult: Initalization }> {
+  let player: IterablePlayer | undefined;
+  const pendingProblems = new Map<string, PlayerProblem | undefined>();
+
+  const initCallbacks: HybridDirectMiniMcapWorkerCallbacks = {
+    ensureSyncMedia:
+      args.ensureSyncMedia ??
+      (async () => {
+        // No-op when no syncMedia coordinator is attached
+      }),
+    refreshMiniUrl:
+      args.refreshMiniUrl ??
+      (async () => {
+        throw new Error("Pre-signed URL refresh is unavailable for mini.mcap");
+      }),
+    refreshPairedRawUrl:
+      args.refreshPairedRawUrl ??
+      (async () => {
+        throw new Error("Pre-signed URL refresh is unavailable for paired raw MCAP");
+      }),
+    reportProblem: (id, problem) => {
+      if (player != undefined) {
+        player.setProblem(id, problem);
+      } else {
+        pendingProblems.set(id, problem);
+      }
+    },
+  };
+
   const source = new WorkerIterableSource({
     initWorker: () => {
       return new Worker(
@@ -652,14 +668,13 @@ export async function createDirectMiniMcapPlayer(args: {
       params: args.dataPlatformParams,
       requestWindow: args.requestWindow,
     },
-    initCallbacks:
-      args.ensureSyncMedia != undefined ? { ensureSyncMedia: args.ensureSyncMedia } : undefined,
+    initCallbacks,
   });
 
   // Preinitialize inside the worker using CoalescingRemoteReadable + McapIndexedReader.Initialize
-  // (no separate preflight GET / 37B Range probe). If Range/CORS/MCAP index validation fails,
-  // terminate cleanly and throw so the factory falls back to DataPlatformIterableSource without
-  // rendering a blank error state.
+  // (no separate preflight GET / 37B Range probe). If Range/CORS/MCAP index validation or paired
+  // raw summary verification fails, terminate cleanly and throw so the factory falls back to
+  // DataPlatformIterableSource without rendering a blank error state.
   let initResult: Initalization;
   try {
     initResult = await source.preinitialize(
@@ -675,7 +690,7 @@ export async function createDirectMiniMcapPlayer(args: {
   }
 
   try {
-    const player = new IterablePlayer({
+    player = new IterablePlayer({
       metricsCollector: args.metricsCollector,
       source,
       sourceId: args.sourceId,
@@ -684,6 +699,10 @@ export async function createDirectMiniMcapPlayer(args: {
       name: args.target.displayName,
       enablePlaybackSpillCache: args.enablePlaybackSpillCache === true,
     });
+    for (const [id, problem] of pendingProblems) {
+      player.setProblem(id, problem);
+    }
+    pendingProblems.clear();
     return { player, initResult };
   } catch (error) {
     try {

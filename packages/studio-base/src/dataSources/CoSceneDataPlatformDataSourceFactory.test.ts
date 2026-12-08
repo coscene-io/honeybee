@@ -38,8 +38,13 @@ jest.mock("@foxglove/studio-base/util/appConfig", () => ({
 const mockPreinitialize = jest.fn();
 const mockTerminate = jest.fn();
 
+const mockSetProblem = jest.fn();
+
 jest.mock("@foxglove/studio-base/players/IterablePlayer", () => ({
-  IterablePlayer: jest.fn().mockImplementation((options: unknown) => ({ options })),
+  IterablePlayer: jest.fn().mockImplementation((options: unknown) => ({
+    options,
+    setProblem: mockSetProblem,
+  })),
   WorkerIterableSource: jest.fn().mockImplementation((options: unknown) => ({
     options,
     preinitialize: mockPreinitialize,
@@ -61,6 +66,7 @@ describe("buildManifestUrl", () => {
     });
     mockGetWebBasePathname.mockReturnValue("/viz");
     mockIterablePlayer.mockClear();
+    mockSetProblem.mockClear();
     mockWorkerIterableSource.mockClear();
     mockWorkerSerializedIterableSource.mockClear();
   });
@@ -119,6 +125,7 @@ describe("CoSceneDataPlatformDataSourceFactory manifest storage selection", () =
     mockGetWebBasePathname.mockReturnValue("/viz");
     global.fetch = jest.fn().mockResolvedValue({ ok: true });
     mockIterablePlayer.mockClear();
+    mockSetProblem.mockClear();
     mockWorkerIterableSource.mockClear();
     mockWorkerSerializedIterableSource.mockClear();
   });
@@ -319,6 +326,7 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     });
     mockGetWebBasePathname.mockReturnValue("/viz");
     mockIterablePlayer.mockClear();
+    mockSetProblem.mockClear();
     mockWorkerIterableSource.mockClear();
     mockWorkerSerializedIterableSource.mockClear();
     mockPreinitialize.mockReset().mockResolvedValue({
@@ -490,7 +498,15 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
     const workerCall = mockWorkerIterableSource.mock.calls[0]?.[0] as {
       initArgs: Record<string, unknown>;
-      initCallbacks?: { ensureSyncMedia?: () => Promise<void> };
+      initCallbacks?: {
+        ensureSyncMedia?: () => Promise<void>;
+        refreshMiniUrl?: () => Promise<string>;
+        refreshPairedRawUrl?: () => Promise<string>;
+        reportProblem?: (
+          id: string,
+          problem: { severity: "warn"; message: string } | undefined,
+        ) => void;
+      };
     };
     expect(workerCall.initArgs).toMatchObject({
       hybridDirectMiniMcap: {
@@ -510,6 +526,22 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     // Verify lazy raw-only fallback callback delegates to consoleApi.ensureSyncMedia(key)
     await workerCall.initCallbacks?.ensureSyncMedia?.();
     expect(consoleApi.ensureSyncMedia).toHaveBeenCalledWith("short-key");
+
+    // Verify URL refresh callbacks re-sign the respective FileResource
+    await expect(workerCall.initCallbacks?.refreshMiniUrl?.()).resolves.toBe(miniUrl);
+    await expect(workerCall.initCallbacks?.refreshPairedRawUrl?.()).resolves.toBe(rawUrl);
+
+    // Verify clearable problem callback delegates to IterablePlayer.setProblem
+    workerCall.initCallbacks?.reportProblem?.("hybrid-raw-fallback", {
+      severity: "warn",
+      message: "raw failed",
+    });
+    workerCall.initCallbacks?.reportProblem?.("hybrid-raw-fallback", undefined);
+    expect(mockSetProblem).toHaveBeenNthCalledWith(1, "hybrid-raw-fallback", {
+      severity: "warn",
+      message: "raw failed",
+    });
+    expect(mockSetProblem).toHaveBeenNthCalledWith(2, "hybrid-raw-fallback", undefined);
   });
 
   it("forces fallback to getStreams when ds.profile=raw is set", async () => {

@@ -484,4 +484,39 @@ describe("CoSceneConsoleApi", () => {
 
     expect(syncAttempts).toBe(2);
   });
+
+  it("shares a single retry across concurrent waitForSyncMedia and ensureSyncMedia callers when an in-flight startSyncMedia subsequently fails", async () => {
+    const api = await createApi(completeBaseInfo);
+    let syncAttempts = 0;
+    let rejectFirstSync!: () => void;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        syncAttempts += 1;
+        if (syncAttempts === 1) {
+          await new Promise<void>((resolve) => {
+            rejectFirstSync = resolve;
+          });
+          return new Response("transient error", { status: 500 });
+        }
+        return jsonResponse({});
+      }
+      return jsonResponse({ fileList: [] });
+    });
+
+    const bgSync = api.startSyncMedia({ key: "inflight-retry-key" });
+    const playlistPromise = api.getPlaylist("inflight-retry-key");
+    const ensurePromise = api.ensureSyncMedia("inflight-retry-key");
+
+    await Promise.resolve();
+    expect(syncAttempts).toBe(1);
+
+    rejectFirstSync();
+    await expect(bgSync).rejects.toThrow();
+    await expect(Promise.all([playlistPromise, ensurePromise])).resolves.toBeDefined();
+
+    // Concurrent waiters shared exactly one retry (2 total sync attempts, never 3)
+    expect(syncAttempts).toBe(2);
+  });
 });

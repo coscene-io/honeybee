@@ -36,6 +36,7 @@ import {
   PlayerCapabilities,
   PlayerMetricsCollectorInterface,
   PlayerPresence,
+  PlayerProblem,
   PlayerState,
   PlayerStateActiveData,
   Progress,
@@ -311,6 +312,24 @@ export class IterablePlayer implements Player {
     }
     this.#listener = listener;
     this.#setState("initialize");
+  }
+
+  /**
+   * Add, update, or clear a keyed problem from an external/source controller (e.g. recoverable
+   * hybrid fallback warnings from either streaming or backfill).
+   */
+  public setProblem(id: string, problem: PlayerProblem | undefined): void {
+    if (this.#closePromise != undefined) {
+      return;
+    }
+    if (problem == undefined) {
+      if (this.#problemManager.removeProblem(id)) {
+        this.#queueEmitState();
+      }
+      return;
+    }
+    this.#problemManager.addProblem(id, problem);
+    this.#queueEmitState();
   }
 
   public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {

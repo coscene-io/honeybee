@@ -21,8 +21,10 @@ import {
   isPairedRawAndMiniMcap,
   isPlayableTimelineFile,
   isRawMcapFilename,
-  resolveDirectMiniMcapTarget,
+  presignDirectMiniMcapCandidates,
+  resolveDirectMiniMcapCandidates,
   type DirectMiniMcapConsoleApi,
+  type DirectMiniMcapResolution,
 } from "./createDirectMiniMcapPlayer";
 
 function makeFile(args: {
@@ -36,6 +38,19 @@ function makeFile(args: {
     filename: args.filename,
     size: args.size,
     sha256: args.sha256 ?? "abc123",
+  });
+}
+
+async function resolveAndPresign(
+  args: Parameters<typeof resolveDirectMiniMcapCandidates>[0],
+): Promise<DirectMiniMcapResolution> {
+  const candidates = await resolveDirectMiniMcapCandidates(args);
+  if (candidates.status === "fallback") {
+    return candidates;
+  }
+  return await presignDirectMiniMcapCandidates({
+    consoleApi: args.consoleApi,
+    candidates: candidates.candidates,
   });
 }
 
@@ -101,7 +116,7 @@ describe("createDirectMiniMcapPlayer helpers", () => {
   });
 });
 
-describe("resolveDirectMiniMcapTarget", () => {
+describe("resolveDirectMiniMcapCandidates and presignDirectMiniMcapCandidates", () => {
   const recordName = "warehouses/w1/projects/p1/records/r1";
   const miniFileName = `${recordName}/files/session.mini.mcap`;
   const preSignedUrl = "https://storage.example.com/session.mini.mcap?X-Signature=test";
@@ -129,7 +144,9 @@ describe("resolveDirectMiniMcapTarget", () => {
         .mockResolvedValue(
           makeFile({ name: miniFileName, filename: "session.mini.mcap", size: 4096n }),
         ),
-      generateFileDownloadUrl: jest.fn().mockResolvedValue({ preSignedUrl }),
+      generateFileDownloadUrl: jest
+        .fn()
+        .mockResolvedValue(create(GenerateFileDownloadUrlResponseSchema, { preSignedUrl })),
       ...overrides,
     };
   }
@@ -137,7 +154,7 @@ describe("resolveDirectMiniMcapTarget", () => {
   it("resolves a single mini.mcap in a record (ignoring non-playable sidecar files)", async () => {
     const consoleApi = makeConsoleApi();
 
-    const resolution = await resolveDirectMiniMcapTarget({
+    const resolution = await resolveAndPresign({
       consoleApi,
       externalInitConfig: { files: [{ recordName }], recordId: "r1", projectId: "p1" },
       enabled: true,
@@ -210,7 +227,7 @@ describe("resolveDirectMiniMcapTarget", () => {
       ),
     });
 
-    const resolution = await resolveDirectMiniMcapTarget({
+    const resolution = await resolveAndPresign({
       consoleApi,
       externalInitConfig: { files: [{ recordName }] },
       enabled: true,
@@ -234,9 +251,9 @@ describe("resolveDirectMiniMcapTarget", () => {
     expect(consoleApi.generateFileDownloadUrl).toHaveBeenCalledTimes(2);
   });
 
-  it("still resolves mini.mcap when paired raw presigning fails", async () => {
+  it("fails closed when paired raw presigning fails or raw metadata size is invalid", async () => {
     const rawName = `${recordName}/files/session.mcap`;
-    const consoleApi = makeConsoleApi({
+    const presignFailApi = makeConsoleApi({
       listFiles: jest.fn().mockResolvedValue(
         create(ListFilesResponseSchema, {
           files: [
@@ -255,30 +272,41 @@ describe("resolveDirectMiniMcapTarget", () => {
       }),
     });
 
-    const resolution = await resolveDirectMiniMcapTarget({
-      consoleApi,
-      externalInitConfig: { files: [{ recordName }] },
-      enabled: true,
+    expect(
+      await resolveAndPresign({
+        consoleApi: presignFailApi,
+        externalInitConfig: { files: [{ recordName }] },
+        enabled: true,
+      }),
+    ).toMatchObject({ status: "fallback", reason: "presign-failed" });
+
+    const invalidRawSizeApi = makeConsoleApi({
+      listFiles: jest.fn().mockResolvedValue(
+        create(ListFilesResponseSchema, {
+          files: [
+            makeFile({ name: rawName, filename: "session.mcap", size: 0n }),
+            makeFile({ name: miniFileName, filename: "session.mini.mcap", size: 4096n }),
+          ],
+          nextPageToken: "",
+          totalSize: 2n,
+        }),
+      ),
     });
 
-    expect(resolution).toEqual({
-      status: "ready",
-      target: {
-        fileName: miniFileName,
-        displayName: "session.mini.mcap",
-        sizeBytes: 4096,
-        preSignedUrl,
-        pairedRawFile: undefined,
-      },
-    });
-    expect(console.warn).toHaveBeenCalled();
-    jest.mocked(console.warn).mockClear();
+    expect(
+      await resolveAndPresign({
+        consoleApi: invalidRawSizeApi,
+        externalInitConfig: { files: [{ recordName }] },
+        enabled: true,
+      }),
+    ).toMatchObject({ status: "fallback", reason: "invalid-file-size" });
+    expect(invalidRawSizeApi.generateFileDownloadUrl).not.toHaveBeenCalled();
   });
 
   it("resolves an explicit single mini.mcap entry via getFile without listing the record", async () => {
     const consoleApi = makeConsoleApi();
 
-    const resolution = await resolveDirectMiniMcapTarget({
+    const resolution = await resolveAndPresign({
       consoleApi,
       externalInitConfig: {
         files: [{ filename: miniFileName }],
@@ -298,7 +326,7 @@ describe("resolveDirectMiniMcapTarget", () => {
   it("falls back when profile=raw is requested", async () => {
     const consoleApi = makeConsoleApi();
 
-    const resolution = await resolveDirectMiniMcapTarget({
+    const resolution = await resolveAndPresign({
       consoleApi,
       params: { profile: "raw" },
       externalInitConfig: { files: [{ recordName }] },
@@ -313,7 +341,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     const consoleApi = makeConsoleApi();
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi,
         externalInitConfig: {
           jobRunsId: "jr1",
@@ -326,7 +354,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     ).toMatchObject({ status: "fallback", reason: "unsupported-playback-mode" });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi,
         externalInitConfig: {
           files: [{ filename: miniFileName }, { filename: `${recordName}/files/b.mini.mcap` }],
@@ -359,7 +387,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi: unpairedApi,
         externalInitConfig: { files: [{ recordName }] },
         enabled: true,
@@ -390,7 +418,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi: threeFilesApi,
         externalInitConfig: { files: [{ recordName }] },
         enabled: true,
@@ -419,7 +447,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi: multiMiniApi,
         externalInitConfig: { files: [{ recordName }] },
         enabled: true,
@@ -439,7 +467,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi: rawOnlyApi,
         externalInitConfig: { files: [{ recordName }] },
         enabled: true,
@@ -458,7 +486,7 @@ describe("resolveDirectMiniMcapTarget", () => {
       ),
     });
 
-    const resolution = await resolveDirectMiniMcapTarget({
+    const resolution = await resolveAndPresign({
       consoleApi,
       externalInitConfig: { files: [{ recordName }] },
       enabled: true,
@@ -485,7 +513,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi: oversizedApi,
         externalInitConfig: { files: [{ recordName }] },
         enabled: true,
@@ -510,7 +538,7 @@ describe("resolveDirectMiniMcapTarget", () => {
     });
 
     expect(
-      await resolveDirectMiniMcapTarget({
+      await resolveAndPresign({
         consoleApi: tinyApi,
         externalInitConfig: { files: [{ recordName }] },
         enabled: true,
@@ -524,7 +552,7 @@ describe("resolveDirectMiniMcapTarget", () => {
       generateFileDownloadUrl: jest.fn().mockRejectedValue(new Error("PermissionDenied")),
     });
 
-    const resolution = await resolveDirectMiniMcapTarget({
+    const resolution = await resolveAndPresign({
       consoleApi,
       externalInitConfig: { files: [{ recordName }] },
       enabled: true,
