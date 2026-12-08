@@ -6,6 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import type { McapTypes } from "@mcap/core";
+import race from "race-as-promised";
 
 // HTTP-served IReadable that batches small reads into bigger range requests
 // and streams the response body, so callers get their bytes as soon as the
@@ -63,6 +64,13 @@ export type CoalescingRemoteReadableOptions = {
    * (e.g., when a pre-signed object-storage URL expires during a long playback session).
    */
   refreshUrl?: () => Promise<string>;
+  /**
+   * Controls `Content-Range` enforcement on HTTP 206 responses:
+   * - `"strict"`: requires `Content-Range: bytes <start>-<end>/<total>` with an exact numeric
+   *   `<total>` matching `fileSizeBytes` (relies on `Access-Control-Expose-Headers: Content-Range`).
+   * - `"if-present"` (default): validates `Content-Range` whenever exposed by the response.
+   */
+  contentRangeValidation?: "strict" | "if-present";
 };
 
 export class CoalescingRemoteReadable implements McapTypes.IReadable {
@@ -71,6 +79,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
   #fileSize: bigint;
   #abortSignal?: AbortSignal;
   #refreshUrl?: () => Promise<string>;
+  #contentRangeValidation: "strict" | "if-present";
   #refreshPromise?: Promise<string>;
   #active?: ActiveFetch;
 
@@ -89,6 +98,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     this.#fileSize = BigInt(Math.floor(fileSizeBytes));
     this.#abortSignal = abortSignal;
     this.#refreshUrl = options?.refreshUrl;
+    this.#contentRangeValidation = options?.contentRangeValidation ?? "if-present";
   }
 
   public setReadAheadBytes(readAheadBytes: number): void {
@@ -195,6 +205,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       fileSize: this.#fileSize,
       sizeNum,
       rangeMode,
+      contentRangeValidation: this.#contentRangeValidation,
       signal: abortController.signal,
       state,
     });
@@ -205,22 +216,35 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     if (this.#refreshUrl == undefined) {
       throw new Error("URL refresh callback is not configured");
     }
+    if (isAborted(this.#abortSignal)) {
+      throw abortError();
+    }
     // Another concurrent Range request already refreshed the URL.
     if (this.#url !== failedUrl) {
       return this.#url;
     }
     if (this.#refreshPromise == undefined) {
       const refresher = this.#refreshUrl;
-      this.#refreshPromise = (async () => {
+      const refreshAttempt = (async () => {
         const nextUrl = await refresher();
+        if (isAborted(this.#abortSignal)) {
+          throw abortError();
+        }
         if (typeof nextUrl !== "string" || nextUrl.trim().length === 0) {
           throw new Error("URL refresh returned an empty URL");
         }
-        this.#url = nextUrl;
-        return nextUrl;
+        if (this.#url === failedUrl) {
+          this.#url = nextUrl;
+        }
+        return this.#url;
       })().finally(() => {
-        this.#refreshPromise = undefined;
+        if (this.#refreshPromise === refreshAttempt) {
+          this.#refreshPromise = undefined;
+        }
       });
+      // Prevent unhandled rejection noise if every waiting caller already aborted.
+      refreshAttempt.catch(() => {});
+      this.#refreshPromise = refreshAttempt;
     }
     return await this.#refreshPromise;
   }
@@ -274,23 +298,49 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (isAborted(signal)) {
+    throw abortError();
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<T>((_resolve, reject) => {
+    onAbort = () => {
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await race([promise, abortPromise]);
+  } finally {
+    if (onAbort != undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
 
 /**
- * Validates `Content-Range: bytes <start>-<end>/<total>` whenever the response exposes it.
- * Note: browsers only expose `Content-Range` on cross-origin responses if the server sets
- * `Access-Control-Expose-Headers: Content-Range`, so absent headers are allowed for compatibility
- * with CORS buckets that do not expose it; any exposed header MUST strictly match the request.
+ * Validates `Content-Range: bytes <start>-<end>/<total>` on HTTP 206 responses.
+ * In `"strict"` mode (used by direct object-storage playback, which relies on
+ * `Access-Control-Expose-Headers: Content-Range` on the storage proxy/bucket), the header MUST
+ * be present and MUST carry an exact numeric `<total>` matching `expectedFileSize`.
  */
 function validateContentRange(args: {
   header: string | undefined;
   expectedStart: bigint;
   expectedEnd: bigint;
   expectedFileSize: bigint;
+  validationMode: "strict" | "if-present";
   url: string;
 }): void {
-  const { header, expectedStart, expectedEnd, expectedFileSize, url } = args;
+  const { header, expectedStart, expectedEnd, expectedFileSize, validationMode, url } = args;
   if (header == undefined) {
+    if (validationMode === "strict") {
+      throw new Error(
+        `Range ${expectedStart}-${expectedEnd} on ${url} missing Content-Range header (requires Access-Control-Expose-Headers: Content-Range)`,
+      );
+    }
     return;
   }
   const match = CONTENT_RANGE_PATTERN.exec(header.trim());
@@ -307,7 +357,15 @@ function validateContentRange(args: {
       `Range ${expectedStart}-${expectedEnd} on ${url} returned mismatched Content-Range: ${header}`,
     );
   }
-  if (totalPart !== "*" && BigInt(totalPart) !== expectedFileSize) {
+  if (totalPart === "*") {
+    if (validationMode === "strict") {
+      throw new Error(
+        `Range ${expectedStart}-${expectedEnd} on ${url} returned wildcard Content-Range total "*", expected ${expectedFileSize}`,
+      );
+    }
+    return;
+  }
+  if (BigInt(totalPart) !== expectedFileSize) {
     throw new Error(
       `Range ${expectedStart}-${expectedEnd} on ${url} returned Content-Range total ${totalPart}, expected ${expectedFileSize}`,
     );
@@ -322,6 +380,7 @@ type RunFetchArgs = {
   fileSize: bigint;
   sizeNum: number;
   rangeMode: "partial" | "full";
+  contentRangeValidation: "strict" | "if-present";
   signal: AbortSignal;
   state: ActiveFetch;
 };
@@ -334,6 +393,7 @@ async function runFetch({
   fileSize,
   sizeNum,
   rangeMode,
+  contentRangeValidation,
   signal,
   state,
 }: RunFetchArgs): Promise<void> {
@@ -355,7 +415,7 @@ async function runFetch({
         if (isAborted(signal)) {
           throw abortError();
         }
-        await refreshUrl(url);
+        await raceWithAbort(refreshUrl(url), signal);
         if (isAborted(signal)) {
           throw abortError();
         }
@@ -390,6 +450,7 @@ async function runFetch({
           expectedStart: offset,
           expectedEnd: end,
           expectedFileSize: fileSize,
+          validationMode: contentRangeValidation,
           url,
         });
       } catch (err) {

@@ -45,10 +45,13 @@ const PLAYBACK_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const DEFAULT_RAW_SUMMARY_TIMEOUT_MS = 1_800;
 export const DEFAULT_RAW_INIT_TIMEOUT_MS = 5_000;
 export const DEFAULT_RAW_STREAM_TIMEOUT_MS = 5_000;
-export const DEFAULT_MAX_PAIRED_TIME_SKEW_NS = 5_000_000_000n; // 5 seconds
 
 export const HYBRID_RAW_FALLBACK_PROBLEM_ID = "hybrid-raw-fallback";
 const RAW_FALLBACK_PROBLEM_CONNECTION_ID = 0x7fffffff;
+
+export function rawFallbackProblemId(operation: "stream" | "backfill", topic: string): string {
+  return `${HYBRID_RAW_FALLBACK_PROBLEM_ID}:${operation}:${topic}`;
+}
 
 function computePlaybackReadAheadBytes(fileSizeBytes: number): number {
   if (fileSizeBytes <= PLAYBACK_READ_AHEAD_MIN_BYTES) {
@@ -133,15 +136,67 @@ async function raceWithAbortAndTimeout<T>(
   }
 }
 
-function topicsShareCompatibleDefinition(
-  miniTopic: TopicWithDecodingInfo,
-  rawTopic: TopicWithDecodingInfo,
-): boolean {
+type ChannelDefinition = {
+  channelId: number;
+  messageEncoding: string;
+  schemaName: string | undefined;
+  schemaEncoding: string | undefined;
+  schemaData: Uint8Array | undefined;
+};
+
+function uint8ArraysEqual(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a == undefined || b == undefined) {
+    return false;
+  }
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function channelDefinitionsEqual(a: ChannelDefinition, b: ChannelDefinition): boolean {
   return (
-    miniTopic.schemaName === rawTopic.schemaName &&
-    miniTopic.messageEncoding === rawTopic.messageEncoding &&
-    miniTopic.schemaEncoding === rawTopic.schemaEncoding
+    a.messageEncoding === b.messageEncoding &&
+    a.schemaName === b.schemaName &&
+    a.schemaEncoding === b.schemaEncoding &&
+    uint8ArraysEqual(a.schemaData, b.schemaData)
   );
+}
+
+function collectChannelDefinitionsByTopic(
+  reader: McapIndexedReader,
+  label: string,
+): Map<string, ChannelDefinition[]> {
+  const byTopic = new Map<string, ChannelDefinition[]>();
+  for (const channel of reader.channelsById.values()) {
+    const schema = channel.schemaId === 0 ? undefined : reader.schemasById.get(channel.schemaId);
+    if (channel.schemaId !== 0 && schema == undefined) {
+      throw new Error(
+        `${label} channel ${channel.id} (topic "${channel.topic}") references missing schema id ${channel.schemaId}`,
+      );
+    }
+    let list = byTopic.get(channel.topic);
+    if (list == undefined) {
+      list = [];
+      byTopic.set(channel.topic, list);
+    }
+    list.push({
+      channelId: channel.id,
+      messageEncoding: channel.messageEncoding,
+      schemaName: schema?.name,
+      schemaEncoding: schema?.encoding,
+      schemaData: schema?.data,
+    });
+  }
+  return byTopic;
 }
 
 export type HybridDirectMiniMcapWorkerCallbacks = {
@@ -151,15 +206,18 @@ export type HybridDirectMiniMcapWorkerCallbacks = {
   reportProblem: (id: string, problem: PlayerProblem | undefined) => void;
 };
 
+export type RawFallbackSourceHooks = {
+  onBackfillProblem: (problem: PlayerProblem, topics: readonly string[]) => void;
+};
+
 export type HybridDirectMiniMcapIterableSourceOptions = {
   miniFile: HybridDirectMiniMcapFileArg;
   pairedRawFile?: HybridDirectMiniMcapFileArg;
   rawSummaryTimeoutMs?: number;
   rawInitTimeoutMs?: number;
   rawStreamTimeoutMs?: number;
-  maxPairedTimeSkewNs?: bigint;
-  createRawFallbackSource?: () => IIterableSource;
-  ensureSyncMedia?: () => Promise<void>;
+  createRawFallbackSource?: (hooks?: RawFallbackSourceHooks) => IIterableSource;
+  ensureSyncMedia?: (abortSignal?: AbortSignal) => Promise<void>;
   refreshMiniUrl?: () => Promise<string>;
   refreshPairedRawUrl?: () => Promise<string>;
   reportProblem?: (id: string, problem: PlayerProblem | undefined) => void;
@@ -170,16 +228,17 @@ export type HybridDirectMiniMcapIterableSourceOptions = {
  * Hybrid playback source for single `.mini.mcap` and paired `<stem>.mcap` + `<stem>*.mini.mcap`
  * records:
  * 1. Primary path: reads `.mini.mcap` directly from object storage via `CoalescingRemoteReadable`
- *    (with single-flight pre-signed URL refresh on 401/403) + `McapIndexedIterableSource` +
- *    `DeserializingIterableSource` (zero backend cold reads).
+ *    (strict `Content-Range` + single-flight pre-signed URL refresh on 401/403) +
+ *    `McapIndexedIterableSource` + `DeserializingIterableSource` (zero backend cold reads).
  * 2. Paired raw summary discovery: reads only the footer + summary (~tens of KB) of `<stem>.mcap`
- *    in parallel, validates shared-topic schema/encoding compatibility and timeline coverage, and
- *    fails closed (triggering clean fallback to `DataPlatformIterableSource`) if raw summary
- *    discovery fails/times out or reveals incompatible shared topics / truncated mini coverage.
+ *    in parallel, checks raw parse completeness (no dropped channels / error problems), validates
+ *    full shared-topic channel & `schema.data` byte equivalence and complete shared-topic timeline
+ *    coverage, and fails closed (clean fallback to `DataPlatformIterableSource`) on any discrepancy.
  * 3. Lazy per-topic routing: topics present in `.mini.mcap` are always served directly; raw-only
- *    topics lazily initialize `DataPlatformIterableSource` (after `syncMedia`, abortable and
- *    time-bounded) and merge with `.mini.mcap` via `mergeShards` with stall/timeout isolation and
- *    clearable `PlayerProblem` reporting so slow/stuck raw streams never deadlock mini cameras.
+ *    topics lazily initialize `DataPlatformIterableSource` (generation-fenced, abortable, and
+ *    time-bounded) and merge with `.mini.mcap` via `mergeShards` with non-blocking timeout cleanup
+ *    and per-topic/operation clearable `PlayerProblem` reporting so slow/stuck raw streams never
+ *    deadlock mini cameras.
  */
 export class HybridDirectMiniMcapIterableSource implements IDeserializedIterableSource {
   public readonly sourceType = "deserialized";
@@ -189,9 +248,8 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
   readonly #rawSummaryTimeoutMs: number;
   readonly #rawInitTimeoutMs: number;
   readonly #rawStreamTimeoutMs: number;
-  readonly #maxPairedTimeSkewNs: bigint;
-  readonly #createRawFallbackSource?: () => IIterableSource;
-  readonly #ensureSyncMedia?: () => Promise<void>;
+  readonly #createRawFallbackSource?: (hooks?: RawFallbackSourceHooks) => IIterableSource;
+  readonly #ensureSyncMedia?: (abortSignal?: AbortSignal) => Promise<void>;
   readonly #refreshMiniUrl?: () => Promise<string>;
   readonly #refreshPairedRawUrl?: () => Promise<string>;
   readonly #reportProblem?: (id: string, problem: PlayerProblem | undefined) => void;
@@ -203,7 +261,11 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
   #rawFallbackSource?: IIterableSource;
   #rawFallbackPromise?: Promise<IIterableSource>;
-  #hasRawFallbackProblem = false;
+  #rawFallbackGeneration = 0;
+  #rawFallbackAttemptAbort?: AbortController;
+
+  #activeProblemIds = new Set<string>();
+  #backfillProblemSeqByTopic = new Map<string, number>();
   #terminated = false;
 
   public constructor(options: HybridDirectMiniMcapIterableSourceOptions) {
@@ -212,7 +274,6 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     this.#rawSummaryTimeoutMs = options.rawSummaryTimeoutMs ?? DEFAULT_RAW_SUMMARY_TIMEOUT_MS;
     this.#rawInitTimeoutMs = options.rawInitTimeoutMs ?? DEFAULT_RAW_INIT_TIMEOUT_MS;
     this.#rawStreamTimeoutMs = options.rawStreamTimeoutMs ?? DEFAULT_RAW_STREAM_TIMEOUT_MS;
-    this.#maxPairedTimeSkewNs = options.maxPairedTimeSkewNs ?? DEFAULT_MAX_PAIRED_TIME_SKEW_NS;
     this.#createRawFallbackSource = options.createRawFallbackSource;
     this.#ensureSyncMedia = options.ensureSyncMedia;
     this.#refreshMiniUrl = options.refreshMiniUrl;
@@ -236,12 +297,12 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         ? this.#discoverRawSummary(this.#pairedRawFile, decompressHandlers, rawAbortController)
         : Promise.resolve(undefined);
 
-    let miniInit: Initalization;
-    let rawSummary: { init: Initalization; hasChunks: boolean } | undefined;
+    let miniResult: { reader: McapIndexedReader; init: Initalization };
+    let rawSummary: { reader: McapIndexedReader; init: Initalization } | undefined;
     try {
       // Fail fast if either primary mini.mcap OR paired raw.mcap summary discovery fails:
       // never silently drop raw-only topics on a paired record.
-      [miniInit, rawSummary] = await Promise.all([miniPromise, rawSummaryPromise]);
+      [miniResult, rawSummary] = await Promise.all([miniPromise, rawSummaryPromise]);
     } catch (error) {
       miniInitAbortController.abort();
       rawAbortController.abort();
@@ -250,6 +311,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       throw error;
     }
 
+    const { reader: miniReader, init: miniInit } = miniResult;
     const miniTopicsByName = new Map<string, TopicWithDecodingInfo>();
     for (const topic of miniInit.topics) {
       miniTopicsByName.set(topic.name, topic);
@@ -271,14 +333,92 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     let end: Time = miniInit.end;
 
     if (rawSummary != undefined) {
-      for (const rawTopic of rawSummary.init.topics) {
-        const existingMiniTopic = miniTopicsByName.get(rawTopic.name);
-        if (existingMiniTopic != undefined) {
-          if (!topicsShareCompatibleDefinition(existingMiniTopic, rawTopic)) {
+      const { reader: rawReader, init: rawInit } = rawSummary;
+
+      // Fail closed if McapIndexedIterableSource encountered any schema/channel errors on raw.mcap
+      // so broken-schema raw-only topics are never silently dropped from the topic catalog.
+      const rawErrorProblem = rawInit.problems.find((problem) => problem.severity === "error");
+      if (rawErrorProblem != undefined) {
+        throw new Error(`Paired raw MCAP has initialization error: ${rawErrorProblem.message}`);
+      }
+
+      const parsedRawTopicNames = new Set(rawInit.topics.map((topic) => topic.name));
+      for (const channel of rawReader.channelsById.values()) {
+        if (!parsedRawTopicNames.has(channel.topic)) {
+          throw new Error(
+            `Paired raw MCAP channel ${channel.id} (topic "${channel.topic}") was skipped during schema parsing`,
+          );
+        }
+      }
+
+      // Compare every channel (including duplicates and raw schema.data bytes) for all shared topics.
+      const miniChannelDefsByTopic = collectChannelDefinitionsByTopic(miniReader, "Mini MCAP");
+      const rawChannelDefsByTopic = collectChannelDefinitionsByTopic(rawReader, "Paired raw MCAP");
+
+      for (const [topicName, rawDefs] of rawChannelDefsByTopic) {
+        const miniDefs = miniChannelDefsByTopic.get(topicName);
+        if (miniDefs == undefined) {
+          continue;
+        }
+        const canonical = miniDefs[0];
+        if (canonical == undefined) {
+          throw new Error(`Mini MCAP has no channel definition for shared topic "${topicName}"`);
+        }
+        for (const miniDef of miniDefs) {
+          if (!channelDefinitionsEqual(canonical, miniDef)) {
             throw new Error(
-              `Shared topic "${rawTopic.name}" has incompatible schema/encoding between mini.mcap (${existingMiniTopic.schemaName ?? "<none>"}/${existingMiniTopic.messageEncoding ?? "<none>"}/${existingMiniTopic.schemaEncoding ?? "<none>"}) and raw .mcap (${rawTopic.schemaName ?? "<none>"}/${rawTopic.messageEncoding ?? "<none>"}/${rawTopic.schemaEncoding ?? "<none>"})`,
+              `Mini MCAP has conflicting duplicate channels on shared topic "${topicName}"`,
             );
           }
+        }
+        for (const rawDef of rawDefs) {
+          if (!channelDefinitionsEqual(canonical, rawDef)) {
+            throw new Error(
+              `Shared topic "${topicName}" has incompatible channel/schema definition between mini.mcap and raw .mcap (channel ${rawDef.channelId})`,
+            );
+          }
+        }
+      }
+
+      // Verify full timeline coverage for all shared topics: no shared-topic chunk in raw.mcap may
+      // extend outside mini.mcap's [start, end] range. Only chunks containing exclusively raw-only
+      // topics are allowed to extend the reported playback timeline (since raw-only topics are
+      // served by the lazy DataPlatform fallback).
+      const miniStartNs = toNanoSec(miniInit.start);
+      const miniEndNs = toNanoSec(miniInit.end);
+      const sharedRawChannelIds = new Set<number>();
+      for (const channel of rawReader.channelsById.values()) {
+        if (this.#miniTopicNames.has(channel.topic)) {
+          sharedRawChannelIds.add(channel.id);
+        }
+      }
+
+      for (const chunk of rawReader.chunkIndexes) {
+        let chunkHasSharedChannel = false;
+        if (chunk.messageIndexOffsets.size > 0) {
+          for (const channelId of chunk.messageIndexOffsets.keys()) {
+            if (sharedRawChannelIds.has(channelId)) {
+              chunkHasSharedChannel = true;
+              break;
+            }
+          }
+        } else {
+          // Without per-channel messageIndexOffsets, conservatively assume shared topics may be present.
+          chunkHasSharedChannel = sharedRawChannelIds.size > 0;
+        }
+
+        if (
+          chunkHasSharedChannel &&
+          (chunk.messageStartTime < miniStartNs || chunk.messageEndTime > miniEndNs)
+        ) {
+          throw new Error(
+            `Paired mini.mcap time range [${miniStartNs}, ${miniEndNs}] does not cover shared-topic raw chunk [${chunk.messageStartTime}, ${chunk.messageEndTime}]`,
+          );
+        }
+      }
+
+      for (const rawTopic of rawInit.topics) {
+        if (this.#miniTopicNames.has(rawTopic.name)) {
           continue;
         }
         if (this.#rawOnlyTopicNames.has(rawTopic.name)) {
@@ -288,41 +428,28 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         this.#rawOnlyTopicNames.add(rawTopic.name);
         topics.push(rawTopic);
 
-        const rawStats = rawSummary.init.topicStats.get(rawTopic.name);
+        const rawStats = rawInit.topicStats.get(rawTopic.name);
         if (rawStats != undefined) {
           topicStats.set(rawTopic.name, rawStats);
         }
 
-        const rawPublishers = rawSummary.init.publishersByTopic.get(rawTopic.name);
+        const rawPublishers = rawInit.publishersByTopic.get(rawTopic.name);
         if (rawPublishers != undefined) {
           publishersByTopic.set(rawTopic.name, new Set(rawPublishers));
         }
       }
 
       if (this.#rawOnlyTopicNames.size > 0) {
-        for (const [name, datatype] of rawSummary.init.datatypes) {
+        for (const [name, datatype] of rawInit.datatypes) {
           if (!datatypes.has(name)) {
             datatypes.set(name, datatype);
           }
         }
-      }
-
-      // Always verify timeline coverage against paired raw .mcap bounds (even when there are no
-      // raw-only topics) so truncated mini.mcap files fall back to DataPlatform instead of
-      // silently dropping edge data.
-      if (rawSummary.hasChunks) {
-        const startSkewNs = toNanoSec(miniInit.start) - toNanoSec(rawSummary.init.start);
-        const endSkewNs = toNanoSec(rawSummary.init.end) - toNanoSec(miniInit.end);
-        if (startSkewNs > this.#maxPairedTimeSkewNs || endSkewNs > this.#maxPairedTimeSkewNs) {
-          throw new Error(
-            `Paired mini.mcap time range does not cover raw .mcap bounds (startSkewNs=${startSkewNs}, endSkewNs=${endSkewNs}, maxAllowedNs=${this.#maxPairedTimeSkewNs})`,
-          );
+        if (compare(rawInit.start, start) < 0) {
+          start = rawInit.start;
         }
-        if (compare(rawSummary.init.start, start) < 0) {
-          start = rawSummary.init.start;
-        }
-        if (compare(rawSummary.init.end, end) > 0) {
-          end = rawSummary.init.end;
+        if (compare(rawInit.end, end) > 0) {
+          end = rawInit.end;
         }
       }
 
@@ -347,13 +474,16 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
   async #initializeMiniSource(
     decompressHandlers: McapTypes.DecompressHandlers,
     initAbortSignal: AbortSignal,
-  ): Promise<Initalization> {
+  ): Promise<{ reader: McapIndexedReader; init: Initalization }> {
     const miniReadable = new CoalescingRemoteReadable(
       this.#miniFile.url,
       INIT_READ_AHEAD_BYTES,
       this.#miniFile.sizeBytes,
       initAbortSignal,
-      this.#refreshMiniUrl != undefined ? { refreshUrl: this.#refreshMiniUrl } : undefined,
+      {
+        refreshUrl: this.#refreshMiniUrl,
+        contentRangeValidation: "strict",
+      },
     );
     await miniReadable.open();
 
@@ -373,14 +503,14 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     const miniSource = new DeserializingIterableSource(miniMcapSource);
     const miniInit = await miniSource.initialize();
     this.#miniSource = miniSource;
-    return miniInit;
+    return { reader: miniReader, init: miniInit };
   }
 
   async #discoverRawSummary(
     rawFile: HybridDirectMiniMcapFileArg,
     decompressHandlers: McapTypes.DecompressHandlers,
     abortController: AbortController,
-  ): Promise<{ init: Initalization; hasChunks: boolean }> {
+  ): Promise<{ reader: McapIndexedReader; init: Initalization }> {
     const timeoutState = { timedOut: false };
     const timeoutId = setTimeout(() => {
       timeoutState.timedOut = true;
@@ -393,9 +523,10 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         INIT_READ_AHEAD_BYTES,
         rawFile.sizeBytes,
         abortController.signal,
-        this.#refreshPairedRawUrl != undefined
-          ? { refreshUrl: this.#refreshPairedRawUrl }
-          : undefined,
+        {
+          refreshUrl: this.#refreshPairedRawUrl,
+          contentRangeValidation: "strict",
+        },
       );
       await rawReadable.open();
 
@@ -411,10 +542,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
       const rawMetaSource = new McapIndexedIterableSource(rawReader);
       const rawInit = await rawMetaSource.initialize();
-      return {
-        init: rawInit,
-        hasChunks: rawReader.chunkIndexes.length > 0,
-      };
+      return { reader: rawReader, init: rawInit };
     } catch (error) {
       if (timeoutState.timedOut) {
         throw new Error(
@@ -452,17 +580,26 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     return this.#terminated;
   }
 
-  #setRawFallbackProblem(problem: PlayerProblem | undefined): void {
+  #setProblem(id: string, problem: PlayerProblem | undefined): void {
     if (problem == undefined) {
-      if (!this.#hasRawFallbackProblem) {
+      if (!this.#activeProblemIds.delete(id)) {
         return;
       }
-      this.#hasRawFallbackProblem = false;
-      this.#reportProblem?.(HYBRID_RAW_FALLBACK_PROBLEM_ID, undefined);
+      this.#reportProblem?.(id, undefined);
       return;
     }
-    this.#hasRawFallbackProblem = true;
-    this.#reportProblem?.(HYBRID_RAW_FALLBACK_PROBLEM_ID, problem);
+    this.#activeProblemIds.add(id);
+    this.#reportProblem?.(id, problem);
+  }
+
+  #setTopicOperationProblems(
+    operation: "stream" | "backfill",
+    topics: Iterable<string>,
+    problem: PlayerProblem | undefined,
+  ): void {
+    for (const topic of topics) {
+      this.#setProblem(rawFallbackProblemId(operation, topic), problem);
+    }
   }
 
   async #ensureRawFallbackSource(abortSignal?: AbortSignal): Promise<IIterableSource> {
@@ -480,32 +617,80 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     }
 
     if (this.#rawFallbackPromise == undefined) {
-      const initPromise = (async () => {
-        await this.#ensureSyncMedia?.();
-        if (this.#isTerminated()) {
-          throw new Error("HybridDirectMiniMcapIterableSource has been terminated");
+      const generation = ++this.#rawFallbackGeneration;
+      const attemptAbort = new AbortController();
+      this.#rawFallbackAttemptAbort = attemptAbort;
+
+      const isStale = () =>
+        this.#isTerminated() ||
+        generation !== this.#rawFallbackGeneration ||
+        attemptAbort.signal.aborted;
+
+      const hooks: RawFallbackSourceHooks = {
+        onBackfillProblem: (problem, topics) => {
+          for (const topic of topics) {
+            this.#backfillProblemSeqByTopic.set(
+              topic,
+              (this.#backfillProblemSeqByTopic.get(topic) ?? 0) + 1,
+            );
+            this.#setProblem(rawFallbackProblemId("backfill", topic), problem);
+          }
+        },
+      };
+
+      const initAttempt = (async (): Promise<IIterableSource> => {
+        let source: IIterableSource | undefined;
+        try {
+          await this.#ensureSyncMedia?.(attemptAbort.signal);
+          if (isStale()) {
+            throw new Error("Raw-only data-platform initialization was superseded");
+          }
+          source = this.#createRawFallbackSource!(hooks);
+          await source.initialize();
+          if (isStale()) {
+            await source.terminate?.();
+            throw new Error("Raw-only data-platform initialization was superseded");
+          }
+          this.#rawFallbackSource = source;
+          return source;
+        } catch (error) {
+          if (source != undefined && source !== this.#rawFallbackSource) {
+            void source.terminate?.().catch(() => {});
+          }
+          throw error;
         }
-        const source = this.#createRawFallbackSource!();
-        await source.initialize();
-        if (this.#isTerminated()) {
-          await source.terminate?.();
-          throw new Error("HybridDirectMiniMcapIterableSource has been terminated");
-        }
-        this.#rawFallbackSource = source;
-        return source;
       })();
 
-      const boundedInitPromise = raceWithAbortAndTimeout(initPromise, {
+      // Prevent unhandled rejection noise when an invalidated attempt settles later.
+      initAttempt.catch(() => {});
+
+      const boundedInitPromise = raceWithAbortAndTimeout(initAttempt, {
         timeoutMs: this.#rawInitTimeoutMs,
         timeoutMessage: `Timed out after ${this.#rawInitTimeoutMs}ms initializing raw-only data-platform fallback`,
+        onTimeout: () => {
+          // Advance generation and abort this attempt so any late resolution disposes itself
+          // instead of overwriting a newer retry or leaking after terminate().
+          if (this.#rawFallbackGeneration === generation) {
+            this.#rawFallbackGeneration++;
+          }
+          attemptAbort.abort();
+          if (this.#rawFallbackPromise === boundedInitPromise) {
+            this.#rawFallbackPromise = undefined;
+          }
+          if (this.#rawFallbackAttemptAbort === attemptAbort) {
+            this.#rawFallbackAttemptAbort = undefined;
+          }
+        },
       }).catch((error: unknown) => {
         if (this.#rawFallbackPromise === boundedInitPromise) {
           this.#rawFallbackPromise = undefined;
         }
+        if (this.#rawFallbackAttemptAbort === attemptAbort) {
+          this.#rawFallbackAttemptAbort = undefined;
+        }
         throw error;
       });
 
-      // Prevent unhandled rejections if the bounded init rejects after a caller already aborted.
       boundedInitPromise.catch(() => {});
       this.#rawFallbackPromise = boundedInitPromise;
     }
@@ -533,6 +718,8 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       externalAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
+    const requestedRawTopicNames = Array.from(rawOnlyTopics.keys());
+    const topicsWithProblemInRun = new Set<string>();
     let rawIterator: AsyncIterableIterator<Readonly<IteratorResult>> | undefined;
     try {
       const rawSource = await this.#ensureRawFallbackSource(rawAbortController.signal);
@@ -546,7 +733,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         abortSignal: rawAbortController.signal,
       });
 
-      const topicList = Array.from(rawOnlyTopics.keys()).join(", ");
+      const topicList = requestedRawTopicNames.join(", ");
       for (;;) {
         if (isAborted(externalAbortSignal)) {
           return;
@@ -560,15 +747,33 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
           },
         });
         if (next.done === true) {
-          // Completed cleanly without error: clear any prior fallback warning.
-          this.#setRawFallbackProblem(undefined);
+          // Clear stream warnings only for topics in this subscription that finished cleanly.
+          for (const topic of requestedRawTopicNames) {
+            if (!topicsWithProblemInRun.has(topic)) {
+              this.#setProblem(rawFallbackProblemId("stream", topic), undefined);
+            }
+          }
           return;
         }
         if (isAborted(externalAbortSignal)) {
           return;
         }
+        if (next.value.type === "problem") {
+          for (const topic of requestedRawTopicNames) {
+            topicsWithProblemInRun.add(topic);
+          }
+          if (this.#reportProblem != undefined) {
+            this.#setTopicOperationProblems("stream", requestedRawTopicNames, next.value.problem);
+          } else {
+            yield next.value;
+          }
+          continue;
+        }
         if (next.value.type === "message-event") {
-          this.#setRawFallbackProblem(undefined);
+          const msgTopic = next.value.msgEvent.topic;
+          if (!topicsWithProblemInRun.has(msgTopic)) {
+            this.#setProblem(rawFallbackProblemId("stream", msgTopic), undefined);
+          }
         }
         yield next.value;
       }
@@ -577,7 +782,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         return;
       }
       rawAbortController.abort();
-      const topicList = Array.from(rawOnlyTopics.keys()).join(", ");
+      const topicList = requestedRawTopicNames.join(", ");
       log.warn(
         `Raw-only fallback stream failed for [${topicList}]; continuing mini.mcap playback:`,
         error,
@@ -587,7 +792,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         message: `Failed to load raw-only topics (${topicList}): ${formatErrorMessage(error)}`,
         tip: "Primary mini.mcap playback continues uninterrupted. Use ?ds.profile=raw to fall back fully to data-platform streaming.",
       };
-      this.#setRawFallbackProblem(problem);
+      this.#setTopicOperationProblems("stream", requestedRawTopicNames, problem);
       if (this.#reportProblem == undefined) {
         yield {
           type: "problem",
@@ -600,11 +805,10 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         externalAbortSignal.removeEventListener("abort", onExternalAbort);
       }
       rawAbortController.abort();
-      try {
-        await rawIterator?.return?.();
-      } catch {
-        // best-effort cleanup
-      }
+      // Never await rawIterator.return() on the playback path: JS async generators queue
+      // .return() behind a stalled .next(), which would deadlock mergeShards and mini.mcap
+      // cameras if the underlying stream ignores abortSignal.
+      void rawIterator?.return?.().catch(() => {});
     }
   }
 
@@ -679,6 +883,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
           })
         : Promise.resolve<MessageEvent[]>([]);
 
+    const requestedRawTopicNames = Array.from(rawOnlyTopics.keys());
     const rawPromise = (async (): Promise<MessageEvent[]> => {
       const rawAbortController = new AbortController();
       const externalAbortSignal = args.abortSignal;
@@ -693,12 +898,17 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         externalAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
 
+      const backfillStartSeqByTopic = new Map<string, number>();
+      for (const topic of requestedRawTopicNames) {
+        backfillStartSeqByTopic.set(topic, this.#backfillProblemSeqByTopic.get(topic) ?? 0);
+      }
+
       try {
         const rawSource = await this.#ensureRawFallbackSource(rawAbortController.signal);
         if (isAborted(externalAbortSignal)) {
           return [];
         }
-        const topicList = Array.from(rawOnlyTopics.keys()).join(", ");
+        const topicList = requestedRawTopicNames.join(", ");
         const messages = await raceWithAbortAndTimeout(
           rawSource.getBackfillMessages({
             ...args,
@@ -715,7 +925,15 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
           },
         );
         if (!isAborted(externalAbortSignal)) {
-          this.#setRawFallbackProblem(undefined);
+          // Clear backfill warnings only for topics in this request that had no underlying problem.
+          for (const topic of requestedRawTopicNames) {
+            if (
+              (this.#backfillProblemSeqByTopic.get(topic) ?? 0) ===
+              backfillStartSeqByTopic.get(topic)
+            ) {
+              this.#setProblem(rawFallbackProblemId("backfill", topic), undefined);
+            }
+          }
         }
         return messages;
       } catch (error) {
@@ -723,9 +941,9 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
           return [];
         }
         rawAbortController.abort();
-        const topicList = Array.from(rawOnlyTopics.keys()).join(", ");
+        const topicList = requestedRawTopicNames.join(", ");
         log.warn(`Raw-only backfill failed for [${topicList}]:`, error);
-        this.#setRawFallbackProblem({
+        this.#setTopicOperationProblems("backfill", requestedRawTopicNames, {
           severity: "warn",
           message: `Failed to backfill raw-only topics (${topicList}): ${formatErrorMessage(error)}`,
           tip: "Primary mini.mcap playback continues uninterrupted. Use ?ds.profile=raw to fall back fully to data-platform streaming.",
@@ -754,6 +972,10 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
   public async terminate(): Promise<void> {
     this.#terminated = true;
+    this.#rawFallbackGeneration++;
+    this.#rawFallbackAttemptAbort?.abort();
+    this.#rawFallbackAttemptAbort = undefined;
+    this.#rawFallbackPromise = undefined;
     await this.#miniSource?.terminate();
     await this.#rawFallbackSource?.terminate?.();
     await this.#onTerminate?.();
@@ -803,12 +1025,18 @@ export function initialize(
 
   const ensureSyncMedia =
     callbacks != undefined
-      ? async () => {
-          await callbacks.ensureSyncMedia();
+      ? async (abortSignal?: AbortSignal) => {
+          await raceWithAbortAndTimeout(callbacks.ensureSyncMedia(), {
+            abortSignal,
+            timeoutMessage: "syncMedia aborted",
+          });
         }
       : canCreateDataPlatformFallback
-        ? async () => {
-            await getWorkerConsoleApi().syncMedia({ key });
+        ? async (abortSignal?: AbortSignal) => {
+            await raceWithAbortAndTimeout(getWorkerConsoleApi().syncMedia({ key }), {
+              abortSignal,
+              timeoutMessage: "syncMedia aborted",
+            });
           }
         : undefined;
 
@@ -834,7 +1062,7 @@ export function initialize(
       : undefined;
 
   const createRawFallbackSource = canCreateDataPlatformFallback
-    ? () =>
+    ? (hooks?: RawFallbackSourceHooks) =>
         new DataPlatformIterableSource({
           api: getWorkerConsoleApi(),
           params: {
@@ -842,6 +1070,7 @@ export function initialize(
             projectName: `warehouses/${warehouseId}/projects/${projectId}`,
           },
           requestWindow,
+          onBackfillProblem: hooks?.onBackfillProblem,
         })
     : undefined;
 

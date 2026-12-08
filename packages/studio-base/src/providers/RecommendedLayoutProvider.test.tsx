@@ -564,6 +564,24 @@ describe("RecommendedLayoutProvider", () => {
     });
   });
 
+  it("warms the static manifest fetch before the Record / deviceType finishes loading", () => {
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-a" },
+      record: { loading: true },
+      showtUrlKey: "records/record-a",
+      directPlaybackTopics: { key: "records/record-a", status: "loading" },
+    };
+
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    expect(result.current.status).toBe("loading");
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
+    expect(topics).not.toHaveBeenCalled();
+  });
+
   it("ignores stale directPlaybackTopics from a previous record after switching records", async () => {
     const recordATopics = [{ name: "/cam/h264", schemaName: "foxglove.CompressedVideo" }];
     jest.mocked(hasCompressedVideoTopic).mockImplementation((list) => list.length > 0);

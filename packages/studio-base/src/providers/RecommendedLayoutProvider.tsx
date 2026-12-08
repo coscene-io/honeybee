@@ -76,7 +76,13 @@ export default function RecommendedLayoutProvider({
       );
       return;
     }
+
     if (record.loading || !showtUrlKey) {
+      // The static recommended-layouts manifest does not depend on record metadata or topics.
+      // Warm and cache it immediately once the record key is known so it overlaps with getRecord().
+      if (showtUrlKey != undefined || directPlaybackTopics != undefined) {
+        void loadRecommendedLayoutManifest().catch(() => {});
+      }
       setState({ status: "loading", layouts: [] });
       return;
     }
@@ -93,9 +99,6 @@ export default function RecommendedLayoutProvider({
     const matchingDirectTopics =
       directPlaybackTopics?.key === showtUrlKey ? directPlaybackTopics : undefined;
     if (matchingDirectTopics?.status === "loading") {
-      // Manifest lookup only depends on deviceType, not topics. Warm the cached manifest fetch
-      // immediately so it runs in parallel with direct mini.mcap preinitialization while deferring
-      // only the h264 vs default transport decision until topics arrive.
       void loadRecommendedLayoutManifest().catch(() => {});
       setState({ status: "loading", layouts: [] });
       return;

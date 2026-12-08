@@ -54,10 +54,12 @@ type DataPlatformIterableSourceOptions = {
   api: DataPlatformInterableSourceConsoleApi;
   params: DataPlatformSourceParameters;
   requestWindow?: Time;
+  onBackfillProblem?: (problem: PlayerProblem, topics: readonly string[]) => void;
 };
 
 export class DataPlatformIterableSource implements IIterableSource {
   readonly #consoleApi: DataPlatformInterableSourceConsoleApi;
+  readonly #onBackfillProblem?: (problem: PlayerProblem, topics: readonly string[]) => void;
 
   #knownTopicNames: string[] = [];
   #params: DataPlatformSourceParameters;
@@ -77,6 +79,7 @@ export class DataPlatformIterableSource implements IIterableSource {
 
   public constructor(options: DataPlatformIterableSourceOptions) {
     this.#consoleApi = options.api;
+    this.#onBackfillProblem = options.onBackfillProblem;
     this.#params = options.params;
 
     this.#requestWindow = options.requestWindow ?? getRequestWindowDefaultTime();
@@ -393,12 +396,14 @@ export class DataPlatformIterableSource implements IIterableSource {
         }
 
         if (message.type === "problem") {
+          const requestedTopics = Array.from(topics.keys());
           log.warn(`Problem during backfill: ${message.problem.message}`, {
             severity: message.problem.severity,
             tip: message.problem.tip,
-            topics: Array.from(topics.keys()),
+            topics: requestedTopics,
             time,
           });
+          this.#onBackfillProblem?.(message.problem, requestedTopics);
         }
       }
     }

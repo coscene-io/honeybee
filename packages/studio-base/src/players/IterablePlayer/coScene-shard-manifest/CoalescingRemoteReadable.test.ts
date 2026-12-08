@@ -325,4 +325,103 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("rejects missing Content-Range and wildcard /* total in strict contentRangeValidation mode", async () => {
+    const originalFetch = global.fetch;
+    try {
+      // Missing Content-Range header
+      const cancelMissing = jest.fn().mockResolvedValue(undefined);
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers(),
+        body: { cancel: cancelMissing },
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+
+      const strictMissing = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap",
+        4,
+        16,
+        undefined,
+        { contentRangeValidation: "strict" },
+      );
+      await expect(strictMissing.read(4n, 4n)).rejects.toThrow("missing Content-Range");
+      expect(cancelMissing).toHaveBeenCalledTimes(1);
+
+      // Wildcard total /*
+      const cancelWildcard = jest.fn().mockResolvedValue(undefined);
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/*" }),
+        body: { cancel: cancelWildcard },
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+
+      const strictWildcard = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap",
+        4,
+        16,
+        undefined,
+        { contentRangeValidation: "strict" },
+      );
+      await expect(strictWildcard.read(4n, 4n)).rejects.toThrow("wildcard Content-Range");
+      expect(cancelWildcard).toHaveBeenCalledTimes(1);
+
+      // Exact Content-Range succeeds in strict mode
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/16" }),
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+
+      const strictOk = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap",
+        4,
+        16,
+        undefined,
+        { contentRangeValidation: "strict" },
+      );
+      await expect(strictOk.read(4n, 4n)).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("aborts immediately when abortSignal fires while refreshUrl is hanging", async () => {
+    const originalFetch = global.fetch;
+    const hungRefresh = deferred<string>();
+    const externalAbort = new AbortController();
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        externalAbort.signal,
+        {
+          refreshUrl: async () => await hungRefresh.promise,
+        },
+      );
+
+      const readPromise = readable.read(0n, 4n);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      externalAbort.abort();
+      await expect(readPromise).rejects.toThrow("aborted");
+    } finally {
+      hungRefresh.resolve("https://example.com/file.mcap?sig=late");
+      global.fetch = originalFetch;
+    }
+  });
 });
