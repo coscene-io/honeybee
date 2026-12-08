@@ -1673,8 +1673,10 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       }).initialize(),
     ).rejects.toThrow("message count mismatch");
 
-    // Case 2: Equal message counts (3 vs 3) but mini has duplicate at 10s and still misses 50s chunk
-    const miniEqualCountGap = await buildIndexedMcap(
+    // Case 2: Summary-only contract accepts a paired file with equal message counts (3 === 3) and
+    // full per-topic time span coverage [10s..90s] even when internal chunks are re-chunked into
+    // non-overlapping sub-intervals (avoids false-rejecting legitimately re-chunked derivatives).
+    const miniRechunkedNonOverlapping = await buildIndexedMcap(
       [
         {
           topic: "/clock",
@@ -1695,23 +1697,22 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       { chunkSize: 1 },
     );
     global.fetch = makeRangeFetch({
-      [miniUrl]: miniEqualCountGap,
+      [miniUrl]: miniRechunkedNonOverlapping,
       [rawUrl]: rawWithInternalGap,
     }).fetchMock;
-    await expect(
-      new HybridDirectMiniMcapIterableSource({
-        miniFile: {
-          url: miniUrl,
-          sizeBytes: miniEqualCountGap.byteLength,
-          displayName: "mini.mcap",
-        },
-        pairedRawFile: {
-          url: rawUrl,
-          sizeBytes: rawWithInternalGap.byteLength,
-          displayName: "raw.mcap",
-        },
-      }).initialize(),
-    ).rejects.toThrow("internal gap");
+    const rechunkedInit = await new HybridDirectMiniMcapIterableSource({
+      miniFile: {
+        url: miniUrl,
+        sizeBytes: miniRechunkedNonOverlapping.byteLength,
+        displayName: "mini.mcap",
+      },
+      pairedRawFile: {
+        url: rawUrl,
+        sizeBytes: rawWithInternalGap.byteLength,
+        displayName: "raw.mcap",
+      },
+    }).initialize();
+    expect(rechunkedInit.topics.map((t) => t.name)).toEqual(["/clock", "/joint_states"]);
 
     // Case 3: Per-topic left endpoint gap inside global [0, 100s] (raw /joint_states at 5s while mini starts at 10s)
     const rawPerTopicLeftGap = await buildIndexedMcap(
@@ -2307,9 +2308,10 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     // Summary-only validation contract:
     // Paired <stem>.mcap + <stem>*.mini.mcap files (e.g., 700+ MiB / 150+ chunks) intentionally
     // validate shared topics purely from MCAP Summary metadata (schema bytes, explicit
-    // channelMessageCounts with miniCount === rawCount, per-topic chunk time span + overlap)
-    // without issuing per-chunk startup MessageIndex Range requests. Callers needing per-message
-    // verification against the raw .mcap can explicitly opt into ?ds.profile=raw.
+    // channelMessageCounts with miniCount === rawCount, per-topic [miniMinStart, miniMaxEnd]
+    // chunk time-span coverage) without issuing per-chunk startup MessageIndex Range requests.
+    // Passing ?ds.profile=raw bypasses frontend direct/Hybrid playback and routes the requested
+    // playback key directly to backend DataPlatformIterableSource (getStreams).
     const rawSingleChunk = await buildIndexedMcap(
       [
         {

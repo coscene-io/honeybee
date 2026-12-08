@@ -14,6 +14,7 @@ import {
   WorkerIterableSource,
   WorkerSerializedIterableSource,
 } from "@foxglove/studio-base/players/IterablePlayer";
+import { DataPlatformIterableSource } from "@foxglove/studio-base/players/IterablePlayer/coScene-data-platform/DataPlatformIterableSource";
 
 import CoSceneDataPlatformDataSourceFactory, {
   buildManifestUrl,
@@ -592,32 +593,110 @@ describe("CoSceneDataPlatformDataSourceFactory direct mini.mcap fast path", () =
     expect(mockSetProblem).toHaveBeenNthCalledWith(2, "hybrid-raw-fallback", undefined);
   });
 
-  it("forces fallback to getStreams when ds.profile=raw is set", async () => {
-    const consoleApi = makeConsoleApi();
-    const onDirectPlaybackTopics = jest.fn();
+  it("forces fallback to DataPlatformIterableSource (getStreams) for both record-level and single-.mini.mcap keys when ds.profile=raw is set", async () => {
+    mockGetAppConfig.mockReturnValue({
+      OBJECT_STORAGE_BASE_URL: "https://storage.example.com",
+      DIRECT_MINI_MCAP_ENABLED: true,
+    });
+    const fetchSpy = mockManifestFetch({ manifestExists: true });
+    global.fetch = fetchSpy;
     const factory = new CoSceneDataPlatformDataSourceFactory();
 
+    // Case 1: Record-level key on a paired record with ds.profile=raw -> bypasses both ShardManifest
+    // and direct/Hybrid and delegates the exact record key to backend DataPlatformIterableSource.
+    const recordConsoleApi = makeConsoleApi();
+    const onRecordTopics = jest.fn();
     await factory.initialize({
       metricsCollector: undefined as never,
-      params: { key: "short-key", profile: "raw" },
-      consoleApi: consoleApi as never,
+      params: { key: "record-key", profile: "raw" },
+      consoleApi: recordConsoleApi as never,
       externalInitConfig: {
         warehouseId: "warehouse-id",
         projectId: "project-id",
         recordId: "record-id",
         files: [{ recordName }],
       },
-      onDirectPlaybackTopics,
+      onDirectPlaybackTopics: onRecordTopics,
     });
 
-    expect(consoleApi.listFiles).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(recordConsoleApi.listFiles).not.toHaveBeenCalled();
+    expect(recordConsoleApi.generateFileDownloadUrl).not.toHaveBeenCalled();
     expect(mockPreinitialize).not.toHaveBeenCalled();
     expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
-    expect(mockWorkerIterableSource.mock.calls[0]?.[0]?.initArgs).not.toHaveProperty(
-      "hybridDirectMiniMcap",
-    );
-    expect(consoleApi.waitForSyncMedia).toHaveBeenCalledWith("short-key");
-    expect(onDirectPlaybackTopics).toHaveBeenCalledWith({ key: "short-key", status: "fallback" });
+    const recordWorkerCall = mockWorkerIterableSource.mock.calls[0]?.[0] as {
+      initArgs: { params?: Record<string, string | undefined>; hybridDirectMiniMcap?: unknown };
+    };
+    expect(recordWorkerCall.initArgs.hybridDirectMiniMcap).toBeUndefined();
+    expect(recordWorkerCall.initArgs.params?.key).toBe("record-key");
+    expect(recordConsoleApi.waitForSyncMedia).toHaveBeenCalledWith("record-key");
+    expect(onRecordTopics).toHaveBeenCalledWith({ key: "record-key", status: "fallback" });
+
+    // Confirm backend DataPlatformIterableSource receives the record key and exposes raw-only topics
+    const topicsMock = jest.fn(async (key: string) => ({
+      start: "1970-01-01T00:00:00.000Z",
+      end: "1970-01-01T00:00:02.000Z",
+      metaData:
+        key === "record-key"
+          ? [
+              {
+                topic: "/cam/h264",
+                encoding: "json",
+                schemaName: "JsonMsg",
+                schemaEncoding: "jsonschema",
+                schema: new TextEncoder().encode(JSON.stringify({ type: "object" })),
+                version: "1",
+              },
+              {
+                topic: "/lidar/points",
+                encoding: "json",
+                schemaName: "JsonMsg",
+                schemaEncoding: "jsonschema",
+                schema: new TextEncoder().encode(JSON.stringify({ type: "object" })),
+                version: "1",
+              },
+            ]
+          : [],
+    }));
+    const backendSource = new DataPlatformIterableSource({
+      api: { topics: topicsMock, getStreams: jest.fn() },
+      params: { key: recordWorkerCall.initArgs.params!.key! },
+    });
+    const backendInit = await backendSource.initialize();
+    expect(topicsMock).toHaveBeenCalledWith("record-key");
+    expect(backendInit.topics.map((topic) => topic.name)).toEqual(["/cam/h264", "/lidar/points"]);
+
+    // Case 2: Explicit single .mini.mcap file key with ds.profile=raw -> also bypasses direct/Hybrid
+    // and hands the exact requested key to backend DataPlatformIterableSource without rewriting it.
+    mockWorkerIterableSource.mockClear();
+    const singleMiniConsoleApi = { ...makeConsoleApi(), getFile: jest.fn() };
+    const onSingleTopics = jest.fn();
+    await factory.initialize({
+      metricsCollector: undefined as never,
+      params: { key: "single-mini-key", profile: "raw" },
+      consoleApi: singleMiniConsoleApi as never,
+      externalInitConfig: {
+        warehouseId: "warehouse-id",
+        projectId: "project-id",
+        recordId: "record-id",
+        files: [{ filename: "drive.mini.mcap" }],
+      },
+      onDirectPlaybackTopics: onSingleTopics,
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(singleMiniConsoleApi.getFile).not.toHaveBeenCalled();
+    expect(singleMiniConsoleApi.listFiles).not.toHaveBeenCalled();
+    expect(singleMiniConsoleApi.generateFileDownloadUrl).not.toHaveBeenCalled();
+    expect(mockPreinitialize).not.toHaveBeenCalled();
+    expect(mockWorkerIterableSource).toHaveBeenCalledTimes(1);
+    const singleWorkerCall = mockWorkerIterableSource.mock.calls[0]?.[0] as {
+      initArgs: { params?: Record<string, string | undefined>; hybridDirectMiniMcap?: unknown };
+    };
+    expect(singleWorkerCall.initArgs.hybridDirectMiniMcap).toBeUndefined();
+    expect(singleWorkerCall.initArgs.params?.key).toBe("single-mini-key");
+    expect(singleMiniConsoleApi.waitForSyncMedia).toHaveBeenCalledWith("single-mini-key");
+    expect(onSingleTopics).toHaveBeenCalledWith({ key: "single-mini-key", status: "fallback" });
   });
 
   it("falls back to getStreams when record contains unpaired .mcap and .mini.mcap", async () => {

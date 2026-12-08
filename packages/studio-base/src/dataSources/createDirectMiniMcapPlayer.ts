@@ -232,6 +232,8 @@ export async function resolveDirectMiniMcapCandidates(args: {
     return { status: "fallback", reason: "disabled" };
   }
 
+  // `?ds.profile=raw` bypasses frontend direct/Hybrid (and ShardManifest) playback and delegates
+  // the requested playback `key` directly to backend `DataPlatformIterableSource` (`getStreams`).
   if (args.params?.profile === RAW_PROFILE) {
     return { status: "fallback", reason: "raw-profile-requested" };
   }

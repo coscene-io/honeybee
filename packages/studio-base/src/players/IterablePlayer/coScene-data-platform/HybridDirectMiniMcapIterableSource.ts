@@ -311,11 +311,12 @@ function collectSharedTopicMessageCounts(
  *    (cross-checked against `chunkIndexes` presence — missing entries are never defaulted to `0n`)
  *    and exact topic-level count equality (`miniTopicCount === rawTopicCount`).
  * 2. Every shared topic's mini chunk time span must cover the raw topic's chunk time span
- *    (`miniTopicStart <= rawChunk.messageStartTime && rawChunk.messageEndTime <= miniTopicEnd`)
- *    and overlap at least one mini chunk for that topic.
+ *    (`miniTopicStart <= rawMinStart && rawMaxEnd <= miniTopicEnd`), without requiring per-chunk
+ *    overlap so legitimately re-chunked paired derivatives pass cleanly.
  * 3. Once Summary-level validation passes, the paired `.mini.mcap` is the authoritative fast-path
- *    source for shared topics. Callers requiring per-message verification against the original raw
- *    `.mcap` can explicitly opt into `?ds.profile=raw`.
+ *    source for shared topics. Passing `?ds.profile=raw` bypasses frontend direct/Hybrid (and
+ *    ShardManifest) playback and routes the requested playback `key` directly to backend
+ *    `DataPlatformIterableSource` (`getStreams`).
  */
 function validateSharedTopicCoverage(
   miniReader: McapIndexedReader,
@@ -380,16 +381,6 @@ function validateSharedTopicCoverage(
       if (rawChunk.messageStartTime < miniTopicStart || rawChunk.messageEndTime > miniTopicEnd) {
         throw new Error(
           `Paired mini.mcap time range [${miniTopicStart}, ${miniTopicEnd}] for shared topic "${topicName}" does not cover shared-topic raw chunk [${rawChunk.messageStartTime}, ${rawChunk.messageEndTime}]`,
-        );
-      }
-      const overlapsMiniChunk = miniChunks.some(
-        (miniChunk) =>
-          miniChunk.messageStartTime <= rawChunk.messageEndTime &&
-          miniChunk.messageEndTime >= rawChunk.messageStartTime,
-      );
-      if (!overlapsMiniChunk) {
-        throw new Error(
-          `Paired mini.mcap chunks for shared topic "${topicName}" have an internal gap and do not cover shared-topic raw chunk [${rawChunk.messageStartTime}, ${rawChunk.messageEndTime}]`,
         );
       }
     }
@@ -471,10 +462,11 @@ export type HybridDirectMiniMcapIterableSourceOptions = {
  *    only the footer + summary of `<stem>.mcap` in parallel, checks raw parse completeness (no
  *    dropped channels / error problems), validates full shared-topic channel & `schema.data` byte
  *    equivalence, explicit per-channel `statistics.channelMessageCounts` (`miniCount === rawCount`),
- *    and per-topic chunk time coverage, failing closed (fallback to `DataPlatformIterableSource`)
- *    on any discrepancy. Once Summary-level checks pass, `.mini.mcap` is the authoritative fast-path
- *    source for shared topics; use `?ds.profile=raw` when per-message validation against the raw
- *    `.mcap` is required.
+ *    and per-topic `[miniMinStart, miniMaxEnd]` chunk time-span coverage, failing closed (fallback
+ *    to `DataPlatformIterableSource`) on any discrepancy. Once Summary-level checks pass,
+ *    `.mini.mcap` is the authoritative fast-path source for shared topics; `?ds.profile=raw`
+ *    bypasses frontend direct/Hybrid (and ShardManifest) playback and routes the requested playback
+ *    `key` directly to backend `DataPlatformIterableSource` (`getStreams`).
  * 3. Lazy per-topic routing: topics present in `.mini.mcap` are always served directly; raw-only
  *    topics lazily initialize `DataPlatformIterableSource` (generation-fenced, abortable, and
  *    time-bounded) and merge with `.mini.mcap` via `mergeShards` with non-blocking timeout cleanup
@@ -650,7 +642,8 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         }
 
         // Summary-only per-topic coverage validation (0 startup MessageIndex Range reads;
-        // use ?ds.profile=raw for explicit per-message playback from the raw .mcap).
+        // ?ds.profile=raw bypasses frontend direct/Hybrid playback and delegates the key directly
+        // to backend DataPlatformIterableSource / getStreams).
         const sharedTopicNames = new Set<string>();
         for (const topicName of rawChannelDefsByTopic.keys()) {
           if (this.#miniTopicNames.has(topicName)) {

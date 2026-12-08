@@ -697,4 +697,105 @@ describe("CoSceneConsoleApi", () => {
       signal: abortController.signal,
     });
   });
+
+  it("re-runs PATCH /v1/data/sync when startSyncMedia is explicitly invoked again after a previous sync settled", async () => {
+    const api = await createApi(completeBaseInfo);
+    let syncCalls = 0;
+    let releaseSecondSync!: () => void;
+    const order: string[] = [];
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        syncCalls += 1;
+        order.push(`sync-${syncCalls}`);
+        if (syncCalls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseSecondSync = resolve;
+          });
+        }
+        return jsonResponse({});
+      }
+      if (url.endsWith("/v1/data/getPlaylist")) {
+        order.push("playlist");
+        return jsonResponse({ fileList: [] });
+      }
+      return jsonResponse({});
+    });
+
+    // First open: syncs once and reuses settled state within the same selection
+    await api.startSyncMedia({ key: "reopen-key" });
+    await api.ensureSyncMedia("reopen-key");
+    expect(syncCalls).toBe(1);
+
+    // Second open (re-selecting the same record): startSyncMedia must issue a fresh PATCH
+    // and concurrent getPlaylist must await that new PATCH before calling /v1/data/getPlaylist.
+    const reopenSync = api.startSyncMedia({ key: "reopen-key" });
+    const reopenPlaylist = api.getPlaylist("reopen-key");
+    await Promise.resolve();
+    expect(syncCalls).toBe(2);
+    expect(order).toEqual(["sync-1", "sync-2"]);
+
+    releaseSecondSync();
+    await expect(Promise.all([reopenSync, reopenPlaylist])).resolves.toBeDefined();
+    expect(order).toEqual(["sync-1", "sync-2", "playlist"]);
+  });
+
+  it("aborts in-flight syncMedia and clears synced state on setAuthHeader and setBaseUrl without retaining old tokens", async () => {
+    const api = await createApi(completeBaseInfo);
+    const patchSignals: Array<AbortSignal | undefined> = [];
+    let hangNextSync = false;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        const signal = init?.signal ?? undefined;
+        patchSignals.push(signal);
+        if (hangNextSync) {
+          hangNextSync = false;
+          return await new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        return jsonResponse({});
+      }
+      return jsonResponse({});
+    });
+
+    // 1. Complete sync, then rotate auth header -> old synced state is cleared so ensureSyncMedia re-syncs
+    await api.startSyncMedia({ key: "session-key" });
+    expect(patchSignals).toHaveLength(1);
+
+    api.setAuthHeader("Bearer rotated-token");
+    await api.ensureSyncMedia("session-key");
+    expect(patchSignals).toHaveLength(2);
+
+    // 2. In-flight sync aborted immediately when setAuthHeader rotates credentials
+    hangNextSync = true;
+    const inFlightAuth = api.startSyncMedia({ key: "inflight-auth-key" });
+    await Promise.resolve();
+    expect(patchSignals.at(-1)?.aborted).toBe(false);
+    api.setAuthHeader("Bearer third-token");
+    expect(patchSignals.at(-1)?.aborted).toBe(true);
+    await expect(inFlightAuth).rejects.toThrow("aborted");
+
+    // 3. In-flight sync aborted immediately and synced state cleared when setBaseUrl changes
+    hangNextSync = true;
+    const inFlightBase = api.startSyncMedia({ key: "inflight-base-key" });
+    await Promise.resolve();
+    expect(patchSignals.at(-1)?.aborted).toBe(false);
+    api.setBaseUrl("https://other-console.example.com");
+    expect(patchSignals.at(-1)?.aborted).toBe(true);
+    await expect(inFlightBase).rejects.toThrow("aborted");
+
+    // Subsequent ensureSyncMedia on the new baseUrl issues a fresh sync cleanly
+    await api.ensureSyncMedia("session-key");
+    expect(patchSignals).toHaveLength(5);
+  });
 });
