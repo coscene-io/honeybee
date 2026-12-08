@@ -517,10 +517,10 @@ class CoSceneConsoleApi {
       isCurrent?: () => boolean;
       commitAfter?: Promise<unknown>;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const isCurrent = options?.isCurrent;
     if (isCurrent && !isCurrent()) {
-      return;
+      return false;
     }
     const generation = ++this.#apiBaseInfoGeneration;
     const isStillCurrent = () =>
@@ -534,7 +534,7 @@ class CoSceneConsoleApi {
         this.#baseInfoRolesSnapshot.clear();
       }
       this.#baseInfo = baseInfo;
-      return;
+      return true;
     }
 
     // Prevent an unhandled rejection if commitAfter rejects while #getPermissionList is still pending.
@@ -544,11 +544,12 @@ class CoSceneConsoleApi {
       await options.commitAfter;
     }
     if (!isStillCurrent()) {
-      return;
+      return false;
     }
     this.#baseInfo = baseInfo;
     this.#permissionList = permissionList;
     this.#baseInfoRolesSnapshot = rolesSnapshot;
+    return true;
   }
 
   public getApiBaseInfo(): ApiBaseInfo {

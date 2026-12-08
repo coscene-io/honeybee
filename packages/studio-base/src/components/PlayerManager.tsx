@@ -126,12 +126,12 @@ function useBeforeConnectionSource(): (
   const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
 
   const syncBaseInfo = useCallback(
-    async (baseInfoKey: string, isCurrent: () => boolean) => {
+    async (baseInfoKey: string, isCurrent: () => boolean): Promise<boolean> => {
       if (!isCurrent()) {
-        return;
+        return false;
       }
       consoleApi.setType("playback");
-      await setShowtUrlKey(baseInfoKey, { isCurrent });
+      return await setShowtUrlKey(baseInfoKey, { isCurrent });
     },
     [consoleApi, setShowtUrlKey],
   );
@@ -155,7 +155,9 @@ function useBeforeConnectionSource(): (
             throw new Error("coscene-data-platform params.key is required");
           }
           // sync base info from bff to state manager
-          await syncBaseInfo(params.key, isCurrent);
+          if (!(await syncBaseInfo(params.key, isCurrent))) {
+            return false;
+          }
           if (!isCurrent()) {
             return false;
           }
@@ -167,8 +169,8 @@ function useBeforeConnectionSource(): (
           });
           break;
         case "coscene-websocket":
-          if (params.key) {
-            await syncBaseInfo(params.key, isCurrent);
+          if (params.key && !(await syncBaseInfo(params.key, isCurrent))) {
+            return false;
           }
           if (!isCurrent()) {
             return false;
@@ -177,7 +179,9 @@ function useBeforeConnectionSource(): (
           break;
         case "remote-mp4":
           if (params.key) {
-            await syncBaseInfo(params.key, isCurrent);
+            if (!(await syncBaseInfo(params.key, isCurrent))) {
+              return false;
+            }
           } else {
             // Standalone remote-mp4 only needs a URL. Without a key there is no
             // project context to load, but layout sync still waits on this flag.

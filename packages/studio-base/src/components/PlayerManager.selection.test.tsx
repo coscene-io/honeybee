@@ -97,7 +97,7 @@ jest.mock("@foxglove/studio-base/players/UserScriptPlayer", () => ({
   default: jest.fn((player: Player) => player),
 }));
 jest.mock("@foxglove/studio-base/components/CoreDataSyncAdapter", () => ({
-  useSetShowtUrlKey: () => jest.fn(),
+  useSetShowtUrlKey: () => jest.fn(async () => true),
 }));
 jest.mock("@foxglove/studio-base/context/SubscriptionEntitlementContext", () => ({
   useEntitlementWithDialog: () => [undefined, jest.fn()],

@@ -150,6 +150,14 @@ async function ensureProjectAndBaseUrl({
     return;
   }
 
+  const currentBaseInfo = consoleApi.getApiBaseInfo();
+  if (
+    currentBaseInfo.warehouseId !== externalInitConfig.warehouseId ||
+    currentBaseInfo.projectId !== externalInitConfig.projectId
+  ) {
+    return;
+  }
+
   setProject({ loading: false, value: result.project });
   if (result.honeybeeAddress) {
     setBaseUrl(result.honeybeeAddress);
@@ -160,7 +168,7 @@ async function ensureProjectAndBaseUrl({
 export function useSetExternalInitConfig(): (
   externalInitConfig: ExternalInitConfig,
   options?: { isCurrent?: () => boolean; update?: ExternalInitConfigUpdate },
-) => Promise<void> {
+) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const project = useCoreData(selectProject);
   const setExternalInitConfig = useCoreData(selectSetExternalInitConfig);
@@ -175,12 +183,12 @@ export function useSetExternalInitConfig(): (
   return async (
     externalInitConfig: ExternalInitConfig,
     options?: { isCurrent?: () => boolean; update?: ExternalInitConfigUpdate },
-  ) => {
+  ): Promise<boolean> => {
     const update = options?.update ?? beginExternalInitConfigUpdate();
     const requestIsCurrent = options?.isCurrent ?? (() => true);
     const isCurrent = () => update.isCurrent() && requestIsCurrent();
     if (!isCurrent()) {
-      return;
+      return false;
     }
 
     // Start permission loading and project/storage cluster resolution in parallel,
@@ -212,9 +220,9 @@ export function useSetExternalInitConfig(): (
         throw error;
       });
 
-    const [, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
-    if (!isActive()) {
-      return;
+    const [baseInfoCommitted, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
+    if (!baseInfoCommitted || !isActive()) {
+      return false;
     }
 
     void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
@@ -238,37 +246,43 @@ export function useSetExternalInitConfig(): (
     if (taskName) {
       const task = await consoleApi.getTask({ taskName });
       if (!isCurrent()) {
-        return;
+        return false;
       }
       setFocusedTask(task);
     }
+
+    return true;
   };
 }
 
 export function useSetShowtUrlKey(): (
   showtUrlKey: string,
   options?: { isCurrent?: () => boolean },
-) => Promise<void> {
+) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useCoreData(selectSetShowtUrlKey);
   const beginExternalInitConfigUpdate = useCoreData(selectBeginExternalInitConfigUpdate);
   const setExternalInitConfig = useSetExternalInitConfig();
 
-  return async (showtUrlKey: string, options?: { isCurrent?: () => boolean }) => {
+  return async (showtUrlKey: string, options?: { isCurrent?: () => boolean }): Promise<boolean> => {
     const update = beginExternalInitConfigUpdate();
     const requestIsCurrent = options?.isCurrent ?? (() => true);
     const isCurrent = () => update.isCurrent() && requestIsCurrent();
     const externalInitConfig = await consoleApi.getExternalInitConfig(showtUrlKey);
     if (!isCurrent()) {
-      return;
+      return false;
     }
 
-    await setExternalInitConfig(externalInitConfig, { isCurrent: requestIsCurrent, update });
-    if (!isCurrent()) {
-      return;
+    const committed = await setExternalInitConfig(externalInitConfig, {
+      isCurrent: requestIsCurrent,
+      update,
+    });
+    if (!committed || !isCurrent()) {
+      return false;
     }
 
     setShowtUrlKey(showtUrlKey);
+    return true;
   };
 }
 

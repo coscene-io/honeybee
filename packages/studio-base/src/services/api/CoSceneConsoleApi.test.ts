@@ -653,7 +653,7 @@ describe("CoSceneConsoleApi", () => {
     // Call B starts second (also unguarded) and finishes before A.
     const updateB = api.setApiBaseInfo(projectB);
 
-    await updateB;
+    await expect(updateB).resolves.toBe(true);
     expect(api.getApiBaseInfo()).toEqual(projectB);
     expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
 
@@ -673,7 +673,7 @@ describe("CoSceneConsoleApi", () => {
         },
       ],
     });
-    await updateA;
+    await expect(updateA).resolves.toBe(false);
 
     expect(api.getApiBaseInfo()).toEqual(projectB);
     expect(api.canConfigureMomentCustomFieldRules()).toBe(false);

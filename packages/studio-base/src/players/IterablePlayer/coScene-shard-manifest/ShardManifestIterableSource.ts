@@ -324,12 +324,14 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     const end = endNs != undefined ? fromNanoSec(endNs) : { sec: 0, nsec: 0 };
 
     const topics = Array.from(topicsByName.values());
+    // Inspect all manifest shards (not just active profile-filtered shards) so excluded profile
+    // groups or shards with unparseable schemas still match full-record metadata semantics.
     const hasCompressedVideoTopic =
       topics.some(
         (topic) =>
           topic.schemaName != undefined && COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName),
       ) ||
-      active.shards.some(
+      manifest.shards.some(
         (shard) =>
           (shard.schema != undefined && COMPRESSED_VIDEO_DATATYPES.has(shard.schema)) ||
           shard.topics.some((topic) => COMPRESSED_VIDEO_DATATYPES.has(topic.schema)),

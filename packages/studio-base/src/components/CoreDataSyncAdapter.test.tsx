@@ -14,7 +14,9 @@ import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiCo
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
 import { useTasks } from "@foxglove/studio-base/context/TasksContext";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks";
+import CoSceneConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 import type ConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
+import { getPromiseClient } from "@foxglove/studio-base/util/coscene";
 
 jest.mock("@foxglove/studio-base/context/CoSceneConsoleApiContext", () => ({
   useConsoleApi: jest.fn(),
@@ -27,6 +29,10 @@ jest.mock("@foxglove/studio-base/context/TasksContext", () => ({
 }));
 jest.mock("@foxglove/studio-base/hooks", () => ({
   useAppConfigurationValue: jest.fn(),
+}));
+jest.mock("@foxglove/studio-base/util/coscene", () => ({
+  ...jest.requireActual("@foxglove/studio-base/util/coscene"),
+  getPromiseClient: jest.fn(),
 }));
 
 function deferred(): {
@@ -85,6 +91,7 @@ describe("useSetShowtUrlKey", () => {
       if (recordId === "record-a") {
         await firstBaseInfo.promise;
       }
+      return true;
     });
     const consoleApi = {
       getExternalInitConfig: jest.fn(async (key: string) => ({
@@ -165,6 +172,7 @@ describe("useSetShowtUrlKey", () => {
     const storageClusterGate = deferred();
     const setApiBaseInfo = jest.fn(async () => {
       await permissionGate.promise;
+      return true;
     });
     const getProject = jest.fn(async () => ({
       name: "warehouses/warehouse/projects/project",
@@ -263,9 +271,10 @@ describe("useSetShowtUrlKey", () => {
           await options.commitAfter;
         }
         if (options?.isCurrent && !options.isCurrent()) {
-          return;
+          return false;
         }
         baseInfoCommitted = true;
+        return true;
       },
     );
     const consoleApi = {
@@ -385,4 +394,114 @@ describe("useSetShowtUrlKey", () => {
     expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
     expect(setShowtUrlKey).not.toHaveBeenCalled();
   });
+
+  it.each(["external-finishes-first", "external-finishes-after-project-cluster"] as const)(
+    "aborts without publishing torn state when an external setApiBaseInfo supersedes useSetShowtUrlKey (%s)",
+    async (completionOrder) => {
+      const setExternalInitConfig = jest.fn();
+      const setIsReadyForSyncLayout = jest.fn();
+      const setProject = jest.fn();
+      const setBaseUrl = jest.fn();
+      const setShowtUrlKey = jest.fn();
+      const setFocusedTask = jest.fn();
+      const setLastExternalInitConfig = jest.fn();
+      const coreData = {
+        project: { loading: false, value: undefined },
+        beginExternalInitConfigUpdate: jest.fn(() => ({ isCurrent: () => true })),
+        setExternalInitConfig,
+        setIsReadyForSyncLayout,
+        setProject,
+        setBaseUrl,
+        setShowtUrlKey,
+      } as unknown as CoreDataStore;
+      jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData));
+      jest.mocked(useTasks).mockImplementation((selector) => selector({ setFocusedTask } as never));
+      jest
+        .mocked(useAppConfigurationValue)
+        .mockReturnValue([undefined, setLastExternalInitConfig] as never);
+
+      const projectBRolesGate = deferred();
+      const projectARolesGate = deferred();
+      const projectBClusterGate = deferred();
+
+      const listUserRoles = jest.fn(async ({ parent }: { parent?: string }) => {
+        if (parent === "warehouses/warehouse-b/projects/project-b") {
+          await projectBRolesGate.promise;
+        } else if (parent === "warehouses/warehouse-a/projects/project-a") {
+          await projectARolesGate.promise;
+        }
+        return { userRoles: [] };
+      });
+      jest.mocked(getPromiseClient).mockReturnValue({
+        listUserRoles,
+        getProject: jest.fn(async () => ({
+          name: "warehouses/warehouse-b/projects/project-b",
+          storageCluster: "clusters/cluster-b",
+        })),
+        getStorageCluster: jest.fn(async () => {
+          await projectBClusterGate.promise;
+          return { endpoints: [{ honeybeeAddress: "https://cluster-b.example.com" }] };
+        }),
+      } as never);
+
+      const realConsoleApi = new CoSceneConsoleApi(
+        "https://initial.example.com",
+        "https://bff.example.com",
+        "Bearer test-token",
+      );
+      jest.spyOn(realConsoleApi, "getExternalInitConfig").mockResolvedValue({
+        warehouseId: "warehouse-b",
+        projectId: "project-b",
+        recordId: "record-b",
+      });
+      jest.mocked(useConsoleApi).mockReturnValue(realConsoleApi);
+
+      const { result } = renderHook(() => useSetShowtUrlKey());
+      const recordBSelection = result.current("record-b");
+
+      await waitFor(() => {
+        expect(listUserRoles).toHaveBeenCalledWith(
+          expect.objectContaining({ parent: "warehouses/warehouse-b/projects/project-b" }),
+        );
+      });
+
+      const externalProjectA = {
+        warehouseId: "warehouse-a",
+        projectId: "project-a",
+      };
+
+      if (completionOrder === "external-finishes-first") {
+        // External caller (e.g. handleStartCollectionPreLogic) supersedes and finishes first.
+        projectARolesGate.resolve();
+        const committedA = await realConsoleApi.setApiBaseInfo(externalProjectA);
+        expect(committedA).toBe(true);
+
+        projectBRolesGate.resolve();
+        projectBClusterGate.resolve();
+        await expect(recordBSelection).resolves.toBe(false);
+      } else {
+        // Project B's roles finish first while waiting on GetStorageCluster, then external caller
+        // supersedes generation before GetStorageCluster resolves and finishes after Project B.
+        projectBRolesGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const externalUpdateA = realConsoleApi.setApiBaseInfo(externalProjectA);
+        projectBClusterGate.resolve();
+        await expect(recordBSelection).resolves.toBe(false);
+
+        projectARolesGate.resolve();
+        await expect(externalUpdateA).resolves.toBe(true);
+      }
+
+      expect(realConsoleApi.getApiBaseInfo()).toEqual(externalProjectA);
+      expect(realConsoleApi.getBaseUrl()).toBe("https://initial.example.com");
+      expect(setExternalInitConfig).not.toHaveBeenCalled();
+      expect(setLastExternalInitConfig).not.toHaveBeenCalled();
+      expect(setProject).not.toHaveBeenCalled();
+      expect(setBaseUrl).not.toHaveBeenCalled();
+      expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
+      expect(setShowtUrlKey).not.toHaveBeenCalled();
+    },
+  );
 });
