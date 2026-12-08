@@ -511,15 +511,7 @@ describe("useSetShowtUrlKey", () => {
     },
   );
 
-  it("commits no split CoreData or consoleApi state when DataCollection calls setApiBaseInfo(projectA) while getTask is deferred", async () => {
-    const projectAConfig = {
-      warehouseId: "warehouse-a",
-      projectId: "project-a",
-    };
-    const initialProject = {
-      name: "warehouses/warehouse-a/projects/project-a",
-      storageCluster: "clusters/cluster-a",
-    };
+  it("commits layout readiness and showtUrlKey immediately without waiting for a never-resolving GetTask", async () => {
     const setExternalInitConfig = jest.fn();
     const setIsReadyForSyncLayout = jest.fn();
     const setProject = jest.fn();
@@ -528,11 +520,7 @@ describe("useSetShowtUrlKey", () => {
     const setFocusedTask = jest.fn();
     const setLastExternalInitConfig = jest.fn();
     const coreData = {
-      externalInitConfig: projectAConfig,
-      project: { loading: false, value: initialProject },
-      baseUrl: "https://cluster-a.example.com",
-      isReadyForSyncLayout: true,
-      showtUrlKey: "record-a",
+      project: { loading: false, value: undefined },
       beginExternalInitConfigUpdate: jest.fn(() => ({ isCurrent: () => true })),
       setExternalInitConfig,
       setIsReadyForSyncLayout,
@@ -546,110 +534,193 @@ describe("useSetShowtUrlKey", () => {
       .mocked(useAppConfigurationValue)
       .mockReturnValue([undefined, setLastExternalInitConfig] as never);
 
-    const taskGate = deferred();
-    const getTask = jest.fn(async () => {
-      await taskGate.promise;
-      return { name: "warehouses/warehouse-b/projects/project-b/tasks/task-b" };
-    });
-    const listUserRoles = jest.fn(async ({ parent }: { parent?: string }) => {
-      if (!parent) {
-        return { userRoles: [{ code: "ORGANIZATION_READER" }] };
-      }
-      if (parent === "warehouses/warehouse-a/projects/project-a") {
-        return {
-          userRoles: [
-            {
-              code: "PROJECT_ADMIN",
-              policy: {
-                statements: [
-                  {
-                    effect: Policy_Effect.ALLOW,
-                    actions: [EndpointDataplatformV1alph3.GetTask],
-                  },
-                ],
-              },
-            },
-          ],
-        };
-      }
-      return { userRoles: [] };
-    });
-    const getStorageCluster = jest.fn(async () => ({
-      endpoints: [{ honeybeeAddress: "https://cluster-b.example.com" }],
-    }));
+    const projectB = {
+      name: "warehouses/warehouse-b/projects/project-b",
+      storageCluster: "clusters/cluster-b",
+    };
+    const getTask = jest.fn(async () => await new Promise<never>(() => {}));
     jest.mocked(getPromiseClient).mockReturnValue({
-      listUserRoles,
-      getProject: jest.fn(async () => ({
-        name: "warehouses/warehouse-b/projects/project-b",
-        storageCluster: "clusters/cluster-b",
+      listUserRoles: jest.fn(async () => ({ userRoles: [] })),
+      getProject: jest.fn(async () => projectB),
+      getStorageCluster: jest.fn(async () => ({
+        endpoints: [{ honeybeeAddress: "https://cluster-b.example.com" }],
       })),
-      getStorageCluster,
       getTask,
     } as never);
 
     const realConsoleApi = new CoSceneConsoleApi(
-      "https://cluster-a.example.com",
+      "https://initial.example.com",
       "https://bff.example.com",
       "Bearer test-token",
     );
-    await expect(realConsoleApi.setApiBaseInfo(projectAConfig)).resolves.toBe(true);
-    expect(realConsoleApi.getTask.permission()).toBe(true);
-
-    jest.spyOn(realConsoleApi, "getExternalInitConfig").mockResolvedValue({
+    const recordInitConfig = {
       warehouseId: "warehouse-b",
       projectId: "project-b",
       recordId: "record-b",
-      taskId: "task-b",
-    });
+      taskId: "stuck-task",
+    };
+    jest.spyOn(realConsoleApi, "getExternalInitConfig").mockResolvedValue(recordInitConfig);
     jest.mocked(useConsoleApi).mockReturnValue(realConsoleApi);
 
     const { result } = renderHook(() => useSetShowtUrlKey());
-    const recordSelection = result.current("record-with-task");
+    // Must resolve immediately even though getTask never settles.
+    await expect(result.current("record-with-stuck-task")).resolves.toBe(true);
 
-    // getTask, GetProject/GetStorageCluster, and setApiBaseInfo(project-b) all start in parallel,
-    // and nothing commits while getTask is still deferred.
-    await waitFor(() => {
-      expect(getTask).toHaveBeenCalledTimes(1);
-      expect(getStorageCluster).toHaveBeenCalledTimes(1);
-      expect(listUserRoles).toHaveBeenCalledWith(
-        expect.objectContaining({ parent: "warehouses/warehouse-b/projects/project-b" }),
-      );
+    expect(getTask).toHaveBeenCalledTimes(1);
+    expect(realConsoleApi.getApiBaseInfo()).toEqual({
+      warehouseId: "warehouse-b",
+      projectId: "project-b",
+      recordId: "record-b",
     });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(realConsoleApi.getApiBaseInfo()).toEqual(projectAConfig);
-    expect(realConsoleApi.getBaseUrl()).toBe("https://cluster-a.example.com");
-    expect(realConsoleApi.getTask.permission()).toBe(true);
-    expect(setExternalInitConfig).not.toHaveBeenCalled();
-    expect(setProject).not.toHaveBeenCalled();
-    expect(setBaseUrl).not.toHaveBeenCalled();
-    expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
+    expect(realConsoleApi.getBaseUrl()).toBe("https://cluster-b.example.com");
+    expect(setExternalInitConfig).toHaveBeenCalledWith(recordInitConfig);
+    expect(setLastExternalInitConfig).toHaveBeenCalledWith(JSON.stringify(recordInitConfig));
+    expect(setProject).toHaveBeenCalledWith({ loading: false, value: projectB });
+    expect(setBaseUrl).toHaveBeenCalledWith("https://cluster-b.example.com");
+    expect(setIsReadyForSyncLayout).toHaveBeenCalledWith({ isReadyForSyncLayout: true });
+    expect(setShowtUrlKey).toHaveBeenCalledWith("record-with-stuck-task");
     expect(setFocusedTask).not.toHaveBeenCalled();
-    expect(setShowtUrlKey).not.toHaveBeenCalled();
-
-    const generationBeforeDataCollection = realConsoleApi.getApiBaseInfoGeneration();
-
-    // DataCollection commits projectA on consoleApi without touching CoreData generation.
-    await expect(realConsoleApi.setApiBaseInfo(projectAConfig)).resolves.toBe(true);
-    expect(realConsoleApi.getApiBaseInfoGeneration()).toBeGreaterThan(
-      generationBeforeDataCollection,
-    );
-
-    // Resolving the deferred getTask must abort without publishing any projectB CoreData or API state.
-    taskGate.resolve();
-    await expect(recordSelection).resolves.toBe(false);
-
-    expect(setExternalInitConfig).not.toHaveBeenCalled();
-    expect(setLastExternalInitConfig).not.toHaveBeenCalled();
-    expect(setProject).not.toHaveBeenCalled();
-    expect(setBaseUrl).not.toHaveBeenCalled();
-    expect(setIsReadyForSyncLayout).not.toHaveBeenCalled();
-    expect(setFocusedTask).not.toHaveBeenCalled();
-    expect(setShowtUrlKey).not.toHaveBeenCalled();
-    expect(realConsoleApi.getApiBaseInfo()).toEqual(projectAConfig);
-    expect(realConsoleApi.getBaseUrl()).toBe("https://cluster-a.example.com");
-    expect(realConsoleApi.getTask.permission()).toBe(true);
   });
+
+  it.each(["data-collection-api-switch", "newer-record-selection"] as const)(
+    "ignores a late-resolving background GetTask after %s",
+    async (switchKind) => {
+      const setExternalInitConfig = jest.fn();
+      const setIsReadyForSyncLayout = jest.fn();
+      const setProject = jest.fn();
+      const setBaseUrl = jest.fn();
+      const setShowtUrlKey = jest.fn();
+      const setFocusedTask = jest.fn();
+      const setLastExternalInitConfig = jest.fn();
+      let updateGeneration = 0;
+      const beginExternalInitConfigUpdate = jest.fn(() => {
+        const generation = ++updateGeneration;
+        return { isCurrent: () => generation === updateGeneration };
+      });
+      const coreData = {
+        project: { loading: false, value: undefined },
+        beginExternalInitConfigUpdate,
+        setExternalInitConfig,
+        setIsReadyForSyncLayout,
+        setProject,
+        setBaseUrl,
+        setShowtUrlKey,
+      } as unknown as CoreDataStore;
+      jest.mocked(useCoreData).mockImplementation((selector) => selector(coreData));
+      jest.mocked(useTasks).mockImplementation((selector) => selector({ setFocusedTask } as never));
+      jest
+        .mocked(useAppConfigurationValue)
+        .mockReturnValue([undefined, setLastExternalInitConfig] as never);
+
+      const taskGate = deferred();
+      const getTask = jest.fn(async () => {
+        await taskGate.promise;
+        return { name: "warehouses/warehouse-b/projects/project-b/tasks/task-b" };
+      });
+      const listUserRoles = jest.fn(async ({ parent }: { parent?: string }) => {
+        if (!parent) {
+          return { userRoles: [{ code: "ORGANIZATION_READER" }] };
+        }
+        if (parent === "warehouses/warehouse-a/projects/project-a") {
+          return {
+            userRoles: [
+              {
+                code: "PROJECT_ADMIN",
+                policy: {
+                  statements: [
+                    {
+                      effect: Policy_Effect.ALLOW,
+                      actions: [EndpointDataplatformV1alph3.GetTask],
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+        return { userRoles: [] };
+      });
+      jest.mocked(getPromiseClient).mockReturnValue({
+        listUserRoles,
+        getProject: jest.fn(async ({ name }: { name: string }) => ({
+          name,
+          storageCluster: name.includes("project-c") ? "clusters/cluster-c" : "clusters/cluster-b",
+        })),
+        getStorageCluster: jest.fn(async ({ name }: { name: string }) => ({
+          endpoints: [
+            {
+              honeybeeAddress: name.includes("cluster-c")
+                ? "https://cluster-c.example.com"
+                : "https://cluster-b.example.com",
+            },
+          ],
+        })),
+        getTask,
+      } as never);
+
+      const realConsoleApi = new CoSceneConsoleApi(
+        "https://initial.example.com",
+        "https://bff.example.com",
+        "Bearer test-token",
+      );
+      jest
+        .spyOn(realConsoleApi, "getExternalInitConfig")
+        .mockImplementation(async (key: string) => {
+          if (key === "record-c") {
+            return {
+              warehouseId: "warehouse-c",
+              projectId: "project-c",
+              recordId: "record-c",
+            };
+          }
+          return {
+            warehouseId: "warehouse-b",
+            projectId: "project-b",
+            recordId: "record-b",
+            taskId: "task-b",
+          };
+        });
+      jest.mocked(useConsoleApi).mockReturnValue(realConsoleApi);
+
+      const { result } = renderHook(() => useSetShowtUrlKey());
+      await expect(result.current("record-b")).resolves.toBe(true);
+      expect(getTask).toHaveBeenCalledTimes(1);
+      expect(setFocusedTask).not.toHaveBeenCalled();
+
+      if (switchKind === "data-collection-api-switch") {
+        // DataCollection switches consoleApi to projectA without touching CoreData generation.
+        const projectAConfig = {
+          warehouseId: "warehouse-a",
+          projectId: "project-a",
+        };
+        await expect(realConsoleApi.setApiBaseInfo(projectAConfig)).resolves.toBe(true);
+
+        taskGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(setFocusedTask).not.toHaveBeenCalled();
+        expect(realConsoleApi.getApiBaseInfo()).toEqual(projectAConfig);
+        expect(realConsoleApi.getTask.permission()).toBe(true);
+      } else {
+        // A newer record selection commits before the old background getTask resolves.
+        await expect(result.current("record-c")).resolves.toBe(true);
+
+        taskGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(setFocusedTask).not.toHaveBeenCalled();
+        expect(realConsoleApi.getApiBaseInfo()).toEqual({
+          warehouseId: "warehouse-c",
+          projectId: "project-c",
+          recordId: "record-c",
+        });
+        expect(realConsoleApi.getBaseUrl()).toBe("https://cluster-c.example.com");
+        expect(setShowtUrlKey).toHaveBeenLastCalledWith("record-c");
+      }
+    },
+  );
 
   it("treats direct-link GetTask failure as non-fatal so layout readiness and playback still commit cleanly", async () => {
     const projectAConfig = {
@@ -713,20 +784,18 @@ describe("useSetShowtUrlKey", () => {
     jest.mocked(useConsoleApi).mockReturnValue(realConsoleApi);
 
     const { result } = renderHook(() => useSetShowtUrlKey());
-    const pending = result.current("record-with-deleted-task");
+    // Startup commit completes immediately before the background GetTask rejects.
+    await expect(result.current("record-with-deleted-task")).resolves.toBe(true);
+    expect(getStorageCluster).toHaveBeenCalledTimes(1);
+    expect(getTask).toHaveBeenCalledTimes(1);
 
-    // Simulate getTask remaining slow after GetProject/GetStorageCluster resolve, then rejecting.
-    await waitFor(() => {
-      expect(getStorageCluster).toHaveBeenCalledTimes(1);
-      expect(getTask).toHaveBeenCalledTimes(1);
-    });
     taskGate.reject(new Error("task not found"));
-
-    await expect(pending).resolves.toBe(true);
-    expect(console.warn).toHaveBeenCalledWith(
-      "Failed to load focused task during initialization:",
-      expect.any(Error),
-    );
+    await waitFor(() => {
+      expect(console.warn).toHaveBeenCalledWith(
+        "Failed to load focused task during initialization:",
+        expect.any(Error),
+      );
+    });
     (console.warn as jest.Mock).mockClear();
     expect(realConsoleApi.getApiBaseInfo()).toEqual({
       warehouseId: "warehouse-b",

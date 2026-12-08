@@ -201,14 +201,9 @@ export function useSetExternalInitConfig(): (
       return false;
     }
 
-    const taskName =
-      externalInitConfig.warehouseId && externalInitConfig.projectId && externalInitConfig.taskId
-        ? `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}/tasks/${externalInitConfig.taskId}`
-        : undefined;
-
-    // Start permission loading, project/storage cluster resolution, and optional task lookup
-    // in parallel, committing apiBaseInfo/CoreData/project/baseUrl/focusedTask atomically
-    // only after every branch succeeds and both CoreData and apiBaseInfo generations still match.
+    // Start permission loading and project/storage cluster resolution in parallel,
+    // committing apiBaseInfo/externalInitConfig/project/baseUrl/isReadyForSyncLayout atomically
+    // only after both succeed and both CoreData and apiBaseInfo generations still match.
     let failed = false;
     const isActive = () => !failed && isCurrent();
 
@@ -222,17 +217,6 @@ export function useSetExternalInitConfig(): (
       throw error;
     });
 
-    const taskPromise = taskName
-      ? consoleApi.getTask({ taskName }).catch((error: unknown) => {
-          // Optional task lookup (e.g. direct record links with a deleted or inaccessible taskId)
-          // must not block layout readiness or record playback.
-          log.warn("Failed to load focused task during initialization:", error);
-          return undefined;
-        })
-      : Promise.resolve(undefined);
-
-    const prerequisitesPromise = Promise.all([projectPromise, taskPromise]);
-
     const baseInfoPromise = consoleApi
       .setApiBaseInfo(
         {
@@ -240,7 +224,7 @@ export function useSetExternalInitConfig(): (
           warehouseId: externalInitConfig.warehouseId,
           recordId: externalInitConfig.recordId,
         },
-        { isCurrent: isActive, commitAfter: prerequisitesPromise },
+        { isCurrent: isActive, commitAfter: projectPromise },
       )
       .catch((error: unknown) => {
         failed = true;
@@ -251,10 +235,7 @@ export function useSetExternalInitConfig(): (
     const isApiBaseInfoCurrent = () =>
       consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
 
-    const [baseInfoCommitted, [projectResult, focusedTask]] = await Promise.all([
-      baseInfoPromise,
-      prerequisitesPromise,
-    ]);
+    const [baseInfoCommitted, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
     if (!baseInfoCommitted || !isActive() || !isApiBaseInfoCurrent()) {
       return false;
     }
@@ -269,12 +250,30 @@ export function useSetExternalInitConfig(): (
         consoleApi.setBaseUrl(projectResult.honeybeeAddress);
       }
     }
-    if (focusedTask) {
-      setFocusedTask(focusedTask);
-    }
 
     // 设置 isReadyForSyncLayout 标志，表示项目/用户上下文已可用于 layout manager
     setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
+
+    const taskName =
+      externalInitConfig.warehouseId && externalInitConfig.projectId && externalInitConfig.taskId
+        ? `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}/tasks/${externalInitConfig.taskId}`
+        : undefined;
+
+    if (taskName) {
+      // Fetch optional task focus in the background so a slow, stuck, or failing GetTask RPC
+      // never blocks layout readiness or player initialization.
+      void consoleApi
+        .getTask({ taskName })
+        .then((task) => {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
+            return;
+          }
+          setFocusedTask(task);
+        })
+        .catch((error: unknown) => {
+          log.warn("Failed to load focused task during initialization:", error);
+        });
+    }
 
     return true;
   };
