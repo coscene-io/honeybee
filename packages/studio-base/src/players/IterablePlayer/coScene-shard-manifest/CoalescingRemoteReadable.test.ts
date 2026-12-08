@@ -617,4 +617,99 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("immediately unbinds external abortSignal listeners on abandonment even with a non-cooperative never-settling refresher", async () => {
+    const originalFetch = global.fetch;
+    const externalAbort = new AbortController();
+
+    const activeListeners = new Set<EventListenerOrEventListenerObject>();
+    const addSpy = jest
+      .spyOn(externalAbort.signal, "addEventListener")
+      .mockImplementation((type, listener, options) => {
+        if (type === "abort") {
+          activeListeners.add(listener);
+        }
+        EventTarget.prototype.addEventListener.call(externalAbort.signal, type, listener, options);
+      });
+    const removeSpy = jest
+      .spyOn(externalAbort.signal, "removeEventListener")
+      .mockImplementation((type, listener, options) => {
+        if (type === "abort") {
+          activeListeners.delete(listener);
+        }
+        EventTarget.prototype.removeEventListener.call(
+          externalAbort.signal,
+          type,
+          listener,
+          options,
+        );
+      });
+
+    let allowSuccess = false;
+    const refreshSignals: AbortSignal[] = [];
+    const refreshUrl = jest.fn(async (signal: AbortSignal) => {
+      refreshSignals.push(signal);
+      if (!allowSuccess) {
+        // Non-cooperative refresher: ignores abortSignal and NEVER settles!
+        return await new Promise<string>(() => {});
+      }
+      return "https://example.com/file.mcap?sig=fresh";
+    });
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("sig=expired")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(99);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        externalAbort.signal,
+        {
+          refreshUrl,
+          refreshUrlTimeoutMs: 25,
+        },
+      );
+
+      // Repeatedly hit 403 with a non-cooperative never-settling refresher:
+      // every abandonment MUST immediately unbind its externalAbort.signal listener (0 leaks).
+      for (let i = 0; i < 3; i++) {
+        await expect(readable.read(0n, 4n)).rejects.toThrow("URL refresh timed out");
+        expect(refreshSignals[i]?.aborted).toBe(true);
+        expect(activeListeners.size).toBe(0);
+      }
+
+      // Next attempt with a healthy refresher recovers cleanly and leaves 0 listeners behind.
+      allowSuccess = true;
+      await expect(readable.read(0n, 4n)).resolves.toEqual(new Uint8Array([99, 99, 99, 99]));
+      expect(activeListeners.size).toBe(0);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+      global.fetch = originalFetch;
+    }
+  });
 });

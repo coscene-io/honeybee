@@ -65,7 +65,7 @@ type ActiveUrlRefresh = {
   promise: Promise<string>;
   waiters: number;
   settled: boolean;
-  cancelTimeout: () => void;
+  cleanup: () => void;
 };
 
 export const DEFAULT_REFRESH_URL_TIMEOUT_MS = 10_000;
@@ -281,10 +281,14 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       }
 
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      const cancelTimeout = () => {
+      const cleanup = () => {
         if (timeoutId != undefined) {
           clearTimeout(timeoutId);
           timeoutId = undefined;
+        }
+        if (externalAbortSignal != undefined && onExternalAbort != undefined) {
+          externalAbortSignal.removeEventListener("abort", onExternalAbort);
+          onExternalAbort = undefined;
         }
       };
 
@@ -295,7 +299,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
         promise: Promise.resolve(""),
         waiters: 0,
         settled: false,
-        cancelTimeout,
+        cleanup,
       };
 
       const rawRefreshPromise = (async () => {
@@ -322,6 +326,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
         racers.push(
           new Promise<string>((_resolve, reject) => {
             timeoutId = setTimeout(() => {
+              cleanup();
               if (this.#activeRefresh === nextEntry) {
                 this.#refreshGeneration++;
                 this.#activeRefresh = undefined;
@@ -335,10 +340,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
 
       const boundedPromise = race(racers).finally(() => {
         nextEntry.settled = true;
-        cancelTimeout();
-        if (externalAbortSignal != undefined && onExternalAbort != undefined) {
-          externalAbortSignal.removeEventListener("abort", onExternalAbort);
-        }
+        cleanup();
         if (this.#activeRefresh === nextEntry) {
           this.#activeRefresh = undefined;
         }
@@ -357,7 +359,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     } finally {
       entry.waiters--;
       if (entry.waiters === 0 && !entry.settled && this.#activeRefresh === entry) {
-        entry.cancelTimeout();
+        entry.cleanup();
         this.#refreshGeneration++;
         this.#activeRefresh = undefined;
         entry.abortController.abort();

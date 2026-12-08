@@ -466,7 +466,8 @@ type SyncMediaState = {
   status: "pending" | "fulfilled" | "rejected";
   promise: Promise<void>;
   abortController: AbortController;
-  waiters: number;
+  backgroundOwned: boolean;
+  foregroundWaiters: number;
   cancelTimeout: () => void;
 };
 
@@ -496,6 +497,7 @@ class CoSceneConsoleApi {
     projectDenyList: [],
   };
   #syncMediaStates = new Map<string, SyncMediaState>();
+  #syncedMediaKeys = new Set<string>();
   #syncMediaGeneration = 0;
 
   public constructor(baseUrl: string, bffUrl: string, jwt: string) {
@@ -1508,6 +1510,10 @@ class CoSceneConsoleApi {
     return await this.#getPromiseClient(DiagnosisService).getDiagnosisRule(req);
   }
 
+  #syncMediaCacheKey(key: string): string {
+    return `${this.#baseUrl}\0${this.#authHeader ?? ""}\0${key}`;
+  }
+
   public async syncMedia({
     key,
     abortSignal,
@@ -1515,10 +1521,19 @@ class CoSceneConsoleApi {
     key: string;
     abortSignal?: AbortSignal;
   }): Promise<void> {
+    const cacheKey = this.#syncMediaCacheKey(key);
     await this.#patch("/v1/data/sync", { id: key }, { signal: abortSignal });
+    if (!isAbortSignalAborted(abortSignal)) {
+      this.#syncedMediaKeys.add(cacheKey);
+    }
   }
 
-  #startSyncMediaAttempt(key: string, timeoutMs = DEFAULT_SYNC_MEDIA_TIMEOUT_MS): SyncMediaState {
+  #startSyncMediaAttempt(
+    key: string,
+    options: { backgroundOwned: boolean; timeoutMs?: number },
+  ): SyncMediaState {
+    const cacheKey = this.#syncMediaCacheKey(key);
+    const timeoutMs = options.timeoutMs ?? DEFAULT_SYNC_MEDIA_TIMEOUT_MS;
     const generation = ++this.#syncMediaGeneration;
     const abortController = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -1534,23 +1549,30 @@ class CoSceneConsoleApi {
       status: "pending",
       promise: Promise.resolve(),
       abortController,
-      waiters: 0,
+      backgroundOwned: options.backgroundOwned,
+      foregroundWaiters: 0,
       cancelTimeout,
     };
 
-    const rawPromise = this.syncMedia({ key, abortSignal: abortController.signal }).then(
+    const rawPromise = this.#patch(
+      "/v1/data/sync",
+      { id: key },
+      { signal: abortController.signal },
+    ).then(
       () => {
         if (
-          this.#syncMediaStates.get(key) !== state ||
+          this.#syncMediaStates.get(cacheKey) !== state ||
           state.generation !== generation ||
           abortController.signal.aborted
         ) {
           throw new Error("syncMedia attempt was superseded");
         }
         state.status = "fulfilled";
+        this.#syncedMediaKeys.add(cacheKey);
+        this.#syncMediaStates.delete(cacheKey);
       },
       (error: unknown) => {
-        if (this.#syncMediaStates.get(key) === state && state.generation === generation) {
+        if (this.#syncMediaStates.get(cacheKey) === state && state.generation === generation) {
           state.status = "rejected";
         }
         throw error;
@@ -1563,8 +1585,8 @@ class CoSceneConsoleApi {
       racers.push(
         new Promise<void>((_resolve, reject) => {
           timeoutId = setTimeout(() => {
-            if (this.#syncMediaStates.get(key) === state && state.status === "pending") {
-              this.#syncMediaStates.delete(key);
+            if (this.#syncMediaStates.get(cacheKey) === state && state.status === "pending") {
+              this.#syncMediaStates.delete(cacheKey);
               state.status = "rejected";
             }
             abortController.abort();
@@ -1582,19 +1604,19 @@ class CoSceneConsoleApi {
     boundedPromise.catch(() => {});
 
     state.promise = boundedPromise;
-    this.#syncMediaStates.set(key, state);
+    this.#syncMediaStates.set(cacheKey, state);
     return state;
   }
 
   async #awaitSyncMediaState(
-    key: string,
+    cacheKey: string,
     state: SyncMediaState,
     abortSignal?: AbortSignal,
   ): Promise<void> {
     if (isAbortSignalAborted(abortSignal)) {
       throw createAbortError();
     }
-    state.waiters += 1;
+    state.foregroundWaiters += 1;
     let onAbort: (() => void) | undefined;
     try {
       if (abortSignal == undefined) {
@@ -1612,24 +1634,74 @@ class CoSceneConsoleApi {
       if (abortSignal != undefined && onAbort != undefined) {
         abortSignal.removeEventListener("abort", onAbort);
       }
-      state.waiters -= 1;
+      state.foregroundWaiters -= 1;
+      // Only abort and evict when no background owner (startSyncMedia) holds the attempt
+      // and all foreground waiters have cancelled; background-owned attempts remain active
+      // until completion or the hard timeout upper bound.
       if (
-        state.waiters === 0 &&
+        !state.backgroundOwned &&
+        state.foregroundWaiters === 0 &&
         state.status === "pending" &&
-        this.#syncMediaStates.get(key) === state
+        this.#syncMediaStates.get(cacheKey) === state
       ) {
         state.cancelTimeout();
-        this.#syncMediaStates.delete(key);
+        this.#syncMediaStates.delete(cacheKey);
         state.status = "rejected";
         state.abortController.abort();
       }
     }
   }
 
+  async #joinOrStartSyncMedia(
+    key: string,
+    options?: { abortSignal?: AbortSignal; timeoutMs?: number },
+  ): Promise<void> {
+    if (isAbortSignalAborted(options?.abortSignal)) {
+      throw createAbortError();
+    }
+    const cacheKey = this.#syncMediaCacheKey(key);
+    if (this.#syncedMediaKeys.has(cacheKey)) {
+      return;
+    }
+    const state = this.#syncMediaStates.get(cacheKey);
+    if (state?.status === "pending") {
+      try {
+        await this.#awaitSyncMediaState(cacheKey, state, options?.abortSignal);
+        return;
+      } catch (error) {
+        if (isAbortSignalAborted(options?.abortSignal)) {
+          throw error;
+        }
+        // The shared sync rejected while we were awaiting it. Share a single retry across
+        // concurrent non-aborted waiters if nobody else already started a newer attempt.
+        if (this.#syncedMediaKeys.has(cacheKey)) {
+          return;
+        }
+        const latest = this.#syncMediaStates.get(cacheKey);
+        if (latest != undefined && latest !== state && latest.status === "pending") {
+          await this.#awaitSyncMediaState(cacheKey, latest, options?.abortSignal);
+          return;
+        }
+        const retryState = this.#startSyncMediaAttempt(key, {
+          backgroundOwned: false,
+          timeoutMs: options?.timeoutMs,
+        });
+        await this.#awaitSyncMediaState(cacheKey, retryState, options?.abortSignal);
+        return;
+      }
+    }
+    const nextState = this.#startSyncMediaAttempt(key, {
+      backgroundOwned: false,
+      timeoutMs: options?.timeoutMs,
+    });
+    await this.#awaitSyncMediaState(cacheKey, nextState, options?.abortSignal);
+  }
+
   /**
-   * Starts `syncMedia` in the background and retains a shared per-key Promise so
-   * dependent endpoints (`getPlaylist`, lazy `getStreams` fallback) can await it
-   * without blocking direct object-storage playback startup.
+   * Starts `syncMedia` in the background and retains a shared per-(baseUrl, auth, key) Promise
+   * marked as `backgroundOwned` so dependent endpoints (`getPlaylist`, lazy `getStreams` fallback)
+   * can await it without blocking direct object-storage playback startup, and foreground waiter
+   * cancellations cannot prematurely kill the background sync.
    */
   public async startSyncMedia({
     key,
@@ -1638,91 +1710,46 @@ class CoSceneConsoleApi {
     key: string;
     timeoutMs?: number;
   }): Promise<void> {
-    const existing = this.#syncMediaStates.get(key);
+    const cacheKey = this.#syncMediaCacheKey(key);
+    if (this.#syncedMediaKeys.has(cacheKey)) {
+      return;
+    }
+    const existing = this.#syncMediaStates.get(cacheKey);
     if (existing?.status === "pending") {
+      existing.backgroundOwned = true;
       await existing.promise;
       return;
     }
 
-    const state = this.#startSyncMediaAttempt(key, timeoutMs);
+    const state = this.#startSyncMediaAttempt(key, { backgroundOwned: true, timeoutMs });
     await state.promise;
   }
 
   /**
-   * Waits for any background `startSyncMedia` started for `key` (sharing a single retry
-   * across concurrent waiters if the background call fails either before or during the wait).
-   * No-op when no background sync was registered.
+   * Ensures `syncMedia` has succeeded for `(baseUrl, auth, key)` before proceeding (e.g., before
+   * `getPlaylist` or `getStreams`). Never treats a missing/evicted cache entry as synced: if no
+   * attempt is in flight and the key has not previously succeeded, starts and awaits a single-flight
+   * sync attempt.
    */
   public async waitForSyncMedia(
     key: string,
     options?: { abortSignal?: AbortSignal; timeoutMs?: number },
   ): Promise<void> {
-    const state = this.#syncMediaStates.get(key);
-    if (state == undefined || state.status === "fulfilled") {
-      return;
-    }
-    if (state.status === "pending") {
-      try {
-        await this.#awaitSyncMediaState(key, state, options?.abortSignal);
-        return;
-      } catch (error) {
-        if (isAbortSignalAborted(options?.abortSignal)) {
-          throw error;
-        }
-        // The background sync rejected while we were awaiting it. Share a single retry
-        // across all concurrent waiters for this failed attempt.
-        const latest = this.#syncMediaStates.get(key);
-        if (latest != undefined && latest !== state) {
-          await this.#awaitSyncMediaState(key, latest, options?.abortSignal);
-          return;
-        }
-        const retryState = this.#startSyncMediaAttempt(key, options?.timeoutMs);
-        await this.#awaitSyncMediaState(key, retryState, options?.abortSignal);
-        return;
-      }
-    }
-    const retryState = this.#startSyncMediaAttempt(key, options?.timeoutMs);
-    await this.#awaitSyncMediaState(key, retryState, options?.abortSignal);
+    await this.#joinOrStartSyncMedia(key, options);
   }
 
   /**
-   * Ensures `syncMedia` has completed for `key`, reusing any in-flight/fulfilled
-   * background sync (with a single shared retry if an in-flight background sync fails)
-   * or starting a new one if needed. When all waiting callers abort (or `timeoutMs` elapses),
-   * aborts the underlying `PATCH /v1/data/sync` request and evicts the stuck entry so a
-   * subsequent retry starts cleanly.
+   * Ensures `syncMedia` has completed for `(baseUrl, auth, key)`, reusing any in-flight or
+   * previously succeeded sync (with a single shared retry if an in-flight sync fails) or starting
+   * a new one if needed. When no background owner holds the attempt and all waiting callers abort
+   * (or `timeoutMs` elapses), aborts the underlying `PATCH /v1/data/sync` request and evicts the
+   * stuck entry so a subsequent retry starts cleanly.
    */
   public async ensureSyncMedia(
     key: string,
     options?: { abortSignal?: AbortSignal; timeoutMs?: number },
   ): Promise<void> {
-    if (isAbortSignalAborted(options?.abortSignal)) {
-      throw createAbortError();
-    }
-    const state = this.#syncMediaStates.get(key);
-    if (state?.status === "fulfilled") {
-      return;
-    }
-    if (state?.status === "pending") {
-      try {
-        await this.#awaitSyncMediaState(key, state, options?.abortSignal);
-        return;
-      } catch (error) {
-        if (isAbortSignalAborted(options?.abortSignal)) {
-          throw error;
-        }
-        const latest = this.#syncMediaStates.get(key);
-        if (latest != undefined && latest !== state) {
-          await this.#awaitSyncMediaState(key, latest, options?.abortSignal);
-          return;
-        }
-        const retryState = this.#startSyncMediaAttempt(key, options?.timeoutMs);
-        await this.#awaitSyncMediaState(key, retryState, options?.abortSignal);
-        return;
-      }
-    }
-    const nextState = this.#startSyncMediaAttempt(key, options?.timeoutMs);
-    await this.#awaitSyncMediaState(key, nextState, options?.abortSignal);
+    await this.#joinOrStartSyncMedia(key, options);
   }
 
   public async listUserRoles({

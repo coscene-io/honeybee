@@ -545,20 +545,36 @@ describe("CoSceneConsoleApi", () => {
     expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(syncAbort.signal);
   });
 
-  it("aborts and evicts stuck shared PATCH /v1/data/sync when all waiters abort or timeout so a subsequent retry succeeds", async () => {
+  it("preserves background startSyncMedia when a foreground waiter aborts, aborts foreground-only sync on cancellation, and never lets getPlaylist skip sync after eviction or timeout", async () => {
     const api = await createApi(completeBaseInfo);
     const patchSignals: Array<AbortSignal | undefined> = [];
-    let releaseSecondPatch!: () => void;
-    let patchCount = 0;
+    const callOrder: string[] = [];
+    let releaseBgPatch!: () => void;
+    let releaseConcurrentPatch!: () => void;
+    let bgPatchStarted = false;
+    let fgCancelPatchStarted = false;
+    let concurrentPatchStarted = false;
+    let timeoutPatchStarted = false;
 
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/v1/data/sync")) {
-        patchCount += 1;
+        const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+          id?: string;
+        };
         const signal = init?.signal ?? undefined;
         patchSignals.push(signal);
-        if (patchCount === 1) {
-          // Hang until aborted
+        callOrder.push(`sync:${body.id}`);
+
+        if (body.id === "bg-owned-key" && !bgPatchStarted) {
+          bgPatchStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseBgPatch = resolve;
+          });
+          return jsonResponse({});
+        }
+        if (body.id === "fg-cancel-key" && !fgCancelPatchStarted) {
+          fgCancelPatchStarted = true;
           return await new Promise<Response>((_resolve, reject) => {
             signal?.addEventListener(
               "abort",
@@ -569,58 +585,99 @@ describe("CoSceneConsoleApi", () => {
             );
           });
         }
-        if (patchCount === 2) {
+        if (body.id === "concurrent-key" && !concurrentPatchStarted) {
+          concurrentPatchStarted = true;
           await new Promise<void>((resolve) => {
-            releaseSecondPatch = resolve;
+            releaseConcurrentPatch = resolve;
           });
           return jsonResponse({});
         }
+        if (body.id === "timeout-sync-key" && !timeoutPatchStarted) {
+          timeoutPatchStarted = true;
+          return await new Promise<Response>(() => {});
+        }
         return jsonResponse({});
+      }
+      if (url.endsWith("/v1/data/getPlaylist")) {
+        const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+          id?: string;
+        };
+        callOrder.push(`playlist:${body.id}`);
+        return jsonResponse({ fileList: [] });
       }
       return jsonResponse({});
     });
 
-    // 1. Background startSyncMedia + foreground ensureSyncMedia join the same hung PATCH #1.
-    const bgSync = api.startSyncMedia({ key: "cancel-sync-key" });
-    const waiter1Abort = new AbortController();
-    const ensure1 = api.ensureSyncMedia("cancel-sync-key", { abortSignal: waiter1Abort.signal });
+    // 1. Background startSyncMedia + worker ensureSyncMedia timeout/abort:
+    //    Aborting the foreground waiter MUST NOT kill the background-owned PATCH, and a subsequent
+    //    getPlaylist must wait for that in-flight background PATCH before issuing POST /getPlaylist.
+    const bgSync = api.startSyncMedia({ key: "bg-owned-key" });
+    const workerAbort = new AbortController();
+    const workerEnsure = api.ensureSyncMedia("bg-owned-key", { abortSignal: workerAbort.signal });
     await Promise.resolve();
-    expect(patchCount).toBe(1);
     expect(patchSignals[0]?.aborted).toBe(false);
 
-    // Aborting the sole foreground waiter immediately aborts PATCH #1 and evicts it.
-    waiter1Abort.abort();
-    await expect(ensure1).rejects.toThrow("aborted");
-    await expect(bgSync).rejects.toThrow();
-    expect(patchSignals[0]?.aborted).toBe(true);
+    workerAbort.abort();
+    await expect(workerEnsure).rejects.toThrow("aborted");
+    expect(patchSignals[0]?.aborted).toBe(false);
 
-    // 2. Concurrent waiters on retry PATCH #2: aborting only waiter A keeps PATCH #2 alive for waiter B.
-    const waiterAAbort = new AbortController();
-    const ensureA = api.ensureSyncMedia("cancel-sync-key", { abortSignal: waiterAAbort.signal });
-    const ensureB = api.ensureSyncMedia("cancel-sync-key");
+    const bgPlaylistPromise = api.getPlaylist("bg-owned-key");
     await Promise.resolve();
-    expect(patchCount).toBe(2);
+    expect(callOrder).toEqual(["sync:bg-owned-key"]);
+
+    releaseBgPatch();
+    await expect(Promise.all([bgSync, bgPlaylistPromise])).resolves.toBeDefined();
+    expect(callOrder).toEqual(["sync:bg-owned-key", "playlist:bg-owned-key"]);
+
+    // 2. Foreground-only ensureSyncMedia (no background startSyncMedia):
+    //    Aborting the sole foreground waiter immediately aborts & evicts the PATCH, AND a
+    //    subsequent getPlaylist MUST trigger a fresh PATCH rather than skipping sync!
+    callOrder.length = 0;
+    const fgAbort = new AbortController();
+    const fgEnsure = api.ensureSyncMedia("fg-cancel-key", { abortSignal: fgAbort.signal });
+    await Promise.resolve();
+    const fgSignal = patchSignals.at(-1);
+    expect(fgSignal?.aborted).toBe(false);
+
+    fgAbort.abort();
+    await expect(fgEnsure).rejects.toThrow("aborted");
+    expect(fgSignal?.aborted).toBe(true);
+
+    await api.getPlaylist("fg-cancel-key");
+    expect(callOrder).toEqual([
+      "sync:fg-cancel-key",
+      "sync:fg-cancel-key",
+      "playlist:fg-cancel-key",
+    ]);
+
+    // 3. Concurrent foreground waiters: aborting only waiter A keeps PATCH alive for waiter B.
+    const waiterAAbort = new AbortController();
+    const ensureA = api.ensureSyncMedia("concurrent-key", { abortSignal: waiterAAbort.signal });
+    const ensureB = api.ensureSyncMedia("concurrent-key");
+    await Promise.resolve();
+    const concurrentSignal = patchSignals.at(-1);
 
     waiterAAbort.abort();
     await expect(ensureA).rejects.toThrow("aborted");
-    expect(patchSignals[1]?.aborted).toBe(false);
+    expect(concurrentSignal?.aborted).toBe(false);
 
-    releaseSecondPatch();
+    releaseConcurrentPatch();
     await expect(ensureB).resolves.toBeUndefined();
 
-    // 3. Upper-bound timeoutMs aborts and evicts a stuck syncMedia attempt even without caller abort.
-    fetchMock.mockImplementationOnce(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const signal = init?.signal ?? undefined;
-      patchSignals.push(signal);
-      return await new Promise<Response>(() => {});
-    });
+    // 4. Hard timeoutMs evicts even a background-owned syncMedia and aborts its PATCH;
+    //    subsequent getPlaylist MUST run a fresh PATCH before issuing POST /getPlaylist.
+    callOrder.length = 0;
     await expect(api.startSyncMedia({ key: "timeout-sync-key", timeoutMs: 30 })).rejects.toThrow(
       "syncMedia timed out",
     );
     expect(patchSignals.at(-1)?.aborted).toBe(true);
 
-    // Retry after timeout starts fresh and succeeds cleanly
-    await expect(api.ensureSyncMedia("timeout-sync-key")).resolves.toBeUndefined();
+    await api.getPlaylist("timeout-sync-key");
+    expect(callOrder).toEqual([
+      "sync:timeout-sync-key",
+      "sync:timeout-sync-key",
+      "playlist:timeout-sync-key",
+    ]);
   });
 
   it("forwards abortSignal to FileService.generateFileDownloadUrl", async () => {

@@ -2303,11 +2303,13 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     expect(activeProblems.has(badBackfillId)).toBe(false);
   });
 
-  it("rejects equal-count single-raw-chunk vs edge-mini-chunks gap via MessageIndex verification and accepts valid re-chunked paired files", async () => {
-    // Codex counterexample:
-    // Raw has a SINGLE chunk [10..90] containing 3 messages at 10s, 50s, 90s.
-    // Mini has TWO edge chunks [10..10] (two messages at 10s, 10s) and [90..90] (one message at 90s):
-    // same total message count (3 === 3), same min/max [10..90], and raw [10..90] overlaps both mini chunks!
+  it("validates re-chunked paired files using only MCAP Summary metadata without startup MessageIndex Range scans", async () => {
+    // Summary-only validation contract:
+    // Paired <stem>.mcap + <stem>*.mini.mcap files (e.g., 700+ MiB / 150+ chunks) intentionally
+    // validate shared topics purely from MCAP Summary metadata (schema bytes, explicit
+    // channelMessageCounts with miniCount === rawCount, per-topic chunk time span + overlap)
+    // without issuing per-chunk startup MessageIndex Range requests. Callers needing per-message
+    // verification against the raw .mcap can explicitly opt into ?ds.profile=raw.
     const rawSingleChunk = await buildIndexedMcap(
       [
         {
@@ -2322,42 +2324,7 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       { chunkSize: 1_000_000 },
     );
 
-    const miniEdgeChunksGap = await buildIndexedMcap(
-      [
-        {
-          topic: "/joint_states",
-          messages: [
-            { timeNs: 10_000_000_000n, text: "m-10a" },
-            { timeNs: 10_000_000_000n, text: "m-10b" },
-            { timeNs: 90_000_000_000n, text: "m-90" },
-          ],
-        },
-      ],
-      { chunkSize: 1 },
-    );
-
-    global.fetch = makeRangeFetch({
-      [miniUrl]: miniEdgeChunksGap,
-      [rawUrl]: rawSingleChunk,
-    }).fetchMock;
-    await expect(
-      new HybridDirectMiniMcapIterableSource({
-        miniFile: {
-          url: miniUrl,
-          sizeBytes: miniEdgeChunksGap.byteLength,
-          displayName: "mini.mcap",
-        },
-        pairedRawFile: {
-          url: rawUrl,
-          sizeBytes: rawSingleChunk.byteLength,
-          displayName: "raw.mcap",
-        },
-      }).initialize(),
-    ).rejects.toThrow("MessageIndex timestamps in mini.mcap do not match raw .mcap");
-
-    // Valid re-chunked paired file: raw has 1 chunk [10..90] (10s, 50s, 90s) while mini splits
-    // the exact same timestamps across separate chunks -> MessageIndex proves exact match!
-    const miniValidRechunked = await buildIndexedMcap(
+    const miniRechunked = await buildIndexedMcap(
       [
         {
           topic: "/joint_states",
@@ -2370,14 +2337,17 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       ],
       { chunkSize: 1 },
     );
-    global.fetch = makeRangeFetch({
-      [miniUrl]: miniValidRechunked,
+
+    const { fetchMock, requestedRangesByUrl } = makeRangeFetch({
+      [miniUrl]: miniRechunked,
       [rawUrl]: rawSingleChunk,
-    }).fetchMock;
+    });
+    global.fetch = fetchMock;
+
     const init = await new HybridDirectMiniMcapIterableSource({
       miniFile: {
         url: miniUrl,
-        sizeBytes: miniValidRechunked.byteLength,
+        sizeBytes: miniRechunked.byteLength,
         displayName: "mini.mcap",
       },
       pairedRawFile: {
@@ -2387,6 +2357,9 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       },
     }).initialize();
     expect(init.topics.map((t) => t.name)).toEqual(["/joint_states"]);
+    // Only header + footer/summary Range reads were issued (zero startup MessageIndex scans)
+    expect((requestedRangesByUrl.get(rawUrl) ?? []).length).toBeLessThanOrEqual(3);
+    expect((requestedRangesByUrl.get(miniUrl) ?? []).length).toBeLessThanOrEqual(3);
   });
 
   it("rejects paired raw MCAP with partially-populated statistics.channelMessageCounts instead of defaulting missing channels to 0", async () => {

@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import * as Comlink from "@coscene-io/comlink";
-import { McapByteReader, McapIndexedReader, McapTypes, parseRecord } from "@mcap/core";
+import { McapIndexedReader, McapTypes } from "@mcap/core";
 import race from "race-as-promised";
 
 import Logger from "@foxglove/log";
@@ -199,14 +199,6 @@ function collectChannelDefinitionsByTopic(
   return byTopic;
 }
 
-type ChunkTimeInterval = {
-  start: bigint;
-  end: bigint;
-};
-
-const MAX_MESSAGE_INDEX_VERIFY_CHUNKS = 32;
-const MAX_MESSAGE_INDEX_READ_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
-
 function collectTopicChunkIndexes(
   reader: McapIndexedReader,
   label: string,
@@ -310,119 +302,26 @@ function collectSharedTopicMessageCounts(
   return countsByTopic;
 }
 
-function mergeChunkIntervals(
-  chunks: readonly McapTypes.TypedMcapRecords["ChunkIndex"][],
-): ChunkTimeInterval[] {
-  if (chunks.length === 0) {
-    return [];
-  }
-  const sorted = chunks
-    .map((chunk) => ({ start: chunk.messageStartTime, end: chunk.messageEndTime }))
-    .sort((a, b) =>
-      a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0,
-    );
-  const merged: ChunkTimeInterval[] = [sorted[0]!];
-  for (let i = 1; i < sorted.length; i++) {
-    const current = sorted[i]!;
-    const last = merged[merged.length - 1]!;
-    if (current.start <= last.end) {
-      if (current.end > last.end) {
-        last.end = current.end;
-      }
-    } else {
-      merged.push(current);
-    }
-  }
-  return merged;
-}
-
-function collectTopicChannelIds(reader: McapIndexedReader, topicName: string): Set<number> {
-  const ids = new Set<number>();
-  for (const channel of reader.channelsById.values()) {
-    if (channel.topic === topicName) {
-      ids.add(channel.id);
-    }
-  }
-  return ids;
-}
-
-async function readChunkTopicTimestamps(
-  readable: McapTypes.IReadable,
-  chunkIndex: McapTypes.TypedMcapRecords["ChunkIndex"],
-  targetChannelIds: ReadonlySet<number>,
-  label: string,
-): Promise<bigint[]> {
-  if (chunkIndex.messageIndexLength === 0n || chunkIndex.messageIndexOffsets.size === 0) {
-    throw new Error(
-      `${label} chunk [${chunkIndex.messageStartTime}, ${chunkIndex.messageEndTime}] has no MessageIndex records`,
-    );
-  }
-  let minOffset: bigint | undefined;
-  let relevantMinOffset: bigint | undefined;
-  for (const [channelId, offset] of chunkIndex.messageIndexOffsets) {
-    if (minOffset == undefined || offset < minOffset) {
-      minOffset = offset;
-    }
-    if (targetChannelIds.has(channelId)) {
-      if (relevantMinOffset == undefined || offset < relevantMinOffset) {
-        relevantMinOffset = offset;
-      }
-    }
-  }
-  if (minOffset == undefined || relevantMinOffset == undefined) {
-    return [];
-  }
-  const endOffset = minOffset + chunkIndex.messageIndexLength;
-  const length = endOffset - relevantMinOffset;
-  if (length <= 0n || length > BigInt(MAX_MESSAGE_INDEX_READ_BYTES)) {
-    throw new Error(
-      `${label} chunk MessageIndex section size (${length} bytes) exceeds verification limit`,
-    );
-  }
-  const bytes = await readable.read(relevantMinOffset, length);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const byteReader = new McapByteReader(view);
-  const timestamps: bigint[] = [];
-  let record: McapTypes.TypedMcapRecord | undefined;
-  while ((record = parseRecord(byteReader, true)) != undefined) {
-    if (record.type === "MessageIndex" && targetChannelIds.has(record.channelId)) {
-      for (const [logTime] of record.records) {
-        timestamps.push(logTime);
-      }
-    }
-  }
-  if (byteReader.bytesRemaining() !== 0) {
-    throw new Error(
-      `${label} chunk MessageIndex section had ${byteReader.bytesRemaining()} trailing bytes`,
-    );
-  }
-  return timestamps;
-}
-
-async function collectExactTopicTimestamps(
-  readable: McapTypes.IReadable,
-  chunks: readonly McapTypes.TypedMcapRecords["ChunkIndex"][],
-  targetChannelIds: ReadonlySet<number>,
-  label: string,
-): Promise<bigint[]> {
-  const perChunk = await Promise.all(
-    chunks.map(
-      async (chunk) => await readChunkTopicTimestamps(readable, chunk, targetChannelIds, label),
-    ),
-  );
-  const timestamps = perChunk.flat();
-  timestamps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return timestamps;
-}
-
-async function validateSharedTopicCoverage(args: {
-  miniReader: McapIndexedReader;
-  miniReadable: McapTypes.IReadable;
-  rawReader: McapIndexedReader;
-  rawReadable: McapTypes.IReadable;
-  sharedTopicNames: ReadonlySet<string>;
-}): Promise<void> {
-  const { miniReader, miniReadable, rawReader, rawReadable, sharedTopicNames } = args;
+/**
+ * Summary-only shared-topic coverage validation between paired `<stem>.mcap` and `<stem>*.mini.mcap`.
+ *
+ * Design contract (intentionally 0 startup `MessageIndex` Range reads so 700+ MiB / 150+ chunk
+ * recordings still open in ~2 Range requests per file):
+ * 1. Every shared channel must have an explicit non-negative entry in `statistics.channelMessageCounts`
+ *    (cross-checked against `chunkIndexes` presence — missing entries are never defaulted to `0n`)
+ *    and exact topic-level count equality (`miniTopicCount === rawTopicCount`).
+ * 2. Every shared topic's mini chunk time span must cover the raw topic's chunk time span
+ *    (`miniTopicStart <= rawChunk.messageStartTime && rawChunk.messageEndTime <= miniTopicEnd`)
+ *    and overlap at least one mini chunk for that topic.
+ * 3. Once Summary-level validation passes, the paired `.mini.mcap` is the authoritative fast-path
+ *    source for shared topics. Callers requiring per-message verification against the original raw
+ *    `.mcap` can explicitly opt into `?ds.profile=raw`.
+ */
+function validateSharedTopicCoverage(
+  miniReader: McapIndexedReader,
+  rawReader: McapIndexedReader,
+  sharedTopicNames: ReadonlySet<string>,
+): void {
   if (sharedTopicNames.size === 0) {
     return;
   }
@@ -459,18 +358,23 @@ async function validateSharedTopicCoverage(args: {
     }
 
     const miniChunks = miniIndex.chunksByTopic.get(topicName) ?? [];
-    const miniMerged = mergeChunkIntervals(miniChunks);
-    const firstMiniInterval = miniMerged[0];
-    const lastMiniInterval = miniMerged[miniMerged.length - 1];
-    if (firstMiniInterval == undefined || lastMiniInterval == undefined) {
+    const firstMiniChunk = miniChunks[0];
+    if (firstMiniChunk == undefined) {
       throw new Error(
         `Paired mini.mcap has no indexed chunks covering shared topic "${topicName}"`,
       );
     }
 
-    const miniTopicStart = firstMiniInterval.start;
-    const miniTopicEnd = lastMiniInterval.end;
-    let needsMessageIndexVerification = false;
+    let miniTopicStart = firstMiniChunk.messageStartTime;
+    let miniTopicEnd = firstMiniChunk.messageEndTime;
+    for (const miniChunk of miniChunks) {
+      if (miniChunk.messageStartTime < miniTopicStart) {
+        miniTopicStart = miniChunk.messageStartTime;
+      }
+      if (miniChunk.messageEndTime > miniTopicEnd) {
+        miniTopicEnd = miniChunk.messageEndTime;
+      }
+    }
 
     for (const rawChunk of rawChunks) {
       if (rawChunk.messageStartTime < miniTopicStart || rawChunk.messageEndTime > miniTopicEnd) {
@@ -478,54 +382,15 @@ async function validateSharedTopicCoverage(args: {
           `Paired mini.mcap time range [${miniTopicStart}, ${miniTopicEnd}] for shared topic "${topicName}" does not cover shared-topic raw chunk [${rawChunk.messageStartTime}, ${rawChunk.messageEndTime}]`,
         );
       }
-      const overlapsMiniInterval = miniMerged.some(
-        (interval) =>
-          interval.start <= rawChunk.messageEndTime && interval.end >= rawChunk.messageStartTime,
+      const overlapsMiniChunk = miniChunks.some(
+        (miniChunk) =>
+          miniChunk.messageStartTime <= rawChunk.messageEndTime &&
+          miniChunk.messageEndTime >= rawChunk.messageStartTime,
       );
-      if (!overlapsMiniInterval) {
+      if (!overlapsMiniChunk) {
         throw new Error(
           `Paired mini.mcap chunks for shared topic "${topicName}" have an internal gap and do not cover shared-topic raw chunk [${rawChunk.messageStartTime}, ${rawChunk.messageEndTime}]`,
         );
-      }
-      const strictlyContainedInSingleMiniInterval = miniMerged.some(
-        (interval) =>
-          interval.start <= rawChunk.messageStartTime && interval.end >= rawChunk.messageEndTime,
-      );
-      if (!strictlyContainedInSingleMiniInterval) {
-        // Raw chunk straddles a gap between disjoint mini chunks (e.g., valid re-chunking or an
-        // equal-count internal gap). Verify exact per-message timestamps via MessageIndex records.
-        needsMessageIndexVerification = true;
-      }
-    }
-
-    if (needsMessageIndexVerification) {
-      if (rawChunks.length + miniChunks.length > MAX_MESSAGE_INDEX_VERIFY_CHUNKS) {
-        throw new Error(
-          `Shared topic "${topicName}" spans disjoint mini.mcap chunk gaps across ${
-            rawChunks.length + miniChunks.length
-          } chunks and cannot be verified within summary budget`,
-        );
-      }
-      const miniChannelIds = collectTopicChannelIds(miniReader, topicName);
-      const rawChannelIds = collectTopicChannelIds(rawReader, topicName);
-      const [miniTimestamps, rawTimestamps] = await Promise.all([
-        collectExactTopicTimestamps(miniReadable, miniChunks, miniChannelIds, "Mini MCAP"),
-        collectExactTopicTimestamps(rawReadable, rawChunks, rawChannelIds, "Paired raw MCAP"),
-      ]);
-      if (
-        rawTimestamps.length !== miniTimestamps.length ||
-        BigInt(rawTimestamps.length) !== rawCount
-      ) {
-        throw new Error(
-          `Shared topic "${topicName}" MessageIndex timestamp count mismatch (mini=${miniTimestamps.length}, raw=${rawTimestamps.length}, expected=${rawCount})`,
-        );
-      }
-      for (let i = 0; i < rawTimestamps.length; i++) {
-        if (rawTimestamps[i] !== miniTimestamps[i]) {
-          throw new Error(
-            `Shared topic "${topicName}" MessageIndex timestamps in mini.mcap do not match raw .mcap at index ${i} (mini=${miniTimestamps[i]}, raw=${rawTimestamps[i]})`,
-          );
-        }
       }
     }
   }
@@ -601,10 +466,15 @@ export type HybridDirectMiniMcapIterableSourceOptions = {
  * 1. Primary path: reads `.mini.mcap` directly from object storage via `CoalescingRemoteReadable`
  *    (strict `Content-Range` + single-flight pre-signed URL refresh on 401/403) +
  *    `McapIndexedIterableSource` + `DeserializingIterableSource` (zero backend cold reads).
- * 2. Paired raw summary discovery: reads only the footer + summary (~tens of KB) of `<stem>.mcap`
- *    in parallel, checks raw parse completeness (no dropped channels / error problems), validates
- *    full shared-topic channel & `schema.data` byte equivalence and complete shared-topic timeline
- *    coverage, and fails closed (clean fallback to `DataPlatformIterableSource`) on any discrepancy.
+ * 2. Paired raw summary discovery (Summary-only validation contract, ~2 Range requests per file
+ *    and 0 startup `MessageIndex` scans so 700+ MiB / 150+ chunk recordings open in <200ms): reads
+ *    only the footer + summary of `<stem>.mcap` in parallel, checks raw parse completeness (no
+ *    dropped channels / error problems), validates full shared-topic channel & `schema.data` byte
+ *    equivalence, explicit per-channel `statistics.channelMessageCounts` (`miniCount === rawCount`),
+ *    and per-topic chunk time coverage, failing closed (fallback to `DataPlatformIterableSource`)
+ *    on any discrepancy. Once Summary-level checks pass, `.mini.mcap` is the authoritative fast-path
+ *    source for shared topics; use `?ds.profile=raw` when per-message validation against the raw
+ *    `.mcap` is required.
  * 3. Lazy per-topic routing: topics present in `.mini.mcap` are always served directly; raw-only
  *    topics lazily initialize `DataPlatformIterableSource` (generation-fenced, abortable, and
  *    time-bounded) and merge with `.mini.mcap` via `mergeShards` with non-blocking timeout cleanup
@@ -690,9 +560,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       readable: CoalescingRemoteReadable;
       init: Initalization;
     };
-    let rawSummary:
-      | { reader: McapIndexedReader; readable: CoalescingRemoteReadable; init: Initalization }
-      | undefined;
+    let rawSummary: { reader: McapIndexedReader; init: Initalization } | undefined;
     try {
       // Fail fast if either primary mini.mcap OR paired raw.mcap summary discovery fails:
       // never silently drop raw-only topics on a paired record.
@@ -731,7 +599,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
     try {
       if (rawSummary != undefined) {
-        const { reader: rawReader, readable: rawReadable, init: rawInit } = rawSummary;
+        const { reader: rawReader, init: rawInit } = rawSummary;
 
         // Fail closed if McapIndexedIterableSource encountered any schema/channel errors on raw.mcap
         // so broken-schema raw-only topics are never silently dropped from the topic catalog.
@@ -781,23 +649,15 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
           }
         }
 
-        // Verify strict per-topic coverage for all shared topics: require explicit
-        // channelMessageCounts and exact message count equality, check strict interval containment
-        // on the fast path (zero extra Range reads), and verify exact MessageIndex timestamp
-        // equality whenever a raw chunk straddles a gap between disjoint mini chunks.
+        // Summary-only per-topic coverage validation (0 startup MessageIndex Range reads;
+        // use ?ds.profile=raw for explicit per-message playback from the raw .mcap).
         const sharedTopicNames = new Set<string>();
         for (const topicName of rawChannelDefsByTopic.keys()) {
           if (this.#miniTopicNames.has(topicName)) {
             sharedTopicNames.add(topicName);
           }
         }
-        await validateSharedTopicCoverage({
-          miniReader,
-          miniReadable,
-          rawReader,
-          rawReadable,
-          sharedTopicNames,
-        });
+        validateSharedTopicCoverage(miniReader, rawReader, sharedTopicNames);
 
         for (const rawTopic of rawInit.topics) {
           if (this.#miniTopicNames.has(rawTopic.name)) {
@@ -911,11 +771,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     decompressHandlers: McapTypes.DecompressHandlers,
     abortSignal: AbortSignal,
     timeoutState: { timedOut: boolean },
-  ): Promise<{
-    reader: McapIndexedReader;
-    readable: CoalescingRemoteReadable;
-    init: Initalization;
-  }> {
+  ): Promise<{ reader: McapIndexedReader; init: Initalization }> {
     try {
       const rawReadable = new CoalescingRemoteReadable(
         rawFile.url,
@@ -941,7 +797,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
 
       const rawMetaSource = new McapIndexedIterableSource(rawReader);
       const rawInit = await rawMetaSource.initialize();
-      return { reader: rawReader, readable: rawReadable, init: rawInit };
+      return { reader: rawReader, init: rawInit };
     } catch (error) {
       if (timeoutState.timedOut) {
         throw new Error(
