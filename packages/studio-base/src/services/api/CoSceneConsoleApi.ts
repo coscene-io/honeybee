@@ -1645,6 +1645,7 @@ class CoSceneConsoleApi {
           state.sessionGeneration === this.#syncSessionGeneration
         ) {
           state.status = "rejected";
+          this.#syncMediaStates.delete(key);
         }
         throw error;
       },
@@ -1669,6 +1670,9 @@ class CoSceneConsoleApi {
 
     const boundedPromise = race(racers).finally(() => {
       cancelTimeout();
+      if (this.#syncMediaStates.get(key) === state) {
+        this.#syncMediaStates.delete(key);
+      }
     });
     // Prevent unhandled rejection noise when callers start syncMedia in the background
     // and only await it later on demand.
@@ -1833,6 +1837,10 @@ class CoSceneConsoleApi {
    * callers abort (or `timeoutMs` elapses), aborts the underlying `PATCH /v1/data/sync` request
    * and evicts the stuck entry so a subsequent retry starts cleanly.
    */
+  public getPendingSyncMediaCount(): number {
+    return this.#syncMediaStates.size;
+  }
+
   public async ensureSyncMedia(
     key: string,
     options?: { abortSignal?: AbortSignal; timeoutMs?: number },

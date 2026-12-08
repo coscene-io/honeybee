@@ -933,4 +933,62 @@ describe("CoSceneConsoleApi", () => {
     await expect(ensureSync).rejects.toThrow("session reset");
     await expect(playlist).rejects.toThrow("session reset");
   });
+
+  it("evicts rejected and fulfilled syncMedia entries immediately across many distinct keys while preserving concurrent single-flight failure retry", async () => {
+    const api = await createApi(completeBaseInfo);
+
+    // 1. Many distinct failing keys must not accumulate rejected states in #syncMediaStates.
+    fetchMock.mockImplementation(async () => new Response("server error", { status: 500 }));
+    for (let i = 0; i < 40; i++) {
+      await expect(api.startSyncMedia({ key: `failing-key-${i}` })).rejects.toThrow();
+    }
+    expect(api.getPendingSyncMediaCount()).toBe(0);
+
+    // 2. Many distinct succeeding keys also leave 0 settled entries in #syncMediaStates.
+    fetchMock.mockImplementation(async () => jsonResponse({}));
+    for (let i = 0; i < 40; i++) {
+      await api.startSyncMedia({ key: `ok-key-${i}` });
+    }
+    expect(api.getPendingSyncMediaCount()).toBe(0);
+
+    // 3. Concurrent waiters observing an in-flight failure still share a single retry cleanly
+    //    and leave 0 entries in #syncMediaStates once settled (whether retry succeeds or fails).
+    let syncAttempts = 0;
+    let releaseFirstFailure!: () => void;
+    let releaseRetry!: () => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        syncAttempts += 1;
+        if (syncAttempts === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstFailure = resolve;
+          });
+          return new Response("transient failure", { status: 500 });
+        }
+        await new Promise<void>((resolve) => {
+          releaseRetry = resolve;
+        });
+        return jsonResponse({});
+      }
+      return jsonResponse({ fileList: [] });
+    });
+
+    const bg = api.startSyncMedia({ key: "shared-retry-evict-key" });
+    const waiterA = api.ensureSyncMedia("shared-retry-evict-key");
+    const waiterB = api.getPlaylist("shared-retry-evict-key");
+    await Promise.resolve();
+    expect(api.getPendingSyncMediaCount()).toBe(1);
+
+    releaseFirstFailure();
+    await expect(bg).rejects.toThrow();
+    await Promise.resolve();
+    expect(syncAttempts).toBe(2);
+    expect(api.getPendingSyncMediaCount()).toBe(1);
+
+    releaseRetry();
+    await expect(Promise.all([waiterA, waiterB])).resolves.toBeDefined();
+    expect(syncAttempts).toBe(2);
+    expect(api.getPendingSyncMediaCount()).toBe(0);
+  });
 });
