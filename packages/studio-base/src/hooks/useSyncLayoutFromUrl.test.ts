@@ -601,4 +601,79 @@ describe("useSyncLayoutFromUrl", () => {
       });
     });
   });
+
+  it("does not open the drawer when recommendedLayouts transitions to loading while getHistory is in flight and later applies automaticLayout", async () => {
+    const descriptor = recommendedLayout("h264");
+    const data = { layout: "Panel!1", configById: {}, globalVariables: {}, userNodes: {} };
+    const loadLayout = jest.fn().mockResolvedValue(data);
+
+    let resolveFirstHistory!: (value: Layout | undefined) => void;
+    let resolveSecondHistory!: (value: Layout | undefined) => void;
+    jest
+      .mocked(layoutManager.getHistory)
+      .mockImplementationOnce(
+        async () =>
+          await new Promise<Layout | undefined>((resolve) => {
+            resolveFirstHistory = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        async () =>
+          await new Promise<Layout | undefined>((resolve) => {
+            resolveSecondHistory = resolve;
+          }),
+      )
+      .mockResolvedValue(undefined);
+
+    recommendedLayoutState = {
+      status: "ready",
+      layouts: [],
+      loadLayout,
+    };
+
+    const { rerender } = renderHook(() => {
+      useSyncLayoutFromUrl(undefined);
+    });
+
+    expect(layoutManager.getHistory).toHaveBeenCalledTimes(1);
+
+    // While the first getHistory() is still pending, recommendedLayouts switches to "loading".
+    recommendedLayoutState = {
+      status: "loading",
+      layouts: [],
+      loadLayout,
+    };
+    rerender();
+
+    expect(layoutManager.getHistory).toHaveBeenCalledTimes(2);
+
+    // Resolving both in-flight getHistory() calls with undefined must NOT open the layout drawer
+    // or lock out subsequent automatic layout resolution.
+    await act(async () => {
+      resolveFirstHistory(undefined);
+      resolveSecondHistory(undefined);
+      await Promise.resolve();
+    });
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+
+    // Once recommendedLayouts settles with an automaticLayout, it is loaded and applied cleanly.
+    recommendedLayoutState = {
+      status: "ready",
+      layouts: [descriptor],
+      automaticLayout: descriptor,
+      loadLayout,
+    };
+    rerender();
+
+    await waitFor(() => {
+      expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith({
+        id: descriptor.id,
+        name: descriptor.name,
+        data,
+        source: "recommended",
+        recommendedLayout: descriptor,
+      });
+    });
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+  });
 });

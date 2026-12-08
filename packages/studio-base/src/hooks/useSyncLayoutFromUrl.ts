@@ -53,6 +53,7 @@ export function useSyncLayoutFromUrl(
   const { t } = useTranslation("layout");
 
   const isLayoutIdProcessed = useRef(false);
+  const syncRunIdRef = useRef(0);
   const appliedRemoteMp4TopicRef = useRef<string | undefined>(undefined);
   const hasSeenDataSourceRef = useRef(false);
   if (dataSource != undefined) {
@@ -63,6 +64,8 @@ export function useSyncLayoutFromUrl(
   });
 
   useAsync(async () => {
+    const syncRunId = ++syncRunIdRef.current;
+
     // 只有在 isReadyForSyncLayout 为 true 时才处理 layout
     if (isReadyForSyncLayout !== true) {
       return;
@@ -167,6 +170,9 @@ export function useSyncLayoutFromUrl(
         }
       } else {
         const urlLayout = await layoutManager.getLayout({ id: layoutId });
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
         if (getCurrentLayoutState().selectedLayout != undefined) {
           setUnappliedLayoutArgs({ layoutId: undefined });
           isLayoutIdProcessed.current = true;
@@ -183,6 +189,9 @@ export function useSyncLayoutFromUrl(
 
     // 尝试从历史记录中恢复 layout
     const layout = await layoutManager.getHistory();
+    if (syncRunId !== syncRunIdRef.current) {
+      return;
+    }
     if (getCurrentLayoutState().selectedLayout != undefined) {
       setUnappliedLayoutArgs({ layoutId: undefined });
       isLayoutIdProcessed.current = true;
@@ -195,14 +204,18 @@ export function useSyncLayoutFromUrl(
       return;
     }
 
-    if (recommendedLayouts.status === "loading") {
+    const currentRecommendedLayouts = recommendedLayoutsRef.current;
+    if (currentRecommendedLayouts.status === "loading") {
       return;
     }
 
-    if (recommendedLayouts.status === "ready" && recommendedLayouts.automaticLayout) {
-      const descriptor = recommendedLayouts.automaticLayout;
+    if (
+      currentRecommendedLayouts.status === "ready" &&
+      currentRecommendedLayouts.automaticLayout != undefined
+    ) {
+      const descriptor = currentRecommendedLayouts.automaticLayout;
       try {
-        const data = await recommendedLayouts.loadLayout(descriptor);
+        const data = await currentRecommendedLayouts.loadLayout(descriptor);
         const latestRecommendedLayouts = recommendedLayoutsRef.current;
         const latestAutomaticLayout =
           latestRecommendedLayouts.status === "ready"

@@ -59,14 +59,18 @@ export const RecommendedLayoutEnabledOverrideContext = createContext<boolean | u
 );
 
 type ManifestResolutionState =
-  | { status: "loading" }
-  | { status: "error"; error: Error }
+  | { status: "idle" }
+  | { status: "loading"; deviceType: string }
+  | { status: "error"; deviceType: string; error: Error }
   | {
       status: "ready";
+      deviceType: string;
       manifest?: RecommendedLayoutManifest;
       match?: RecommendedLayoutMatch;
       layouts: RecommendedLayoutDescriptor[];
     };
+
+const IDLE_MANIFEST_STATE: ManifestResolutionState = { status: "idle" };
 
 export default function RecommendedLayoutProvider({
   children,
@@ -84,31 +88,39 @@ export default function RecommendedLayoutProvider({
   const playerHasCompressedVideoTopic = useMessagePipeline(selectPlayerHasCompressedVideoTopic);
 
   const hasSelectedDataSourceRef = useRef(dataSource != undefined || selectedSource != undefined);
-  const [manifestState, setManifestState] = useState<ManifestResolutionState>({
-    status: "loading",
-  });
+  const [manifestState, setManifestState] = useState<ManifestResolutionState>(IDLE_MANIFEST_STATE);
   const currentRecord = record.loading ? undefined : record.value;
   const hasCurrentRecord = currentRecord != undefined;
   const deviceTypeValue = currentRecord?.customMetadata?.attributes["deviceType"];
   const deviceType =
     deviceTypeValue?.kind.case === "stringValue" ? deviceTypeValue.kind.value : undefined;
 
+  const isRecordPlayback =
+    dataSource?.type === "connection" && dataSource.id === "coscene-data-platform";
+  const hasSelectedDataSource =
+    hasSelectedDataSourceRef.current || dataSource != undefined || selectedSource != undefined;
+  const isRecordPlaybackSourceError =
+    sourceError != undefined &&
+    (isRecordPlayback || selectedSource?.id === "coscene-data-platform");
+  const isRecordPlaybackInitializing =
+    dataSource == undefined &&
+    !hasSelectedDataSource &&
+    (record.loading || showtUrlKey != undefined);
+  const dataSourceKey =
+    typeof dataSource?.params?.key === "string" && dataSource.params.key.length > 0
+      ? dataSource.params.key
+      : undefined;
+  const hasPlaybackKey = showtUrlKey != undefined || dataSourceKey != undefined;
+
   useEffect(() => {
     if (!enabled) {
-      setManifestState({ status: "ready", layouts: [] });
+      setManifestState(IDLE_MANIFEST_STATE);
       return;
     }
 
     if (dataSource != undefined || selectedSource != undefined) {
       hasSelectedDataSourceRef.current = true;
     }
-    const isRecordPlayback =
-      dataSource?.type === "connection" && dataSource.id === "coscene-data-platform";
-    const dataSourceKey =
-      typeof dataSource?.params?.key === "string" && dataSource.params.key.length > 0
-        ? dataSource.params.key
-        : undefined;
-    const hasPlaybackKey = showtUrlKey != undefined || dataSourceKey != undefined;
 
     if (!recordId) {
       if (isRecordPlayback && hasPlaybackKey) {
@@ -116,24 +128,11 @@ export default function RecommendedLayoutProvider({
         // warm and cache it immediately once a record playback source and key are selected.
         void loadRecommendedLayoutManifest().catch(() => {});
       }
-      setManifestState({ status: "ready", layouts: [] });
+      setManifestState(IDLE_MANIFEST_STATE);
       return;
     }
-    if (
-      sourceError != undefined &&
-      (isRecordPlayback || selectedSource?.id === "coscene-data-platform")
-    ) {
-      setManifestState({ status: "error", error: sourceError });
-      return;
-    }
-    if (!isRecordPlayback) {
-      const isRecordPlaybackInitializing =
-        dataSource == undefined &&
-        !hasSelectedDataSourceRef.current &&
-        (record.loading || showtUrlKey != undefined);
-      setManifestState(
-        isRecordPlaybackInitializing ? { status: "loading" } : { status: "ready", layouts: [] },
-      );
+    if (isRecordPlaybackSourceError || !isRecordPlayback) {
+      setManifestState(IDLE_MANIFEST_STATE);
       return;
     }
 
@@ -143,30 +142,25 @@ export default function RecommendedLayoutProvider({
       if (hasPlaybackKey) {
         void loadRecommendedLayoutManifest().catch(() => {});
       }
-      setManifestState({ status: "loading" });
+      setManifestState(IDLE_MANIFEST_STATE);
       return;
     }
-    if (!hasCurrentRecord) {
-      setManifestState({ status: "ready", layouts: [] });
-      return;
-    }
-
-    if (!deviceType) {
-      setManifestState({ status: "ready", layouts: [] });
+    if (!hasCurrentRecord || !deviceType) {
+      setManifestState(IDLE_MANIFEST_STATE);
       return;
     }
 
     let cancelled = false;
-    setManifestState({ status: "loading" });
+    setManifestState({ status: "loading", deviceType });
     const resolveManifest = async (): Promise<ManifestResolutionState> => {
       const manifest = await loadRecommendedLayoutManifest();
       const match = matchRecommendedLayoutDeviceType(manifest, deviceType);
       if (!match) {
-        return { status: "ready", layouts: [] };
+        return { status: "ready", deviceType, layouts: [] };
       }
 
       const layouts = listRecommendedLayouts(manifest, match);
-      return { status: "ready", manifest, match, layouts };
+      return { status: "ready", deviceType, manifest, match, layouts };
     };
 
     const resolveWithRetry = async () => {
@@ -187,6 +181,7 @@ export default function RecommendedLayoutProvider({
         if (!cancelled) {
           setManifestState({
             status: "error",
+            deviceType,
             error: error instanceof Error ? error : new Error(String(error)),
           });
         }
@@ -200,11 +195,13 @@ export default function RecommendedLayoutProvider({
     deviceType,
     enabled,
     hasCurrentRecord,
+    hasPlaybackKey,
+    isRecordPlayback,
+    isRecordPlaybackSourceError,
     record.loading,
     recordId,
     selectedSource,
     showtUrlKey,
-    sourceError,
   ]);
 
   const isMatchingPlayer =
@@ -228,7 +225,28 @@ export default function RecommendedLayoutProvider({
         : "loading";
 
   const state = useMemo<RecommendedLayoutState>(() => {
-    if (manifestState.status === "loading") {
+    if (!enabled || !recordId) {
+      return { status: "ready", layouts: [] };
+    }
+    if (isRecordPlaybackSourceError) {
+      return { status: "error", layouts: [], error: sourceError };
+    }
+    if (!isRecordPlayback) {
+      return isRecordPlaybackInitializing
+        ? { status: "loading", layouts: [] }
+        : { status: "ready", layouts: [] };
+    }
+    if (record.loading || !showtUrlKey) {
+      return { status: "loading", layouts: [] };
+    }
+    if (!hasCurrentRecord || !deviceType) {
+      return { status: "ready", layouts: [] };
+    }
+    if (
+      manifestState.status === "idle" ||
+      manifestState.deviceType !== deviceType ||
+      manifestState.status === "loading"
+    ) {
       return { status: "loading", layouts: [] };
     }
     if (manifestState.status === "error") {
@@ -258,7 +276,20 @@ export default function RecommendedLayoutProvider({
         resolvedAutomaticLayout)
       : undefined;
     return { status: "ready", robot: match.robot, layouts, automaticLayout };
-  }, [manifestState, playerTopicsStatus]);
+  }, [
+    deviceType,
+    enabled,
+    hasCurrentRecord,
+    isRecordPlayback,
+    isRecordPlaybackInitializing,
+    isRecordPlaybackSourceError,
+    manifestState,
+    playerTopicsStatus,
+    record.loading,
+    recordId,
+    showtUrlKey,
+    sourceError,
+  ]);
 
   const loadLayout = useCallback(loadRecommendedLayoutData, []);
   const value = useMemo(() => ({ ...state, loadLayout }), [loadLayout, state]);
