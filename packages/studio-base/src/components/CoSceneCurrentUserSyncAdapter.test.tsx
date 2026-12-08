@@ -99,4 +99,90 @@ describe("CoSceneCurrentUserSyncAdapter", () => {
     // Total ListUserRoles RPCs across setApiBaseInfo + CoSceneCurrentUserSyncAdapter remains 2.
     expect(listUserRolesMock).toHaveBeenCalledTimes(2);
   });
+
+  it("ignores late role responses from a previous project after switching to a newer project", async () => {
+    let resolveProjectA: ((value: unknown) => void) | undefined;
+    const listUserRoles = jest.fn(
+      async ({
+        isProjectRole,
+        baseInfo,
+      }: {
+        isProjectRole: boolean;
+        baseInfo?: { projectId?: string };
+      }) => {
+        if (baseInfo?.projectId === "project-a") {
+          return await new Promise((resolve) => {
+            if (isProjectRole) {
+              resolveProjectA = resolve;
+            } else {
+              resolve({ userRoles: [{ code: OrganizationRoleEnum.ORGANIZATION_ADMIN }] });
+            }
+          });
+        }
+        return {
+          userRoles: [
+            {
+              code: isProjectRole
+                ? ProjectRoleEnum.PROJECT_READER
+                : OrganizationRoleEnum.ORGANIZATION_READER,
+            },
+          ],
+        };
+      },
+    );
+
+    const setRole = jest.fn();
+    const setUser = jest.fn();
+    const userStore = {
+      loginStatus: "notLogin",
+      user: { userId: "user-1" },
+      setRole,
+      setUser,
+    } as unknown as UserStore;
+
+    let externalInitConfig = {
+      warehouseId: "warehouse-1",
+      projectId: "project-a",
+      recordId: "record-a",
+    };
+
+    jest.mocked(useConsoleApi).mockReturnValue({ listUserRoles } as unknown as CoSceneConsoleApi);
+    jest.mocked(useCurrentUser).mockImplementation((selector) => selector(userStore));
+    jest
+      .mocked(useCoreData)
+      .mockImplementation((selector) => selector({ externalInitConfig } as CoreDataStore));
+
+    const { rerender } = render(<CoSceneCurrentUserSyncAdapter />);
+    await waitFor(() => {
+      expect(resolveProjectA).toBeDefined();
+    });
+    expect(setRole).not.toHaveBeenCalled();
+
+    // Switch to project B before project A resolves; project B finishes first.
+    externalInitConfig = {
+      warehouseId: "warehouse-1",
+      projectId: "project-b",
+      recordId: "record-b",
+    };
+    rerender(<CoSceneCurrentUserSyncAdapter />);
+
+    await waitFor(() => {
+      expect(setRole).toHaveBeenCalledTimes(1);
+    });
+    expect(setRole).toHaveBeenLastCalledWith(
+      OrganizationRoleWeight[OrganizationRoleEnum.ORGANIZATION_READER],
+      ProjectRoleWeight[ProjectRoleEnum.PROJECT_READER],
+    );
+
+    // Late resolution from project A must not overwrite project B's role weights.
+    resolveProjectA?.({ userRoles: [{ code: ProjectRoleEnum.PROJECT_ADMIN }] });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(setRole).toHaveBeenCalledTimes(1);
+    expect(setRole).toHaveBeenLastCalledWith(
+      OrganizationRoleWeight[OrganizationRoleEnum.ORGANIZATION_READER],
+      ProjectRoleWeight[ProjectRoleEnum.PROJECT_READER],
+    );
+  });
 });

@@ -51,6 +51,8 @@ const selectPlayerSourceId = (ctx: MessagePipelineContext) => ctx.playerState.ur
 const selectPlayerUrlKey = (ctx: MessagePipelineContext) =>
   ctx.playerState.urlState?.parameters?.key;
 const selectPlayerTopics = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.topics;
+const selectPlayerHasCompressedVideoTopic = (ctx: MessagePipelineContext) =>
+  ctx.playerState.activeData?.hasCompressedVideoTopic;
 
 const RECOMMENDED_LAYOUTS_FEATURE_FLAG = "honeybee_recommended_layouts";
 
@@ -81,6 +83,7 @@ export default function RecommendedLayoutProvider({
   const playerSourceId = useMessagePipeline(selectPlayerSourceId);
   const playerUrlKey = useMessagePipeline(selectPlayerUrlKey);
   const playerTopics = useMessagePipeline(selectPlayerTopics);
+  const playerHasCompressedVideoTopic = useMessagePipeline(selectPlayerHasCompressedVideoTopic);
 
   const hasSelectedDataSourceRef = useRef(dataSource != undefined || selectedSource != undefined);
   const [manifestState, setManifestState] = useState<ManifestResolutionState>({
@@ -205,7 +208,7 @@ export default function RecommendedLayoutProvider({
     : playerPresence === PlayerPresence.ERROR
       ? "error"
       : playerTopicsReady
-        ? hasCompressedVideoTopic(playerTopics)
+        ? (playerHasCompressedVideoTopic ?? hasCompressedVideoTopic(playerTopics))
           ? "h264"
           : "default"
         : "loading";

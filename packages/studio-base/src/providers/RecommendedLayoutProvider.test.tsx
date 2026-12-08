@@ -88,17 +88,19 @@ function makeMessagePipelineContext({
   sourceId = "coscene-data-platform",
   key = "records/record-a",
   topics = [],
+  hasCompressedVideoTopic: rawHasCompressedVideoTopic,
 }: {
   presence?: PlayerPresence;
   sourceId?: string;
   key?: string;
   topics?: Topic[];
+  hasCompressedVideoTopic?: boolean;
 } = {}): MessagePipelineContext {
   return {
     playerState: {
       presence,
       urlState: { sourceId, parameters: { key } },
-      activeData: { topics },
+      activeData: { topics, hasCompressedVideoTopic: rawHasCompressedVideoTopic },
     },
   } as unknown as MessagePipelineContext;
 }
@@ -436,6 +438,32 @@ describe("RecommendedLayoutProvider", () => {
       layouts: robotALayouts,
       automaticLayout: descriptor("RobotA", "h264"),
     });
+  });
+
+  it("uses raw activeData.hasCompressedVideoTopic even when broken video channels were filtered from topics", async () => {
+    jest.mocked(hasCompressedVideoTopic).mockReturnValue(false);
+    pipelineContext = makeMessagePipelineContext({
+      presence: PlayerPresence.PRESENT,
+      topics: [],
+      hasCompressedVideoTopic: true,
+    });
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    await waitFor(() => {
+      expect(result.current).toMatchObject({
+        status: "ready",
+        robot: "RobotA",
+        layouts: robotALayouts,
+        automaticLayout: descriptor("RobotA", "h264"),
+      });
+    });
+    expect(resolveRecommendedLayout).toHaveBeenCalledWith(
+      manifest,
+      { robot: "RobotA", config: "_default" },
+      "h264",
+    );
   });
 
   it("hides recommendations without an exact robot match even while player is still initializing", async () => {

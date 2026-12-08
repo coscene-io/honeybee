@@ -11,6 +11,7 @@ import Logger from "@foxglove/log";
 import { loadDecompressHandlers } from "@foxglove/mcap-support";
 import { compare, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import { Immutable, MessageEvent } from "@foxglove/studio";
+import { COMPRESSED_VIDEO_DATATYPES } from "@foxglove/studio-base/panels/ThreeDeeRender/foxglove";
 import {
   GetBackfillMessagesArgs,
   Initalization,
@@ -322,16 +323,29 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     const start = startNs != undefined ? fromNanoSec(startNs) : { sec: 0, nsec: 0 };
     const end = endNs != undefined ? fromNanoSec(endNs) : { sec: 0, nsec: 0 };
 
+    const topics = Array.from(topicsByName.values());
+    const hasCompressedVideoTopic =
+      topics.some(
+        (topic) =>
+          topic.schemaName != undefined && COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName),
+      ) ||
+      active.shards.some(
+        (shard) =>
+          (shard.schema != undefined && COMPRESSED_VIDEO_DATATYPES.has(shard.schema)) ||
+          shard.topics.some((topic) => COMPRESSED_VIDEO_DATATYPES.has(topic.schema)),
+      );
+
     return {
       start,
       end,
-      topics: Array.from(topicsByName.values()),
+      topics,
       datatypes,
       profile: undefined,
       name: this.#manifest.sourceFiles.map((s) => s.name).join(", "),
       problems,
       publishersByTopic,
       topicStats,
+      hasCompressedVideoTopic,
     };
   }
 

@@ -599,6 +599,89 @@ describe("CoSceneConsoleApi", () => {
     expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
   });
 
+  it("prevents a late unguarded setApiBaseInfo call from overwriting a newer project", async () => {
+    const projectA: ApiBaseInfo = {
+      warehouseId: "warehouse-a",
+      projectId: "project-a",
+      recordId: "record-a",
+    };
+    const projectB: ApiBaseInfo = {
+      warehouseId: "warehouse-b",
+      projectId: "project-b",
+      recordId: "record-b",
+    };
+
+    let resolveProjectARoles: ((value: unknown) => void) | undefined;
+    listUserRolesMock.mockImplementation(async ({ parent }: { parent?: string }) => {
+      if (parent === "warehouses/warehouse-a/projects/project-a") {
+        return await new Promise((resolve) => {
+          resolveProjectARoles = resolve;
+        });
+      }
+      if (parent === "warehouses/warehouse-b/projects/project-b") {
+        return {
+          userRoles: [
+            {
+              code: "PROJECT_READER",
+              policy: {
+                statements: [{ effect: Policy_Effect.ALLOW, actions: [] }],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        userRoles: [
+          {
+            code: "ORGANIZATION_READER",
+            policy: {
+              statements: [{ effect: Policy_Effect.ALLOW, actions: [] }],
+            },
+          },
+        ],
+      };
+    });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    // Call A starts first without an external isCurrent guard and stays slow.
+    const updateA = api.setApiBaseInfo(projectA);
+    // Call B starts second (also unguarded) and finishes before A.
+    const updateB = api.setApiBaseInfo(projectB);
+
+    await updateB;
+    expect(api.getApiBaseInfo()).toEqual(projectB);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+
+    // A resolves late with elevated permissions; it must not overwrite B's base info or permissions.
+    resolveProjectARoles?.({
+      userRoles: [
+        {
+          code: "PROJECT_ADMIN",
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [EndpointDataplatformV1alph3.SetMomentCustomFieldRules],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await updateA;
+
+    expect(api.getApiBaseInfo()).toEqual(projectB);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+    expect((await api.listUserRoles({ isProjectRole: true })).userRoles[0]?.code).toBe(
+      "PROJECT_READER",
+    );
+  });
+
   it("evicts failed listUserRoles requests from cache so retries succeed", async () => {
     listUserRolesMock
       .mockRejectedValueOnce(new Error("transient role error"))

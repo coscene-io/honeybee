@@ -478,6 +478,7 @@ class CoSceneConsoleApi {
   #inFlightUserRoles = new Map<string, Promise<ListUserRolesResponse>>();
   #baseInfoRolesSnapshot = new Map<string, ListUserRolesResponse>();
   #syncMediaPromises = new Map<string, { promise: Promise<void>; inFlight: boolean }>();
+  #apiBaseInfoGeneration = 0;
 
   public constructor(baseUrl: string, bffUrl: string, jwt: string) {
     this.#baseUrl = baseUrl;
@@ -487,6 +488,7 @@ class CoSceneConsoleApi {
       "abort",
       () => {
         this.#authHeader = "";
+        this.#apiBaseInfoGeneration += 1;
         this.#inFlightUserRoles.clear();
         this.#baseInfoRolesSnapshot.clear();
         this.#syncMediaPromises.clear();
@@ -520,6 +522,10 @@ class CoSceneConsoleApi {
     if (isCurrent && !isCurrent()) {
       return;
     }
+    const generation = ++this.#apiBaseInfoGeneration;
+    const isStillCurrent = () =>
+      generation === this.#apiBaseInfoGeneration && (isCurrent == undefined || isCurrent());
+
     if (options?.fetchPermissionList === false) {
       if (
         this.#baseInfo.warehouseId !== baseInfo.warehouseId ||
@@ -537,7 +543,7 @@ class CoSceneConsoleApi {
     if (options?.commitAfter != undefined) {
       await options.commitAfter;
     }
-    if (isCurrent && !isCurrent()) {
+    if (!isStillCurrent()) {
       return;
     }
     this.#baseInfo = baseInfo;
@@ -580,6 +586,7 @@ class CoSceneConsoleApi {
     (getBrowserSession() ?? this.#desktopSession)?.assertCurrent(header);
     if (this.#authHeader !== header) {
       this.#authHeader = header;
+      this.#apiBaseInfoGeneration += 1;
       this.#inFlightUserRoles.clear();
       this.#baseInfoRolesSnapshot.clear();
       this.#syncMediaPromises.clear();
