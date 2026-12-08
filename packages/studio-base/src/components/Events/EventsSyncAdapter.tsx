@@ -493,9 +493,11 @@ export function EventsSyncAdapter(): React.JSX.Element {
       }
 
       const mark = positionEventMark({ currentTime: current, startTime: start, endTime: end });
-      const nextMark = rollingEditEnabled
-        ? getSnappedEventMark({ mark, events: eventsRef.current })
-        : mark;
+      // The first mark may join an adjacent Moment. The second records the playhead at keydown.
+      const nextMark =
+        marks.length === 0 && rollingEditEnabled
+          ? getSnappedEventMark({ mark, events: eventsRef.current })
+          : mark;
       const nextMarks = [...marks, nextMark].sort((a, b) => a.position - b.position);
 
       setEventMarks(nextMarks);
