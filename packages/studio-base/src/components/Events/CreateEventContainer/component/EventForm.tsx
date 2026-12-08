@@ -509,20 +509,14 @@ export function EventForm({
         </Stack>
       )}
 
-      {!isEditing && (
+      {!isEditing && recordItems.length > 1 && (
         <Stack paddingTop={2}>
           <FormLabel>{t("record")}</FormLabel>
           <Controller
             name="fileName"
             control={control}
             render={({ field, fieldState }) => (
-              <Select
-                {...field}
-                size="small"
-                variant="filled"
-                disabled={recordItems.length <= 1}
-                error={!!fieldState.error}
-              >
+              <Select {...field} size="small" variant="filled" error={!!fieldState.error}>
                 {recordItems.map((bag) => (
                   <MenuItem key={bag.name} value={bag.name}>
                     {bag.recordDisplayName}
