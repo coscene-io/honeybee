@@ -6,7 +6,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 
@@ -50,7 +50,7 @@ function CreateForm({ records }: { records: string[] }) {
 }
 
 function renderForm(records: string[]) {
-  render(
+  return render(
     <ThemeProvider isDark={false}>
       <AppConfigurationContext.Provider value={makeMockAppConfiguration()}>
         <MockMessagePipelineProvider>
@@ -83,4 +83,39 @@ it("allows switching between matching records", () => {
   fireEvent.mouseDown(selector);
   fireEvent.click(screen.getByRole("option", { name: "B" }));
   expect(selector.textContent).toBe("B");
+});
+
+it("adds, replaces and removes an image below the description", async () => {
+  const { container } = renderForm([]);
+  const description = screen.getByRole<HTMLInputElement>("textbox", { name: "Description" });
+  const addImage = screen.getByRole("button", { name: "Add image" });
+  expect(
+    description.compareDocumentPosition(addImage) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(screen.queryByText("Photo")).toBeNull();
+  fireEvent.change(description, { target: { value: "Moment details" } });
+
+  const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const openPicker = jest.spyOn(input, "click");
+  fireEvent.click(addImage);
+  expect(openPicker).toHaveBeenCalledTimes(1);
+  fireEvent.change(input, {
+    target: { files: [new File(["one"], "one.png", { type: "image/png" })] },
+  });
+  const preview = await screen.findByRole("img", { name: "Photo" });
+  const firstImage = preview.getAttribute("src");
+  expect(firstImage).toMatch(/^data:image\/png;base64,/);
+
+  fireEvent.click(screen.getByRole("button", { name: "Replace image" }));
+  expect(openPicker).toHaveBeenCalledTimes(2);
+  fireEvent.change(input, {
+    target: { files: [new File(["two"], "two.png", { type: "image/png" })] },
+  });
+  await waitFor(() => {
+    expect(preview.getAttribute("src")).not.toBe(firstImage);
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Remove image" }));
+  expect(screen.queryByRole("img", { name: "Photo" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Add image" })).toBeTruthy();
+  expect(description.value).toBe("Moment details");
 });
