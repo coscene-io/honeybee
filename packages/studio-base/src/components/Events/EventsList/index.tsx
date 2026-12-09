@@ -34,6 +34,10 @@ import { makeStyles } from "tss-react/mui";
 
 import Logger from "@foxglove/log";
 import { add, fromSec } from "@foxglove/rostime";
+import {
+  createFieldUserCache,
+  FieldUserCacheContext,
+} from "@foxglove/studio-base/components/CustomFieldProperty/utils/convertCustomFieldValue";
 import { positionEventMark } from "@foxglove/studio-base/components/Events/EventsSyncAdapter";
 import { deleteEventWithFile } from "@foxglove/studio-base/components/Events/deleteEventWithFile";
 import {
@@ -322,6 +326,7 @@ export function EventsList(): React.JSX.Element {
       version: events.value,
       requests: new Map<string, Promise<string>>(),
       values: new Map<string, string>(),
+      fieldUsers: createFieldUserCache(),
     }),
     [consoleApi, events.value],
   );
@@ -744,7 +749,9 @@ export function EventsList(): React.JSX.Element {
         }}
         style={{ display: "flex", flex: "1 1 auto", minHeight: 0 }}
       >
-        <WindowedList items={rows} resetKey={momentVariant} scrollRequest={scrollRequest} />
+        <FieldUserCacheContext.Provider value={creatorCache.fieldUsers}>
+          <WindowedList items={rows} resetKey={momentVariant} scrollRequest={scrollRequest} />
+        </FieldUserCacheContext.Provider>
       </div>
     </Stack>
   );

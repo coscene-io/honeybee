@@ -270,6 +270,23 @@ export function WindowedList({
   const outer = useRef<HTMLDivElement>(ReactNull);
   const list = useRef<VariableSizeList<RowData>>(ReactNull);
   const sizes = useRef(new Map<string, number>());
+  // Adjacent measurements share their prefix. A resize only invalidates offsets after that row.
+  const offsets = useMemo(() => {
+    const tops = [0];
+    return {
+      of: (index: number) => {
+        while (tops.length <= index) {
+          const i = tops.length - 1;
+          const item = items[i]!;
+          tops.push(tops[i]! + (sizes.current.get(item.key) ?? item.estimatedSize));
+        }
+        return tops[index]!;
+      },
+      resetAfter(index: number) {
+        tops.length = Math.min(tops.length, index + 1);
+      },
+    };
+  }, [items]);
   const styles = useRef(new Map<string, React.CSSProperties>());
   const scrollOffset = useRef(0);
   const pendingScrollOffset = useRef<number | undefined>(undefined);
@@ -277,7 +294,7 @@ export function WindowedList({
   // Only a list with sticky rows renders again as it scrolls.
   const [position, setPosition] = useState({ startIndex: 0, scrollOffset: 0 });
   const hasStickyRows = stickyRows != undefined;
-  const [measurementVersion, setMeasurementVersion] = useState(0);
+  const [, setMeasurementVersion] = useState(0);
   const follow = (change: Partial<{ startIndex: number; scrollOffset: number }>) => {
     if (hasStickyRows) {
       setPosition((old) => {
@@ -336,6 +353,7 @@ export function WindowedList({
       previousMeasurement.current.resetKey !== resetKey
     ) {
       sizes.current.clear();
+      offsets.resetAfter(0);
       if (hasStickyRows) {
         setMeasurementVersion((version) => version + 1);
       }
@@ -359,11 +377,8 @@ export function WindowedList({
         nextAnchor == undefined
           ? 1
           : (sizes.current.get(nextAnchor.key) ?? nextAnchor.estimatedSize);
-      let nextOffset = Math.max(0, Math.min(withinRow, nextSize - 1));
-      for (let index = 0; index < nextIndex; index++) {
-        const item = items[index]!;
-        nextOffset += sizes.current.get(item.key) ?? item.estimatedSize;
-      }
+      const nextOffset =
+        offsets.of(Math.max(0, nextIndex)) + Math.max(0, Math.min(withinRow, nextSize - 1));
       // New rows measure before react-window reports this requested scroll in its next commit.
       const nextScroll = Math.max(0, nextOffset);
       const prevScroll = scrollOffset.current;
@@ -386,7 +401,7 @@ export function WindowedList({
       const withinRow = typeof oldPosition === "number" ? offset - oldPosition : 0;
       anchorSnapshot.current = { anchorIndex, anchorKey: anchor?.key, withinRow, offset };
     };
-  }, [bounds.width, resetKey, indices, items, horizontal, hasStickyRows]);
+  }, [bounds.width, resetKey, indices, items, horizontal, hasStickyRows, offsets]);
   const measure = useCallback(
     (index: number, size: number) => {
       const item = items[index];
@@ -398,6 +413,7 @@ export function WindowedList({
         return;
       }
       sizes.current.set(item.key, size);
+      offsets.resetAfter(index);
       if (hasStickyRows) {
         setMeasurementVersion((version) => version + 1);
       }
@@ -421,12 +437,7 @@ export function WindowedList({
       }
       // Child layout effects run before react-window's onScroll/onItemsRendered callbacks,
       // so determine whether this row sits above the viewport from live offsets.
-      let rowTop = 0;
-      for (let i = 0; i < index; i++) {
-        const entry = items[i]!;
-        rowTop += sizes.current.get(entry.key) ?? entry.estimatedSize;
-      }
-      if (rowTop < currentOffset) {
+      if (offsets.of(index) + old <= currentOffset) {
         const next = Math.max(0, currentOffset + size - old);
         if (next !== currentOffset) {
           scrollOffset.current = next;
@@ -435,7 +446,7 @@ export function WindowedList({
         }
       }
     },
-    [hasStickyRows, horizontal, indices, items],
+    [hasStickyRows, horizontal, indices, items, offsets],
   );
   const onNativeScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
@@ -463,19 +474,7 @@ export function WindowedList({
     pendingScrollOffset.current = undefined;
     list.current?.scrollToItem(index, "smart");
   }, []);
-  const stickyOffsets = useMemo(() => {
-    const offsets = [0];
-    if (hasStickyRows) {
-      for (const item of items) {
-        offsets.push(offsets.at(-1)! + (sizes.current.get(item.key) ?? item.estimatedSize));
-      }
-    }
-    return offsets;
-    // Measurements live in a ref; the version changes when their values change.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasStickyRows, items, measurementVersion]);
-  const sticky =
-    stickyRows?.select({ ...position, offsetOf: (index) => stickyOffsets[index]! }) ?? [];
+  const sticky = stickyRows?.select({ ...position, offsetOf: offsets.of }) ?? [];
   // Stable while the same rows are sticky, so scrolling does not re-render every row.
   const stickyKey = sticky.join();
   const data = useMemo<RowData>(

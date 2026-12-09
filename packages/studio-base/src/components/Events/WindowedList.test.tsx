@@ -470,6 +470,54 @@ describe("resize delivery", () => {
     },
   );
 
+  it("reuses the unchanged prefix when adjacent rows resize deep in the list", () => {
+    const rows = Array.from({ length: 1000 }, (_, i) => ({
+      key: `row-${i}`,
+      estimatedSize: 100,
+      content: <StatefulRow name={`row-${i}`} />,
+    }));
+    const estimate = jest.fn(() => 100);
+    Object.defineProperty(rows[5]!, "estimatedSize", { get: estimate });
+    const { container } = render(<WindowedList items={rows} />);
+    const viewport = container.firstElementChild!.firstElementChild as HTMLElement;
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 600 },
+      scrollHeight: { value: 100000 },
+    });
+    fireEvent.scroll(viewport, { target: { scrollTop: 90000 } });
+    for (const i of [900, 901]) {
+      const row = screen.getByText(`row-${i}:0`).parentElement!;
+      rectangles.set(row, { width: 300, height: 140 });
+      notifications.get(row)!();
+      flushFrame();
+      if (i === 900) {
+        estimate.mockClear();
+      }
+    }
+    expect(estimate).not.toHaveBeenCalled();
+    expect(screen.getByText("row-902:0").parentElement!.parentElement!.style.top).toBe("90280px");
+  });
+
+  it.each([
+    [1020, 1020],
+    [1100, 1200],
+  ])("anchors a resizing row by its previous bottom at offset %i", (offset, expected) => {
+    const { container } = render(<WindowedList items={items} />);
+    const viewport = container.firstElementChild!.firstElementChild as HTMLElement;
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 600 },
+      scrollHeight: { value: 2000 },
+    });
+    fireEvent.scroll(viewport, { target: { scrollTop: offset } });
+    // Row 10 originally occupies [1000, 1100). Content at its bottom loads later.
+    const row = screen.getByText("row-10:0").parentElement!;
+    rectangles.set(row, { width: 300, height: 200 });
+    notifications.get(row)!();
+    flushFrame();
+    expect(screen.getByText("row-11:0").parentElement!.parentElement!.style.top).toBe("1200px");
+    expect(viewport.scrollTop).toBe(expected);
+  });
+
   it("keeps visible rows anchored when a top overscan row shrinks on remount and grows asynchronously while scrolling up", () => {
     const rowHeights = new Map<string, number>();
     jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
@@ -651,8 +699,10 @@ describe("scroll anchoring", () => {
     (actualHeight) => {
       const heights = new Map<string, number>();
       // Leave initially mounted rows (0..8) at 100px so jumping to 3000 lands on row-30
-      // while rows 10..28 above remain unmeasured with a height different from the estimate.
-      for (let i = 10; i < 29; i++) {
+      // while rows 10..27 above remain unmeasured with a height different from the estimate.
+      // Row 28 is partially visible after the first upward step; keep its own height stable
+      // so only offscreen resizes can affect the screen position of row 30.
+      for (let i = 10; i < 28; i++) {
         heights.set(`row-${i}:0`, actualHeight);
       }
       jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
@@ -671,7 +721,7 @@ describe("scroll anchoring", () => {
       const viewport = viewportOf(container);
       expect(viewport.style.overflowAnchor).toBe("none");
 
-      // Jump directly to row 30 so rows 10..28 above remain unmeasured.
+      // Jump directly to row 30 so rows 10..27 above remain unmeasured.
       fireEvent.scroll(viewport, { target: { scrollTop: 3000 } });
       const row30 = () => screen.getByText("row-30:0").parentElement!.parentElement!;
       const screenTop = () => parseFloat(row30().style.top) - viewport.scrollTop;
@@ -754,8 +804,7 @@ it("draws sticky rows over the top of the list and leaves their slots empty", ()
     clientHeight: { value: 600 },
     scrollHeight: { value: 10000 },
   });
-  expect(estimateOffscreen).toHaveBeenCalled();
-  estimateOffscreen.mockClear();
+  expect(estimateOffscreen).not.toHaveBeenCalled();
   fireEvent.scroll(viewport, { target: { scrollTop: 150 } });
   expect(estimateOffscreen).not.toHaveBeenCalled();
   // Row 0 is still in the render window, but its content is only in the sticky layer.

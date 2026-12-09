@@ -240,8 +240,8 @@ function EventViewComponent(params: {
   variant: "small" | "learge";
   disabledScroll?: boolean;
   details?: ReturnType<typeof eventListDetails>;
-  getCachedCreator?: (name: string) => string | undefined;
-  getCreator?: (name: string) => Promise<string>;
+  getCachedCreator: (name: string) => string | undefined;
+  getCreator: (name: string) => Promise<string>;
   diagnosisRuleData?: DiagnosisRule;
   onClick: (event: TimelinePositionedEvent) => void;
   onHoverStart: (event: TimelinePositionedEvent) => void;
@@ -435,27 +435,17 @@ function EventViewComponent(params: {
   }, [organizationSlug, projectSlug, event.event.device]);
 
   const creatorName = event.event.creator;
-  const cachedCreator = getCachedCreator?.(creatorName);
-  const [loadedCreator, setLoadedCreator] = useState<{ name: string; nickname: string }>();
-  const humanCreator =
-    cachedCreator ?? (loadedCreator?.name === creatorName ? loadedCreator.nickname : undefined);
-
+  const humanCreator = getCachedCreator(creatorName);
+  const [, setCreatorVersion] = useState(0);
   useEffect(() => {
-    if (deviceCreator != undefined || cachedCreator != undefined) {
+    if (!creatorName || deviceCreator != undefined || humanCreator != undefined) {
       return;
     }
     let active = true;
-    const fetchCreator = async () => {
-      if (getCreator != undefined) {
-        return await getCreator(creatorName);
-      }
-      const users = await consoleApi.batchGetUsers([creatorName]);
-      return users.users[0]?.nickname ?? "";
-    };
-    fetchCreator()
-      .then((nickname) => {
+    getCreator(creatorName)
+      .then(() => {
         if (active) {
-          setLoadedCreator({ name: creatorName, nickname });
+          setCreatorVersion((version) => version + 1);
         }
       })
       .catch((err: unknown) => {
@@ -464,7 +454,7 @@ function EventViewComponent(params: {
     return () => {
       active = false;
     };
-  }, [cachedCreator, consoleApi, creatorName, deviceCreator, getCreator]);
+  }, [creatorName, deviceCreator, getCreator, humanCreator]);
 
   return (
     <Stack ref={scrollRef} className={classes.layout1}>

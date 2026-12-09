@@ -1093,6 +1093,26 @@ it("searches by the displayed target label and refreshes matches after a rename"
   }
 });
 
+it("clears the previous creator nickname when the refreshed dataset lookup fails", async () => {
+  const error = new Error("Creator unavailable");
+  const batchGetUsers = jest
+    .fn()
+    .mockResolvedValueOnce({ users: [{ name: "users/alice", nickname: "Alice" }] })
+    .mockRejectedValueOnce(error);
+  const consoleApi = makeConsoleApi({ batchGetUsers });
+  const event = makeEvent({ name: "events/same", startSec: 1 });
+  event.event.creator = "users/alice";
+  const { rerender } = render(<Wrapper consoleApi={consoleApi} events={[event]} />);
+  expect(await screen.findByText("Alice")).toBeTruthy();
+  rerender(<Wrapper consoleApi={consoleApi} events={[event]} />);
+  await waitFor(() => {
+    expect(console.error).toHaveBeenCalledWith("getHumanCreator", error);
+  });
+  jest.mocked(console.error).mockClear();
+  expect(batchGetUsers).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("Alice")).toBeNull();
+});
+
 it("renders cached creators synchronously on remount and keeps local hover scrolling stable", async () => {
   const batchGetUsers = jest.fn().mockResolvedValue({
     users: [{ name: "users/alice", nickname: "Alice" }],

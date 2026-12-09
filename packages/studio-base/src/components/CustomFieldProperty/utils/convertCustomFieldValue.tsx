@@ -10,24 +10,20 @@ import type { User as CoUser } from "@coscene-io/cosceneapis-es-v2/coscene/datap
 import type { CustomFieldValue } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { Avatar, Badge, Box, Stack } from "@mui/material";
 import dayjs from "dayjs";
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 
-type ConsoleApi = ReturnType<typeof useConsoleApi>;
+type FieldUserCache = { users: Map<string, CoUser>; pending: Map<string, Promise<void>> };
 
-const userCacheByApi = new WeakMap<ConsoleApi, Map<string, CoUser | undefined>>();
-
-function getApiUserCache(api: ConsoleApi): Map<string, CoUser | undefined> {
-  let cache = userCacheByApi.get(api);
-  if (cache == undefined) {
-    cache = new Map();
-    userCacheByApi.set(api, cache);
-  }
-  return cache;
+export function createFieldUserCache(): FieldUserCache {
+  return { users: new Map<string, CoUser>(), pending: new Map<string, Promise<void>>() };
 }
+
+// Share lookups only within the current Moment dataset. Standalone fields keep their own cache.
+export const FieldUserCacheContext = createContext<FieldUserCache | undefined>(undefined);
 
 const useStyles = makeStyles()((theme) => ({
   layout1: {
@@ -60,51 +56,68 @@ export function ConvertCustomFieldValue({
 
   const userIds =
     customFieldValue?.value.case === "user" ? customFieldValue.value.value.ids : undefined;
-  const userIdsKey = userIds?.join("\0") ?? "";
-  const userCache = getApiUserCache(consoleApi);
+  const sharedCache = useContext(FieldUserCacheContext);
+  const cache = useMemo(
+    () => sharedCache ?? createFieldUserCache(),
+    // Standalone fields must refresh when their data or API changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sharedCache, consoleApi, customFieldValue],
+  );
+  const names = useMemo(
+    () => [
+      ...new Set(
+        (userIds ?? []).filter(Boolean).map((id) => (id.startsWith("users/") ? id : `users/${id}`)),
+      ),
+    ],
+    [userIds],
+  );
+  const resolvedUsers = names
+    .map((name) => cache.users.get(name))
+    .filter((user) => user != undefined);
+  const complete = resolvedUsers.length === names.length;
 
   useEffect(() => {
-    if (userIds == undefined || userIds.length === 0) {
+    if (complete) {
       return;
     }
-    const missingNames = Array.from(
-      new Set(
-        userIds
-          .map((id) => (id.startsWith("users/") ? id : `users/${id}`))
-          .filter((name) => !userCache.has(name)),
-      ),
-    );
-    if (missingNames.length === 0) {
-      return;
+    const missing = names.filter((name) => !cache.users.has(name) && !cache.pending.has(name));
+    if (missing.length > 0) {
+      const request = consoleApi
+        .batchGetUsers(missing)
+        .then(({ users }) => {
+          for (const user of users) {
+            cache.users.set(user.name, user);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error(error);
+        })
+        .finally(() => {
+          for (const name of missing) {
+            cache.pending.delete(name);
+          }
+        });
+      for (const name of missing) {
+        cache.pending.set(name, request);
+      }
     }
     let active = true;
-    consoleApi
-      .batchGetUsers(missingNames)
-      .then((response) => {
-        const fetchedByName = new Map(response.users.map((entry) => [entry.name, entry]));
-        for (const name of missingNames) {
-          userCache.set(name, fetchedByName.get(name));
-        }
-        if (active) {
-          setCacheVersion((version) => version + 1);
-        }
-      })
-      .catch((err: unknown) => {
-        console.error(err);
-      });
+    const pending = new Set<Promise<void>>();
+    for (const name of names) {
+      const request = cache.pending.get(name);
+      if (request != undefined) {
+        pending.add(request);
+      }
+    }
+    void Promise.all(pending).then(() => {
+      if (active) {
+        setCacheVersion((version) => version + 1);
+      }
+    });
     return () => {
       active = false;
     };
-    // Depend on serialized userIdsKey to avoid refetches when parent recreates identical arrays.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [consoleApi, userCache, userIdsKey]);
-
-  const resolvedUsers =
-    userIds == undefined
-      ? undefined
-      : userIds
-          .map((id) => userCache.get(id.startsWith("users/") ? id : `users/${id}`))
-          .filter((entry): entry is CoUser => entry != undefined);
+  }, [cache, complete, consoleApi, names]);
 
   // 包装内容以支持noWrap
   const wrapContent = (content: ReactNode): ReactNode => {
@@ -184,7 +197,7 @@ export function ConvertCustomFieldValue({
           }}
           className={classes.layout1}
         >
-          {resolvedUsers?.map((user) => (
+          {resolvedUsers.map((user) => (
             <Stack direction="row" key={user.name} className={classes.layout2}>
               <Avatar
                 src={user.avatar ?? undefined}
