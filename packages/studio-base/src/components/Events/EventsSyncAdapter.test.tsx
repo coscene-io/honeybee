@@ -1005,83 +1005,51 @@ describe("<EventsSyncAdapter />", () => {
     },
   );
 
-  it("snaps the first shortcut mark and keeps the second at the playhead with linked adjustment enabled", async () => {
-    const previous = makeEvent("events/first", 1, 1);
-    const eventsStore = makeEventsStore({
-      events: [previous],
-      setEventMarks: jest.fn(),
-    });
-    const timelineInteractionStore = makeTimelineInteractionStore();
-    const pausePlayback = jest.fn();
-    const content = (currentTime: Time) => (
-      <Wrapper
-        currentTime={currentTime}
-        eventsStore={eventsStore}
-        pipelineProps={{ pausePlayback }}
-        timelineInteractionStore={timelineInteractionStore}
-      >
-        <EventsSyncAdapter />
-      </Wrapper>
-    );
-    const { rerender } = render(content({ sec: 1, nsec: 990_000_000 }));
-    const shortcut = { key: "1", code: "Digit1", altKey: true };
-    await act(async () => {
-      fireEvent.keyDown(document, shortcut);
-    });
-    expect(eventsStore.getState().eventMarks[0]?.time).toEqual(previous.endTime);
-    expect(pausePlayback).not.toHaveBeenCalled();
-
-    const endTime = { sec: 2, nsec: 50_000_000 };
-    rerender(content(endTime));
-    await act(async () => {
-      fireEvent.keyDown(document, shortcut);
-    });
-    expect(eventsStore.getState().eventMarks.map((mark) => mark.time)).toEqual([
-      previous.endTime,
-      endTime,
-    ]);
-    expect(pausePlayback).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not snap shortcut-created marks when linked adjustment is disabled", async () => {
-    const setEventMarks = jest.fn<void, [TimelinePositionedEventMark[]]>();
-    const eventsStore = makeEventsStore({
-      events: [makeEvent("events/first", 1, 1)],
-      setEventMarks,
-    });
-    const timelineInteractionStore = makeTimelineInteractionStore();
-
-    render(
-      <Wrapper
-        currentTime={{ sec: 1, nsec: 990_000_000 }}
-        eventsStore={eventsStore}
-        rollingEditEnabled={false}
-        timelineInteractionStore={timelineInteractionStore}
-      >
-        <EventsSyncAdapter />
-      </Wrapper>,
-    );
-
-    act(() => {
-      document.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "1",
-          code: "Digit1",
-          altKey: true,
-          bubbles: true,
-        }),
+  it.each([
+    { linked: true, start: 2.04, end: 2.95, expectedStart: 2, expectedEnd: 3 },
+    { linked: true, start: 1.99, end: 2.05, expectedStart: 1.99, expectedEnd: 2.05 },
+    { linked: true, start: 2.01, end: 2.05, expectedStart: 2, expectedEnd: 2.05 },
+    { linked: true, start: 2, end: 3, expectedStart: 2, expectedEnd: 3 },
+    { linked: false, start: 2.04, end: 2.95, expectedStart: 2.04, expectedEnd: 2.95 },
+  ])(
+    "marks $start to $end as $expectedStart to $expectedEnd with linked adjustment $linked",
+    async ({ linked, start, end, expectedStart, expectedEnd }) => {
+      const eventsStore = makeEventsStore({
+        events: [makeEvent("previous", 1, 1), makeEvent("next", 3, 1)],
+        setEventMarks: jest.fn(),
+      });
+      const timelineInteractionStore = makeTimelineInteractionStore();
+      const pausePlayback = jest.fn();
+      const content = (currentTime: Time) => (
+        <Wrapper
+          currentTime={currentTime}
+          eventsStore={eventsStore}
+          pipelineProps={{ pausePlayback }}
+          rollingEditEnabled={linked}
+          timelineInteractionStore={timelineInteractionStore}
+        >
+          <EventsSyncAdapter />
+        </Wrapper>
       );
-    });
+      const { rerender } = render(content(fromSec(start)));
+      const shortcut = { key: "1", code: "Digit1", altKey: true };
+      await act(async () => {
+        fireEvent.keyDown(document, shortcut);
+      });
+      expect(eventsStore.getState().eventMarks[0]?.time).toEqual(fromSec(expectedStart));
+      expect(pausePlayback).not.toHaveBeenCalled();
 
-    await waitFor(() => {
-      expect(setEventMarks).toHaveBeenCalledTimes(1);
-    });
-    expect(setEventMarks).toHaveBeenCalledWith([
-      expect.objectContaining({
-        time: { sec: 1, nsec: 990_000_000 },
-      }),
-    ]);
-  });
+      rerender(content(fromSec(end)));
+      await act(async () => {
+        fireEvent.keyDown(document, shortcut);
+      });
+      expect(eventsStore.getState().eventMarks.map((mark) => mark.time)).toEqual([
+        fromSec(expectedStart),
+        fromSec(expectedEnd),
+      ]);
+      expect(pausePlayback).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does not re-check event permissions when only playback time changes", async () => {
     const startTime = { sec: 0, nsec: 0 };
