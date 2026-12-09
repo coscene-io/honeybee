@@ -784,7 +784,19 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     if (this.isDestroyed()) {
       return;
     }
-    this.#viewport.bounds.x = await this.#getXBounds();
+    const requestedX = await this.#getXBounds();
+    const equalXY = this.#xAxisVal === "custom" && this.#aspectRatioMode === "equal";
+    const renderedX = equalXY ? this.#latestScales?.x : undefined;
+    // Equal aspect can reveal more history than the configured or dragged interval.
+    // Keep an unbounded edge open so an empty chart cannot clip its first batch of data.
+    const queryX =
+      renderedX == undefined
+        ? requestedX
+        : {
+            min: requestedX.min == undefined ? undefined : Math.min(requestedX.min, renderedX.min),
+            max: requestedX.max == undefined ? undefined : Math.max(requestedX.max, renderedX.max),
+          };
+    this.#viewport.bounds.x = queryX;
     this.#viewport.bounds.y = this.#interactionBounds?.y ?? this.#configBounds.y;
     this.#viewport.bounds.y1 = this.#hasSecondaryYAxis
       ? (this.#interactionBounds?.y1 ?? this.#configBounds.y1)
@@ -844,6 +856,15 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     }
     if (scales) {
       this.#latestScales = scales;
+    }
+    // Auto-ranging Y after new data arrives can widen X again, even while paused.
+    if (
+      equalXY &&
+      scales &&
+      ((queryX.min != undefined && scales.x.min < queryX.min) ||
+        (queryX.max != undefined && scales.x.max > queryX.max))
+    ) {
+      this.#queueDispatchDatasets();
     }
     this.emit("xScaleChanged", scales?.x);
     this.emit("scalesChanged", scales);

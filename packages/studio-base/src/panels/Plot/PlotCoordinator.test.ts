@@ -5,6 +5,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import type { Bounds1D } from "@foxglove/studio-base/types/Bounds";
+
 import type { ChartScales, UpdateAction } from "./ChartRenderer";
 import type { OffscreenCanvasRenderer } from "./OffscreenCanvasRenderer";
 import { PlotCoordinator } from "./PlotCoordinator";
@@ -904,6 +906,47 @@ describe("PlotCoordinator", () => {
     coordinator.setSyncedTimeBounds(undefined);
     await waitForCondition(() => getViewportDatasets.mock.calls.length > datasetCallsBeforeClear);
     expect(getViewportDatasets.mock.calls.at(-1)?.[0]?.timeHighlightWindow).toBeUndefined();
+    coordinator.destroy();
+  });
+
+  it("queries the visible equal-aspect X range without writing it back as a requested bound", async () => {
+    const chartArea = { left: 20, right: 420, top: 0, bottom: 400 };
+    const requested = { min: 0, max: 1 };
+    const expanded = { min: -49.5, max: 50.5 };
+    const afterData = { min: -59.5, max: 60.5 };
+    const scales = (x: Bounds1D): ChartScales => ({
+      x: { ...chartArea, ...x },
+      y: { ...chartArea, min: 0, max: x.max - x.min },
+      chartArea,
+    });
+    const update = jest.fn(async () => scales(expanded));
+    const renderer = {
+      update,
+      updateDatasets: jest.fn(async () => scales(afterData)),
+    } as unknown as OffscreenCanvasRenderer;
+    const queries: Array<Partial<Bounds1D> | undefined> = [];
+    const coordinator = new PlotCoordinator(
+      renderer,
+      makeBuilder(async (viewport) => {
+        queries.push(viewport.bounds.x);
+        return emptyViewportResult();
+      }),
+    );
+    coordinator.handleConfig(
+      {
+        ...makeConfig(),
+        xAxisVal: "custom",
+        aspectRatioMode: "equal",
+        minXValue: requested.min,
+        maxXValue: requested.max,
+      },
+      "light",
+      {},
+    );
+    await waitForCondition(() => queries.length >= 2);
+    expect(queries).toEqual([expanded, afterData]);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ xBounds: requested }));
     coordinator.destroy();
   });
 
