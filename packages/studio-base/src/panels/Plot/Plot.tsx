@@ -247,11 +247,12 @@ export function Plot(props: Props): React.JSX.Element {
   boxZoomDragRef.current = boxZoomDrag;
   const panRecognizerRef = useRef<PanRecognizer | undefined>(undefined);
 
+  const measurementXPath = isXYMode ? xAxisPath?.value : undefined;
   useEffect(() => {
-    // Stored config indices and axis assignments belong to the series that was measured.
+    // Both coordinates and stored config indices belong to the paths that were measured.
     measurementRevision.current++;
     setMeasurementPoints((points) => (points.length ? [] : points));
-  }, [playerId, series, xAxisMode]);
+  }, [measurementXPath, playerId, series, xAxisMode]);
 
   useEffect(() => {
     return () => {
