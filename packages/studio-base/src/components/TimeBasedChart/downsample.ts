@@ -327,7 +327,7 @@ export function downsampleScatter(
     if (slot == undefined) {
       sparse[locator] = isPreferred && !isPreferred(datum.index) ? indices.length : -1;
       indices.push(datum.index);
-    } else if (slot >= 0 && isPreferred?.(datum.index)) {
+    } else if (slot >= 0 && isPreferred?.(datum.index) === true) {
       indices[slot] = datum.index;
       sparse[locator] = -1;
       replaced = true;

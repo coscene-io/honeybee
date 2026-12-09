@@ -262,7 +262,7 @@ export function Plot(props: Props): React.JSX.Element {
   useEffect(() => {
     // Both coordinates and stored config indices belong to the paths that were measured.
     measurementRevision.current++;
-    setMeasurementPoints((points) => (points.length ? [] : points));
+    setMeasurementPoints((points) => (points.length > 0 ? [] : points));
   }, [measurementPaths, playerId, series, xAxisMode]);
 
   useEffect(() => {

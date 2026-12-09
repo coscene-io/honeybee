@@ -1316,9 +1316,9 @@ describe("CustomDatasetsBuilderImpl", () => {
       ...viewport,
       timeHighlightWindow: { startTime, bounds: { min: 2, max: 5 } },
     }).datasetsByConfigIndex[0]!;
-    expect(narrowWindow.data.filter((datum) => datum.inWindow).map((datum) => datum.x)).toEqual([
-      2, 5,
-    ]);
+    expect(
+      narrowWindow.data.filter((datum) => datum.inWindow === true).map((datum) => datum.x),
+    ).toEqual([2, 5]);
     expect(narrowWindow.data.length).toBeLessThanOrEqual(5_000);
 
     // 4. Over-budget scatter downsampling
