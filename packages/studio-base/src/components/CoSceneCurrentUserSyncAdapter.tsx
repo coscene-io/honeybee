@@ -7,7 +7,7 @@
 
 import { create } from "@bufbuild/protobuf";
 import { RoleSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha1/resources/role_pb";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useAsyncFn } from "react-use";
 
 import Logger from "@foxglove/log";
@@ -47,11 +47,22 @@ export function CoSceneCurrentUserSyncAdapter(): ReactNull {
 
   const consoleApi = useConsoleApi();
 
-  const [_userRole, syncUserRole] = useAsyncFn(async () => {
-    if (currentUser != undefined) {
-      const projectRoles = await consoleApi.listUserRoles({ isProjectRole: true });
+  const roleSyncGenerationRef = useRef(0);
 
-      const orgRoles = await consoleApi.listUserRoles({ isProjectRole: false });
+  const [_userRole, syncUserRole] = useAsyncFn(async () => {
+    if (
+      currentUser != undefined &&
+      externalInitConfig?.projectId != undefined &&
+      externalInitConfig.warehouseId != undefined
+    ) {
+      const generation = ++roleSyncGenerationRef.current;
+      const [projectRoles, orgRoles] = await Promise.all([
+        consoleApi.listUserRoles({ isProjectRole: true, baseInfo: externalInitConfig }),
+        consoleApi.listUserRoles({ isProjectRole: false, baseInfo: externalInitConfig }),
+      ]);
+      if (generation !== roleSyncGenerationRef.current) {
+        return;
+      }
 
       const projectRoleCode = projectRoles.userRoles[0] ?? create(RoleSchema);
 
@@ -62,7 +73,7 @@ export function CoSceneCurrentUserSyncAdapter(): ReactNull {
         ProjectRoleWeight[projectRoleCode.code as ProjectRoleEnum],
       );
     }
-  }, [consoleApi, currentUser, setUserRole]);
+  }, [consoleApi, currentUser, externalInitConfig, setUserRole]);
 
   const [_userInfo, syncUserInfo] = useAsyncFn(async () => {
     if (loginStatus === "alreadyLogin") {
@@ -88,6 +99,9 @@ export function CoSceneCurrentUserSyncAdapter(): ReactNull {
         log.error("syncUserRole", err);
       });
     }
+    return () => {
+      roleSyncGenerationRef.current += 1;
+    };
   }, [syncUserRole, externalInitConfig]);
 
   useEffect(() => {

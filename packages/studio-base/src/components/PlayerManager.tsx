@@ -120,18 +120,23 @@ function useBeforeConnectionSource(): (
   sourceId: string,
   params: Record<string, string | undefined>,
   isCurrent?: () => boolean,
+  onApiBaseInfoCommitted?: (generation: number) => void,
 ) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useSetShowtUrlKey();
   const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
 
   const syncBaseInfo = useCallback(
-    async (baseInfoKey: string, isCurrent: () => boolean) => {
+    async (
+      baseInfoKey: string,
+      isCurrent: () => boolean,
+      onApiBaseInfoCommitted?: (generation: number) => void,
+    ): Promise<boolean> => {
       if (!isCurrent()) {
-        return;
+        return false;
       }
       consoleApi.setType("playback");
-      await setShowtUrlKey(baseInfoKey, { isCurrent });
+      return await setShowtUrlKey(baseInfoKey, { isCurrent, onApiBaseInfoCommitted });
     },
     [consoleApi, setShowtUrlKey],
   );
@@ -140,49 +145,68 @@ function useBeforeConnectionSource(): (
     sourceId: string,
     params: Record<string, string | undefined>,
     isCurrent?: () => boolean,
+    onApiBaseInfoCommitted?: (generation: number) => void,
   ) => Promise<boolean> = useCallback(
     async (
       sourceId: string,
       params: Record<string, string | undefined>,
       isCurrent = () => true,
+      onApiBaseInfoCommitted,
     ) => {
       if (!isCurrent()) {
         return false;
       }
+      let committedApiBaseInfoGeneration: number | undefined;
+      const recordCommittedGeneration = (generation: number) => {
+        committedApiBaseInfoGeneration = generation;
+        onApiBaseInfoCommitted?.(generation);
+      };
+      const isApiBaseInfoCurrent = () =>
+        committedApiBaseInfoGeneration == undefined ||
+        consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
+
       switch (sourceId) {
         case "coscene-data-platform":
           if (!params.key) {
             throw new Error("coscene-data-platform params.key is required");
           }
           // sync base info from bff to state manager
-          await syncBaseInfo(params.key, isCurrent);
-          if (!isCurrent()) {
+          if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
             return false;
           }
-          // notify honeybeeServer to sync media
-          await consoleApi.syncMedia({ key: params.key });
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
+          // Start honeybeeServer media sync in the background so direct-read sources
+          // (e.g. ShardManifest) are not blocked, while overlapping with manifestExists
+          // HEAD probing. DataPlatform fallback and getPlaylist await this shared promise.
+          void consoleApi.syncMedia({ key: params.key, force: true }).catch((error: unknown) => {
+            log.warn("Background syncMedia failed:", error);
+          });
           break;
         case "coscene-websocket":
-          if (params.key) {
-            await syncBaseInfo(params.key, isCurrent);
+          if (
+            params.key &&
+            !(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))
+          ) {
+            return false;
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           consoleApi.setType("realtime");
           break;
         case "remote-mp4":
           if (params.key) {
-            await syncBaseInfo(params.key, isCurrent);
+            if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
+              return false;
+            }
           } else {
             // Standalone remote-mp4 only needs a URL. Without a key there is no
             // project context to load, but layout sync still waits on this flag.
             setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
           }
-          if (!isCurrent()) {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
             return false;
           }
           consoleApi.setType(undefined);
@@ -192,7 +216,7 @@ function useBeforeConnectionSource(): (
           break;
       }
 
-      return isCurrent();
+      return isCurrent() && isApiBaseInfoCurrent();
     },
     [consoleApi, setIsReadyForSyncLayout, syncBaseInfo],
   );
@@ -388,6 +412,7 @@ export default function PlayerManager(
   const { enqueueSnackbar } = useSnackbar();
 
   const [selectedSource, setSelectedSource] = useState<IDataSourceFactory | undefined>();
+  const [sourceError, setSourceError] = useState<Error | undefined>();
 
   const [retentionWindowMs] = useAppConfigurationValue<number>(AppSetting.RETENTION_WINDOW_MS);
   const [requestWindow] = useAppConfigurationValue<number>(AppSetting.REQUEST_WINDOW);
@@ -452,6 +477,7 @@ export default function PlayerManager(
         playbackPerformanceMetrics.handlePlayerChange();
         setCurrentSourceId(undefined);
         setSelectedSource(undefined);
+        setSourceError(undefined);
         setCurrentSourceArgs(undefined);
         setCurrentSourceParams(undefined);
         installPlayer(undefined, undefined);
@@ -526,6 +552,7 @@ export default function PlayerManager(
       }
 
       const selectionGeneration = ++sourceSelectionGenerationRef.current;
+      setSourceError(undefined);
       const isCurrentSelection = () => {
         const session = getBrowserSession();
         session?.reconcile();
@@ -555,8 +582,12 @@ export default function PlayerManager(
         }
       };
 
-      const commitFailedSource = () => {
+      const commitFailedSource = (error?: Error) => {
+        if (!isCurrentSelection()) {
+          return;
+        }
         commitSourceState();
+        setSourceError(error ?? new Error("Unable to initialize player"));
         installPlayer(undefined, undefined);
       };
 
@@ -609,15 +640,22 @@ export default function PlayerManager(
             const sessionId = uuidv4();
             setDataSource({ id: sourceId, type: "connection", sessionId, params: args.params });
 
+            let committedApiBaseInfoGeneration: number | undefined;
             const isReady = await beforeConnectionSource(
               sourceId,
               args.params ?? {},
               isCurrentSelection,
+              (generation) => {
+                committedApiBaseInfoGeneration = generation;
+              },
             );
+            const isApiBaseInfoCurrent = () =>
+              committedApiBaseInfoGeneration == undefined ||
+              consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
             if (!isCurrentSelection()) {
               return;
             }
-            if (!isReady) {
+            if (!isReady || !isApiBaseInfoCurrent()) {
               commitFailedSource();
               return;
             }
@@ -654,6 +692,14 @@ export default function PlayerManager(
             });
             if (!isCurrentSelection()) {
               await closePlayerForSourceSwitch(newPlayer);
+              return;
+            }
+            if (!isApiBaseInfoCurrent()) {
+              await closePlayerForSourceSwitch(newPlayer);
+              if (!isCurrentSelection()) {
+                return;
+              }
+              commitFailedSource();
               return;
             }
 
@@ -808,7 +854,9 @@ export default function PlayerManager(
           previousPlayer.player.reOpen();
           setDataSource(previousPlayer.dataSource);
         } else {
-          commitFailedSource();
+          commitFailedSource(
+            error instanceof Error ? error : new Error("Unable to initialize player"),
+          );
         }
         enqueueSnackbar(error instanceof Error ? error.message : "Unable to initialize player", {
           variant: "error",
@@ -887,6 +935,7 @@ export default function PlayerManager(
     selectSource,
     selectRecent,
     selectedSource,
+    sourceError,
     availableSources: playerSources,
     recentSources,
     reloadCurrentSource,

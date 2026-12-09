@@ -475,6 +475,10 @@ class CoSceneConsoleApi {
     orgDenyList: [],
     projectDenyList: [],
   };
+  #inFlightUserRoles = new Map<string, Promise<ListUserRolesResponse>>();
+  #baseInfoRolesSnapshot = new Map<string, ListUserRolesResponse>();
+  #syncMediaPromises = new Map<string, { promise: Promise<void>; inFlight: boolean }>();
+  #apiBaseInfoGeneration = 0;
 
   public constructor(baseUrl: string, bffUrl: string, jwt: string) {
     this.#baseUrl = baseUrl;
@@ -484,6 +488,10 @@ class CoSceneConsoleApi {
       "abort",
       () => {
         this.#authHeader = "";
+        this.#apiBaseInfoGeneration += 1;
+        this.#inFlightUserRoles.clear();
+        this.#baseInfoRolesSnapshot.clear();
+        this.#syncMediaPromises.clear();
       },
       { once: true },
     );
@@ -507,31 +515,49 @@ class CoSceneConsoleApi {
     options?: {
       fetchPermissionList?: boolean;
       isCurrent?: () => boolean;
+      commitAfter?: Promise<unknown>;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const isCurrent = options?.isCurrent;
     if (isCurrent && !isCurrent()) {
-      return;
+      return false;
     }
-    if (isCurrent && options.fetchPermissionList !== false) {
-      const permissionList = await this.#getPermissionList(baseInfo);
-      if (!isCurrent()) {
-        return;
+    const generation = ++this.#apiBaseInfoGeneration;
+    const isStillCurrent = () =>
+      generation === this.#apiBaseInfoGeneration && (isCurrent == undefined || isCurrent());
+
+    if (options?.fetchPermissionList === false) {
+      if (
+        this.#baseInfo.warehouseId !== baseInfo.warehouseId ||
+        this.#baseInfo.projectId !== baseInfo.projectId
+      ) {
+        this.#baseInfoRolesSnapshot.clear();
       }
       this.#baseInfo = baseInfo;
-      this.#permissionList = permissionList;
-      return;
+      return true;
     }
 
-    this.#baseInfo = baseInfo;
-    if (options?.fetchPermissionList === false) {
-      return;
+    // Prevent an unhandled rejection if commitAfter rejects while #getPermissionList is still pending.
+    options?.commitAfter?.catch(() => {});
+    const { permissionList, rolesSnapshot } = await this.#getPermissionList(baseInfo);
+    if (options?.commitAfter != undefined) {
+      await options.commitAfter;
     }
-    this.#permissionList = await this.#getPermissionList(baseInfo);
+    if (!isStillCurrent()) {
+      return false;
+    }
+    this.#baseInfo = baseInfo;
+    this.#permissionList = permissionList;
+    this.#baseInfoRolesSnapshot = rolesSnapshot;
+    return true;
   }
 
   public getApiBaseInfo(): ApiBaseInfo {
     return this.#baseInfo;
+  }
+
+  public getApiBaseInfoGeneration(): number {
+    return this.#apiBaseInfoGeneration;
   }
 
   public setType(type?: "realtime" | "playback" | "other"): void {
@@ -551,7 +577,10 @@ class CoSceneConsoleApi {
   }
 
   public setBaseUrl(baseUrl: string): void {
-    this.#baseUrl = baseUrl;
+    if (this.#baseUrl !== baseUrl) {
+      this.#baseUrl = baseUrl;
+      this.#syncMediaPromises.clear();
+    }
   }
 
   public getBffUrl(): string {
@@ -560,7 +589,13 @@ class CoSceneConsoleApi {
 
   public setAuthHeader(header: string): void {
     (getBrowserSession() ?? this.#desktopSession)?.assertCurrent(header);
-    this.#authHeader = header;
+    if (this.#authHeader !== header) {
+      this.#authHeader = header;
+      this.#apiBaseInfoGeneration += 1;
+      this.#inFlightUserRoles.clear();
+      this.#baseInfoRolesSnapshot.clear();
+      this.#syncMediaPromises.clear();
+    }
   }
 
   public getAuthHeader(): string | undefined {
@@ -1041,6 +1076,7 @@ class CoSceneConsoleApi {
   }
 
   public async getPlaylist(key: string): Promise<getPlaylistResponse> {
+    await this.syncMedia({ key });
     return await this.#post<getPlaylistResponse>(
       "/v1/data/getPlaylist",
       {
@@ -1473,8 +1509,80 @@ class CoSceneConsoleApi {
     return await this.#getPromiseClient(DiagnosisService).getDiagnosisRule(req);
   }
 
-  public async syncMedia({ key }: { key: string }): Promise<void> {
-    await this.#patch("/v1/data/sync", { id: key });
+  public async syncMedia({ key, force = false }: { key: string; force?: boolean }): Promise<void> {
+    const cacheKey = `${this.#baseUrl}\0${this.#authHeader ?? ""}\0${key}`;
+    const existing = this.#syncMediaPromises.get(cacheKey);
+    // Always share an in-flight syncMedia for the same key, even when force is true,
+    // to prevent a second concurrent PATCH returning 409 and unblocking callers prematurely.
+    if (existing != undefined && (existing.inFlight || !force)) {
+      await existing.promise;
+      return;
+    }
+
+    const entry: { promise: Promise<void>; inFlight: boolean } = {
+      promise: Promise.resolve(),
+      inFlight: true,
+    };
+    const promise = this.#patch("/v1/data/sync", { id: key })
+      .then(() => {
+        entry.inFlight = false;
+      })
+      .catch((error: unknown) => {
+        entry.inFlight = false;
+        if (this.#syncMediaPromises.get(cacheKey) === entry) {
+          this.#syncMediaPromises.delete(cacheKey);
+        }
+        throw error;
+      });
+    entry.promise = promise;
+    this.#syncMediaPromises.set(cacheKey, entry);
+    await promise;
+  }
+
+  #userRolesCacheKey(parent: string | undefined): string {
+    return `${this.#authHeader ?? ""}\0${parent ?? ""}`;
+  }
+
+  async #fetchUserRoles({
+    isProjectRole,
+    baseInfo = this.#baseInfo,
+    bypassSnapshot = false,
+  }: {
+    isProjectRole: boolean;
+    baseInfo?: ApiBaseInfo;
+    bypassSnapshot?: boolean;
+  }): Promise<{ cacheKey: string; response: ListUserRolesResponse }> {
+    const parent = isProjectRole
+      ? `warehouses/${baseInfo.warehouseId}/projects/${baseInfo.projectId}`
+      : undefined;
+    const cacheKey = this.#userRolesCacheKey(parent);
+
+    // Single-flight deduplication for concurrent in-flight requests.
+    const inFlight = this.#inFlightUserRoles.get(cacheKey);
+    if (inFlight != undefined) {
+      return { cacheKey, response: await inFlight };
+    }
+
+    // Reuse the role snapshot fetched by the current setApiBaseInfo cycle so adapters
+    // (e.g. CoSceneCurrentUserSyncAdapter) do not duplicate ListUserRoles RPCs, while
+    // allowing new setApiBaseInfo calls (bypassSnapshot) to always refresh server roles.
+    if (!bypassSnapshot) {
+      const snapshot = this.#baseInfoRolesSnapshot.get(cacheKey);
+      if (snapshot != undefined) {
+        return { cacheKey, response: snapshot };
+      }
+    }
+
+    const req = create(ListUserRolesRequestSchema, { parent });
+    const promise = Promise.resolve(this.#getPromiseClient(RoleService).listUserRoles(req)).finally(
+      () => {
+        if (this.#inFlightUserRoles.get(cacheKey) === promise) {
+          this.#inFlightUserRoles.delete(cacheKey);
+        }
+      },
+    );
+    this.#inFlightUserRoles.set(cacheKey, promise);
+    return { cacheKey, response: await promise };
   }
 
   public async listUserRoles({
@@ -1484,17 +1592,20 @@ class CoSceneConsoleApi {
     isProjectRole: boolean;
     baseInfo?: ApiBaseInfo;
   }): Promise<ListUserRolesResponse> {
-    const parent = isProjectRole
-      ? `warehouses/${baseInfo.warehouseId}/projects/${baseInfo.projectId}`
-      : undefined;
-
-    const req = create(ListUserRolesRequestSchema, { parent });
-    return await this.#getPromiseClient(RoleService).listUserRoles(req);
+    const { response } = await this.#fetchUserRoles({ isProjectRole, baseInfo });
+    return response;
   }
 
-  async #getPermissionList(baseInfo: ApiBaseInfo): Promise<PermissionList> {
-    const userOrgRole = await this.listUserRoles({ isProjectRole: false, baseInfo });
-    const userProjectRole = await this.listUserRoles({ isProjectRole: true, baseInfo });
+  async #getPermissionList(baseInfo: ApiBaseInfo): Promise<{
+    permissionList: PermissionList;
+    rolesSnapshot: Map<string, ListUserRolesResponse>;
+  }> {
+    const [orgResult, projectResult] = await Promise.all([
+      this.#fetchUserRoles({ isProjectRole: false, baseInfo, bypassSnapshot: true }),
+      this.#fetchUserRoles({ isProjectRole: true, baseInfo, bypassSnapshot: true }),
+    ]);
+    const userOrgRole = orgResult.response;
+    const userProjectRole = projectResult.response;
 
     const orgRole: Role | undefined = userOrgRole.userRoles[0];
     const projectRole: Role | undefined = userProjectRole.userRoles[0];
@@ -1529,7 +1640,11 @@ class CoSceneConsoleApi {
           checkUserPermission(Endpoint.ListProjectExcludedUsers, permissions),
       });
     }
-    return permissions;
+    const rolesSnapshot = new Map<string, ListUserRolesResponse>([
+      [orgResult.cacheKey, userOrgRole],
+      [projectResult.cacheKey, userProjectRole],
+    ]);
+    return { permissionList: permissions, rolesSnapshot };
   }
 
   public listProjectDevices = Object.assign(
