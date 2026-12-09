@@ -16,6 +16,7 @@ import {
 } from "chart.js";
 import { AnnotationOptions } from "chartjs-plugin-annotation";
 import EventEmitter from "eventemitter3";
+import tinycolor from "tinycolor2";
 
 import { Zoom as ZoomPlugin } from "@foxglove/chartjs-plugin-zoom";
 import { unwrap } from "@foxglove/den/monads";
@@ -161,40 +162,8 @@ function dimColor(color: unknown, alphaFactor: number): unknown {
   if (typeof color !== "string") {
     return color;
   }
-  const trimmed = color.trim();
-  if (trimmed.startsWith("#")) {
-    const hex = trimmed.slice(1);
-    if (hex.length === 3) {
-      const r = parseInt(hex[0]! + hex[0]!, 16);
-      const g = parseInt(hex[1]! + hex[1]!, 16);
-      const b = parseInt(hex[2]! + hex[2]!, 16);
-      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
-        return `rgba(${r}, ${g}, ${b}, ${alphaFactor})`;
-      }
-    } else if (hex.length === 6 || hex.length === 8) {
-      const r = parseInt(hex.slice(0, 2), 16);
-      const g = parseInt(hex.slice(2, 4), 16);
-      const b = parseInt(hex.slice(4, 6), 16);
-      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
-      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b) && !Number.isNaN(a)) {
-        return `rgba(${r}, ${g}, ${b}, ${+(a * alphaFactor).toFixed(3)})`;
-      }
-    }
-    return color;
-  }
-
-  const rgbMatch =
-    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(trimmed);
-  if (rgbMatch) {
-    const r = Number(rgbMatch[1]);
-    const g = Number(rgbMatch[2]);
-    const b = Number(rgbMatch[3]);
-    const a = rgbMatch[4] != undefined ? Number(rgbMatch[4]) : 1;
-    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
-      return `rgba(${r}, ${g}, ${b}, ${+(a * alphaFactor).toFixed(3)})`;
-    }
-  }
-  return color;
+  const parsed = tinycolor(color);
+  return parsed.isValid() ? parsed.setAlpha(parsed.getAlpha() * alphaFactor).toRgbString() : color;
 }
 
 const fixedNumberFormat = new Intl.NumberFormat(undefined, {

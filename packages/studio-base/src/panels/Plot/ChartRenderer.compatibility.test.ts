@@ -124,7 +124,7 @@ it("keeps the zoom fork's worker wheel and pan bridge compatible with Chart.js 4
         ],
       },
       {
-        borderColor: "#f5774d",
+        borderColor: "rebeccapurple",
         borderWidth: 1,
         pointRadius: 2,
         data: [
@@ -142,11 +142,11 @@ it("keeps the zoom fork's worker wheel and pan bridge compatible with Chart.js 4
     })!;
     const chart = Chart.getChart(canvas)!;
     expect(chart.data.datasets[0]?.borderWidth).toBeGreaterThan(1);
-    expect(chart.data.datasets[1]?.borderColor).toBe("rgba(245, 119, 77, 0.25)");
+    expect(chart.data.datasets[1]?.borderColor).toBe("rgba(102, 51, 153, 0.25)");
 
     renderer.update({ type: "update", highlightedSeries: { configIndex: undefined } });
     expect(chart.data.datasets[0]?.borderWidth).toBe(1);
-    expect(chart.data.datasets[1]?.borderColor).toBe("#f5774d");
+    expect(chart.data.datasets[1]?.borderColor).toBe("rebeccapurple");
 
     const midX = (resetScales.x.left + resetScales.x.right) / 2;
     const midY = (resetScales.y.top + resetScales.y.bottom) / 2;
