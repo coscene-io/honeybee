@@ -16,7 +16,6 @@ import { Immutable } from "@foxglove/studio";
 import type { ChartScales } from "./ChartRenderer";
 import type { PlotCoordinator } from "./PlotCoordinator";
 import type { ActivePlotXAxisVal, PlotLegendDisplay } from "./config";
-import { xValueToPixel, yValueToPixel } from "./plotInteraction";
 import {
   computeMeasurementDelta,
   formatDurationDelta,
@@ -24,6 +23,8 @@ import {
   formatMeasurementNumber,
   formatSignedMeasurementNumber,
   MeasurementPoint,
+  projectMeasurementPoint,
+  resolveMeasurementPointYAxisID,
 } from "./plotMeasurement";
 
 type Props = Immutable<{
@@ -113,11 +114,25 @@ const useStyles = makeStyles()((theme) => ({
     color: theme.palette.common.white,
   },
   seriesLabel: {
+    flex: "1 1 auto",
+    minWidth: 0,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
     color: theme.palette.text.secondary,
     fontSize: "0.7rem",
+  },
+  axisTag: {
+    marginLeft: "auto",
+    flexShrink: 0,
+    padding: theme.spacing(0, 0.5),
+    borderRadius: 3,
+    border: `1px solid ${theme.palette.divider}`,
+    backgroundColor: theme.palette.action.hover,
+    color: theme.palette.text.secondary,
+    fontSize: "0.625rem",
+    lineHeight: 1.5,
+    whiteSpace: "nowrap",
   },
   coordsRow: {
     display: "grid",
@@ -152,6 +167,11 @@ const useStyles = makeStyles()((theme) => ({
     fontWeight: 700,
     textAlign: "right",
     color: theme.palette.primary.main,
+  },
+  deltaUnavailable: {
+    textAlign: "right",
+    color: theme.palette.text.secondary,
+    fontStyle: "italic",
   },
 }));
 
@@ -194,27 +214,23 @@ export const PlotMeasurementOverlay = React.memo(function PlotMeasurementOverlay
     if (!scales) {
       return [];
     }
-    const { chartArea } = scales;
     return points.map((point, index) => {
-      const px = xValueToPixel(scales.x, point.x);
-      const py = yValueToPixel(scales.y, point.y);
+      const projected = projectMeasurementPoint(point, scales);
       const color =
         (point.configIndex != undefined ? colorsByConfigIndex[point.configIndex] : undefined) ??
         theme.palette.primary.main;
-      const inChartX = px != undefined && px >= chartArea.left && px <= chartArea.right;
-      const inChartY = py != undefined && py >= chartArea.top && py <= chartArea.bottom;
       return {
         badge: POINT_BADGES[index] ?? String(index + 1),
         point,
-        px,
-        py,
+        ...projected,
         color,
-        inChartX,
-        inChartY,
-        inChart: inChartX && inChartY,
       };
     });
   }, [colorsByConfigIndex, points, scales, theme.palette.primary.main]);
+
+  const showYAxisIndicator =
+    scales?.y1 != undefined ||
+    points.some((point) => resolveMeasurementPointYAxisID(point) === "y1");
 
   const delta = useMemo(() => {
     const pointA = points[0];
@@ -260,6 +276,7 @@ export const PlotMeasurementOverlay = React.memo(function PlotMeasurementOverlay
 
   const xySegment =
     isXyMode &&
+    delta?.sameYAxis === true &&
     firstProjected?.inChart === true &&
     secondProjected?.inChart === true &&
     firstProjected.px != undefined &&
@@ -301,7 +318,11 @@ export const PlotMeasurementOverlay = React.memo(function PlotMeasurementOverlay
             />
           )}
           {projectedPoints.map((item) => (
-            <g key={item.badge}>
+            <g
+              key={item.badge}
+              data-testid={`plot-measurement-marker-${item.badge}`}
+              data-yaxis={item.yAxisID}
+            >
               {item.inChartX && item.px != undefined && (
                 <line
                   x1={item.px}
@@ -380,6 +401,8 @@ export const PlotMeasurementOverlay = React.memo(function PlotMeasurementOverlay
             theme.palette.primary.main;
           const label =
             point.configIndex != undefined ? labelsByConfigIndex[point.configIndex] : undefined;
+          const yAxisID = resolveMeasurementPointYAxisID(point);
+          const yAxisLabel = yAxisID === "y1" ? t("secondaryYAxis") : t("primaryYAxis");
           const xDisplay = formatXValue ? formatXValue(point.x) : formatMeasurementNumber(point.x);
           const yDisplay = formatMeasurementDisplayValue(point);
 
@@ -397,6 +420,16 @@ export const PlotMeasurementOverlay = React.memo(function PlotMeasurementOverlay
                     </span>
                   </>
                 )}
+                {showYAxisIndicator && (
+                  <span
+                    className={classes.axisTag}
+                    data-testid={`plot-measurement-axis-${badge}`}
+                    data-yaxis={yAxisID}
+                    title={yAxisLabel}
+                  >
+                    {yAxisLabel}
+                  </span>
+                )}
               </div>
               <div className={classes.coordsRow}>
                 <span className={classes.coordKey}>X</span>
@@ -411,17 +444,38 @@ export const PlotMeasurementOverlay = React.memo(function PlotMeasurementOverlay
         {delta && (
           <div className={classes.deltaSection}>
             <span className={classes.deltaKey}>ΔX</span>
-            <span className={classes.deltaValue}>
+            <span className={classes.deltaValue} data-testid="plot-measurement-delta-x">
               {isTimestampMode
                 ? formatDurationDelta(delta.dx)
                 : formatSignedMeasurementNumber(delta.dx)}
             </span>
             <span className={classes.deltaKey}>ΔY</span>
-            <span className={classes.deltaValue}>{formatSignedMeasurementNumber(delta.dy)}</span>
-            {delta.distance != undefined && (
+            {delta.sameYAxis ? (
+              <span className={classes.deltaValue} data-testid="plot-measurement-delta-y">
+                {formatSignedMeasurementNumber(delta.dy)}
+              </span>
+            ) : (
+              <span
+                className={classes.deltaUnavailable}
+                data-testid="plot-measurement-different-y-axes"
+              >
+                {t("differentYAxes")}
+              </span>
+            )}
+            {delta.sameYAxis && delta.slope != undefined && (
+              <>
+                <span className={classes.deltaKey}>ΔY/ΔX</span>
+                <span className={classes.deltaValue} data-testid="plot-measurement-slope">
+                  {isTimestampMode
+                    ? `${formatSignedMeasurementNumber(delta.slope)}/s`
+                    : formatSignedMeasurementNumber(delta.slope)}
+                </span>
+              </>
+            )}
+            {delta.sameYAxis && delta.distance != undefined && (
               <>
                 <span className={classes.deltaKey}>{t("distance")}</span>
-                <span className={classes.deltaValue}>
+                <span className={classes.deltaValue} data-testid="plot-measurement-distance">
                   {formatMeasurementNumber(delta.distance)}
                 </span>
               </>

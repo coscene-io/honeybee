@@ -8,7 +8,10 @@
 import { isTime, toSec } from "@foxglove/rostime";
 import { Immutable } from "@foxglove/studio";
 
+import type { ChartScales, Scale } from "./ChartRenderer";
+import { PlotPath, PlotYAxisID, resolvePlotPathYAxisID } from "./config";
 import type { OriginalValue } from "./datum";
+import { xValueToPixel, yValueToPixel } from "./plotInteraction";
 
 export type MeasurementPoint = {
   x: number;
@@ -17,14 +20,118 @@ export type MeasurementPoint = {
   value?: OriginalValue;
   /** Original index in `config.paths` when snapped to a plotted series. */
   configIndex?: number;
+  /** Y-axis scale this point belongs to. Defaults to `"y"` (primary left Y-axis). */
+  yAxisID?: PlotYAxisID;
 };
 
-export type MeasurementDelta = {
-  dx: number;
-  dy: number;
-  /** Straight-line Euclidean distance between two points (populated for XY plots). */
-  distance?: number;
+export type MeasurementPointCandidate = {
+  x: number;
+  y: number;
+  value?: OriginalValue;
+  configIndex?: number;
+  yAxisID?: PlotYAxisID;
 };
+
+export type MeasurementDelta =
+  | {
+      sameYAxis: true;
+      yAxisID: PlotYAxisID;
+      dx: number;
+      dy: number;
+      /** Rate of change (`dy / dx`), omitted when `dx === 0` or non-finite. */
+      slope?: number;
+      /** Straight-line Euclidean distance between two points (populated for XY plots). */
+      distance?: number;
+    }
+  | {
+      sameYAxis: false;
+      yAxisID?: undefined;
+      dx: number;
+      dy?: undefined;
+      slope?: undefined;
+      distance?: undefined;
+    };
+
+export type ProjectedMeasurementPoint = {
+  px: number | undefined;
+  py: number | undefined;
+  inChartX: boolean;
+  inChartY: boolean;
+  inChart: boolean;
+  yAxisID: PlotYAxisID;
+};
+
+/** Resolve a measurement point's Y-axis assignment, defaulting to `"y"`. */
+export function resolveMeasurementPointYAxisID(
+  point: Immutable<Pick<MeasurementPoint, "yAxisID">>,
+): PlotYAxisID {
+  return resolvePlotPathYAxisID(point);
+}
+
+/**
+ * Build a normalized `MeasurementPoint` with `yAxisID` defaulting to `"y"` (or inferred from
+ * `options.paths[candidate.configIndex]` when `candidate.yAxisID` is omitted).
+ */
+export function createMeasurementPoint(
+  candidate: Immutable<MeasurementPointCandidate>,
+  options?: { paths?: readonly Immutable<Pick<PlotPath, "yAxisID">>[] },
+): MeasurementPoint {
+  const pathAtConfigIndex =
+    candidate.configIndex != undefined ? options?.paths?.[candidate.configIndex] : undefined;
+  const yAxisID: PlotYAxisID =
+    candidate.yAxisID != undefined
+      ? resolvePlotPathYAxisID({ yAxisID: candidate.yAxisID })
+      : pathAtConfigIndex != undefined
+        ? resolvePlotPathYAxisID(pathAtConfigIndex)
+        : "y";
+
+  return {
+    x: candidate.x,
+    y: candidate.y,
+    ...(candidate.value != undefined ? { value: candidate.value } : undefined),
+    ...(candidate.configIndex != undefined ? { configIndex: candidate.configIndex } : undefined),
+    yAxisID,
+  };
+}
+
+/**
+ * Select the Y scale used to project a measurement point: `scales.y1` for secondary-axis points
+ * (falling back to `scales.y` if `scales.y1` is unavailable), and `scales.y` otherwise.
+ */
+export function resolveMeasurementYScale(
+  scales: Immutable<ChartScales> | undefined,
+  point: Immutable<Pick<MeasurementPoint, "yAxisID">>,
+): Immutable<Scale> | undefined {
+  if (!scales) {
+    return undefined;
+  }
+  if (resolveMeasurementPointYAxisID(point) === "y1") {
+    return scales.y1 ?? scales.y;
+  }
+  return scales.y;
+}
+
+/** Project a measurement point from data coordinates into canvas pixel coordinates. */
+export function projectMeasurementPoint(
+  point: Immutable<MeasurementPoint>,
+  scales: Immutable<ChartScales>,
+): ProjectedMeasurementPoint {
+  const yAxisID = resolveMeasurementPointYAxisID(point);
+  const yScale = resolveMeasurementYScale(scales, point);
+  const px = xValueToPixel(scales.x, point.x);
+  const py = yValueToPixel(yScale, point.y);
+  const { chartArea } = scales;
+  const inChartX = px != undefined && px >= chartArea.left && px <= chartArea.right;
+  const inChartY = py != undefined && py >= chartArea.top && py <= chartArea.bottom;
+  return {
+    px,
+    py,
+    inChartX,
+    inChartY,
+    inChart: inChartX && inChartY,
+    yAxisID,
+  };
+}
 
 /**
  * State transition for clicking in inspection/measurement mode:
@@ -45,14 +152,34 @@ export function nextMeasurementPoints(
 export function computeMeasurementDelta(
   a: Immutable<MeasurementPoint>,
   b: Immutable<MeasurementPoint>,
-  options: { includeDistance: boolean },
+  options?: { includeDistance?: boolean },
 ): MeasurementDelta {
   const dx = b.x - a.x;
+  const yAxisA = resolveMeasurementPointYAxisID(a);
+  const yAxisB = resolveMeasurementPointYAxisID(b);
+  if (yAxisA !== yAxisB) {
+    return {
+      sameYAxis: false,
+      dx,
+    };
+  }
+
   const dy = b.y - a.y;
+  const rawSlope = dx !== 0 ? dy / dx : undefined;
+  const slope =
+    rawSlope != undefined && Number.isFinite(rawSlope)
+      ? rawSlope === 0
+        ? 0
+        : rawSlope
+      : undefined;
+
   return {
+    sameYAxis: true,
+    yAxisID: yAxisA,
     dx,
     dy,
-    ...(options.includeDistance ? { distance: Math.hypot(dx, dy) } : undefined),
+    ...(slope != undefined ? { slope } : undefined),
+    ...(options?.includeDistance === true ? { distance: Math.hypot(dx, dy) } : undefined),
   };
 }
 

@@ -26,7 +26,7 @@ import { useSelectedPanels } from "@foxglove/studio-base/context/CurrentLayoutCo
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { getLineColor } from "@foxglove/studio-base/util/plotColors";
 
-import { PlotPath, plotPathDisplayName } from "./config";
+import { PlotPath, plotPathDisplayName, resolvePlotPathYAxisID } from "./config";
 
 type PlotLegendRowProps = Immutable<{
   hasMismatchedDataLength: boolean;
@@ -257,6 +257,7 @@ export function PlotLegendRow({
       })}
       data-testid={`plot-legend-row-${index}`}
       data-highlighted={highlighted ? "true" : undefined}
+      data-yaxis={isAddSeriesRow ? undefined : resolvePlotPathYAxisID(path)}
       onMouseEnter={() => {
         if (!isAddSeriesRow) {
           onHoverStart?.();
