@@ -14,6 +14,7 @@ import type { MessageBlock, PlayerState } from "@foxglove/studio-base/players/ty
 import { TimestampMethod } from "@foxglove/studio-base/util/time";
 
 import type { Dataset } from "../ChartRenderer";
+import type { PlotInterpolation, PlotYAxisID } from "../config";
 import { OriginalValue } from "../datum";
 
 export type CsvDatum = {
@@ -52,6 +53,19 @@ export type SeriesItem = {
   showLine: boolean;
   lineSize: number;
   enabled: boolean;
+  /** Line interpolation mode (`"linear"` default, or `"step"` for timestamp/index plots). */
+  interpolation?: PlotInterpolation;
+  /** Assigned Y-axis scale (`"y"` default, or `"y1"` for secondary right Y-axis). */
+  yAxisID?: PlotYAxisID;
+};
+
+/**
+ * Synced time-window highlight range passed to XY accumulated builders when `isSynced` is enabled.
+ * `bounds` are in seconds relative to `startTime` (matching global timeline `globalBounds`).
+ */
+export type SyncedTimeWindow = {
+  startTime: Time;
+  bounds: Bounds1D;
 };
 
 export type Viewport = {
@@ -62,6 +76,8 @@ export type Viewport = {
   bounds: {
     x?: Partial<Bounds1D>;
     y?: Partial<Bounds1D>;
+    /** Secondary (right) Y-axis bounds when dual Y-axis is active. */
+    y1?: Partial<Bounds1D>;
   };
   /** The pixel size of the viewport */
   size: Size;
@@ -78,6 +94,13 @@ export type Viewport = {
    * `bounds` as the exact chart scale, so the visible clip is unchanged.
    */
   interactive?: boolean;
+  /**
+   * Optional synced playback time window for XY accumulated plots (`xAxisVal === "custom"`).
+   * When present, points inside `[bounds.min, bounds.max]` (seconds since `startTime`) are tagged
+   * with `inWindow = 1` and points outside with `inWindow = 0` in `PackedDatasetData.inWindow`,
+   * while XY data extents and axes remain unchanged.
+   */
+  timeHighlightWindow?: SyncedTimeWindow;
 };
 
 export type CsvDataset = {

@@ -44,6 +44,8 @@ export type ChartArea = {
 export type ChartScales = {
   x: Scale;
   y: Scale;
+  /** Secondary (right) Y-axis scale when dual Y-axis is active. */
+  y1?: Scale;
   chartArea: ChartArea;
 };
 
@@ -77,7 +79,7 @@ export type InteractionEvent =
   | PanMoveInteractionEvent
   | PanEndInteractionEvent;
 
-export type Datum = ScatterPoint & { value?: OriginalValue };
+export type Datum = ScatterPoint & { value?: OriginalValue; inWindow?: boolean };
 export type Dataset = ChartDataset<"scatter", Datum[]> & {
   /** Exact-sized transferable representation used by timestamp datasets. */
   packedData?: PackedDatasetData;

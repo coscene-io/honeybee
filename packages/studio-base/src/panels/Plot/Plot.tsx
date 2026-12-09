@@ -1629,11 +1629,11 @@ export function Plot(props: Props): React.JSX.Element {
     });
   }, [boxZoomDrag, latestScales]);
 
-  const handlePanelMouseEnter = useCallback(() => {
+  const handlePanelPointerEnter = useCallback(() => {
     activeHoveredPlotPanelId = panelId;
   }, [panelId]);
 
-  const handlePanelMouseLeave = useCallback(() => {
+  const handlePanelPointerLeave = useCallback(() => {
     if (activeHoveredPlotPanelId === panelId) {
       activeHoveredPlotPanelId = undefined;
     }
@@ -1646,8 +1646,8 @@ export function Plot(props: Props): React.JSX.Element {
       justifyContent="center"
       overflow="hidden"
       position="relative"
-      onMouseEnter={handlePanelMouseEnter}
-      onMouseLeave={handlePanelMouseLeave}
+      onPointerEnter={handlePanelPointerEnter}
+      onPointerLeave={handlePanelPointerLeave}
     >
       <PanelToolbar additionalIcons={toolbarIcons} />
       {xAxisMode === "timestamp" && timeFormat === "REL" && (
