@@ -293,7 +293,11 @@ export function downsampleTimeseries(
   return [...indices, ...finishDownsample(state)];
 }
 
-export function downsampleScatter(points: Iterable<Point>, view: PlotViewport): number[] {
+export function downsampleScatter(
+  points: Iterable<Point>,
+  view: PlotViewport,
+  isPreferred?: (index: number) => boolean,
+): number[] {
   const { bounds, width, height } = view;
 
   const pixelPerXValue = width / (bounds.x.max - bounds.x.min);
@@ -302,8 +306,9 @@ export function downsampleScatter(points: Iterable<Point>, view: PlotViewport): 
 
   const indices: number[] = [];
 
-  // downsampling tracks a sparse array of x/y locations
-  const sparse: boolean[] = [];
+  // A cell holds the output slot of a replaceable sample, or -1 once it is final.
+  const sparse: number[] = [];
+  let replaced = false;
 
   for (const datum of points) {
     // Out-of-bounds scatter points are ignored. We don't filter on y
@@ -318,12 +323,16 @@ export function downsampleScatter(points: Iterable<Point>, view: PlotViewport): 
 
     // the locator is the x/y pixel value as one number
     const locator = y * pixelPerRow + x;
-    if (sparse[locator] === true) {
-      continue;
+    const slot = sparse[locator];
+    if (slot == undefined) {
+      sparse[locator] = isPreferred && !isPreferred(datum.index) ? indices.length : -1;
+      indices.push(datum.index);
+    } else if (slot >= 0 && isPreferred?.(datum.index)) {
+      indices[slot] = datum.index;
+      sparse[locator] = -1;
+      replaced = true;
     }
-    sparse[locator] = true;
-    indices.push(datum.index);
   }
 
-  return indices;
+  return replaced ? indices.sort((a, b) => a - b) : indices;
 }

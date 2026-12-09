@@ -1129,6 +1129,33 @@ describe("CustomDatasetsBuilderImpl", () => {
     ]);
   });
 
+  it("keeps an in-window scatter sample when a pixel also contains older samples", () => {
+    const builder = new CustomDatasetsBuilderImpl();
+    const config = seriesItem("overlap", 0, { showLine: false });
+    const values = Array.from({ length: 5_001 }, (_, index) => index % 2);
+    builder.updateData([
+      { type: "update-series-config", seriesItems: [config] },
+      { type: "append-full-x", items: encodeNumericItems(items(values)) },
+      {
+        type: "append-full",
+        series: config.key,
+        items: encodeValueItems(items(values)),
+      },
+    ]);
+    const highlighted = builder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime: { sec: 0, nsec: 0 }, bounds: { min: 3, max: 4 } },
+    });
+    expect(highlighted.datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 1, y: 1, value: 1, inWindow: true },
+      { x: 0, y: 0, value: 0, inWindow: true },
+    ]);
+    expect(builder.getViewportDatasets(viewport).datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 0, y: 0, value: 0 },
+      { x: 1, y: 1, value: 1 },
+    ]);
+  });
+
   it("re-evaluates inWindow on timeHighlightWindow updates without dropping accumulated data", () => {
     const builder = new CustomDatasetsBuilderImpl();
     const config = seriesItem("window-updates");

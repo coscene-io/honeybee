@@ -1531,6 +1531,9 @@ export function Plot(props: Props): React.JSX.Element {
           return true;
         },
         Escape: () => {
+          if (!isShortcutTarget() && boxZoomDragRef.current == undefined) {
+            return false;
+          }
           if (isBoxZoomActiveRef.current || boxZoomDragRef.current != undefined) {
             exitBoxZoomMode({ suppressTrailingClick: true });
             return true;

@@ -256,6 +256,17 @@ export class CustomDatasetsBuilderImpl {
             queryStats,
           ),
           downsampleViewport,
+          timeHighlightWindow == undefined
+            ? undefined
+            : (index) => {
+                const { xStore, storeIndex } = getPlanPoint(this.#xValues, plan, index);
+                return (
+                  classifyTimeHighlightWindow(
+                    xStore.getReceiveTime(storeIndex),
+                    timeHighlightWindow,
+                  ) === "inside"
+                );
+              },
         );
       }
 
