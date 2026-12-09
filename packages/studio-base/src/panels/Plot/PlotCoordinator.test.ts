@@ -906,4 +906,135 @@ describe("PlotCoordinator", () => {
     expect(getViewportDatasets.mock.calls.at(-1)?.[0]?.timeHighlightWindow).toBeUndefined();
     coordinator.destroy();
   });
+
+  it("locks both X and Y interaction bounds during single-axis pan in XY 1:1 equal mode", async () => {
+    const initialScales = {
+      x: { min: 0, max: 10, left: 40, right: 380, top: 20, bottom: 560 },
+      y: { min: -2, max: 12, left: 40, right: 380, top: 20, bottom: 560 },
+      chartArea: { left: 40, right: 380, top: 20, bottom: 560 },
+    };
+    const verticalPanScales = {
+      ...initialScales,
+      y: { ...initialScales.y, min: 3, max: 17 },
+    };
+    const horizontalPanScales = {
+      ...initialScales,
+      x: { ...initialScales.x, min: -4, max: 6 },
+    };
+    let currentScales = initialScales;
+
+    const update = jest.fn(async (action: UpdateAction) => {
+      if (
+        action.interactionEvents?.some(
+          (event) => event.type === "panmove" && event.deltaY !== 0,
+        ) === true
+      ) {
+        currentScales = verticalPanScales;
+      } else if (
+        action.interactionEvents?.some(
+          (event) => event.type === "panmove" && event.deltaX !== 0,
+        ) === true
+      ) {
+        currentScales = horizontalPanScales;
+      } else if (action.xBounds?.min == undefined && action.yBounds?.min == undefined) {
+        currentScales = initialScales;
+      }
+      return currentScales;
+    });
+    const updateDatasets = jest.fn(async () => undefined);
+    const renderer = {
+      update,
+      updateDatasets,
+    } as unknown as OffscreenCanvasRenderer;
+    const getViewportDatasets = jest.fn<
+      ReturnType<IDatasetsBuilder["getViewportDatasets"]>,
+      Parameters<IDatasetsBuilder["getViewportDatasets"]>
+    >(async () => emptyViewportResult());
+    const builder = makeBuilder(getViewportDatasets);
+    const coordinator = new PlotCoordinator(renderer, builder);
+    const viewportChange = jest.fn();
+    coordinator.on("viewportChange", viewportChange);
+
+    const rect = {
+      left: 0,
+      top: 0,
+      right: 400,
+      bottom: 600,
+      width: 400,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+
+    const equalConfig = {
+      ...makeConfig([
+        {
+          enabled: true,
+          timestampMethod: "receiveTime",
+          value: "/xy.y",
+        },
+      ]),
+      xAxisVal: "currentCustom" as const,
+      aspectRatioMode: "equal" as const,
+    };
+
+    coordinator.handleConfig(equalConfig, "light", {});
+    coordinator.handlePlayerState(makePlayerState({ currentSec: 1 }));
+    await waitForCondition(() => getViewportDatasets.mock.calls.length >= 1);
+
+    // Pure vertical pan in equal mode must lock auto-ranged X too so subsequent renders keep X stable.
+    coordinator.addInteractionEvent({
+      type: "panmove",
+      cancelable: false,
+      deltaX: 0,
+      deltaY: 200,
+      boundingClientRect: rect,
+    });
+    await waitForCondition(() => viewportChange.mock.calls.at(-1)?.[0] === true);
+    expect(getViewportDatasets.mock.calls.at(-1)?.[0]?.bounds).toEqual(
+      expect.objectContaining({
+        x: { min: 0, max: 10 },
+        y: { min: 3, max: 17 },
+      }),
+    );
+
+    const updateCallsBeforePlayerState = update.mock.calls.length;
+    coordinator.handlePlayerState(makePlayerState({ currentSec: 2 }));
+    await waitForCondition(() => update.mock.calls.length > updateCallsBeforePlayerState);
+    expect(update.mock.calls.at(-1)?.[0]?.xBounds).toEqual({ min: 0, max: 10 });
+
+    // Reset clears both locked X and Y interaction bounds cleanly.
+    coordinator.resetBounds();
+    await waitForCondition(() => viewportChange.mock.calls.at(-1)?.[0] === false);
+    expect(update.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        xBounds: { min: undefined, max: undefined },
+        yBounds: { min: undefined, max: undefined },
+      }),
+    );
+
+    // Pure horizontal pan in equal mode must lock auto-ranged Y too (even across aspect mode toggle).
+    coordinator.addInteractionEvent({
+      type: "panmove",
+      cancelable: false,
+      deltaX: 200,
+      deltaY: 0,
+      boundingClientRect: rect,
+    });
+    await waitForCondition(() => viewportChange.mock.calls.at(-1)?.[0] === true);
+    expect(getViewportDatasets.mock.calls.at(-1)?.[0]?.bounds).toEqual(
+      expect.objectContaining({
+        x: { min: -4, max: 6 },
+        y: { min: -2, max: 12 },
+      }),
+    );
+
+    const updateCallsBeforeModeToggle = update.mock.calls.length;
+    coordinator.handleConfig({ ...equalConfig, aspectRatioMode: "independent" }, "light", {});
+    await waitForCondition(() => update.mock.calls.length > updateCallsBeforeModeToggle);
+    expect(update.mock.calls.at(-1)?.[0]?.yBounds).toEqual({ min: -2, max: 12 });
+
+    coordinator.destroy();
+  });
 });

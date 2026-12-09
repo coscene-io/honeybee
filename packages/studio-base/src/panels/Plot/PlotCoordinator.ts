@@ -708,6 +708,7 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
           (event) =>
             event.type === "wheel" &&
             event.lockAspectRatio !== true &&
+            !(this.#aspectRatioMode === "equal" && event.yAxisTarget !== "y1") &&
             (event.zoomMode === "y" || event.yAxisTarget === "y1"),
         ) ?? false;
       const allNoPrimaryYWheels =
@@ -715,6 +716,7 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
           (event) =>
             event.type === "wheel" &&
             event.lockAspectRatio !== true &&
+            !(this.#aspectRatioMode === "equal" && event.yAxisTarget !== "y1") &&
             (event.zoomMode === "x" || event.yAxisTarget === "y1"),
         ) ?? false;
       const allNoSecondaryYWheels =
@@ -734,12 +736,19 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
         scales.y1 != undefined &&
         !allNoSecondaryYWheels &&
         (previousScales?.y1?.min !== scales.y1.min || previousScales.y1.max !== scales.y1.max);
+      const lockEqualAxes =
+        this.#aspectRatioMode === "equal" &&
+        (xChanged || yChanged) &&
+        !allNoXWheels &&
+        !allNoPrimaryYWheels;
+      const shouldLockX = xChanged || lockEqualAxes;
+      const shouldLockY = yChanged || lockEqualAxes;
 
-      if (xChanged || yChanged || y1Changed) {
+      if (shouldLockX || shouldLockY || y1Changed) {
         this.#interactionBounds = {
           ...this.#interactionBounds,
-          ...(xChanged ? { x: { min: scales.x.min, max: scales.x.max } } : undefined),
-          ...(yChanged ? { y: { min: scales.y.min, max: scales.y.max } } : undefined),
+          ...(shouldLockX ? { x: { min: scales.x.min, max: scales.x.max } } : undefined),
+          ...(shouldLockY ? { y: { min: scales.y.min, max: scales.y.max } } : undefined),
           ...(y1Changed && scales.y1 != undefined
             ? { y1: { min: scales.y1.min, max: scales.y1.max } }
             : undefined),

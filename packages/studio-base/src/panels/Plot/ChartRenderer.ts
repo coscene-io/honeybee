@@ -573,19 +573,21 @@ export class ChartRenderer {
 
       const nextXScaleOption = this.#chartInstance.options.scales?.x;
       const nextYScaleOption = this.#chartInstance.options.scales?.y;
-      if (
-        nextXScaleOption &&
-        (nextXScaleOption.min !== prevXMin || nextXScaleOption.max !== prevXMax)
-      ) {
+      const xOptionChanged =
+        nextXScaleOption != undefined &&
+        (nextXScaleOption.min !== prevXMin || nextXScaleOption.max !== prevXMax);
+      const yOptionChanged =
+        nextYScaleOption != undefined &&
+        (nextYScaleOption.min !== prevYMin || nextYScaleOption.max !== prevYMax);
+      const lockOrthogonalEqualAxis =
+        this.#aspectRatioMode === "equal" && (xOptionChanged || yOptionChanged);
+      if (nextXScaleOption && (xOptionChanged || lockOrthogonalEqualAxis)) {
         this.#requestedXBounds = {
           min: typeof nextXScaleOption.min === "number" ? nextXScaleOption.min : undefined,
           max: typeof nextXScaleOption.max === "number" ? nextXScaleOption.max : undefined,
         };
       }
-      if (
-        nextYScaleOption &&
-        (nextYScaleOption.min !== prevYMin || nextYScaleOption.max !== prevYMax)
-      ) {
+      if (nextYScaleOption && (yOptionChanged || lockOrthogonalEqualAxis)) {
         this.#requestedYBounds = {
           min: typeof nextYScaleOption.min === "number" ? nextYScaleOption.min : undefined,
           max: typeof nextYScaleOption.max === "number" ? nextYScaleOption.max : undefined,

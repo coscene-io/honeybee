@@ -437,3 +437,79 @@ it("dims out-of-window XY points/segments and composes cleanly with hover highli
     expect(ptBg1Restored({ dataIndex: 1 })).toBe("rgba(245, 119, 77, 0.2)");
   });
 });
+
+it("keeps the orthogonal auto-ranged axis stable during single-axis pan in XY 1:1 equal mode", () => {
+  const diagonal = Array.from({ length: 11 }, (_, idx) => ({ x: idx, y: idx }));
+
+  // Repro A: landscape 600x400, auto Y, pure horizontal pan must not re-auto-range Y.
+  withChartRenderer(600, 400, (renderer) => {
+    renderer.updateDatasets([{ data: diagonal }]);
+    const initial = renderer.update({
+      type: "update",
+      aspectRatioMode: "equal",
+      xBounds: { min: 0, max: 10 },
+      yBounds: { min: undefined, max: undefined },
+    })!;
+
+    const base = {
+      boundingClientRect: new DOMRect(0, 0, 600, 400),
+      deltaX: 0,
+      deltaY: 0,
+      cancelable: false,
+    };
+    const panned = renderer.update({
+      type: "update",
+      interactionEvents: [
+        { ...base, type: "panstart", center: { x: 300, y: 200 }, deltaX: 0, deltaY: 0 },
+        { ...base, type: "panmove", deltaX: 200, deltaY: 0 },
+        { ...base, type: "panend", deltaX: 200, deltaY: 0 },
+      ],
+    })!;
+    const afterFollowupRender = renderer.update({ type: "update" })!;
+
+    expect(panned.x.min).toBeLessThan(initial.x.min);
+    expect(panned.y.min).toBeCloseTo(initial.y.min, 6);
+    expect(panned.y.max).toBeCloseTo(initial.y.max, 6);
+    expect(afterFollowupRender.y.min).toBeCloseTo(initial.y.min, 6);
+    expect(afterFollowupRender.y.max).toBeCloseTo(initial.y.max, 6);
+    const w = panned.chartArea.right - panned.chartArea.left;
+    const h = panned.chartArea.bottom - panned.chartArea.top;
+    expect((panned.x.max - panned.x.min) / w).toBeCloseTo((panned.y.max - panned.y.min) / h, 6);
+  });
+
+  // Repro B: portrait 400x600, auto X & auto Y, pure vertical pan must not re-auto-range X.
+  withChartRenderer(400, 600, (renderer) => {
+    renderer.updateDatasets([{ data: diagonal }]);
+    const initial = renderer.update({
+      type: "update",
+      aspectRatioMode: "equal",
+      xBounds: { min: undefined, max: undefined },
+      yBounds: { min: undefined, max: undefined },
+    })!;
+
+    const base = {
+      boundingClientRect: new DOMRect(0, 0, 400, 600),
+      deltaX: 0,
+      deltaY: 0,
+      cancelable: false,
+    };
+    const panned = renderer.update({
+      type: "update",
+      interactionEvents: [
+        { ...base, type: "panstart", center: { x: 200, y: 300 }, deltaX: 0, deltaY: 0 },
+        { ...base, type: "panmove", deltaX: 0, deltaY: 200 },
+        { ...base, type: "panend", deltaX: 0, deltaY: 200 },
+      ],
+    })!;
+    const afterFollowupRender = renderer.update({ type: "update" })!;
+
+    expect(panned.y.min).toBeGreaterThan(initial.y.min);
+    expect(panned.x.min).toBeCloseTo(initial.x.min, 6);
+    expect(panned.x.max).toBeCloseTo(initial.x.max, 6);
+    expect(afterFollowupRender.x.min).toBeCloseTo(initial.x.min, 6);
+    expect(afterFollowupRender.x.max).toBeCloseTo(initial.x.max, 6);
+    const w = panned.chartArea.right - panned.chartArea.left;
+    const h = panned.chartArea.bottom - panned.chartArea.top;
+    expect((panned.x.max - panned.x.min) / w).toBeCloseTo((panned.y.max - panned.y.min) / h, 6);
+  });
+});
