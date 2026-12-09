@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import { allocatePointBudgets } from "@foxglove/den/collection";
-import { compare } from "@foxglove/rostime";
+import { compare, subtract as subtractTime, toSec } from "@foxglove/rostime";
 import { Immutable, Time } from "@foxglove/studio";
 import {
   downsampleScatter,
@@ -32,10 +32,15 @@ import {
   normalizeCsvChunkSize,
   SeriesConfigKey,
   SeriesItem,
+  SyncedTimeWindow,
   Viewport,
 } from "./IDatasetsBuilder";
 import type { Dataset } from "../ChartRenderer";
-import { attachUnpackedDataAccessor, PackedDatasetWriter } from "../PackedDataset";
+import {
+  attachUnpackedDataAccessor,
+  PackedDatasetWriter,
+  PackedPointWindowState,
+} from "../PackedDataset";
 import { OriginalValue } from "../datum";
 
 export type { ValueItem } from "./CustomValueStore";
@@ -197,12 +202,14 @@ export class CustomDatasetsBuilderImpl {
 
     const preparedPlans = plans.map((plan) => {
       const bounds = getPlanBounds(this.#xValues, plan);
+      const yAxisID = plan.series.config.yAxisID ?? "y";
+      const requestedYBounds = yAxisID === "y1" ? viewport.bounds.y1 : viewport.bounds.y;
       const downsampleViewport = {
         width: Math.max(1, viewport.size.width),
         height: Math.max(1, viewport.size.height),
         bounds: {
           x: resolveBounds(viewport.bounds.x, bounds.x),
-          y: resolveBounds(viewport.bounds.y, bounds.y),
+          y: resolveBounds(requestedYBounds, bounds.y),
         },
       };
       const lineStats = plan.series.config.showLine
@@ -219,6 +226,7 @@ export class CustomDatasetsBuilderImpl {
       preparedPlans.map(({ budgetWeight }) => budgetWeight),
       MAX_POINTS,
     );
+    const timeHighlightWindow = viewport.timeHighlightWindow;
     const datasets: Dataset[] = [];
     for (let planIndex = 0; planIndex < preparedPlans.length; planIndex++) {
       const { plan, downsampleViewport, lineStats, budgetWeight } = preparedPlans[planIndex]!;
@@ -251,12 +259,22 @@ export class CustomDatasetsBuilderImpl {
         );
       }
 
-      const writer = new PackedDatasetWriter(indices.length);
+      const writer =
+        timeHighlightWindow != undefined
+          ? new PackedDatasetWriter(indices.length, { trackInWindow: true })
+          : new PackedDatasetWriter(indices.length);
       for (let outputIndex = 0; outputIndex < indices.length; outputIndex++) {
         const point = getPlanPoint(this.#xValues, plan, indices[outputIndex]!);
         const x = point.xStore.getValue(point.storeIndex);
         const y = point.yStore.getValue(point.storeIndex);
-        writer.set(outputIndex, x, y, point.yStore.getOriginalValue(point.storeIndex));
+        const originalValue = point.yStore.getOriginalValue(point.storeIndex);
+        if (timeHighlightWindow != undefined) {
+          const sampleTime = point.xStore.getReceiveTime(point.storeIndex);
+          const windowState = classifyTimeHighlightWindow(sampleTime, timeHighlightWindow);
+          writer.set(outputIndex, x, y, originalValue, windowState);
+        } else {
+          writer.set(outputIndex, x, y, originalValue);
+        }
       }
 
       datasets[series.config.configIndex] = attachUnpackedDataAccessor({
@@ -270,6 +288,7 @@ export class CustomDatasetsBuilderImpl {
           ? series.config.contrastColor
           : series.config.color,
         pointBorderColor: "transparent",
+        yAxisID: series.config.yAxisID ?? "y",
         packedData: writer.finish(),
       });
     }
@@ -964,6 +983,16 @@ function getLastReceiveTime(store: {
   getReceiveTime(index: number): ReturnType<CompactValueStore["getReceiveTime"]>;
 }) {
   return store.length > 0 ? store.getReceiveTime(store.length - 1) : undefined;
+}
+
+function classifyTimeHighlightWindow(
+  sampleTime: Immutable<Time>,
+  timeHighlightWindow: Immutable<SyncedTimeWindow>,
+): PackedPointWindowState {
+  const relSec = toSec(subtractTime(sampleTime, timeHighlightWindow.startTime));
+  return relSec >= timeHighlightWindow.bounds.min && relSec <= timeHighlightWindow.bounds.max
+    ? "inside"
+    : "outside";
 }
 
 function getPlanPoint(

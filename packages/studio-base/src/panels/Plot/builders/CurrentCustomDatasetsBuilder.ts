@@ -207,6 +207,7 @@ export class CurrentCustomDatasetsBuilder implements IDatasetsBuilder {
         pointHoverRadius: 3,
         pointBackgroundColor: item.showLine ? item.contrastColor : item.color,
         pointBorderColor: "transparent",
+        yAxisID: item.yAxisID ?? "y",
       };
 
       newSeries.set(item.key, existingSeries);
