@@ -18,7 +18,7 @@ import { createStore } from "zustand";
 import type { StoreApi } from "zustand";
 
 import Logger from "@foxglove/log";
-import { fromSec, subtract, toSec } from "@foxglove/rostime";
+import { fromSec, subtract, type Time, toSec } from "@foxglove/rostime";
 import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider, {
   type MockMessagePipelineProps,
@@ -1005,44 +1005,42 @@ describe("<EventsSyncAdapter />", () => {
     },
   );
 
-  it("snaps shortcut-created marks to nearby event boundaries when linked adjustment is enabled", async () => {
-    const setEventMarks = jest.fn<void, [TimelinePositionedEventMark[]]>();
+  it("snaps the first shortcut mark and keeps the second at the playhead with linked adjustment enabled", async () => {
+    const previous = makeEvent("events/first", 1, 1);
     const eventsStore = makeEventsStore({
-      events: [makeEvent("events/first", 1, 1)],
-      setEventMarks,
+      events: [previous],
+      setEventMarks: jest.fn(),
     });
     const timelineInteractionStore = makeTimelineInteractionStore();
-
-    render(
+    const pausePlayback = jest.fn();
+    const content = (currentTime: Time) => (
       <Wrapper
-        currentTime={{ sec: 1, nsec: 990_000_000 }}
+        currentTime={currentTime}
         eventsStore={eventsStore}
+        pipelineProps={{ pausePlayback }}
         timelineInteractionStore={timelineInteractionStore}
       >
         <EventsSyncAdapter />
-      </Wrapper>,
+      </Wrapper>
     );
-
-    act(() => {
-      document.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "1",
-          code: "Digit1",
-          altKey: true,
-          bubbles: true,
-        }),
-      );
+    const { rerender } = render(content({ sec: 1, nsec: 990_000_000 }));
+    const shortcut = { key: "1", code: "Digit1", altKey: true };
+    await act(async () => {
+      fireEvent.keyDown(document, shortcut);
     });
+    expect(eventsStore.getState().eventMarks[0]?.time).toEqual(previous.endTime);
+    expect(pausePlayback).not.toHaveBeenCalled();
 
-    await waitFor(() => {
-      expect(setEventMarks).toHaveBeenCalledTimes(1);
+    const endTime = { sec: 2, nsec: 50_000_000 };
+    rerender(content(endTime));
+    await act(async () => {
+      fireEvent.keyDown(document, shortcut);
     });
-    expect(setEventMarks).toHaveBeenCalledWith([
-      expect.objectContaining({
-        position: 0.2,
-        time: { sec: 2, nsec: 0 },
-      }),
+    expect(eventsStore.getState().eventMarks.map((mark) => mark.time)).toEqual([
+      previous.endTime,
+      endTime,
     ]);
+    expect(pausePlayback).toHaveBeenCalledTimes(1);
   });
 
   it("does not snap shortcut-created marks when linked adjustment is disabled", async () => {

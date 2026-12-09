@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { AutocompleteRenderOptionState, MenuItem } from "@mui/material";
+import { AutocompleteRenderOptionState } from "@mui/material";
 import { FzfResultItem } from "fzf";
 import { useMemo } from "react";
 import { FixedSizeList, ListChildComponentProps } from "react-window";
@@ -20,12 +20,30 @@ const Constants = Object.freeze({
 
 const useStyles = makeStyles()((theme) => ({
   item: {
+    fontFamily: theme.typography.body2.fontFamily,
+    fontSize: theme.typography.body2.fontSize,
+    fontWeight: theme.typography.body2.fontWeight,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "flex-start",
+    position: "relative",
+    boxSizing: "border-box",
+    whiteSpace: "nowrap",
     padding: 6,
     cursor: "pointer",
     minHeight: "100%",
     lineHeight: "calc(100% - 10px)",
     overflowWrap: "break-word",
     color: theme.palette.text.primary,
+
+    "&:hover, &.Mui-focused": {
+      backgroundColor: theme.palette.action.hover,
+    },
+
+    "&[aria-disabled='true']": {
+      opacity: theme.palette.action.disabledOpacity,
+      pointerEvents: "none",
+    },
 
     // re-establish the <mark /> styles because the autocomplete is in a Portal
     mark: {
@@ -41,7 +59,7 @@ const useStyles = makeStyles()((theme) => ({
 
 /** The type of each child component from the Autocomplete */
 export type ListboxAdapterChild = [
-  React.HTMLAttributes<HTMLLIElement>,
+  React.HTMLAttributes<HTMLLIElement> & { key?: React.Key },
   FzfResultItem,
   AutocompleteRenderOptionState,
 ];
@@ -55,10 +73,9 @@ export type ListboxAdapterChild = [
  */
 export const ReactWindowListboxAdapter = React.forwardRef<
   HTMLDivElement,
-  React.HTMLAttributes<HTMLElement>
+  React.HTMLAttributes<HTMLElement> & { ownerState?: unknown }
 >(function ListboxComponent(props, ref) {
-  const { children, ...other } = props;
-  const { className, ...rest } = other;
+  const { children, className, ownerState: _ownerState, ...rest } = props;
 
   const options = children as ListboxAdapterChild[];
 
@@ -114,22 +131,21 @@ function FixedSizeListRenderRow(props: ListChildComponentProps<ListboxAdapterChi
   };
 
   const [optProps, item, opt] = dataSet;
+  const { key: _key, className: optClassName, ...optionProps } = optProps;
   const itemValue = item.item;
 
   return (
     <div style={inlineStyle} key={itemValue}>
-      <MenuItem
-        {...optProps}
-        dense
-        component="span"
+      <span
+        {...optionProps}
         data-highlighted={opt.selected}
         data-testid="autocomplete-item"
-        className={cx(classes.item, {
+        className={cx(optClassName, classes.item, {
           [classes.itemHighlighted]: opt.selected,
         })}
       >
         <HighlightChars str={itemValue} indices={item.positions} />
-      </MenuItem>
+      </span>
     </div>
   );
 }
