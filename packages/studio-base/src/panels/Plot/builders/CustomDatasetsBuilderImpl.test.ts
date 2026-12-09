@@ -1312,6 +1312,15 @@ describe("CustomDatasetsBuilderImpl", () => {
       expect(datum.inWindow).toBe(expectedInWindow);
     }
 
+    const narrowWindow = lineBuilder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 2, max: 5 } },
+    }).datasetsByConfigIndex[0]!;
+    expect(narrowWindow.data.filter((datum) => datum.inWindow).map((datum) => datum.x)).toEqual([
+      2, 5,
+    ]);
+    expect(narrowWindow.data.length).toBeLessThanOrEqual(5_000);
+
     // 4. Over-budget scatter downsampling
     const scatterBuilder = new CustomDatasetsBuilderImpl();
     const scatterConfig = seriesItem("decimated-scatter", 0, { showLine: false });

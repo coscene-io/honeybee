@@ -244,6 +244,7 @@ export class CustomDatasetsBuilderImpl {
           lineStats!,
           budget,
           queryStats,
+          timeHighlightWindow,
         );
       } else if (plan.count <= budget) {
         indices = Array.from({ length: plan.count }, (_, index) => index);
@@ -1180,6 +1181,7 @@ function selectViewportLineIndices(
   stats: ViewportLineStats,
   budget: number,
   queryStats: CustomDatasetQueryStats,
+  timeWindow: Immutable<SyncedTimeWindow> | undefined,
 ): number[] {
   const { count: visibleCount, hasDiscontinuity } = stats;
   if (budget <= 0 || visibleCount <= 0) {
@@ -1194,7 +1196,9 @@ function selectViewportLineIndices(
   // A sampled finite pair can need one NaN sentinel between it. Reserving half the budget keeps
   // those sentinels within the same hard global limit.
   const samplingBudget = hasDiscontinuity ? Math.floor((budget + 1) / 2) : budget;
-  const bucketCount = Math.max(1, Math.floor(samplingBudget / 6));
+  // Leave room for the highlighted segment's endpoints alongside the geometry extrema.
+  const pointsPerBucket = timeWindow == undefined ? 6 : 8;
+  const bucketCount = Math.max(1, Math.floor(samplingBudget / pointsPerBucket));
   const buckets = new Array<LineSampleBucket | undefined>(bucketCount);
   let visibleOrdinal = 0;
   forEachViewportLineIndex(
@@ -1243,23 +1247,27 @@ function selectViewportLineIndices(
           bucket.maxYValue = y;
         }
       }
+      if (
+        timeWindow != undefined &&
+        classifyTimeHighlightWindow(point.xStore.getReceiveTime(point.storeIndex), timeWindow) ===
+          "inside"
+      ) {
+        bucket.firstInWindow ??= index;
+        bucket.lastInWindow = index;
+      }
       visibleOrdinal++;
     },
     queryStats,
   );
-
-  if (samplingBudget < 6) {
-    const bucket = buckets[0];
-    const indices = bucket ? selectSmallBudgetBucketIndices(bucket, samplingBudget) : [];
-    return preserveLineDiscontinuities(xValues, plan, indices, queryStats);
-  }
 
   const result: number[] = [];
   for (const bucket of buckets) {
     if (!bucket) {
       continue;
     }
-    const bucketIndices = [
+    const candidates = [
+      bucket.firstInWindow,
+      bucket.lastInWindow,
       bucket.first,
       bucket.last,
       bucket.minX,
@@ -1267,17 +1275,24 @@ function selectViewportLineIndices(
       bucket.minY,
       bucket.maxY,
     ];
-    bucketIndices.sort((left, right) => left - right);
-    for (const index of bucketIndices) {
-      if (result[result.length - 1] !== index) {
-        result.push(index);
+    const bucketIndices: number[] = [];
+    for (const index of candidates) {
+      if (index != undefined && !bucketIndices.includes(index)) {
+        bucketIndices.push(index);
+        if (bucketIndices.length === samplingBudget) {
+          break;
+        }
       }
     }
+    bucketIndices.sort((left, right) => left - right);
+    result.push(...bucketIndices);
   }
   return preserveLineDiscontinuities(xValues, plan, result, queryStats);
 }
 
 type LineSampleBucket = {
+  firstInWindow?: number;
+  lastInWindow?: number;
   first: number;
   last: number;
   minX: number;
@@ -1289,18 +1304,6 @@ type LineSampleBucket = {
   minYValue: number;
   maxYValue: number;
 };
-
-function selectSmallBudgetBucketIndices(bucket: LineSampleBucket, budget: number): number[] {
-  const priority = [bucket.first, bucket.last, bucket.minX, bucket.maxX, bucket.minY, bucket.maxY];
-  const selected = new Set<number>();
-  for (const index of priority) {
-    selected.add(index);
-    if (selected.size === budget) {
-      break;
-    }
-  }
-  return [...selected].sort((left, right) => left - right);
-}
 
 function forEachViewportLineIndex(
   xValues: { current: CompactNumericStore; full: CompactNumericStore },
