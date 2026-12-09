@@ -22,6 +22,13 @@ export const MINIMUM_PIXEL_DISTANCE = 3;
 
 type IntervalItem = { xPixel: number; yPixel: number; label: string | undefined; index: number };
 
+export type DownsampleInterpolation = "linear" | "step";
+
+export type DownsampleOptions = {
+  maxPoints?: number;
+  interpolation?: DownsampleInterpolation;
+};
+
 // Contains the state of an ongoing downsample operation.
 export type DownsampleState = {
   // The input to continueDownsample is an Iterable<Point> that produces only
@@ -34,11 +41,75 @@ export type DownsampleState = {
   cursor: number;
   pixelPerXValue: number;
   pixelPerYValue: number;
+  interpolation: DownsampleInterpolation;
   intFirst: IntervalItem | undefined;
   intLast: IntervalItem | undefined;
   intMin: IntervalItem | undefined;
   intMax: IntervalItem | undefined;
 };
+
+function resolveDownsampleOptions(maxPointsOrOptions?: number | DownsampleOptions): {
+  maxPoints: number | undefined;
+  interpolation: DownsampleInterpolation;
+} {
+  if (typeof maxPointsOrOptions === "number") {
+    return { maxPoints: maxPointsOrOptions, interpolation: "linear" };
+  }
+  return {
+    maxPoints: maxPointsOrOptions?.maxPoints,
+    interpolation: maxPointsOrOptions?.interpolation ?? "linear",
+  };
+}
+
+function collectIntervalCloseIndices(
+  state: Pick<DownsampleState, "interpolation" | "intFirst" | "intLast" | "intMin" | "intMax">,
+): number[] {
+  const { interpolation, intMin, intMax, intLast, intFirst } = state;
+  const indices: number[] = [];
+
+  if (interpolation === "step") {
+    // Under stepped ("before") rendering, omitting intLast when intFirst.yPixel === intLast.yPixel
+    // drops flat-plateau endpoints (including viewport boundaries) and causes intra-interval spikes
+    // that return to intFirst.yPixel to hold the wrong plateau height into the next interval.
+    // Preserving intMin/intMax by index (rather than yPixel !== intLast.yPixel) also keeps the
+    // first sample of an intra-interval step transition instead of shifting the edge to intLast.
+    if (intMin && intMin.index !== intFirst?.index && intMin.index !== intLast?.index) {
+      indices.push(intMin.index);
+    }
+
+    if (
+      intMax &&
+      intMax.index !== intFirst?.index &&
+      intMax.index !== intLast?.index &&
+      intMax.index !== intMin?.index
+    ) {
+      indices.push(intMax.index);
+    }
+
+    if (intLast && intLast.index !== intFirst?.index) {
+      indices.push(intLast.index);
+    }
+
+    return indices;
+  }
+
+  // add the min value from previous interval if it doesn't match the first or last of that interval
+  if (intMin && intMin.yPixel !== intFirst?.yPixel && intMin.yPixel !== intLast?.yPixel) {
+    indices.push(intMin.index);
+  }
+
+  // add the max value from previous interval if it doesn't match the first or last of that interval
+  if (intMax && intMax.yPixel !== intFirst?.yPixel && intMax.yPixel !== intLast?.yPixel) {
+    indices.push(intMax.index);
+  }
+
+  // add the last value if it doesn't match the first
+  if (intLast && intFirst?.yPixel !== intLast.yPixel) {
+    indices.push(intLast.index);
+  }
+
+  return indices;
+}
 
 /**
  * Calculate the size of the intervals the downsampling operation should use,
@@ -71,9 +142,13 @@ export function calculateIntervals(
 
 /**
  * Initialize a stateful downsampling operation with a fixed viewport and
- * maximum number of points.
+ * maximum number of points (or options including interpolation mode).
  */
-export function initDownsample(view: PlotViewport, maxPoints?: number): DownsampleState {
+export function initDownsample(
+  view: PlotViewport,
+  maxPointsOrOptions?: number | DownsampleOptions,
+): DownsampleState {
+  const { maxPoints, interpolation } = resolveDownsampleOptions(maxPointsOrOptions);
   const { pixelPerXValue, pixelPerYValue } = calculateIntervals(
     view,
     POINTS_PER_INTERVAL,
@@ -83,6 +158,7 @@ export function initDownsample(view: PlotViewport, maxPoints?: number): Downsamp
   return {
     pixelPerXValue,
     pixelPerYValue,
+    interpolation,
     cursor: 0,
     intFirst: undefined,
     intLast: undefined,
@@ -96,26 +172,8 @@ export function initDownsample(view: PlotViewport, maxPoints?: number): Downsamp
  * interval produced.
  */
 export function finishDownsample(state: DownsampleState): number[] {
-  const indices = [];
-  const { intMin, intMax, intLast, intFirst } = state;
-
-  // add the min value from previous interval if it doesn't match the first or last of that interval
-  if (intMin && intMin.yPixel !== intFirst?.yPixel && intMin.yPixel !== intLast?.yPixel) {
-    indices.push(intMin.index);
-  }
-
-  // add the max value from previous interval if it doesn't match the first or last of that interval
-  if (intMax && intMax.yPixel !== intFirst?.yPixel && intMax.yPixel !== intLast?.yPixel) {
-    indices.push(intMax.index);
-  }
-
-  // add the last value if it doesn't match the first
-  if (intLast && intFirst?.yPixel !== intLast.yPixel) {
-    indices.push(intLast.index);
-  }
-
   // Ensure that the indices are in the same order they appeared in the dataset
-  return indices.sort((a, b) => a - b);
+  return collectIntervalCloseIndices(state).sort((a, b) => a - b);
 }
 
 /**
@@ -128,7 +186,7 @@ export function continueDownsample(
   points: Iterable<Point>,
   state: DownsampleState,
 ): [number[], DownsampleState] {
-  const { pixelPerXValue, pixelPerYValue, cursor } = state;
+  const { pixelPerXValue, pixelPerYValue, interpolation, cursor } = state;
   let { intFirst, intLast, intMin, intMax } = state;
 
   const indices: number[] = [];
@@ -147,23 +205,15 @@ export function continueDownsample(
     // interval has ended, we determine whether to write additional points for min/max/last. Always
     // create a new interval when encountering a new label to preserve the transition from one label to another
     if (intFirst?.xPixel !== x || (intLast?.label != undefined && intLast.label !== datum.label)) {
-      // add the min value from previous interval if it doesn't match the first or last of that interval
-      const newPoints: number[] = [];
-      if (intMin && intMin.yPixel !== intFirst?.yPixel && intMin.yPixel !== intLast?.yPixel) {
-        newPoints.push(intMin.index);
-      }
+      const newPoints = collectIntervalCloseIndices({
+        interpolation,
+        intFirst,
+        intLast,
+        intMin,
+        intMax,
+      });
 
-      // add the max value from previous interval if it doesn't match the first or last of that interval
-      if (intMax && intMax.yPixel !== intFirst?.yPixel && intMax.yPixel !== intLast?.yPixel) {
-        newPoints.push(intMax.index);
-      }
-
-      // add the last value if it doesn't match the first
-      if (intLast && intFirst?.yPixel !== intLast.yPixel) {
-        newPoints.push(intLast.index);
-      }
-
-      // always add the first datum of an new interval
+      // always add the first datum of a new interval
       newPoints.push(index);
 
       indices.push(...newPoints.sort((a, b) => a - b));
@@ -237,9 +287,9 @@ export function continueDownsample(
 export function downsampleTimeseries(
   points: Iterable<Point>,
   view: PlotViewport,
-  maxPoints?: number,
+  maxPointsOrOptions?: number | DownsampleOptions,
 ): number[] {
-  const [indices, state] = continueDownsample(points, initDownsample(view, maxPoints));
+  const [indices, state] = continueDownsample(points, initDownsample(view, maxPointsOrOptions));
   return [...indices, ...finishDownsample(state)];
 }
 

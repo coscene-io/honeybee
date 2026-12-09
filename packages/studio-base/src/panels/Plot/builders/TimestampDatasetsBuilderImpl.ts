@@ -39,6 +39,7 @@ import {
   getPackedDatasetTransferables,
   PackedDatasetWriter,
 } from "../PackedDataset";
+import type { PlotInterpolation, PlotYAxisID } from "../config";
 import { Datum, OriginalValue } from "../datum";
 import { splitTimeSeriesFunctionChain, type TimeSeriesName } from "../splitTimeSeriesFunctionChain";
 
@@ -912,6 +913,8 @@ function isCanonicalNonnegativeTime(value: Immutable<Time>): boolean {
 
 type WindowPlan = {
   series: Series;
+  interpolation: PlotInterpolation;
+  yAxisID: PlotYAxisID;
   start: number;
   end: number;
   count: number;
@@ -1111,6 +1114,8 @@ export class TimestampDatasetsBuilderImpl {
           ? series.config.contrastColor
           : series.config.color,
         pointBorderColor: "transparent",
+        yAxisID: plan.yAxisID,
+        ...(plan.interpolation === "step" ? { stepped: "before" as const } : undefined),
         packedData,
       });
       datasets[series.config.configIndex] = dataset;
@@ -1413,15 +1418,19 @@ export class TimestampDatasetsBuilderImpl {
     // window so drag frames inside one grid cell reuse the incremental caches. Scatter series
     // have no incremental cache — a larger window only adds scan cost — so they keep exact
     // bounds. The chart still clips to the exact interactive bounds at draw time.
+    const interpolation: PlotInterpolation =
+      series.config.interpolation === "step" ? "step" : "linear";
+    const yAxisID: PlotYAxisID = series.config.yAxisID === "y1" ? "y1" : "y";
     const alignForCacheReuse =
       viewport.following === true || (viewport.interactive === true && series.config.showLine);
     const queryXBounds = alignForCacheReuse
       ? alignQueryBounds(viewport.bounds.x)
       : viewport.bounds.x;
+    const configuredYBounds = yAxisID === "y1" ? viewport.bounds.y1 : viewport.bounds.y;
     const queryYBounds =
       viewport.interactive === true && series.config.showLine
-        ? alignQueryBounds(viewport.bounds.y)
-        : viewport.bounds.y;
+        ? alignQueryBounds(configuredYBounds)
+        : configuredYBounds;
     const minimumX = queryXBounds?.min;
     const maximumX = queryXBounds?.max;
     if (minimumX != undefined && Number.isFinite(minimumX)) {
@@ -1455,6 +1464,8 @@ export class TimestampDatasetsBuilderImpl {
     }
     return {
       series,
+      interpolation,
+      yAxisID,
       start,
       end,
       count: Math.max(0, end - start),
@@ -1534,6 +1545,8 @@ export class TimestampDatasetsBuilderImpl {
       maximumDataPoints,
       width,
       height,
+      plan.interpolation,
+      plan.yAxisID,
       bounds.x.min,
       bounds.x.max,
       bounds.y.min,
@@ -1551,7 +1564,10 @@ export class TimestampDatasetsBuilderImpl {
           prefixRevision: plan.series.prefixRevision,
           processedEnd: plan.start,
           indices: [],
-          state: initDownsample(plan.downsampleViewport, maximumDataPoints),
+          state: initDownsample(plan.downsampleViewport, {
+            maxPoints: maximumDataPoints,
+            interpolation: plan.interpolation,
+          }),
         };
     if (!cacheIsValid) {
       plan.series.downsampleCache = cache;

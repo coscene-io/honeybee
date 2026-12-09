@@ -25,7 +25,9 @@ import { restoreUnpackedDataAccessor } from "../PackedDataset";
 function makeSeries(
   key: string,
   configIndex: number,
-  options: Partial<Pick<SeriesItem, "enabled" | "showLine" | "timestampMethod">> & {
+  options: Partial<
+    Pick<SeriesItem, "enabled" | "interpolation" | "showLine" | "timestampMethod" | "yAxisID">
+  > & {
     path?: string;
   } = {},
 ): SeriesItem {
@@ -46,6 +48,8 @@ function makeSeries(
     showLine: options.showLine ?? true,
     lineSize: 1,
     enabled: options.enabled ?? true,
+    ...(options.interpolation != undefined ? { interpolation: options.interpolation } : undefined),
+    ...(options.yAxisID != undefined ? { yAxisID: options.yAxisID } : undefined),
   };
 }
 
@@ -73,10 +77,15 @@ function append(
 function viewport(
   x: { min?: number; max?: number } = {},
   size: { width: number; height: number } = { width: 1_000, height: 1_000 },
-  options: { following?: boolean; interactive?: boolean; y?: { min?: number; max?: number } } = {},
+  options: {
+    following?: boolean;
+    interactive?: boolean;
+    y?: { min?: number; max?: number };
+    y1?: { min?: number; max?: number };
+  } = {},
 ): Viewport {
   return {
-    bounds: { x, y: options.y },
+    bounds: { x, y: options.y, y1: options.y1 },
     size,
     following: options.following,
     interactive: options.interactive,
@@ -1270,5 +1279,256 @@ describe("TimestampDatasetsBuilderImpl", () => {
       { configIndex: 0, x: 1, y: 10, value: 10 },
       { configIndex: 1, x: 1, y: 2, value: 2 },
     ]);
+  });
+
+  it("sets stepped: 'before' only for step interpolation and passes through yAxisID", () => {
+    const impl = new TimestampDatasetsBuilderImpl();
+    const defaultSeries = makeSeries("default", 0);
+    const linearSeries = makeSeries("linear", 1, { interpolation: "linear", yAxisID: "y" });
+    const stepSeries = makeSeries("step", 2, { interpolation: "step", yAxisID: "y1" });
+    impl.applyActions([
+      updateSeries([defaultSeries, linearSeries, stepSeries]),
+      append("append-full", defaultSeries, [makeItem(0, 1), makeItem(1, 2)]),
+      append("append-full", linearSeries, [makeItem(0, 1), makeItem(1, 2)]),
+      append("append-full", stepSeries, [makeItem(0, 1), makeItem(1, 2)]),
+    ]);
+
+    const result = impl.getViewportDatasets(viewport());
+    const transferables = collectTransferableBuffers(result);
+    const cloned = structuredClone(result, { transfer: transferables });
+    cloned.forEach(restoreUnpackedDataAccessor);
+
+    expect(cloned[0]?.yAxisID).toBe("y");
+    expect(cloned[0]?.stepped).toBeUndefined();
+    expect("stepped" in cloned[0]!).toBe(false);
+
+    expect(cloned[1]?.yAxisID).toBe("y");
+    expect(cloned[1]?.stepped).toBeUndefined();
+    expect("stepped" in cloned[1]!).toBe(false);
+
+    expect(cloned[2]?.yAxisID).toBe("y1");
+    expect(cloned[2]?.stepped).toBe("before");
+  });
+
+  it("preserves flat-plateau endpoints and viewport boundary neighbors under stepped downsampling", () => {
+    const linearImpl = new TimestampDatasetsBuilderImpl();
+    const stepImpl = new TimestampDatasetsBuilderImpl();
+    const linearSeries = makeSeries("plateau", 0, { interpolation: "linear" });
+    const stepSeries = makeSeries("plateau", 0, { interpolation: "step" });
+
+    // 400 samples across x=[0..399], flat at y=10 up to x=199, stepping to y=80 at x=200..399.
+    const items = Array.from({ length: 400 }, (_, x) => makeItem(x, x < 200 ? 10 : 80));
+    linearImpl.applyActions([
+      updateSeries([linearSeries]),
+      append("append-full", linearSeries, items),
+    ]);
+    stepImpl.applyActions([updateSeries([stepSeries]), append("append-full", stepSeries, items)]);
+
+    // Visible x window [50.5, 349.5] on width=30 (10 buckets => 30 x-units per bucket):
+    // lowerBound - 1 is x=50, upperBound is x=350 (inside a flat trailing bucket at y=80).
+    const view = viewport(
+      { min: 50.5, max: 349.5 },
+      { width: 30, height: 100 },
+      { y: { min: 0, max: 100 } },
+    );
+
+    const linearData = linearImpl.getViewportDatasets(view)[0]!.data;
+    const stepData = stepImpl.getViewportDatasets(view)[0]!.data;
+
+    // Both keep the left viewport neighbor (lowerBound - 1 = 50).
+    expect(linearData[0]).toEqual({ x: 50, y: 10, value: 10 });
+    expect(stepData[0]).toEqual({ x: 50, y: 10, value: 10 });
+
+    // Linear mode drops the trailing flat bucket's intLast (x=350, upperBound); step mode preserves it.
+    expect(linearData.at(-1)?.x).toBeLessThan(350);
+    expect(stepData.at(-1)).toEqual({ x: 350, y: 80, value: 80 });
+
+    // The exact step transition point (x=200, y=80) is preserved in step mode without shifting.
+    const firstHighIndex = stepData.findIndex((datum) => datum.y === 80);
+    expect(firstHighIndex).toBeGreaterThan(0);
+    expect(stepData[firstHighIndex]).toEqual({ x: 200, y: 80, value: 80 });
+    expect(stepData[firstHighIndex - 1]?.y).toBe(10);
+  });
+
+  it("keeps combined stepped line series within the global point budget", () => {
+    const impl = new TimestampDatasetsBuilderImpl();
+    const first = makeSeries("step-first", 0, { interpolation: "step" });
+    const second = makeSeries("step-second", 1, { interpolation: "step" });
+    const items = Array.from({ length: 20_000 }, (_, x) =>
+      makeItem(x, Math.floor(x / 50) % 2 === 0 ? 0 : 10),
+    );
+    impl.applyActions([
+      updateSeries([first, second]),
+      append("append-full", first, items),
+      append("append-full", second, items),
+    ]);
+
+    const datasets = impl.getViewportDatasets(
+      viewport({ min: 0, max: 20_000 }, { width: 10_000, height: 1_000 }),
+    );
+    const totalPoints = datasets.reduce((sum, dataset) => sum + dataset.data.length, 0);
+
+    expect(totalPoints).toBeGreaterThan(0);
+    expect(totalPoints).toBeLessThanOrEqual(MAX_POINTS);
+  });
+
+  it("invalidates downsampleCache cleanly when toggling linear <-> step or y <-> y1", () => {
+    let visited = 0;
+    const impl = new TimestampDatasetsBuilderImpl({
+      onDownsamplePointVisited: () => visited++,
+    });
+    const baseLinear = makeSeries("toggle", 0, { interpolation: "linear", yAxisID: "y" });
+    const baseStep = makeSeries("toggle", 0, { interpolation: "step", yAxisID: "y" });
+    const secondaryStep = makeSeries("toggle", 0, { interpolation: "step", yAxisID: "y1" });
+
+    // Flat plateau with a step transition so linear and step downsampling produce distinct outputs.
+    const items = Array.from({ length: 400 }, (_, x) => makeItem(x, x < 200 ? 10 : 80));
+    impl.applyActions([updateSeries([baseLinear]), append("append-full", baseLinear, items)]);
+
+    const view = viewport(
+      { min: 0, max: 399 },
+      { width: 30, height: 100 },
+      { y: { min: 0, max: 100 }, y1: { min: 0, max: 100 } },
+    );
+
+    const linearDataset = impl.getViewportDatasets(view)[0]!;
+    expect(visited).toBe(400);
+    expect(linearDataset.stepped).toBeUndefined();
+    expect(linearDataset.yAxisID).toBe("y");
+
+    // Repeated call with identical config hits the cache.
+    visited = 0;
+    impl.getViewportDatasets(view);
+    expect(visited).toBe(0);
+
+    // Toggling linear -> step invalidates the cache and returns stepped points.
+    visited = 0;
+    impl.applyAction(updateSeries([baseStep]));
+    const stepDataset = impl.getViewportDatasets(view)[0]!;
+    expect(visited).toBe(400);
+    expect(stepDataset.stepped).toBe("before");
+    expect(stepDataset.data.at(-1)?.x).toBe(399);
+    expect(stepDataset.data.length).toBeGreaterThan(linearDataset.data.length);
+
+    // Toggling y -> y1 invalidates the cache even when y and y1 bounds are equal.
+    visited = 0;
+    impl.applyAction(updateSeries([secondaryStep]));
+    const y1Dataset = impl.getViewportDatasets(view)[0]!;
+    expect(visited).toBe(400);
+    expect(y1Dataset.yAxisID).toBe("y1");
+    expect(y1Dataset.stepped).toBe("before");
+
+    // Toggling back to linear invalidates the cache and omits stepped.
+    visited = 0;
+    impl.applyAction(updateSeries([baseLinear]));
+    const backToLinearDataset = impl.getViewportDatasets(view)[0]!;
+    expect(visited).toBe(400);
+    expect(backToLinearDataset.stepped).toBeUndefined();
+    expect("stepped" in backToLinearDataset).toBe(false);
+    expect(backToLinearDataset.yAxisID).toBe("y");
+    expect(backToLinearDataset.data).toEqual(linearDataset.data);
+  });
+
+  it("uses viewport.bounds.y1 for y1 line and scatter downsampling and falls back to extrema when y1 bounds are undefined", () => {
+    const impl = new TimestampDatasetsBuilderImpl();
+    const primaryLine = makeSeries("primary-line", 0, { yAxisID: "y" });
+    const secondaryLine = makeSeries("secondary-line", 1, { yAxisID: "y1" });
+    const secondaryScatter = makeSeries("secondary-scatter", 2, {
+      yAxisID: "y1",
+      showLine: false,
+    });
+
+    // Small-amplitude oscillation in [0, 1]: collapses to a single pixel under bounds.y=[0, 100_000],
+    // but spans the full 100px height under bounds.y1=[0, 1] (or auto-ranged extrema).
+    const items = Array.from({ length: 400 }, (_, x) => makeItem(x, x % 4 === 1 ? 1 : 0));
+    impl.applyActions([
+      updateSeries([primaryLine, secondaryLine, secondaryScatter]),
+      append("append-full", primaryLine, items),
+      append("append-full", secondaryLine, items),
+      append("append-full", secondaryScatter, items),
+    ]);
+
+    const dualView = viewport(
+      { min: 0, max: 399 },
+      { width: 30, height: 100 },
+      { y: { min: 0, max: 100_000 }, y1: { min: 0, max: 1 } },
+    );
+    const dualDatasets = impl.getViewportDatasets(dualView);
+
+    // Primary line is quantized against bounds.y=[0, 100_000], so every y in [0, 1] maps to yPixel=0.
+    expect(dualDatasets[0]?.yAxisID).toBe("y");
+    expect(dualDatasets[0]?.data.every((datum) => datum.y === 0)).toBe(true);
+
+    // Secondary line uses bounds.y1=[0, 1], preserving every y=1 peak across intervals.
+    expect(dualDatasets[1]?.yAxisID).toBe("y1");
+    expect(dualDatasets[1]?.data.some((datum) => datum.y === 1)).toBe(true);
+    expect(dualDatasets[1]?.data.some((datum) => datum.y === 0)).toBe(true);
+
+    // Secondary scatter also uses bounds.y1=[0, 1], preserving both y=0 and y=1 rows.
+    expect(dualDatasets[2]?.yAxisID).toBe("y1");
+    expect(dualDatasets[2]?.data.some((datum) => datum.y === 1)).toBe(true);
+    expect(dualDatasets[2]?.data.some((datum) => datum.y === 0)).toBe(true);
+
+    // When bounds.y1 is undefined, y1 falls back to its own extrema instead of viewport.bounds.y.
+    const autoY1View = viewport(
+      { min: 0, max: 399 },
+      { width: 30, height: 100 },
+      { y: { min: 0, max: 100_000 } },
+    );
+    const autoY1Datasets = impl.getViewportDatasets(autoY1View);
+    expect(autoY1Datasets[1]?.data.some((datum) => datum.y === 1)).toBe(true);
+    expect(autoY1Datasets[1]?.data.some((datum) => datum.y === 0)).toBe(true);
+  });
+
+  it("isolates downsampleCache across y and y1 bound updates and aligns interactive y1 bounds", () => {
+    let visited = 0;
+    const impl = new TimestampDatasetsBuilderImpl({
+      onDownsamplePointVisited: () => visited++,
+    });
+    const secondary = makeSeries("y1-cache", 0, { yAxisID: "y1" });
+    const items = Array.from({ length: 1_000 }, (_, x) => makeItem(x, Math.sin(x / 10)));
+    impl.applyActions([updateSeries([secondary]), append("append-full", secondary, items)]);
+
+    impl.getViewportDatasets(
+      viewport(
+        { min: 0, max: 999 },
+        { width: 100, height: 100 },
+        { interactive: true, y: { min: -10, max: 10 }, y1: { min: -1, max: 1 } },
+      ),
+    );
+    expect(visited).toBe(1_000);
+
+    // Changing only primary y bounds must not invalidate the y1 series cache.
+    visited = 0;
+    impl.getViewportDatasets(
+      viewport(
+        { min: 0, max: 999 },
+        { width: 100, height: 100 },
+        { interactive: true, y: { min: -500, max: 500 }, y1: { min: -1, max: 1 } },
+      ),
+    );
+    expect(visited).toBe(0);
+
+    // Small interactive y1 pan within the aligned grid cell reuses the cache.
+    visited = 0;
+    impl.getViewportDatasets(
+      viewport(
+        { min: 0, max: 999 },
+        { width: 100, height: 100 },
+        { interactive: true, y: { min: -500, max: 500 }, y1: { min: -0.99, max: 1.01 } },
+      ),
+    );
+    expect(visited).toBe(0);
+
+    // Large y1 bound change invalidates the cache.
+    visited = 0;
+    impl.getViewportDatasets(
+      viewport(
+        { min: 0, max: 999 },
+        { width: 100, height: 100 },
+        { interactive: true, y: { min: -500, max: 500 }, y1: { min: -100, max: 100 } },
+      ),
+    );
+    expect(visited).toBe(1_000);
   });
 });
