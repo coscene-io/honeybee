@@ -102,6 +102,7 @@ import {
   formatMeasurementNumber,
   MeasurementPoint,
   nextMeasurementPoints,
+  resolveMeasurementPath,
 } from "./plotMeasurement";
 import {
   planPlotSubscriptions,
@@ -247,12 +248,22 @@ export function Plot(props: Props): React.JSX.Element {
   boxZoomDragRef.current = boxZoomDrag;
   const panRecognizerRef = useRef<PanRecognizer | undefined>(undefined);
 
+  const { globalVariables } = useGlobalVariables();
   const measurementXPath = isXYMode ? xAxisPath?.value : undefined;
+  const measurementPaths = useDeepMemo(
+    useMemo(
+      () => [
+        resolveMeasurementPath(measurementXPath ?? "", globalVariables),
+        ...series.map((path) => resolveMeasurementPath(path.value, globalVariables)),
+      ],
+      [globalVariables, measurementXPath, series],
+    ),
+  );
   useEffect(() => {
     // Both coordinates and stored config indices belong to the paths that were measured.
     measurementRevision.current++;
     setMeasurementPoints((points) => (points.length ? [] : points));
-  }, [measurementXPath, playerId, series, xAxisMode]);
+  }, [measurementPaths, playerId, series, xAxisMode]);
 
   useEffect(() => {
     return () => {
@@ -489,8 +500,6 @@ export function Plot(props: Props): React.JSX.Element {
     useCallback(({ seekPlayback }: MessagePipelineContext) => seekPlayback == undefined, []),
   );
   const subscribeMessagePipeline = useMessagePipelineSubscribe();
-
-  const { globalVariables } = useGlobalVariables();
 
   useEffect(() => {
     coordinator?.handleConfig(config, theme.palette.mode, globalVariables);

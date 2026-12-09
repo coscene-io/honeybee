@@ -5,13 +5,23 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { parseMessagePath } from "@foxglove/message-path";
 import { isTime, toSec } from "@foxglove/rostime";
 import { Immutable } from "@foxglove/studio";
+import { stringifyMessagePath } from "@foxglove/studio-base/components/MessagePathSyntax/stringifyRosPath";
+import { fillInGlobalVariablesInPath } from "@foxglove/studio-base/components/MessagePathSyntax/useCachedGetMessagePathDataItems";
+import type { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
 
 import type { ChartScales, Scale } from "./ChartRenderer";
 import { PlotPath, PlotYAxisID, resolvePlotPathYAxisID } from "./config";
 import type { OriginalValue } from "./datum";
 import { xValueToPixel, yValueToPixel } from "./plotInteraction";
+
+/** Use the same resolved path as the dataset when deciding whether a measurement is still valid. */
+export function resolveMeasurementPath(path: string, variables: GlobalVariables): string {
+  const parsed = path.includes("$") ? parseMessagePath(path) : undefined;
+  return parsed ? stringifyMessagePath(fillInGlobalVariablesInPath(parsed, variables)) : path;
+}
 
 export type MeasurementPoint = {
   x: number;

@@ -29,9 +29,18 @@ import {
   MeasurementPoint,
   nextMeasurementPoints,
   projectMeasurementPoint,
+  resolveMeasurementPath,
   resolveMeasurementPointYAxisID,
   resolveMeasurementYScale,
 } from "./plotMeasurement";
+
+it("invalidates a measurement only when its raw or resolved coordinate path changes", () => {
+  const path = "/wheel.speed.@mul($scale)";
+  const original = resolveMeasurementPath(path, { scale: 1 });
+  expect(resolveMeasurementPath(path, { scale: 1, unrelated: 2 })).toBe(original);
+  expect(resolveMeasurementPath(path, { scale: 10 })).not.toBe(original);
+  expect(resolveMeasurementPath("/p.x", {})).not.toBe(resolveMeasurementPath("/p.z", {}));
+});
 
 const DUAL_Y_SCALES: ChartScales = {
   x: { min: 0, max: 10, left: 50, right: 450, top: 220, bottom: 250 },
