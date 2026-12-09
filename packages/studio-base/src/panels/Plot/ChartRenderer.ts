@@ -5,7 +5,15 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Chart, ChartDataset, ChartOptions, Ticks } from "chart.js";
+import {
+  Chart,
+  ChartDataset,
+  ChartOptions,
+  Color,
+  ScriptableContext,
+  ScriptableLineSegmentContext,
+  Ticks,
+} from "chart.js";
 import { AnnotationOptions } from "chartjs-plugin-annotation";
 import EventEmitter from "eventemitter3";
 
@@ -17,7 +25,18 @@ import { Bounds1D } from "@foxglove/studio-base/types/Bounds";
 import { maybeCast } from "@foxglove/studio-base/util/maybeCast";
 
 import { PackedDatasetData, unpackPackedDatasetData } from "./PackedDataset";
+import type { PlotAspectRatioMode, PlotYAxisID } from "./config";
 import { OriginalValue } from "./datum";
+import {
+  computeEqualAspectBounds,
+  computeEqualAspectPanBounds,
+  computeEqualAspectWheelZoomBounds,
+  computeScaleWheelZoomBounds,
+  pixelToXValue,
+  pixelToYValue,
+  resolveWheelZoomFactor,
+  WheelZoomYAxisTarget,
+} from "./plotInteraction";
 
 // Define fontMonospace locally to avoid importing @foxglove/theme which includes React dependencies
 // that cannot be loaded in a Worker context
@@ -65,6 +84,10 @@ type MouseBase = BaseInteractionEvent & {
 type WheelInteractionEvent = {
   type: "wheel";
   zoomMode?: ZoomMode;
+  /** Target Y-axis scale(s) for wheel zoom (`"none" | "y" | "y1" | "both"`). */
+  yAxisTarget?: WheelZoomYAxisTarget;
+  /** When true, zoom X and primary Y uniformly around the cursor preserving 1:1 ratio. */
+  lockAspectRatio?: boolean;
 } & BaseInteractionEvent &
   MouseBase;
 type PanStartInteractionEvent = { type: "panstart" } & BaseInteractionEvent & {
@@ -92,6 +115,8 @@ export type HoverElement = {
   configIndex: number;
   /** Euclidean pixel distance from the queried cursor coordinate to this element. */
   distancePx?: number;
+  /** Y-axis scale this hit dataset belongs to. */
+  yAxisID?: PlotYAxisID;
 };
 
 export type Size = { width: number; height: number };
@@ -101,10 +126,16 @@ export type UpdateAction = {
   size?: { width: number; height: number };
   showXAxisLabels?: boolean;
   showYAxisLabels?: boolean;
+  /** Whether the secondary (right) Y-axis scale (`y1`) should be enabled on the chart. */
+  hasSecondaryYAxis?: boolean;
+  showY1AxisLabels?: boolean;
   xBounds?: Partial<Bounds1D>;
   yBounds?: Partial<Bounds1D>;
+  y1Bounds?: Partial<Bounds1D>;
   zoomMode?: ZoomMode;
-  referenceLines?: { color: string; value: number }[];
+  /** XY aspect ratio lock mode (`"independent"` or `"equal"`). */
+  aspectRatioMode?: PlotAspectRatioMode;
+  referenceLines?: { color: string; value: number; yAxisID?: PlotYAxisID }[];
   interactionEvents?: InteractionEvent[];
   /** Series config index to highlight on canvas, or `{ configIndex: undefined }` to clear. */
   highlightedSeries?: { configIndex: number | undefined };
@@ -116,10 +147,13 @@ type DatasetBaseStyle = {
   borderColor: ChartDataset<"scatter", Datum[]>["borderColor"];
   pointBackgroundColor: ChartDataset<"scatter", Datum[]>["pointBackgroundColor"];
   pointBorderColor: ChartDataset<"scatter", Datum[]>["pointBorderColor"];
+  segment: ChartDataset<"scatter", Datum[]>["segment"];
   order: ChartDataset<"scatter", Datum[]>["order"];
+  inWindowMask: Uint8Array | undefined;
 };
 
 const DIMMED_SERIES_ALPHA = 0.25;
+const OUT_OF_WINDOW_ALPHA = 0.2;
 const HIGHLIGHT_BORDER_WIDTH_BOOST = 1.5;
 const HIGHLIGHT_POINT_RADIUS_BOOST = 1.5;
 
@@ -219,7 +253,16 @@ export class ChartRenderer {
   #chartInstance: ChartType;
   #fakeNodeEvents = new EventEmitter();
   #fakeDocumentEvents = new EventEmitter();
+  #gridColor: string;
+  #tickColor: string;
   #zoomMode: ZoomMode = "x";
+  #hasSecondaryYAxis = false;
+  #showY1AxisLabels = true;
+  #aspectRatioMode: PlotAspectRatioMode = "independent";
+  #requestedXBounds: Partial<Bounds1D> = {};
+  #requestedYBounds: Partial<Bounds1D> = {};
+  #equalPanState?: { lastDeltaX: number; lastDeltaY: number };
+  #referenceLines: Immutable<{ color: string; value: number; yAxisID?: PlotYAxisID }[]> = [];
   #highlightedConfigIndex: number | undefined;
   #datasetBaseStyles: DatasetBaseStyle[] = [];
 
@@ -229,6 +272,8 @@ export class ChartRenderer {
     gridColor: string;
     tickColor: string;
   }) {
+    this.#gridColor = args.gridColor;
+    this.#tickColor = args.tickColor;
     const fakeNode = {
       addEventListener: addEventListener(this.#fakeNodeEvents),
       removeEventListener: removeEventListener(this.#fakeNodeEvents),
@@ -337,30 +382,98 @@ export class ChartRenderer {
   }
 
   public update(action: Immutable<UpdateAction>): ChartScales | undefined {
+    let layoutOrBoundsChanged = false;
+
     if (action.size) {
       this.#chartInstance.canvas.width = action.size.width;
       this.#chartInstance.canvas.height = action.size.height;
       this.#chartInstance.resize();
+      layoutOrBoundsChanged = true;
+    }
+
+    let referenceLinesNeedSync = false;
+    if (action.hasSecondaryYAxis != undefined) {
+      const scales = this.#chartInstance.options.scales;
+      if (this.#hasSecondaryYAxis !== action.hasSecondaryYAxis) {
+        layoutOrBoundsChanged = true;
+        referenceLinesNeedSync = true;
+      }
+      this.#hasSecondaryYAxis = action.hasSecondaryYAxis;
+      if (scales) {
+        if (this.#hasSecondaryYAxis) {
+          this.#ensureY1ScaleOptions();
+        } else {
+          delete scales.y1;
+        }
+      }
+    }
+
+    if (action.showY1AxisLabels != undefined) {
+      this.#showY1AxisLabels = action.showY1AxisLabels;
+      const ticksOptions = this.#chartInstance.options.scales?.y1?.ticks;
+      if (ticksOptions) {
+        ticksOptions.display = action.showY1AxisLabels;
+      }
+    }
+
+    const aspectRatioChanged =
+      action.aspectRatioMode != undefined && action.aspectRatioMode !== this.#aspectRatioMode;
+    if (action.aspectRatioMode != undefined) {
+      this.#aspectRatioMode = action.aspectRatioMode;
+      if (this.#aspectRatioMode === "independent") {
+        this.#equalPanState = undefined;
+      }
     }
 
     if (action.yBounds) {
+      this.#requestedYBounds = {
+        min: action.yBounds.min,
+        max: action.yBounds.max,
+      };
       const scaleOption = this.#chartInstance.options.scales?.y;
       if (scaleOption && scaleOption.min !== action.yBounds.min) {
         scaleOption.min = action.yBounds.min;
+        layoutOrBoundsChanged = true;
       }
       if (scaleOption && scaleOption.max !== action.yBounds.max) {
         scaleOption.max = action.yBounds.max;
+        layoutOrBoundsChanged = true;
+      }
+    } else if (aspectRatioChanged && this.#aspectRatioMode === "independent") {
+      const scaleOption = this.#chartInstance.options.scales?.y;
+      if (scaleOption) {
+        scaleOption.min = this.#requestedYBounds.min;
+        scaleOption.max = this.#requestedYBounds.max;
+        layoutOrBoundsChanged = true;
+      }
+    }
+
+    if (action.y1Bounds && this.#hasSecondaryYAxis) {
+      const scaleOption = this.#chartInstance.options.scales?.y1;
+      if (scaleOption && scaleOption.min !== action.y1Bounds.min) {
+        scaleOption.min = action.y1Bounds.min;
+        layoutOrBoundsChanged = true;
+      }
+      if (scaleOption && scaleOption.max !== action.y1Bounds.max) {
+        scaleOption.max = action.y1Bounds.max;
+        layoutOrBoundsChanged = true;
       }
     }
 
     if (action.xBounds) {
+      this.#requestedXBounds = {
+        min: action.xBounds.min,
+        max: action.xBounds.max,
+      };
       const scaleOption = this.#chartInstance.options.scales?.x;
       if (scaleOption && scaleOption.min !== action.xBounds.min) {
         scaleOption.min = action.xBounds.min;
+        layoutOrBoundsChanged = true;
       }
 
       if (scaleOption && scaleOption.max !== action.xBounds.max) {
         scaleOption.max = action.xBounds.max;
+        layoutOrBoundsChanged = true;
       }
 
       // Adjust the `ticks` of the chart options to ensure the first/last x labels remain a
@@ -374,6 +487,13 @@ export class ChartRenderer {
           // otherwise use chart.js's default formatter
           return Ticks.formatters.numeric.apply(this, [value as number, index, ticks]);
         };
+      }
+    } else if (aspectRatioChanged && this.#aspectRatioMode === "independent") {
+      const scaleOption = this.#chartInstance.options.scales?.x;
+      if (scaleOption) {
+        scaleOption.min = this.#requestedXBounds.min;
+        scaleOption.max = this.#requestedXBounds.max;
+        layoutOrBoundsChanged = true;
       }
     }
 
@@ -396,32 +516,34 @@ export class ChartRenderer {
       this.#setPluginZoomMode(action.zoomMode);
     }
 
-    if (action.interactionEvents) {
-      for (const event of action.interactionEvents) {
-        this.#applyInteractionEvent(event);
-      }
+    if (action.referenceLines) {
+      this.#referenceLines = action.referenceLines;
+      referenceLinesNeedSync = true;
     }
 
-    if (action.referenceLines) {
+    if (referenceLinesNeedSync) {
       const annotation = this.#chartInstance.options.plugins?.annotation;
-      if (!annotation) {
+      if (annotation) {
+        const newAnnotations: AnnotationOptions[] = [];
+        for (const config of this.#referenceLines) {
+          if (config.yAxisID === "y1" && !this.#hasSecondaryYAxis) {
+            continue;
+          }
+          newAnnotations.push({
+            type: "line",
+            display: true,
+            drawTime: "beforeDatasetsDraw",
+            scaleID: config.yAxisID === "y1" ? "y1" : "y",
+            borderColor: config.color,
+            borderDash: [5, 5],
+            borderWidth: 1,
+            value: config.value,
+          });
+        }
+        annotation.annotations = newAnnotations;
+      } else if (action.referenceLines) {
         return;
       }
-
-      const newAnnotations: AnnotationOptions[] = action.referenceLines.map((config) => {
-        return {
-          type: "line",
-          display: true,
-          drawTime: "beforeDatasetsDraw",
-          scaleID: "y",
-          borderColor: config.color,
-          borderDash: [5, 5],
-          borderWidth: 1,
-          value: config.value,
-        };
-      });
-
-      annotation.annotations = newAnnotations;
     }
 
     if (action.highlightedSeries != undefined) {
@@ -429,9 +551,55 @@ export class ChartRenderer {
       this.#applyHighlightStyles();
     }
 
+    if (action.interactionEvents && action.interactionEvents.length > 0) {
+      if (layoutOrBoundsChanged || aspectRatioChanged) {
+        if (this.#aspectRatioMode === "equal") {
+          this.#renderWithEqualAspectRatio();
+        } else {
+          this.#chartInstance.update("none");
+        }
+      }
+
+      const prevXScaleOption = this.#chartInstance.options.scales?.x;
+      const prevYScaleOption = this.#chartInstance.options.scales?.y;
+      const prevXMin = prevXScaleOption?.min;
+      const prevXMax = prevXScaleOption?.max;
+      const prevYMin = prevYScaleOption?.min;
+      const prevYMax = prevYScaleOption?.max;
+
+      for (const event of action.interactionEvents) {
+        this.#applyInteractionEvent(event);
+      }
+
+      const nextXScaleOption = this.#chartInstance.options.scales?.x;
+      const nextYScaleOption = this.#chartInstance.options.scales?.y;
+      if (
+        nextXScaleOption &&
+        (nextXScaleOption.min !== prevXMin || nextXScaleOption.max !== prevXMax)
+      ) {
+        this.#requestedXBounds = {
+          min: typeof nextXScaleOption.min === "number" ? nextXScaleOption.min : undefined,
+          max: typeof nextXScaleOption.max === "number" ? nextXScaleOption.max : undefined,
+        };
+      }
+      if (
+        nextYScaleOption &&
+        (nextYScaleOption.min !== prevYMin || nextYScaleOption.max !== prevYMax)
+      ) {
+        this.#requestedYBounds = {
+          min: typeof nextYScaleOption.min === "number" ? nextYScaleOption.min : undefined,
+          max: typeof nextYScaleOption.max === "number" ? nextYScaleOption.max : undefined,
+        };
+      }
+    }
+
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
-    this.#chartInstance.update("none");
+    if (this.#aspectRatioMode === "equal") {
+      this.#renderWithEqualAspectRatio();
+    } else {
+      this.#chartInstance.update("none");
+    }
 
     return this.#getScales();
   }
@@ -469,7 +637,8 @@ export class ChartRenderer {
     });
 
     for (const element of elements) {
-      const data = this.#chartInstance.data.datasets[element.datasetIndex]?.data[element.index];
+      const dataset = this.#chartInstance.data.datasets[element.datasetIndex];
+      const data = dataset?.data[element.index];
       if (data == undefined || typeof data === "number") {
         continue;
       }
@@ -480,6 +649,7 @@ export class ChartRenderer {
         data,
         configIndex: element.datasetIndex,
         distancePx: Math.hypot(dx, dy),
+        yAxisID: dataset?.yAxisID === "y1" ? "y1" : "y",
       });
     }
 
@@ -487,25 +657,45 @@ export class ChartRenderer {
   }
 
   public updateDatasets(datasets: Dataset[]): ChartScales | undefined {
+    const inWindowMasks: (Uint8Array | undefined)[] = [];
     const unpackedDatasets = datasets.map((dataset) => {
       if (!dataset.packedData) {
+        const hasInlineMask =
+          Array.isArray(dataset.data) &&
+          dataset.data.some((datum) => typeof datum === "object" && datum.inWindow != undefined);
+        inWindowMasks.push(
+          hasInlineMask
+            ? Uint8Array.from(dataset.data, (datum) =>
+                typeof datum === "object" && datum.inWindow === false ? 0 : 1,
+              )
+            : undefined,
+        );
         return { ...dataset };
       }
       const { packedData, ...chartDataset } = dataset;
+      inWindowMasks.push(packedData.inWindow);
       return {
         ...chartDataset,
         data: unpackPackedDatasetData(packedData),
       };
     });
 
-    this.#datasetBaseStyles = unpackedDatasets.map((dataset) => ({
+    this.#datasetBaseStyles = unpackedDatasets.map((dataset, idx) => ({
       borderWidth: dataset.borderWidth,
       pointRadius: dataset.pointRadius,
       borderColor: dataset.borderColor,
       pointBackgroundColor: dataset.pointBackgroundColor,
       pointBorderColor: dataset.pointBorderColor,
+      segment: dataset.segment,
       order: dataset.order,
+      inWindowMask: inWindowMasks[idx],
     }));
+
+    if (this.#hasSecondaryYAxis) {
+      this.#ensureY1ScaleOptions();
+    } else if (this.#chartInstance.options.scales?.y1) {
+      delete this.#chartInstance.options.scales.y1;
+    }
 
     this.#chartInstance.data.datasets = unpackedDatasets;
     this.#applyHighlightStyles();
@@ -515,8 +705,60 @@ export class ChartRenderer {
     //
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
-    this.#chartInstance.update("none");
+    if (this.#aspectRatioMode === "equal") {
+      this.#renderWithEqualAspectRatio();
+    } else {
+      this.#chartInstance.update("none");
+    }
     return this.#getScales();
+  }
+
+  #createY1ScaleOptions(): NonNullable<ChartOptions<"scatter">["scales"]>["y1"] {
+    return {
+      type: "linear",
+      display: true,
+      position: "right",
+      grid: {
+        drawOnChartArea: false,
+        color: this.#gridColor,
+      },
+      ticks: {
+        display: this.#showY1AxisLabels,
+        font: {
+          family: fontMonospace,
+          size: 10,
+        },
+        color: this.#tickColor,
+        padding: 0,
+        precision: 3,
+      },
+    };
+  }
+
+  #ensureY1ScaleOptions(): void {
+    const scales = this.#chartInstance.options.scales;
+    if (!scales) {
+      return;
+    }
+    const existing = scales.y1;
+    const nextY1 = this.#createY1ScaleOptions();
+    if (nextY1) {
+      if (typeof existing?.min === "number") {
+        nextY1.min = existing.min;
+      }
+      if (typeof existing?.max === "number") {
+        nextY1.max = existing.max;
+      }
+    }
+    scales.y1 = nextY1;
+  }
+
+  #setScaleBounds(scaleId: "x" | "y" | "y1", bounds: Partial<Bounds1D>): void {
+    const scaleOption = this.#chartInstance.options.scales?.[scaleId];
+    if (scaleOption) {
+      scaleOption.min = bounds.min;
+      scaleOption.max = bounds.max;
+    }
   }
 
   #applyHighlightStyles(): void {
@@ -535,17 +777,18 @@ export class ChartRenderer {
         continue;
       }
 
+      let seriesBorderColor: DatasetBaseStyle["borderColor"];
+      let seriesPointBackgroundColor: DatasetBaseStyle["pointBackgroundColor"];
+      let seriesPointBorderColor: DatasetBaseStyle["pointBorderColor"];
+
       if (!hasValidHighlight) {
         dataset.borderWidth = base.borderWidth;
         dataset.pointRadius = base.pointRadius;
-        dataset.borderColor = base.borderColor;
-        dataset.pointBackgroundColor = base.pointBackgroundColor;
-        dataset.pointBorderColor = base.pointBorderColor;
+        seriesBorderColor = base.borderColor;
+        seriesPointBackgroundColor = base.pointBackgroundColor;
+        seriesPointBorderColor = base.pointBorderColor;
         dataset.order = base.order;
-        continue;
-      }
-
-      if (idx === highlighted) {
+      } else if (idx === highlighted) {
         dataset.borderWidth =
           typeof base.borderWidth === "number"
             ? base.borderWidth + HIGHLIGHT_BORDER_WIDTH_BOOST
@@ -554,27 +797,168 @@ export class ChartRenderer {
           typeof base.pointRadius === "number" && base.pointRadius > 0
             ? base.pointRadius + HIGHLIGHT_POINT_RADIUS_BOOST
             : base.pointRadius;
-        dataset.borderColor = base.borderColor;
-        dataset.pointBackgroundColor = base.pointBackgroundColor;
-        dataset.pointBorderColor = base.pointBorderColor;
+        seriesBorderColor = base.borderColor;
+        seriesPointBackgroundColor = base.pointBackgroundColor;
+        seriesPointBorderColor = base.pointBorderColor;
         dataset.order = -1;
       } else {
         dataset.borderWidth = base.borderWidth;
         dataset.pointRadius = base.pointRadius;
-        dataset.borderColor = dimColor(
+        seriesBorderColor = dimColor(
           base.borderColor,
           DIMMED_SERIES_ALPHA,
         ) as DatasetBaseStyle["borderColor"];
-        dataset.pointBackgroundColor = dimColor(
+        seriesPointBackgroundColor = dimColor(
           base.pointBackgroundColor,
           DIMMED_SERIES_ALPHA,
         ) as DatasetBaseStyle["pointBackgroundColor"];
-        dataset.pointBorderColor = dimColor(
+        seriesPointBorderColor = dimColor(
           base.pointBorderColor,
           DIMMED_SERIES_ALPHA,
         ) as DatasetBaseStyle["pointBorderColor"];
         dataset.order = base.order ?? 0;
       }
+
+      const mask = base.inWindowMask;
+      if (!mask) {
+        dataset.borderColor = seriesBorderColor;
+        dataset.pointBackgroundColor = seriesPointBackgroundColor;
+        dataset.pointBorderColor = seriesPointBorderColor;
+        dataset.segment = base.segment;
+        continue;
+      }
+
+      const fadedBorderColor = dimColor(seriesBorderColor, OUT_OF_WINDOW_ALPHA) as Color;
+      const fadedPointBackgroundColor = dimColor(
+        seriesPointBackgroundColor,
+        OUT_OF_WINDOW_ALPHA,
+      ) as Color;
+      const fadedPointBorderColor = dimColor(seriesPointBorderColor, OUT_OF_WINDOW_ALPHA) as Color;
+      const activeBorderColor = seriesBorderColor as Color;
+      const activePointBackgroundColor = seriesPointBackgroundColor as Color;
+      const activePointBorderColor = seriesPointBorderColor as Color;
+
+      dataset.borderColor = seriesBorderColor;
+      const segmentBorderColor = (ctx: ScriptableLineSegmentContext) =>
+        mask[ctx.p0DataIndex] !== 0 && mask[ctx.p1DataIndex] !== 0
+          ? activeBorderColor
+          : fadedBorderColor;
+      dataset.segment =
+        typeof base.segment === "object"
+          ? {
+              ...base.segment,
+              borderColor: segmentBorderColor,
+            }
+          : {
+              borderColor: segmentBorderColor,
+            };
+      dataset.pointBackgroundColor = (ctx: ScriptableContext<"line">) =>
+        mask[ctx.dataIndex] !== 0 ? activePointBackgroundColor : fadedPointBackgroundColor;
+      dataset.pointBorderColor = (ctx: ScriptableContext<"line">) =>
+        mask[ctx.dataIndex] !== 0 ? activePointBorderColor : fadedPointBorderColor;
+    }
+  }
+
+  #renderWithEqualAspectRatio(): void {
+    if (!this.#chartInstance.options.scales?.x || !this.#chartInstance.options.scales.y) {
+      this.#chartInstance.update("none");
+      return;
+    }
+
+    // Start from the un-equalized requested bounds (auto-range, config, or user interaction) so
+    // repeated resizes or dataset updates never compound prior aspect expansions.
+    this.#setScaleBounds("x", this.#requestedXBounds);
+    this.#setScaleBounds("y", this.#requestedYBounds);
+    this.#chartInstance.update("none");
+
+    const xScale = this.#chartInstance.scales.x;
+    const yScale = this.#chartInstance.scales.y;
+    const chartArea = this.#chartInstance.chartArea;
+    if (!xScale || !yScale) {
+      return;
+    }
+
+    const baseX: Bounds1D = { min: xScale.min, max: xScale.max };
+    const baseY: Bounds1D = { min: yScale.min, max: yScale.max };
+    let lastWidth = chartArea.right - chartArea.left;
+    let lastHeight = chartArea.bottom - chartArea.top;
+    const seenAreas = new Set<string>([`${lastWidth}x${lastHeight}`]);
+    let previousState:
+      { x: Bounds1D; y: Bounds1D; chartWidth: number; chartHeight: number } | undefined;
+
+    // Converge if tick-label width changes nudge chartArea; always compute from the same base
+    // bounds so repeated passes never compound.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const equalized = computeEqualAspectBounds({
+        x: baseX,
+        y: baseY,
+        chartWidth: lastWidth,
+        chartHeight: lastHeight,
+      });
+      if (!equalized) {
+        return;
+      }
+
+      const currentXOpt = this.#chartInstance.options.scales.x;
+      const currentYOpt = this.#chartInstance.options.scales.y;
+      if (
+        currentXOpt.min === equalized.x.min &&
+        currentXOpt.max === equalized.x.max &&
+        currentYOpt.min === equalized.y.min &&
+        currentYOpt.max === equalized.y.max
+      ) {
+        return;
+      }
+
+      this.#setScaleBounds("x", equalized.x);
+      this.#setScaleBounds("y", equalized.y);
+      this.#chartInstance.update("none");
+
+      const nextArea = this.#chartInstance.chartArea;
+      const nextWidth = nextArea.right - nextArea.left;
+      const nextHeight = nextArea.bottom - nextArea.top;
+      if (Math.abs(nextWidth - lastWidth) < 1e-6 && Math.abs(nextHeight - lastHeight) < 1e-6) {
+        return;
+      }
+
+      const areaKey = `${nextWidth}x${nextHeight}`;
+      if (seenAreas.has(areaKey)) {
+        // Discrete tick-label widths can 2-cycle when one axis crosses a formatting boundary.
+        // Break the cycle by expanding the narrower-density axis on the wider-chartArea state
+        // (keeping the other axis's ticks unchanged) so baseX/baseY remain contained at exact 1:1.
+        const currentState = {
+          x: equalized.x,
+          y: equalized.y,
+          chartWidth: nextWidth,
+          chartHeight: nextHeight,
+        };
+        const anchor =
+          previousState && previousState.chartWidth >= currentState.chartWidth
+            ? previousState
+            : currentState;
+        const settled = computeEqualAspectBounds({
+          x: anchor.x,
+          y: anchor.y,
+          chartWidth: anchor.chartWidth,
+          chartHeight: anchor.chartHeight,
+        });
+        if (settled) {
+          this.#setScaleBounds("x", settled.x);
+          this.#setScaleBounds("y", settled.y);
+          this.#chartInstance.update("none");
+        }
+        return;
+      }
+
+      seenAreas.add(areaKey);
+      previousState = {
+        x: equalized.x,
+        y: equalized.y,
+        chartWidth: nextWidth,
+        chartHeight: nextHeight,
+      };
+      lastWidth = nextWidth;
+      lastHeight = nextHeight;
     }
   }
 
@@ -594,6 +978,7 @@ export class ChartRenderer {
       return undefined;
     }
 
+    const y1Scale = this.#hasSecondaryYAxis ? this.#chartInstance.scales.y1 : undefined;
     const chartArea = this.#chartInstance.chartArea;
     return {
       x: {
@@ -612,6 +997,18 @@ export class ChartRenderer {
         top: yScale.top,
         bottom: yScale.bottom,
       },
+      ...(y1Scale
+        ? {
+            y1: {
+              min: y1Scale.min,
+              max: y1Scale.max,
+              left: y1Scale.left,
+              right: y1Scale.right,
+              top: y1Scale.top,
+              bottom: y1Scale.bottom,
+            },
+          }
+        : undefined),
       chartArea: {
         left: chartArea.left,
         right: chartArea.right,
@@ -621,14 +1018,137 @@ export class ChartRenderer {
     };
   }
 
+  #applySingleYScaleWheelZoom(scaleId: PlotYAxisID, canvasY: number, zoomFactor: number): boolean {
+    const scale = this.#chartInstance.scales[scaleId];
+    const scaleOption = this.#chartInstance.options.scales?.[scaleId];
+    if (!scale || !scaleOption) {
+      return false;
+    }
+    const focalValue = pixelToYValue(scale, canvasY);
+    if (focalValue == undefined) {
+      return false;
+    }
+    const nextBounds = computeScaleWheelZoomBounds({
+      bounds: { min: scale.min, max: scale.max },
+      focalValue,
+      zoomFactor,
+    });
+    if (!nextBounds) {
+      return false;
+    }
+    scaleOption.min = nextBounds.min;
+    scaleOption.max = nextBounds.max;
+    return true;
+  }
+
+  #applyEqualAspectPanDelta(deltaPixelX: number, deltaPixelY: number): void {
+    if (deltaPixelX === 0 && deltaPixelY === 0) {
+      return;
+    }
+    const xScale = this.#chartInstance.scales.x;
+    const yScale = this.#chartInstance.scales.y;
+    const xScaleOption = this.#chartInstance.options.scales?.x;
+    const yScaleOption = this.#chartInstance.options.scales?.y;
+    const chartArea = this.#chartInstance.chartArea;
+    if (!xScale || !yScale || !xScaleOption || !yScaleOption) {
+      return;
+    }
+
+    const chartWidth = chartArea.right - chartArea.left;
+    const chartHeight = chartArea.bottom - chartArea.top;
+    const panned = computeEqualAspectPanBounds({
+      x: { min: xScale.min, max: xScale.max },
+      y: { min: yScale.min, max: yScale.max },
+      deltaPixelX,
+      deltaPixelY,
+      chartWidth,
+      chartHeight,
+    });
+    if (!panned) {
+      return;
+    }
+    xScaleOption.min = panned.x.min;
+    xScaleOption.max = panned.x.max;
+    yScaleOption.min = panned.y.min;
+    yScaleOption.max = panned.y.max;
+
+    if (this.#hasSecondaryYAxis && deltaPixelY !== 0 && chartHeight > 0) {
+      const y1Scale = this.#chartInstance.scales.y1;
+      const y1ScaleOption = this.#chartInstance.options.scales?.y1;
+      if (y1Scale && y1ScaleOption) {
+        const y1Span = y1Scale.max - y1Scale.min;
+        const deltaY1 = (deltaPixelY / chartHeight) * y1Span;
+        if (Number.isFinite(deltaY1)) {
+          y1ScaleOption.min = y1Scale.min + deltaY1;
+          y1ScaleOption.max = y1Scale.max + deltaY1;
+        }
+      }
+    }
+
+    this.#chartInstance.update("none");
+  }
+
   #applyInteractionEvent(event: Immutable<InteractionEvent>): void {
     const { type, boundingClientRect, ...rest } = event;
     switch (type) {
       case "wheel": {
-        const { zoomMode, ...wheelRest } = rest as Omit<
+        const { zoomMode, yAxisTarget, lockAspectRatio, ...wheelRest } = rest as Omit<
           WheelInteractionEvent,
           "type" | "boundingClientRect"
         >;
+        const canvasX = event.clientX - boundingClientRect.left;
+        const canvasY = event.clientY - boundingClientRect.top;
+        const zoomFactor = resolveWheelZoomFactor({ deltaY: event.deltaY });
+
+        if (
+          lockAspectRatio === true ||
+          (this.#aspectRatioMode === "equal" && yAxisTarget !== "y1")
+        ) {
+          const xScale = this.#chartInstance.scales.x;
+          const yScale = this.#chartInstance.scales.y;
+          const xScaleOption = this.#chartInstance.options.scales?.x;
+          const yScaleOption = this.#chartInstance.options.scales?.y;
+          const chartArea = this.#chartInstance.chartArea;
+          if (xScale && yScale && xScaleOption && yScaleOption) {
+            const chartWidth = chartArea.right - chartArea.left;
+            const chartHeight = chartArea.bottom - chartArea.top;
+            const focalX = pixelToXValue(xScale, canvasX);
+            const focalY = pixelToYValue(yScale, canvasY);
+            if (focalX != undefined && focalY != undefined) {
+              const zoomed = computeEqualAspectWheelZoomBounds({
+                x: { min: xScale.min, max: xScale.max },
+                y: { min: yScale.min, max: yScale.max },
+                focalX,
+                focalY,
+                zoomFactor,
+                chartWidth,
+                chartHeight,
+              });
+              if (zoomed) {
+                xScaleOption.min = zoomed.x.min;
+                xScaleOption.max = zoomed.x.max;
+                yScaleOption.min = zoomed.y.min;
+                yScaleOption.max = zoomed.y.max;
+                if (this.#hasSecondaryYAxis && yAxisTarget === "both") {
+                  this.#applySingleYScaleWheelZoom("y1", canvasY, zoomFactor);
+                }
+                this.#chartInstance.update("none");
+              }
+            }
+          }
+          break;
+        }
+
+        if (
+          yAxisTarget === "y1" ||
+          (yAxisTarget === "y" && zoomMode === "y" && this.#hasSecondaryYAxis)
+        ) {
+          if (this.#applySingleYScaleWheelZoom(yAxisTarget, canvasY, zoomFactor)) {
+            this.#chartInstance.update("none");
+          }
+          break;
+        }
+
         if (zoomMode != undefined) {
           this.#setPluginZoomMode(zoomMode);
         }
@@ -649,6 +1169,11 @@ export class ChartRenderer {
         break;
       }
       case "panstart":
+        if (this.#aspectRatioMode === "equal") {
+          this.#equalPanState = { lastDeltaX: event.deltaX, lastDeltaY: event.deltaY };
+          this.#applyEqualAspectPanDelta(event.deltaX, event.deltaY);
+          break;
+        }
         maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom.panStartHandler({
           center: event.center,
           deltaX: event.deltaX,
@@ -661,9 +1186,21 @@ export class ChartRenderer {
         });
         break;
       case "panmove":
+        if (this.#aspectRatioMode === "equal") {
+          const prev = this.#equalPanState ?? { lastDeltaX: 0, lastDeltaY: 0 };
+          const deltaX = event.deltaX - prev.lastDeltaX;
+          const deltaY = event.deltaY - prev.lastDeltaY;
+          this.#equalPanState = { lastDeltaX: event.deltaX, lastDeltaY: event.deltaY };
+          this.#applyEqualAspectPanDelta(deltaX, deltaY);
+          break;
+        }
         maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom.panHandler(event);
         break;
       case "panend":
+        if (this.#aspectRatioMode === "equal") {
+          this.#equalPanState = undefined;
+          break;
+        }
         maybeCast<ZoomableChart>(this.#chartInstance)?.$zoom.panEndHandler();
         break;
     }

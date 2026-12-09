@@ -7,6 +7,8 @@
 
 import {
   ArrowReset20Regular,
+  RatioOneToOne20Filled,
+  RatioOneToOne20Regular,
   Ruler20Filled,
   Ruler20Regular,
   TextBulletListLtr20Filled,
@@ -75,7 +77,13 @@ import { CustomDatasetsBuilder } from "./builders/CustomDatasetsBuilder";
 import { IDatasetsBuilder } from "./builders/IDatasetsBuilder";
 import { IndexDatasetsBuilder } from "./builders/IndexDatasetsBuilder";
 import { TimestampDatasetsBuilder } from "./builders/TimestampDatasetsBuilder";
-import { normalizePlotXAxisVal, PlotConfig } from "./config";
+import {
+  hasActiveSecondaryYAxis,
+  isXYPlotXAxisVal,
+  normalizePlotXAxisVal,
+  PlotConfig,
+  resolvePlotAspectRatioMode,
+} from "./config";
 import { downloadCSV, guardCsvDataChunkSource } from "./csv";
 import {
   AxisRegion,
@@ -86,9 +94,10 @@ import {
   getAxisRegionAtPoint,
   resolveBoxZoomMode,
   resolveWheelZoomDelta,
-  resolveWheelZoomMode,
+  resolveWheelZoomTarget,
 } from "./plotInteraction";
 import {
+  createMeasurementPoint,
   formatLatchedAge,
   formatMeasurementNumber,
   MeasurementPoint,
@@ -183,6 +192,14 @@ export function Plot(props: Props): React.JSX.Element {
     sidebarDimension,
     [PANEL_TITLE_CONFIG_KEY]: customTitle,
   } = config;
+  const isXYMode = isXYPlotXAxisVal(xAxisMode);
+  const aspectRatioMode = resolvePlotAspectRatioMode(config);
+  const hasSecondaryYAxis = hasActiveSecondaryYAxis(series);
+  const secondaryYAxisMode = hasSecondaryYAxis ? "enabled" : "disabled";
+  const seriesRef = useRef(series);
+  seriesRef.current = series;
+  const aspectRatioModeRef = useRef(aspectRatioMode);
+  aspectRatioModeRef.current = aspectRatioMode;
 
   useEffect(() => {
     if (layoutConfig.xAxisVal !== "partialTimestamp") {
@@ -370,16 +387,20 @@ export function Plot(props: Props): React.JSX.Element {
             closest != undefined &&
             (closest.distancePx == undefined || closest.distancePx <= MEASURE_SNAP_MAX_DISTANCE_PX)
           ) {
-            snapped = {
-              x: closest.data.x,
-              y: closest.data.y,
-              value: closest.data.value ?? closest.data.y,
-              configIndex: closest.configIndex,
-            };
+            snapped = createMeasurementPoint(
+              {
+                x: closest.data.x,
+                y: closest.data.y,
+                value: closest.data.value ?? closest.data.y,
+                configIndex: closest.configIndex,
+                yAxisID: closest.yAxisID,
+              },
+              { paths: seriesRef.current },
+            );
           } else {
             const fallback = activeCoordinator.getValueAtPixel({ x: canvasX, y: canvasY });
             if (fallback) {
-              snapped = { x: fallback.x, y: fallback.y };
+              snapped = createMeasurementPoint({ x: fallback.x, y: fallback.y });
             }
           }
 
@@ -623,7 +644,7 @@ export function Plot(props: Props): React.JSX.Element {
       }
 
       const boundingRect = event.currentTarget.getBoundingClientRect();
-      const zoomMode = resolveWheelZoomMode({
+      const resolution = resolveWheelZoomTarget({
         point: {
           x: event.clientX - boundingRect.left,
           y: event.clientY - boundingRect.top,
@@ -633,6 +654,8 @@ export function Plot(props: Props): React.JSX.Element {
         shiftKey: event.shiftKey,
         legacyZoomMode: legacyZoomModeRef.current,
         defaultMode: defaultWheelZoomMode,
+        secondaryYAxis: secondaryYAxisMode,
+        aspectRatioMode,
       });
 
       coordinator.addInteractionEvent({
@@ -643,10 +666,12 @@ export function Plot(props: Props): React.JSX.Element {
         clientX: event.clientX,
         clientY: event.clientY,
         boundingClientRect: boundingRect.toJSON(),
-        zoomMode,
+        zoomMode: resolution.mode,
+        yAxisTarget: resolution.yAxisTarget,
+        lockAspectRatio: resolution.lockAspectRatio,
       });
     },
-    [coordinator, defaultWheelZoomMode],
+    [aspectRatioMode, coordinator, defaultWheelZoomMode, secondaryYAxisMode],
   );
 
   const mousePresentRef = useRef(false);
@@ -785,6 +810,7 @@ export function Plot(props: Props): React.JSX.Element {
       const nextRegion = getAxisRegionAtPoint(
         { x: canvasX, y: canvasY },
         coordinator?.getLatestScales(),
+        { secondaryYAxis: secondaryYAxisMode },
       );
       setHoveredAxisRegion((prev) => (prev === nextRegion ? prev : nextRegion));
 
@@ -807,7 +833,7 @@ export function Plot(props: Props): React.JSX.Element {
         type: xAxisMode === "timestamp" ? "PLAYBACK_SECONDS" : "OTHER",
       });
     },
-    [buildTooltip, coordinator, setHoverValue, subscriberId, xAxisMode],
+    [buildTooltip, coordinator, secondaryYAxisMode, setHoverValue, subscriberId, xAxisMode],
   );
 
   const onMouseOut = useCallback(() => {
@@ -908,7 +934,11 @@ export function Plot(props: Props): React.JSX.Element {
         pointerId: event.pointerId,
         start,
         current: start,
-        mode: resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey }),
+        mode: resolveBoxZoomMode({
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
+          aspectRatioMode: aspectRatioModeRef.current,
+        }),
       });
     },
     [clearHoverValue, coordinator, subscriberId],
@@ -933,7 +963,11 @@ export function Plot(props: Props): React.JSX.Element {
         },
         scales.chartArea,
       );
-      const mode = resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey });
+      const mode = resolveBoxZoomMode({
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        aspectRatioMode: aspectRatioModeRef.current,
+      });
       setBoxZoomDrag((prev) =>
         prev?.pointerId === event.pointerId ? { ...prev, current, mode } : prev,
       );
@@ -964,12 +998,18 @@ export function Plot(props: Props): React.JSX.Element {
           },
           scales.chartArea,
         );
-        const mode = resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey });
+        const currentAspectRatioMode = aspectRatioModeRef.current;
+        const mode = resolveBoxZoomMode({
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
+          aspectRatioMode: currentAspectRatioMode,
+        });
         const bounds = computeBoxZoomBounds({
           start: drag.start,
           end,
           scales,
           mode,
+          aspectRatioMode: currentAspectRatioMode,
         });
         if (bounds) {
           coordinator.setInteractionBounds(bounds);
@@ -1336,6 +1376,7 @@ export function Plot(props: Props): React.JSX.Element {
   const setGlobalBounds = useTimelineInteractionState(selectSetGlobalBounds);
 
   const shouldSync = xAxisMode === "timestamp" && config.isSynced;
+  const shouldSyncXYTimeWindow = xAxisMode === "custom" && config.isSynced;
 
   useEffect(() => {
     if (globalBounds?.sourceId === subscriberId || !shouldSync) {
@@ -1344,6 +1385,17 @@ export function Plot(props: Props): React.JSX.Element {
 
     coordinator?.setGlobalBounds(globalBounds);
   }, [coordinator, globalBounds, shouldSync, subscriberId]);
+
+  useEffect(() => {
+    if (!coordinator) {
+      return;
+    }
+    if (!shouldSyncXYTimeWindow || globalBounds == undefined) {
+      coordinator.setSyncedTimeBounds(undefined);
+      return;
+    }
+    coordinator.setSyncedTimeBounds({ min: globalBounds.min, max: globalBounds.max });
+  }, [coordinator, globalBounds, shouldSyncXYTimeWindow]);
 
   useEffect(() => {
     if (!coordinator) {
@@ -1393,6 +1445,13 @@ export function Plot(props: Props): React.JSX.Element {
     saveConfig({ showLegend: !showLegend });
   }, [saveConfig, showLegend]);
 
+  const toggleAspectRatioLock = useCallback(() => {
+    saveConfig((prevConfig) => ({
+      ...prevConfig,
+      aspectRatioMode: resolvePlotAspectRatioMode(prevConfig) === "equal" ? "independent" : "equal",
+    }));
+  }, [saveConfig]);
+
   const isShortcutTarget = useCallback(() => {
     if (activeHoveredPlotPanelId != undefined) {
       return activeHoveredPlotPanelId === panelId;
@@ -1420,7 +1479,11 @@ export function Plot(props: Props): React.JSX.Element {
   const { keyDownHandlers, keyUpHandlers } = useMemo(() => {
     const syncDragModifiers = (event: KeyboardEvent) => {
       if (boxZoomDragRef.current != undefined) {
-        const nextMode = resolveBoxZoomMode({ altKey: event.altKey, shiftKey: event.shiftKey });
+        const nextMode = resolveBoxZoomMode({
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
+          aspectRatioMode: aspectRatioModeRef.current,
+        });
         setBoxZoomDrag((prev) => (prev ? { ...prev, mode: nextMode } : prev));
       }
       return false;
@@ -1540,6 +1603,18 @@ export function Plot(props: Props): React.JSX.Element {
         >
           {isMeasureMode ? <Ruler20Filled /> : <Ruler20Regular />}
         </ToolbarIconButton>
+        {isXYMode && (
+          <ToolbarIconButton
+            data-testid="plot-aspect-ratio-button"
+            className={aspectRatioMode === "equal" ? classes.toolbarButtonActive : undefined}
+            title={aspectRatioMode === "equal" ? t("unlockAspectRatio") : t("lockAspectRatio")}
+            aria-label={aspectRatioMode === "equal" ? t("unlockAspectRatio") : t("lockAspectRatio")}
+            aria-pressed={aspectRatioMode === "equal"}
+            onClick={toggleAspectRatioLock}
+          >
+            {aspectRatioMode === "equal" ? <RatioOneToOne20Filled /> : <RatioOneToOne20Regular />}
+          </ToolbarIconButton>
+        )}
         <ToolbarIconButton
           data-testid="plot-reset-view-button"
           title={`${t("resetView")} (R)`}
@@ -1564,14 +1639,17 @@ export function Plot(props: Props): React.JSX.Element {
       </>
     ),
     [
+      aspectRatioMode,
       canReset,
       classes.toolbarButtonActive,
       isBoxZoomActive,
       isMeasureMode,
+      isXYMode,
       legendDisplay,
       onResetView,
       showLegend,
       t,
+      toggleAspectRatioLock,
       toggleBoxZoom,
       toggleLegend,
       toggleMeasureMode,
@@ -1588,7 +1666,7 @@ export function Plot(props: Props): React.JSX.Element {
     if (hoveredAxisRegion === "x") {
       return "ew-resize";
     }
-    if (hoveredAxisRegion === "y") {
+    if (hoveredAxisRegion === "y" || hoveredAxisRegion === "y1") {
       return "ns-resize";
     }
     return "crosshair";

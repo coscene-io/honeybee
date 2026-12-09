@@ -657,4 +657,253 @@ describe("PlotCoordinator", () => {
     coordinator.destroy();
     await expect(coordinator.getLatchedValuesAtX(5)).resolves.toEqual([]);
   });
+
+  it("threads interpolation, dual Y-axis config, y1 bounds, and isolated y1 wheel/box interactions", async () => {
+    let currentY = { min: 0, max: 10 };
+    let currentY1 = { min: 0, max: 100 };
+    const makeScales = (axisMode: "single" | "dual"): ChartScales => ({
+      x: { min: 0, max: 10, left: 50, right: 550, top: 360, bottom: 400 },
+      y: { min: currentY.min, max: currentY.max, left: 0, right: 50, top: 20, bottom: 360 },
+      ...(axisMode === "dual"
+        ? {
+            y1: {
+              min: currentY1.min,
+              max: currentY1.max,
+              left: 550,
+              right: 600,
+              top: 20,
+              bottom: 360,
+            },
+          }
+        : undefined),
+      chartArea: { left: 50, right: 550, top: 20, bottom: 360 },
+    });
+
+    let secondaryActive = false;
+    const update = jest.fn(async (action: UpdateAction): Promise<ChartScales> => {
+      if (action.hasSecondaryYAxis != undefined) {
+        secondaryActive = action.hasSecondaryYAxis;
+      }
+      if (action.yBounds?.min != undefined && action.yBounds.max != undefined) {
+        currentY = { min: action.yBounds.min, max: action.yBounds.max };
+      }
+      if (action.y1Bounds?.min != undefined && action.y1Bounds.max != undefined) {
+        currentY1 = { min: action.y1Bounds.min, max: action.y1Bounds.max };
+      }
+      if (
+        action.interactionEvents?.some((ev) => ev.type === "wheel" && ev.yAxisTarget === "y1") ===
+        true
+      ) {
+        currentY1 = { min: 20, max: 80 };
+      }
+      return makeScales(secondaryActive ? "dual" : "single");
+    });
+    const renderer = {
+      update,
+      updateDatasets: jest.fn(async () => makeScales(secondaryActive ? "dual" : "single")),
+    } as unknown as OffscreenCanvasRenderer;
+    const getViewportDatasets = jest.fn<
+      ReturnType<IDatasetsBuilder["getViewportDatasets"]>,
+      Parameters<IDatasetsBuilder["getViewportDatasets"]>
+    >(async () => emptyViewportResult());
+    const builder = makeBuilder(getViewportDatasets);
+    const setSeries = jest.fn();
+    builder.setSeries = setSeries;
+    const coordinator = new PlotCoordinator(renderer, builder);
+    const timeseriesBounds = jest.fn();
+    const viewportChange = jest.fn();
+    coordinator.on("timeseriesBounds", timeseriesBounds);
+    coordinator.on("viewportChange", viewportChange);
+
+    coordinator.handleConfig(
+      {
+        ...makeConfig([
+          {
+            enabled: true,
+            timestampMethod: "receiveTime",
+            value: "/a.val",
+            interpolation: "step",
+            yAxisID: "y",
+          },
+          {
+            enabled: true,
+            timestampMethod: "receiveTime",
+            value: "/b.val",
+            interpolation: "linear",
+            yAxisID: "y1",
+          },
+          {
+            enabled: true,
+            timestampMethod: "receiveTime",
+            value: "50",
+            interpolation: "step",
+            yAxisID: "y1",
+          },
+        ]),
+        showY1AxisLabels: false,
+        minY1Value: 0,
+        maxY1Value: 100,
+      },
+      "light",
+      {},
+    );
+    await waitForCondition(() => getViewportDatasets.mock.calls.length >= 1);
+
+    expect(setSeries).toHaveBeenCalledWith([
+      expect.objectContaining({ configIndex: 0, interpolation: "step", yAxisID: "y" }),
+      expect.objectContaining({ configIndex: 1, interpolation: "linear", yAxisID: "y1" }),
+    ]);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hasSecondaryYAxis: true,
+        showY1AxisLabels: false,
+        y1Bounds: { min: 0, max: 100 },
+        referenceLines: [expect.objectContaining({ value: 50, yAxisID: "y1" })],
+      }),
+    );
+    expect(getViewportDatasets.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        bounds: expect.objectContaining({
+          y1: { min: 0, max: 100 },
+        }),
+      }),
+    );
+
+    // Coordinate conversion supports explicit y1 scale selection.
+    expect(coordinator.getValueAtPixel({ x: 300, y: 190 }, { yAxisID: "y" })).toEqual({
+      x: 5,
+      y: 5,
+    });
+    expect(coordinator.getValueAtPixel({ x: 300, y: 190 }, { yAxisID: "y1" })).toEqual({
+      x: 5,
+      y: 50,
+    });
+    expect(coordinator.getPixelForValue({ x: 5, y: 50 }, { yAxisID: "y1" })).toEqual({
+      x: 300,
+      y: 190,
+    });
+
+    // Isolated y1 wheel zoom updates y1 interaction bounds without emitting timeseriesBounds.
+    timeseriesBounds.mockClear();
+    coordinator.addInteractionEvent({
+      type: "wheel",
+      zoomMode: "y",
+      yAxisTarget: "y1",
+      cancelable: false,
+      deltaX: 0,
+      deltaY: -100,
+      clientX: 575,
+      clientY: 190,
+      boundingClientRect: {
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 400,
+        width: 600,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      },
+    });
+    await waitForCondition(
+      () =>
+        getViewportDatasets.mock.calls.at(-1)?.[0]?.bounds.y1?.min === 20 &&
+        getViewportDatasets.mock.calls.at(-1)?.[0]?.bounds.y1?.max === 80,
+    );
+    expect(timeseriesBounds).not.toHaveBeenCalled();
+    expect(viewportChange).toHaveBeenLastCalledWith(true);
+
+    // Reset clears y1 interaction bounds back to config bounds.
+    coordinator.resetBounds();
+    await waitForCondition(() => viewportChange.mock.calls.at(-1)?.[0] === false);
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        y1Bounds: { min: 0, max: 100 },
+      }),
+    );
+
+    // Explicit y1 box zoom sets y1 bounds and enables reset without emitting timeseriesBounds.
+    coordinator.setInteractionBounds({ y1: { min: 10, max: 40 } });
+    await waitForCondition(() => viewportChange.mock.calls.at(-1)?.[0] === true);
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        y1Bounds: { min: 10, max: 40 },
+      }),
+    );
+    expect(timeseriesBounds).not.toHaveBeenCalled();
+    coordinator.destroy();
+  });
+
+  it("forwards XY aspectRatioMode and synced timeHighlightWindow without altering XY axes", async () => {
+    const update = jest.fn(async () => undefined);
+    const updateDatasets = jest.fn(async () => undefined);
+    const renderer = {
+      update,
+      updateDatasets,
+    } as unknown as OffscreenCanvasRenderer;
+    const getViewportDatasets = jest.fn<
+      ReturnType<IDatasetsBuilder["getViewportDatasets"]>,
+      Parameters<IDatasetsBuilder["getViewportDatasets"]>
+    >(async () => emptyViewportResult());
+    const builder = makeBuilder(getViewportDatasets);
+    const setSeries = jest.fn();
+    builder.setSeries = setSeries;
+    const coordinator = new PlotCoordinator(renderer, builder);
+    const timeseriesBounds = jest.fn();
+    const viewportChange = jest.fn();
+    coordinator.on("timeseriesBounds", timeseriesBounds);
+    coordinator.on("viewportChange", viewportChange);
+
+    coordinator.handleConfig(
+      {
+        ...makeConfig([
+          {
+            enabled: true,
+            timestampMethod: "receiveTime",
+            value: "/xy.y",
+            interpolation: "step",
+          },
+        ]),
+        xAxisVal: "custom",
+        isSynced: true,
+        aspectRatioMode: "equal",
+      },
+      "light",
+      {},
+    );
+    coordinator.handlePlayerState(makePlayerState({ currentSec: 5 }));
+    await waitForCondition(() => getViewportDatasets.mock.calls.length >= 1);
+
+    // Step interpolation is forced to linear in XY mode; aspectRatioMode is forwarded to renderer.
+    expect(setSeries).toHaveBeenCalledWith([
+      expect.objectContaining({ configIndex: 0, interpolation: "linear" }),
+    ]);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        aspectRatioMode: "equal",
+      }),
+    );
+
+    const updateCallsBeforeSync = update.mock.calls.length;
+    const datasetCallsBeforeSync = getViewportDatasets.mock.calls.length;
+    coordinator.setSyncedTimeBounds({ min: 1, max: 4 });
+    await waitForCondition(() => getViewportDatasets.mock.calls.length > datasetCallsBeforeSync);
+
+    // Setting synced time window only rebuilds datasets with timeHighlightWindow; axes stay stable.
+    expect(update.mock.calls.length).toBe(updateCallsBeforeSync);
+    expect(timeseriesBounds).not.toHaveBeenCalled();
+    expect(viewportChange).not.toHaveBeenCalledWith(true);
+    expect(getViewportDatasets.mock.calls.at(-1)?.[0]?.timeHighlightWindow).toEqual({
+      startTime: { sec: 0, nsec: 0 },
+      bounds: { min: 1, max: 4 },
+    });
+
+    // Clearing synced time bounds removes timeHighlightWindow immediately.
+    const datasetCallsBeforeClear = getViewportDatasets.mock.calls.length;
+    coordinator.setSyncedTimeBounds(undefined);
+    await waitForCondition(() => getViewportDatasets.mock.calls.length > datasetCallsBeforeClear);
+    expect(getViewportDatasets.mock.calls.at(-1)?.[0]?.timeHighlightWindow).toBeUndefined();
+    coordinator.destroy();
+  });
 });

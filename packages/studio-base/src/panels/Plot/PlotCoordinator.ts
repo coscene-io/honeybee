@@ -17,7 +17,7 @@ import { fillInGlobalVariablesInPath } from "@foxglove/studio-base/components/Me
 import { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
 import { TimestampDatasetsBuilder } from "@foxglove/studio-base/panels/Plot/builders/TimestampDatasetsBuilder";
 import { MessageBlock, PlayerState } from "@foxglove/studio-base/players/types";
-import { Bounds1D, Bounds } from "@foxglove/studio-base/types/Bounds";
+import { Bounds1D } from "@foxglove/studio-base/types/Bounds";
 import delay from "@foxglove/studio-base/util/delay";
 import { getContrastColor, getLineColor } from "@foxglove/studio-base/util/plotColors";
 
@@ -40,11 +40,23 @@ import {
   SeriesItem,
   Viewport,
 } from "./builders/IDatasetsBuilder";
-import { isReferenceLinePlotPathType, PlotConfig, PlotXAxisVal } from "./config";
+import {
+  hasActiveSecondaryYAxis,
+  isReferenceLinePlotPathType,
+  PlotAspectRatioMode,
+  PlotConfig,
+  PlotXAxisVal,
+  PlotYAxisID,
+  resolvePlotAspectRatioMode,
+  resolvePlotInterpolation,
+  resolvePlotPathYAxisID,
+  resolveShowY1AxisLabels,
+} from "./config";
 import {
   ChartPoint,
   pixelToXValue,
   pixelToYValue,
+  PlotInteractionBounds,
   xValueToPixel,
   yValueToPixel,
 } from "./plotInteraction";
@@ -70,6 +82,34 @@ type EventTypes = {
 
 const replaceUndefinedWithEmptyDataset = (dataset: Dataset | undefined) => dataset ?? { data: [] };
 
+function parseOptionalBound(value: string | number | undefined): number | undefined {
+  if (value == undefined || (typeof value === "string" && value.trim().length === 0)) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function omitInteractionAxis(
+  bounds: PlotInteractionBounds | undefined,
+  axis: "x" | "y" | "y1",
+): PlotInteractionBounds | undefined {
+  if (!bounds) {
+    return undefined;
+  }
+  const next: PlotInteractionBounds = {};
+  if (axis !== "x" && bounds.x != undefined) {
+    next.x = bounds.x;
+  }
+  if (axis !== "y" && bounds.y != undefined) {
+    next.y = bounds.y;
+  }
+  if (axis !== "y1" && bounds.y1 != undefined) {
+    next.y1 = bounds.y1;
+  }
+  return next.x != undefined || next.y != undefined || next.y1 != undefined ? next : undefined;
+}
+
 /**
  * PlotCoordinator interfaces commands and updates between the dataset builder and the chart
  * renderer.
@@ -78,19 +118,22 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
   #renderer: OffscreenCanvasRenderer;
   #datasetsBuilder: IDatasetsBuilder;
 
-  #configBounds: { x: Partial<Bounds1D>; y: Partial<Bounds1D> } = {
+  #configBounds: { x: Partial<Bounds1D>; y: Partial<Bounds1D>; y1: Partial<Bounds1D> } = {
     x: {},
     y: {},
+    y1: {},
   };
 
   #globalBounds?: Immutable<Partial<Bounds1D>>;
+  #syncedTimeBounds?: Immutable<Bounds1D>;
   #datasetRange?: Bounds1D;
   #followRange?: number;
-  #interactionBounds?: Partial<Bounds>;
+  #interactionBounds?: PlotInteractionBounds;
   #pendingEmitTimeseriesBounds = false;
 
   #lastSeekTime = NaN;
   #playerId?: string;
+  #startTime?: Immutable<Time>;
   #currentTime?: Immutable<Time>;
   /** Changes only across discontinuities, not every playback frame, to avoid response starvation. */
   #currentValuesEpoch = 0;
@@ -100,8 +143,12 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
   /** Current value for each series to show in the legend */
   #currentValuesByConfigIndex: unknown[] = [];
 
-  /** Flag indicating that new Y bounds should be sent to the renderer because the bounds have been reset */
+  /** Flags indicating that new Y/Y1 bounds should be sent to the renderer because bounds were reset */
   #shouldResetY = false;
+  #shouldResetY1 = false;
+
+  #hasSecondaryYAxis = false;
+  #aspectRatioMode: PlotAspectRatioMode = "independent";
 
   #updateAction: UpdateAction = { type: "update" };
 
@@ -110,7 +157,7 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
 
   #viewport: Viewport = {
     size: { width: 0, height: 0 },
-    bounds: { x: undefined, y: undefined },
+    bounds: { x: undefined, y: undefined, y1: undefined },
   };
 
   #latestScales?: ChartScales;
@@ -157,6 +204,7 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
           // Stop in-flight block processing for the previous source; its abort predicate
           // compares against #latestBlocks.
           this.#latestBlocks = undefined;
+          this.#startTime = undefined;
         }
         this.#currentTime = undefined;
         this.#playerId = state.playerId;
@@ -171,6 +219,7 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     const { lastSeekTime, currentTime, startTime } = activeData;
     const sourceChanged = this.#playerId != undefined && this.#playerId !== state.playerId;
     this.#playerId = state.playerId;
+    this.#startTime = startTime;
     this.#currentTime = currentTime;
 
     if (this.#isTimeseriesPlot) {
@@ -221,27 +270,33 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     }
     this.#followRange = config.followingViewWidth;
 
+    const nextHasSecondaryYAxis = hasActiveSecondaryYAxis(config.paths);
+    const nextAspectRatioMode = resolvePlotAspectRatioMode(config);
+    const secondaryYAxisChanged = this.#hasSecondaryYAxis !== nextHasSecondaryYAxis;
+    const aspectRatioModeChanged = this.#aspectRatioMode !== nextAspectRatioMode;
+    this.#hasSecondaryYAxis = nextHasSecondaryYAxis;
+    this.#aspectRatioMode = nextAspectRatioMode;
+
     const newConfigBounds = {
       x: {
         max: config.maxXValue,
         min: config.minXValue,
       },
       y: {
-        max:
-          config.maxYValue == undefined ||
-          (typeof config.maxYValue === "string" && config.maxYValue.length === 0)
-            ? undefined
-            : +config.maxYValue,
-        min:
-          config.minYValue == undefined ||
-          (typeof config.minYValue === "string" && config.minYValue.length === 0)
-            ? undefined
-            : +config.minYValue,
+        max: parseOptionalBound(config.maxYValue),
+        min: parseOptionalBound(config.minYValue),
+      },
+      y1: {
+        max: parseOptionalBound(config.maxY1Value),
+        min: parseOptionalBound(config.minY1Value),
       },
     };
     const configYBoundsChanged =
       this.#configBounds.y.min !== newConfigBounds.y.min ||
       this.#configBounds.y.max !== newConfigBounds.y.max;
+    const configY1BoundsChanged =
+      this.#configBounds.y1.min !== newConfigBounds.y1.min ||
+      this.#configBounds.y1.max !== newConfigBounds.y1.max;
     this.#configBounds = newConfigBounds;
 
     const referenceLines = filterMap(config.paths, (path, idx) => {
@@ -257,20 +312,34 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
       return {
         color: getLineColor(path.color, idx),
         value,
+        yAxisID: resolvePlotPathYAxisID(path),
       };
     });
 
     this.#updateAction.showXAxisLabels = config.showXAxisLabels;
     this.#updateAction.showYAxisLabels = config.showYAxisLabels;
+    this.#updateAction.hasSecondaryYAxis = nextHasSecondaryYAxis;
+    this.#updateAction.showY1AxisLabels = resolveShowY1AxisLabels(config);
+    this.#updateAction.aspectRatioMode = nextAspectRatioMode;
     this.#updateAction.referenceLines = referenceLines;
 
     if (configYBoundsChanged) {
       // Config changes to yBounds always takes precedence over user interaction changes like pan/zoom
-      if (this.#interactionBounds?.y != undefined) {
-        this.#interactionBounds =
-          this.#interactionBounds.x != undefined ? { x: this.#interactionBounds.x } : undefined;
-      }
+      this.#interactionBounds = omitInteractionAxis(this.#interactionBounds, "y");
       this.#updateAction.yBounds = this.#configBounds.y;
+    } else if (aspectRatioModeChanged) {
+      this.#updateAction.yBounds = this.#interactionBounds?.y ?? this.#configBounds.y;
+    }
+
+    if (configY1BoundsChanged) {
+      this.#interactionBounds = omitInteractionAxis(this.#interactionBounds, "y1");
+      if (nextHasSecondaryYAxis) {
+        this.#updateAction.y1Bounds = this.#configBounds.y1;
+      }
+    } else if (!nextHasSecondaryYAxis) {
+      this.#interactionBounds = omitInteractionAxis(this.#interactionBounds, "y1");
+    } else if (secondaryYAxisChanged) {
+      this.#updateAction.y1Bounds = this.#interactionBounds?.y1 ?? this.#configBounds.y1;
     }
 
     const newCurrentValuesByConfigIndex: unknown[] = [];
@@ -319,6 +388,8 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
         timestampMethod: path.timestampMethod,
         showLine: path.showLine ?? true,
         enabled: path.enabled,
+        interpolation: resolvePlotInterpolation(path, config.xAxisVal),
+        yAxisID: resolvePlotPathYAxisID(path),
       };
     });
 
@@ -337,11 +408,27 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
       // This happens when "reset view" is clicked in a different panel or otherwise cleared the global bounds
       this.#interactionBounds = undefined;
       this.#shouldResetY = true;
+      this.#shouldResetY1 = true;
     } else if (this.#interactionBounds?.x != undefined) {
-      this.#interactionBounds =
-        this.#interactionBounds.y != undefined ? { y: this.#interactionBounds.y } : undefined;
+      this.#interactionBounds = omitInteractionAxis(this.#interactionBounds, "x");
     }
     this.#queueDispatchRender();
+  }
+
+  /**
+   * Set or clear the synced time-window highlight bounds (seconds since `startTime`) for XY
+   * accumulated plots. Updates per-point highlight masks without altering XY axis scales.
+   */
+  public setSyncedTimeBounds(bounds: Immutable<Bounds1D> | undefined): void {
+    if (this.isDestroyed()) {
+      return;
+    }
+    const prev = this.#syncedTimeBounds;
+    if (prev?.min === bounds?.min && prev?.max === bounds?.max) {
+      return;
+    }
+    this.#syncedTimeBounds = bounds ? { min: bounds.min, max: bounds.max } : undefined;
+    this.#queueDispatchDatasets();
   }
 
   public setZoomMode(mode: ZoomMode): void {
@@ -369,14 +456,14 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
   }
 
   /**
-   * Apply explicit interaction bounds (for example from drag box zoom) on one or both axes.
+   * Apply explicit interaction bounds (for example from drag box zoom) on one or more axes.
    */
-  public setInteractionBounds(bounds: Immutable<Partial<Bounds>>): void {
-    if (bounds.x == undefined && bounds.y == undefined) {
+  public setInteractionBounds(bounds: Immutable<PlotInteractionBounds>): void {
+    if (bounds.x == undefined && bounds.y == undefined && bounds.y1 == undefined) {
       return;
     }
 
-    const nextBounds: Partial<Bounds> = {
+    const nextBounds: PlotInteractionBounds = {
       ...this.#interactionBounds,
     };
     if (bounds.x != undefined) {
@@ -388,6 +475,11 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
       this.#updateAction.yBounds = nextBounds.y;
       this.#shouldResetY = false;
     }
+    if (bounds.y1 != undefined && this.#hasSecondaryYAxis) {
+      nextBounds.y1 = { min: bounds.y1.min, max: bounds.y1.max };
+      this.#updateAction.y1Bounds = nextBounds.y1;
+      this.#shouldResetY1 = false;
+    }
 
     this.#interactionBounds = nextBounds;
     this.#queueDispatchRender();
@@ -398,6 +490,7 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     this.#globalBounds = undefined;
     this.#pendingEmitTimeseriesBounds = false;
     this.#shouldResetY = true;
+    this.#shouldResetY1 = true;
     this.#queueDispatchRender();
   }
 
@@ -437,9 +530,16 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
   }
 
   /** Convert a canvas pixel coordinate to plot data coordinates. */
-  public getValueAtPixel(pixel: Immutable<ChartPoint>): ChartPoint | undefined {
+  public getValueAtPixel(
+    pixel: Immutable<ChartPoint>,
+    options?: { yAxisID?: PlotYAxisID },
+  ): ChartPoint | undefined {
     const x = pixelToXValue(this.#latestScales?.x, pixel.x);
-    const y = pixelToYValue(this.#latestScales?.y, pixel.y);
+    const yScale =
+      options?.yAxisID === "y1"
+        ? (this.#latestScales?.y1 ?? this.#latestScales?.y)
+        : this.#latestScales?.y;
+    const y = pixelToYValue(yScale, pixel.y);
     if (x == undefined || y == undefined) {
       return undefined;
     }
@@ -447,9 +547,16 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
   }
 
   /** Convert a plot data coordinate to canvas pixel coordinates. */
-  public getPixelForValue(value: Immutable<ChartPoint>): ChartPoint | undefined {
+  public getPixelForValue(
+    value: Immutable<ChartPoint>,
+    options?: { yAxisID?: PlotYAxisID },
+  ): ChartPoint | undefined {
     const x = xValueToPixel(this.#latestScales?.x, value.x);
-    const y = yValueToPixel(this.#latestScales?.y, value.y);
+    const yScale =
+      options?.yAxisID === "y1"
+        ? (this.#latestScales?.y1 ?? this.#latestScales?.y)
+        : this.#latestScales?.y;
+    const y = yValueToPixel(yScale, value.y);
     if (x == undefined || y == undefined) {
       return undefined;
     }
@@ -481,7 +588,11 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
    * Return true if the plot viewport has deviated from the config or dataset bounds and can reset
    */
   async #canReset(): Promise<boolean> {
-    if (this.#interactionBounds?.x != undefined || this.#interactionBounds?.y != undefined) {
+    if (
+      this.#interactionBounds?.x != undefined ||
+      this.#interactionBounds?.y != undefined ||
+      this.#interactionBounds?.y1 != undefined
+    ) {
       return true;
     }
 
@@ -559,6 +670,15 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
       this.#shouldResetY = false;
     }
 
+    if (this.#shouldResetY1) {
+      if (this.#hasSecondaryYAxis) {
+        const y1Min = this.#interactionBounds?.y1?.min ?? this.#configBounds.y1.min;
+        const y1Max = this.#interactionBounds?.y1?.max ?? this.#configBounds.y1.max;
+        this.#updateAction.y1Bounds = { min: y1Min, max: y1Max };
+      }
+      this.#shouldResetY1 = false;
+    }
+
     const interactionEvents = this.#updateAction.interactionEvents;
     const haveInteractionEvents = (interactionEvents?.length ?? 0) > 0;
     const shouldEmitProgrammaticXBounds = this.#pendingEmitTimeseriesBounds;
@@ -583,24 +703,46 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
 
     let xBoundsChangedByInteraction = false;
     if (haveInteractionEvents && scales) {
-      const allYOnlyWheels =
-        interactionEvents?.every((event) => event.type === "wheel" && event.zoomMode === "y") ??
-        false;
-      const allXOnlyWheels =
-        interactionEvents?.every((event) => event.type === "wheel" && event.zoomMode === "x") ??
-        false;
+      const allNoXWheels =
+        interactionEvents?.every(
+          (event) =>
+            event.type === "wheel" &&
+            event.lockAspectRatio !== true &&
+            (event.zoomMode === "y" || event.yAxisTarget === "y1"),
+        ) ?? false;
+      const allNoPrimaryYWheels =
+        interactionEvents?.every(
+          (event) =>
+            event.type === "wheel" &&
+            event.lockAspectRatio !== true &&
+            (event.zoomMode === "x" || event.yAxisTarget === "y1"),
+        ) ?? false;
+      const allNoSecondaryYWheels =
+        interactionEvents?.every(
+          (event) =>
+            event.type === "wheel" &&
+            (event.zoomMode === "x" || event.yAxisTarget === "y" || event.yAxisTarget === "none"),
+        ) ?? false;
+
       const xChanged =
-        !allYOnlyWheels &&
+        !allNoXWheels &&
         (previousScales?.x.min !== scales.x.min || previousScales.x.max !== scales.x.max);
       const yChanged =
-        !allXOnlyWheels &&
+        !allNoPrimaryYWheels &&
         (previousScales?.y.min !== scales.y.min || previousScales.y.max !== scales.y.max);
+      const y1Changed =
+        scales.y1 != undefined &&
+        !allNoSecondaryYWheels &&
+        (previousScales?.y1?.min !== scales.y1.min || previousScales.y1.max !== scales.y1.max);
 
-      if (xChanged || yChanged) {
+      if (xChanged || yChanged || y1Changed) {
         this.#interactionBounds = {
           ...this.#interactionBounds,
           ...(xChanged ? { x: { min: scales.x.min, max: scales.x.max } } : undefined),
           ...(yChanged ? { y: { min: scales.y.min, max: scales.y.max } } : undefined),
+          ...(y1Changed && scales.y1 != undefined
+            ? { y1: { min: scales.y1.min, max: scales.y1.max } }
+            : undefined),
         };
       }
       xBoundsChangedByInteraction = xChanged;
@@ -635,6 +777,18 @@ export class PlotCoordinator extends EventEmitter<EventTypes> {
     }
     this.#viewport.bounds.x = await this.#getXBounds();
     this.#viewport.bounds.y = this.#interactionBounds?.y ?? this.#configBounds.y;
+    this.#viewport.bounds.y1 = this.#hasSecondaryYAxis
+      ? (this.#interactionBounds?.y1 ?? this.#configBounds.y1)
+      : undefined;
+    this.#viewport.timeHighlightWindow =
+      this.#xAxisVal === "custom" &&
+      this.#syncedTimeBounds != undefined &&
+      this.#startTime != undefined
+        ? {
+            startTime: this.#startTime,
+            bounds: this.#syncedTimeBounds,
+          }
+        : undefined;
     this.#viewport.following =
       this.#isTimeseriesPlot &&
       this.#followRange != undefined &&
