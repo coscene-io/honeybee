@@ -101,6 +101,34 @@ describe("getSnappedEventMark", () => {
     });
   });
 
+  it("picks the nearest boundary on the requested side when both sides are in range", () => {
+    const events = [makeEvent("previous", 1, 1.45), makeEvent("next", 2.54, 1)];
+    const mark = { key: "mark", position: 0.25, time: fromSec(2.5) };
+
+    expect(getSnappedEventMark({ events, mark, direction: "earlier" }).time).toEqual(
+      events[0]!.endTime,
+    );
+    expect(getSnappedEventMark({ events, mark, direction: "later" }).time).toEqual(
+      events[1]!.startTime,
+    );
+  });
+
+  it("uses timestamps to distinguish boundaries at the same timeline position", () => {
+    const sec = 1_800_000_000;
+    const event = {
+      ...makeEvent("short", 1, 0),
+      startTime: { sec, nsec: 1 },
+      endTime: { sec, nsec: 3 },
+    };
+    const mark = { key: "mark", position: event.startPosition, time: { sec, nsec: 2 } };
+    expect(getSnappedEventMark({ events: [event], mark, direction: "earlier" }).time).toEqual(
+      event.startTime,
+    );
+    expect(getSnappedEventMark({ events: [event], mark, direction: "later" }).time).toEqual(
+      event.endTime,
+    );
+  });
+
   it("excludes the edited event from snap candidates", () => {
     const events = makeEvents(4);
     const targetEvent = events[2]!;

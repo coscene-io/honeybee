@@ -9,7 +9,7 @@ import { create } from "@bufbuild/protobuf";
 import { EventSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha2/resources/event_pb";
 import { alpha, Menu, MenuItem, type PopoverPosition, Tooltip } from "@mui/material";
 import Fade from "@mui/material/Fade";
-import Popper from "@mui/material/Popper";
+import Popper, { type PopperProps } from "@mui/material/Popper";
 import * as _ from "lodash-es";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
@@ -291,10 +291,26 @@ const useStyles = makeStyles()(({ transitions, palette, zIndex }) => ({
     backgroundColor: palette.background.paper,
     marginBottom: 35,
     boxShadow: "0px 8px 20px 0px rgba(0, 0, 0, 0.25)",
-    maxHeight: "calc(100vh - 100px)",
-    overflowY: "auto",
   },
 }));
+
+const createEventPopperModifiers: PopperProps["modifiers"] = [
+  // The mark is a zero-width anchor. Untether so the whole form fits within the window.
+  { name: "preventOverflow", options: { altAxis: true, tether: false, padding: 20 } },
+  {
+    name: "observeFormSize",
+    enabled: true,
+    phase: "write",
+    effect: ({ state, instance }) => {
+      // Adding fields can outgrow the space above the mark without a window resize.
+      const observer = new ResizeObserver(() => void instance.update());
+      observer.observe(state.elements.popper);
+      return () => {
+        observer.disconnect();
+      };
+    },
+  },
+];
 
 const selectEvents = (store: EventsStore) => store.events;
 const selectEventMarks = (store: EventsStore) => store.eventMarks;
@@ -574,13 +590,9 @@ function EventMark({
         id="event-mark-popper"
         className={classes.createEventPopper}
         style={{ opacity: isHiddenCreateEventPopper ? 0 : 1 }}
-        modifiers={[
-          // Keep at least 20px of breathing room from the window edges so the popper doesn't
-          // snap flush to the left when the mark sits near the start of the timeline.
-          // tether:false is required — the mark anchor is a ~1px line, and the default tethered
-          // behavior would pin the popper to it and refuse to shift away to clear the padding.
-          { name: "preventOverflow", options: { altAxis: true, tether: false, padding: 20 } },
-        ]}
+        role="dialog"
+        aria-labelledby="event-form-title"
+        modifiers={createEventPopperModifiers}
       >
         {({ TransitionProps }) => (
           <Fade {...TransitionProps}>

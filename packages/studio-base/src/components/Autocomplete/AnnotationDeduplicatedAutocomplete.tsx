@@ -14,13 +14,7 @@
 //   found at http://www.apache.org/licenses/LICENSE-2.0
 //   You may not use this file except in compliance with the License.
 
-import {
-  MenuItem,
-  Autocomplete as MuiAutocomplete,
-  TextField,
-  TextFieldProps,
-  alpha,
-} from "@mui/material";
+import { Autocomplete as MuiAutocomplete, TextField, TextFieldProps, alpha } from "@mui/material";
 import { Fzf, FzfResultItem } from "fzf";
 import * as React from "react";
 import {
@@ -81,12 +75,30 @@ const useStyles = makeStyles()((theme) => ({
     },
   },
   item: {
+    fontFamily: theme.typography.body2.fontFamily,
+    fontSize: theme.typography.body2.fontSize,
+    fontWeight: theme.typography.body2.fontWeight,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "flex-start",
+    position: "relative",
+    boxSizing: "border-box",
+    whiteSpace: "nowrap",
     padding: 6,
     cursor: "pointer",
     minHeight: "100%",
     lineHeight: "calc(100% - 10px)",
     overflowWrap: "break-word",
     color: theme.palette.text.primary,
+
+    "&:hover, &.Mui-focused": {
+      backgroundColor: theme.palette.action.hover,
+    },
+
+    "&[aria-disabled='true']": {
+      opacity: theme.palette.action.disabledOpacity,
+      pointerEvents: "none",
+    },
 
     // re-establish the <mark /> styles because the autocomplete is in a Portal
     mark: {
@@ -291,23 +303,22 @@ export default React.forwardRef(function Autocomplete<T = unknown>(
         />
       )}
       renderOption={(optProps, item: FzfResultItem<T>, { selected }) => {
+        const { key: _key, className: optClassName, ...optionProps } = optProps;
         const itemValue = getItemValue(item.item);
         return (
-          <MenuItem
-            dense
-            {...optProps}
+          <span
+            {...optionProps}
             key={itemValue}
-            component="span"
             data-highlighted={selected}
             data-testid="autocomplete-item"
-            className={cx(classes.item, {
+            className={cx(optClassName, classes.item, {
               [classes.itemHighlighted]: selected,
               [classes.itemSelected]:
                 selectedItemValue != undefined && itemValue === selectedItemValue,
             })}
           >
             <HighlightChars str={getItemText(item.item)} indices={item.positions} />
-          </MenuItem>
+          </span>
         );
       }}
       selectOnFocus={selectOnFocus}

@@ -274,10 +274,13 @@ export async function handleStartCollectionPreLogic(
 
       const project = await consoleApi.getProject({ projectName });
 
-      await consoleApi.setApiBaseInfo({
+      const committed = await consoleApi.setApiBaseInfo({
         projectId: project.name.split("/").pop(),
         warehouseId: project.name.split("warehouses/")[1]?.split("/")[0],
       });
+      if (!committed) {
+        throw new Error("Project context changed while starting collection");
+      }
 
       if (!consoleApi.createTask_v2.permission()) {
         addLog("[ERROR] " + t("noPermissionToCreateTask"));

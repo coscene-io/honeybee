@@ -139,26 +139,26 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
     );
     const { projectId, recordId } = consoleApi.getApiBaseInfo();
     if (!objectStorageBaseUrl || !projectId || !recordId) {
-      return this.#createDataPlatformPlayer(args);
+      return await this.#createDataPlatformPlayer(args);
     }
 
     const manifestUrl = buildManifestUrl(objectStorageBaseUrl, projectId, recordId);
     const requestedProfile = args.params?.profile;
     if (requestedProfile === RAW_PROFILE) {
-      return this.#createDataPlatformPlayer(args, manifestUrl);
+      return await this.#createDataPlatformPlayer(args, manifestUrl);
     }
 
     if (await manifestExists(manifestUrl)) {
       const profile = await this.#resolveManifestProfile(manifestUrl, requestedProfile);
       if (profile === RAW_PROFILE) {
-        return this.#createDataPlatformPlayer(withProfile(args, profile), manifestUrl);
+        return await this.#createDataPlatformPlayer(withProfile(args, profile), manifestUrl);
       }
       // Manifest playback reads directly from object storage and is intentionally
       // not subject to the OUTBOUND_TRAFFIC entitlement check for now.
       return this.#createShardManifestPlayer(withProfile(args, profile), manifestUrl);
     }
 
-    return this.#createDataPlatformPlayer(args);
+    return await this.#createDataPlatformPlayer(args);
   }
 
   async #resolveManifestProfile(
@@ -187,10 +187,10 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
     return findMatchingShardProfilePreference(options, preference)?.value ?? requestedProfile;
   }
 
-  #createDataPlatformPlayer(
+  async #createDataPlatformPlayer(
     args: DataSourceFactoryInitializeArgs,
     manifestUrl?: string,
-  ): Player | undefined {
+  ): Promise<Player | undefined> {
     const consoleApi = args.consoleApi;
     const requestWindow = args.requestWindow ?? getRequestWindowDefaultTime();
     const readAheadDuration = args.readAheadDuration ?? getReadAheadDurationDefaultTime();
@@ -202,6 +202,11 @@ class CoSceneDataPlatformDataSourceFactory implements IDataSourceFactory {
 
     if (args.checkOutboundTrafficEntitlement?.() === false) {
       return;
+    }
+
+    const key = args.params?.key;
+    if (key != undefined && key !== "" && typeof consoleApi.syncMedia === "function") {
+      await consoleApi.syncMedia({ key });
     }
 
     const baseUrl = consoleApi.getBaseUrl();

@@ -12,6 +12,7 @@ import type {
 } from "@foxglove/studio-base/context/EventsContext";
 
 import { partitionPoint } from "./MinimumIndex";
+import { timelineDurationSeconds } from "./eventTimeContainment";
 
 export const EVENT_SNAP_THRESHOLD: number = 0.01;
 
@@ -22,6 +23,7 @@ export type EventBoundaryCandidate = {
 };
 
 export type GetSnappedEventMarkArgs = {
+  direction?: "earlier" | "later";
   eligibleEventNames?: ReadonlySet<string>;
   excludedEventName?: string;
   mark: TimelinePositionedEventMark;
@@ -84,6 +86,7 @@ export function nearbyBoundaries<T extends { position: number }>(
 
 export function getSnappedEventMark(args: GetSnappedEventMarkArgs): TimelinePositionedEventMark {
   const {
+    direction,
     eligibleEventNames,
     excludedEventName,
     mark,
@@ -102,9 +105,16 @@ export function getSnappedEventMark(args: GetSnappedEventMarkArgs): TimelinePosi
     ) {
       continue;
     }
-    const gap = Math.abs(candidate.position - mark.position);
+    // Distinct nanosecond timestamps can map to the same floating-point position.
+    const positionDelta = candidate.position - mark.position;
+    const delta =
+      direction == undefined ? positionDelta : timelineDurationSeconds(mark.time, candidate.time);
+    if ((direction === "earlier" && delta > 0) || (direction === "later" && delta < 0)) {
+      continue;
+    }
+    const gap = Math.abs(delta);
     if (
-      gap <= threshold &&
+      Math.abs(positionDelta) <= threshold &&
       (gap < smallestGap ||
         (gap === smallestGap && candidate.order < (closestCandidate?.order ?? Infinity)))
     ) {

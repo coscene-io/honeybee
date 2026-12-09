@@ -161,4 +161,55 @@ describe("DataPlatformIterableSource", () => {
     await expect(iterator.next()).resolves.toEqual({ done: true });
     expect(getStreams).not.toHaveBeenCalled();
   });
+
+  it("preserves hasCompressedVideoTopic from raw metadata even when CompressedVideo schemas fail or are missing", async () => {
+    const api: DataPlatformInterableSourceConsoleApi = {
+      async topics() {
+        return {
+          start: "1970-01-01T00:00:00.000Z",
+          end: "1970-01-01T00:00:03.000Z",
+          metaData: [
+            {
+              topic: "/camera/missing_schema",
+              encoding: "protobuf",
+              schemaName: "foxglove.CompressedVideo",
+              schemaEncoding: "protobuf",
+              version: "1",
+            },
+            {
+              topic: "/camera/broken_schema",
+              encoding: "protobuf",
+              schemaName: "foxglove.CompressedVideo",
+              schemaEncoding: "protobuf",
+              schema: new Uint8Array([0xff, 0x00, 0xfe]),
+              version: "1",
+            },
+          ],
+        };
+      },
+      getStreams: jest.fn(),
+    };
+
+    const source = new DataPlatformIterableSource({
+      api,
+      params: { key: "record-id", projectName: "warehouses/w/projects/p" },
+      requestWindow: { sec: 1, nsec: 0 },
+    });
+    const init = await source.initialize();
+
+    expect(init.topics).toEqual([]);
+    expect(init.problems.length).toBeGreaterThan(0);
+    expect(init.hasCompressedVideoTopic).toBe(true);
+  });
+
+  it("reports hasCompressedVideoTopic as false when raw metadata has no compressed video channels", async () => {
+    const source = new DataPlatformIterableSource({
+      api: makeApi(jest.fn()),
+      params: { key: "record-id", projectName: "warehouses/w/projects/p" },
+      requestWindow: { sec: 1, nsec: 0 },
+    });
+    const init = await source.initialize();
+
+    expect(init.hasCompressedVideoTopic).toBe(false);
+  });
 });

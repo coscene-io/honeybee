@@ -34,7 +34,11 @@ const selectDataSource = (state: CoreDataStore) => state.dataSource;
 /**
  * Synchronizes the layout from URL state after isReadyForSyncLayout is true
  */
-export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): void {
+export function useSyncLayoutFromUrl(
+  targetUrlState: AppURLState | undefined,
+  options?: { isUserContextReady?: boolean },
+): void {
+  const isUserContextReady = options?.isUserContextReady ?? true;
   const currentLayoutId = useCurrentLayoutSelector(selectedLayoutIdSelector);
   const { getCurrentLayoutState, setCurrentLayout, setSelectedLayoutId } =
     useCurrentLayoutActions();
@@ -49,6 +53,7 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
   const { t } = useTranslation("layout");
 
   const isLayoutIdProcessed = useRef(false);
+  const syncRunIdRef = useRef(0);
   const appliedRemoteMp4TopicRef = useRef<string | undefined>(undefined);
   const hasSeenDataSourceRef = useRef(false);
   if (dataSource != undefined) {
@@ -59,6 +64,8 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
   });
 
   useAsync(async () => {
+    const syncRunId = ++syncRunIdRef.current;
+
     // 只有在 isReadyForSyncLayout 为 true 时才处理 layout
     if (isReadyForSyncLayout !== true) {
       return;
@@ -102,6 +109,12 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
       return;
     }
 
+    // When logged in, wait until currentUser.userId is loaded so RemoteLayoutStorage
+    // is attached to layoutManager before resolving URL or history layouts.
+    if (!isUserContextReady) {
+      return;
+    }
+
     // 如果已经有 layout 或已经初始化过，不再处理
     if (currentLayoutId || isLayoutIdProcessed.current) {
       return;
@@ -116,6 +129,9 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
         if (descriptor) {
           try {
             const data = await recommendedLayouts.loadLayout(descriptor);
+            if (syncRunId !== syncRunIdRef.current) {
+              return;
+            }
             if (
               !recommendedLayoutsRef.current.layouts.some(
                 (layout) => layout.id === descriptor.id && layout.url === descriptor.url,
@@ -139,6 +155,9 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
             isLayoutIdProcessed.current = true;
             return;
           } catch (error) {
+            if (syncRunId !== syncRunIdRef.current) {
+              return;
+            }
             if (
               !recommendedLayoutsRef.current.layouts.some(
                 (layout) => layout.id === descriptor.id && layout.url === descriptor.url,
@@ -157,6 +176,9 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
         }
       } else {
         const urlLayout = await layoutManager.getLayout({ id: layoutId });
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
         if (getCurrentLayoutState().selectedLayout != undefined) {
           setUnappliedLayoutArgs({ layoutId: undefined });
           isLayoutIdProcessed.current = true;
@@ -173,6 +195,9 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
 
     // 尝试从历史记录中恢复 layout
     const layout = await layoutManager.getHistory();
+    if (syncRunId !== syncRunIdRef.current) {
+      return;
+    }
     if (getCurrentLayoutState().selectedLayout != undefined) {
       setUnappliedLayoutArgs({ layoutId: undefined });
       isLayoutIdProcessed.current = true;
@@ -185,22 +210,26 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
       return;
     }
 
-    if (recommendedLayouts.status === "loading") {
+    const latestRecommendedLayouts = recommendedLayoutsRef.current;
+    if (latestRecommendedLayouts.status === "loading") {
       return;
     }
 
-    if (recommendedLayouts.status === "ready" && recommendedLayouts.automaticLayout) {
-      const descriptor = recommendedLayouts.automaticLayout;
+    if (latestRecommendedLayouts.status === "ready" && latestRecommendedLayouts.automaticLayout) {
+      const descriptor = latestRecommendedLayouts.automaticLayout;
       try {
-        const data = await recommendedLayouts.loadLayout(descriptor);
-        const latestRecommendedLayouts = recommendedLayoutsRef.current;
-        const latestAutomaticLayout =
-          latestRecommendedLayouts.status === "ready"
-            ? latestRecommendedLayouts.automaticLayout
+        const data = await latestRecommendedLayouts.loadLayout(descriptor);
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
+        const currentRecommendedLayouts = recommendedLayoutsRef.current;
+        const currentAutomaticLayout =
+          currentRecommendedLayouts.status === "ready"
+            ? currentRecommendedLayouts.automaticLayout
             : undefined;
         if (
-          latestAutomaticLayout?.id !== descriptor.id ||
-          latestAutomaticLayout.url !== descriptor.url
+          currentAutomaticLayout?.id !== descriptor.id ||
+          currentAutomaticLayout.url !== descriptor.url
         ) {
           return;
         }
@@ -220,14 +249,17 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
         isLayoutIdProcessed.current = true;
         return;
       } catch (error) {
-        const latestRecommendedLayouts = recommendedLayoutsRef.current;
-        const latestAutomaticLayout =
-          latestRecommendedLayouts.status === "ready"
-            ? latestRecommendedLayouts.automaticLayout
+        if (syncRunId !== syncRunIdRef.current) {
+          return;
+        }
+        const currentRecommendedLayouts = recommendedLayoutsRef.current;
+        const currentAutomaticLayout =
+          currentRecommendedLayouts.status === "ready"
+            ? currentRecommendedLayouts.automaticLayout
             : undefined;
         if (
-          latestAutomaticLayout?.id !== descriptor.id ||
-          latestAutomaticLayout.url !== descriptor.url
+          currentAutomaticLayout?.id !== descriptor.id ||
+          currentAutomaticLayout.url !== descriptor.url
         ) {
           return;
         }
@@ -254,6 +286,7 @@ export function useSyncLayoutFromUrl(targetUrlState: AppURLState | undefined): v
     layoutManager,
     layoutDrawer,
     isReadyForSyncLayout,
+    isUserContextReady,
     recommendedLayouts,
     enqueueSnackbar,
     t,

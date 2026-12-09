@@ -236,7 +236,13 @@ export function DeepLinksSyncAdapter({
 
       if (targetProject.name) {
         // 项目存在，设置配置（会自动设置 isReadyForSyncLayout）
-        await setExternalInitConfig(parsedConfig, { update });
+        const committed = await setExternalInitConfig(parsedConfig, { update });
+        if (!committed && update.isCurrent()) {
+          // An independent non-CoreData API update (e.g. DataCollection) superseded
+          // setApiBaseInfo without bumping CoreData's update generation; unblock layout
+          // sync so startup layout initialization does not stay deadlocked.
+          setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
+        }
       } else {
         // 项目不存在，清理缓存
         await setLastExternalInitConfig(undefined);
@@ -383,18 +389,13 @@ export function DeepLinksSyncAdapter({
         dialogActions.dataSource.close();
       }
 
-      // 等待用户信息同步完成 (skip for authless data sources where there is
-      // intentionally no logged-in user)
-      if (!authless && currentUser?.userId == undefined) {
-        return;
-      }
-
       const sourceId = unappliedSourceArgs.ds;
       const foundSource = availableSources.find(
         (source) => source.id === sourceId || source.legacyIds?.includes(sourceId) === true,
       );
 
-      // 构建数据源参数
+      // 构建数据源参数 (do not block source initialization on GetUser when already logged in;
+      // remote layout sync separately waits for currentUser.userId via isUserContextReady)
       const sourceParams: DataSourceArgs = {
         type: foundSource?.type === "persistent-cache" ? "persistent-cache" : "connection",
         params: {
@@ -444,11 +445,19 @@ export function DeepLinksSyncAdapter({
     }
   }, [loginStatus, setLastExternalInitConfig]);
 
+  const isUserContextReady =
+    targetShareManifest?.status === "valid" ||
+    isAuthlessDataSource() ||
+    loginStatus !== "alreadyLogin" ||
+    currentUser?.userId != undefined;
+
   /**
    * 同步 layout 和播放时间
    * 这些 hooks 会等待 isReadyForSyncLayout 标志后再执行
    */
-  useSyncLayoutFromUrl(shareManifestExpired ? undefined : targetUrlState);
+  useSyncLayoutFromUrl(shareManifestExpired ? undefined : targetUrlState, {
+    isUserContextReady,
+  });
   useSyncTimeFromUrl(shareManifestExpired ? undefined : targetUrlState);
 
   return shareManifestExpired ? <ExpiredShareManifestDialog /> : ReactNull;

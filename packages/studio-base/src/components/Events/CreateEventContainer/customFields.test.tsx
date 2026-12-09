@@ -230,6 +230,22 @@ async function startAnnotationSession() {
   return runtime;
 }
 
+it("keeps the title and actions outside the scrolling Moment fields", async () => {
+  setup();
+  fireEvent.click(await screen.findByTitle("Edit Moment"));
+  const editor = within(screen.getByTestId("editor"));
+  const field = editor.getByRole("combobox", { name: "Creation type" });
+  let scrollBody = field.parentElement;
+  while (scrollBody && getComputedStyle(scrollBody).overflowY !== "auto") {
+    scrollBody = scrollBody.parentElement;
+  }
+  expect(scrollBody).not.toBeNull();
+  expect(scrollBody!.contains(editor.getByPlaceholderText("Attribute Key"))).toBe(true);
+  expect(scrollBody!.contains(editor.getByRole("heading", { name: "Edit Moment" }))).toBe(false);
+  expect(scrollBody!.contains(editor.getByRole("button", { name: "Cancel" }))).toBe(false);
+  expect(scrollBody!.contains(editor.getByRole("button", { name: "Save" }))).toBe(false);
+});
+
 it("disables the reference picker when editing a Moment from a different record", async () => {
   const runtime = await startAnnotationSession();
   try {

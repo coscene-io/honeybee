@@ -12,6 +12,7 @@ import Logger from "@foxglove/log";
 import { parseChannel } from "@foxglove/mcap-support";
 import { clampTime, fromRFC3339String, add as addTime, compare, Time } from "@foxglove/rostime";
 import { getRequestWindowDefaultTime } from "@foxglove/studio-base/constants/appSettingsDefaults";
+import { COMPRESSED_VIDEO_DATATYPES } from "@foxglove/studio-base/panels/ThreeDeeRender/foxglove";
 import {
   PlayerProblem,
   Topic,
@@ -180,6 +181,10 @@ export class DataPlatformIterableSource implements IIterableSource {
       profile = "ros2";
     }
 
+    const hasCompressedVideoTopic = rawTopics.some((topic) =>
+      COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName),
+    );
+
     this.#knownTopicNames = topics.map((topic) => topic.name);
     return {
       topics,
@@ -190,6 +195,7 @@ export class DataPlatformIterableSource implements IIterableSource {
       profile,
       problems,
       publishersByTopic: new Map(),
+      hasCompressedVideoTopic,
     };
   }
 
