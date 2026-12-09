@@ -561,4 +561,124 @@ describe("useSyncLayoutFromUrl", () => {
     expect(setSelectedLayoutId).not.toHaveBeenCalled();
     expect(layoutManager.getLayouts).not.toHaveBeenCalled();
   });
+
+  it("waits for isUserContextReady before resolving remote URL or history layouts", async () => {
+    const urlLayout = layout("users/u/layouts/url");
+    jest.mocked(layoutManager.getLayout).mockResolvedValue(urlLayout);
+
+    const { rerender } = renderHook(
+      ({ isUserContextReady }: { isUserContextReady: boolean }) => {
+        useSyncLayoutFromUrl({ layoutId: urlLayout.id }, { isUserContextReady });
+      },
+      { initialProps: { isUserContextReady: false } },
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(layoutManager.getLayout).not.toHaveBeenCalled();
+    expect(layoutManager.getHistory).not.toHaveBeenCalled();
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+
+    rerender({ isUserContextReady: true });
+
+    await waitFor(() => {
+      expect(setSelectedLayoutId).toHaveBeenCalledWith(urlLayout.id);
+    });
+  });
+
+  it("applies the built-in remote-mp4 layout even before isUserContextReady becomes true", async () => {
+    renderHook(() => {
+      useSyncLayoutFromUrl({ ds: "remote-mp4" }, { isUserContextReady: false });
+    });
+
+    await waitFor(() => {
+      expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith({
+        id: REMOTE_MP4_DEFAULT_LAYOUT_ID,
+        name: REMOTE_MP4_DEFAULT_LAYOUT_NAME,
+        data: defaultRemoteMp4Layout,
+        transient: true,
+      });
+    });
+  });
+
+  it("does not open layout drawer or lock out automatic layout when recommendedLayouts transitions to loading while getHistory is in flight", async () => {
+    const descriptor = recommendedLayout("h264");
+    const layoutData = { layout: "Panel!1", configById: {}, globalVariables: {}, userNodes: {} };
+    const loadLayout = jest.fn().mockResolvedValue(layoutData);
+
+    const historyResolvers: Array<(value: Layout | undefined) => void> = [];
+    jest.mocked(layoutManager.getHistory).mockImplementation(
+      async () =>
+        await new Promise<Layout | undefined>((resolve) => {
+          historyResolvers.push(resolve);
+        }),
+    );
+
+    // Initial render starts getHistory() with a stale { status: "ready", layouts: [] } closure.
+    recommendedLayoutState = {
+      status: "ready",
+      layouts: [],
+      loadLayout,
+    };
+    const { rerender } = renderHook(() => {
+      useSyncLayoutFromUrl(undefined);
+    });
+
+    await waitFor(() => {
+      expect(layoutManager.getHistory).toHaveBeenCalledTimes(1);
+    });
+
+    // While the first getHistory() is still pending, recommendedLayouts transitions to loading.
+    recommendedLayoutState = {
+      status: "loading",
+      layouts: [],
+      loadLayout,
+    };
+    rerender();
+
+    await waitFor(() => {
+      expect(layoutManager.getHistory).toHaveBeenCalledTimes(2);
+    });
+
+    // Resolve both in-flight getHistory() calls with undefined: neither the superseded first run
+    // nor the loading second run may open the drawer or mark layout initialization processed.
+    await act(async () => {
+      historyResolvers[0]?.(undefined);
+      historyResolvers[1]?.(undefined);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+    expect(currentLayoutActions.setCurrentLayout).not.toHaveBeenCalled();
+
+    // Once recommendedLayouts resolves with the automatic layout, it must load and apply cleanly.
+    recommendedLayoutState = {
+      status: "ready",
+      layouts: [descriptor],
+      automaticLayout: descriptor,
+      loadLayout,
+    };
+    rerender();
+
+    await waitFor(() => {
+      expect(layoutManager.getHistory).toHaveBeenCalledTimes(3);
+    });
+    await act(async () => {
+      historyResolvers[2]?.(undefined);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith({
+        id: descriptor.id,
+        name: descriptor.name,
+        data: layoutData,
+        source: "recommended",
+        recommendedLayout: descriptor,
+      });
+    });
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+  });
 });

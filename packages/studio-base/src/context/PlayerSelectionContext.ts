@@ -132,6 +132,9 @@ export interface PlayerSelection {
   /** Currently selected data source */
   selectedSource?: IDataSourceFactory;
 
+  /** Error from the most recent failed source selection/initialization, if any */
+  sourceError?: Error;
+
   /** List of available data sources */
   availableSources: readonly IDataSourceFactory[];
 

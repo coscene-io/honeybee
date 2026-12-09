@@ -13,6 +13,9 @@ import {
   DeepLinksSyncAdapter,
   getWebLoginRedirectUrl,
 } from "@foxglove/studio-base/components/DeepLinksSyncAdapter";
+import { useSyncLayoutFromUrl } from "@foxglove/studio-base/hooks/useSyncLayoutFromUrl";
+import CoSceneConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
+import { getPromiseClient } from "@foxglove/studio-base/util/coscene";
 import { SHARE_MANIFEST_DATA_SOURCE_ID } from "@foxglove/studio-base/util/shareManifest";
 
 const mockSources = [
@@ -26,12 +29,18 @@ const mockSetIsReadyForSyncLayout = jest.fn();
 const mockSetLastExternalInitConfig = jest.fn();
 const mockDataSourceClose = jest.fn();
 const mockSetExternalInitConfig = jest.fn();
+const mockCoreDataSetExternalInitConfig = jest.fn();
+const mockCoreDataSetProject = jest.fn();
+const mockCoreDataSetBaseUrl = jest.fn();
+const mockSetFocusedTask = jest.fn();
 const mockBeginExternalInitConfigUpdate = jest.fn();
 const mockGetProject = jest.fn();
 const mockToastError = toast.error as jest.Mock;
 let mockCurrentUser: { userId: string } | undefined;
 let mockLoginStatus = "notLogin";
 let mockLastExternalInitConfig: string | undefined;
+let useRealSetExternalInitConfig = false;
+let mockConsoleApiOverride: unknown;
 
 jest.mock("@foxglove/studio-base/context/PlayerSelectionContext", () => ({
   usePlayerSelection: () => ({ availableSources: mockSources, selectSource: mockSelectSource }),
@@ -65,21 +74,43 @@ jest.mock("@foxglove/studio-base/context/EventsContext", () => ({
 jest.mock("@foxglove/studio-base/context/CoreDataContext", () => ({
   useCoreData: (selector: (store: unknown) => unknown) =>
     selector({
+      project: { loading: false, value: undefined },
       beginExternalInitConfigUpdate: mockBeginExternalInitConfigUpdate,
+      setExternalInitConfig: mockCoreDataSetExternalInitConfig,
       setIsReadyForSyncLayout: mockSetIsReadyForSyncLayout,
+      setProject: mockCoreDataSetProject,
+      setBaseUrl: mockCoreDataSetBaseUrl,
     }),
+}));
+
+jest.mock("@foxglove/studio-base/context/TasksContext", () => ({
+  useTasks: (selector: (store: unknown) => unknown) =>
+    selector({ setFocusedTask: mockSetFocusedTask }),
 }));
 
 jest.mock("@foxglove/studio-base/hooks", () => ({
   useAppConfigurationValue: () => [mockLastExternalInitConfig, mockSetLastExternalInitConfig],
 }));
 
-jest.mock("@foxglove/studio-base/components/CoreDataSyncAdapter", () => ({
-  useSetExternalInitConfig: () => mockSetExternalInitConfig,
-}));
+jest.mock("@foxglove/studio-base/components/CoreDataSyncAdapter", () => {
+  const actual = jest.requireActual<
+    typeof import("@foxglove/studio-base/components/CoreDataSyncAdapter")
+  >("@foxglove/studio-base/components/CoreDataSyncAdapter");
+  return {
+    useSetExternalInitConfig: () => {
+      const realSetExternalInitConfig = actual.useSetExternalInitConfig();
+      return useRealSetExternalInitConfig ? realSetExternalInitConfig : mockSetExternalInitConfig;
+    },
+  };
+});
 
 jest.mock("@foxglove/studio-base/context/CoSceneConsoleApiContext", () => ({
-  useConsoleApi: () => ({ getProject: mockGetProject }),
+  useConsoleApi: () => mockConsoleApiOverride ?? { getProject: mockGetProject },
+}));
+
+jest.mock("@foxglove/studio-base/util/coscene", () => ({
+  ...jest.requireActual("@foxglove/studio-base/util/coscene"),
+  getPromiseClient: jest.fn(),
 }));
 
 jest.mock("@foxglove/studio-base/hooks/useSyncLayoutFromUrl", () => ({
@@ -141,15 +172,22 @@ describe("<DeepLinksSyncAdapter /> share manifest handling", () => {
     mockCurrentUser = undefined;
     mockLoginStatus = "notLogin";
     mockLastExternalInitConfig = undefined;
+    useRealSetExternalInitConfig = false;
+    mockConsoleApiOverride = undefined;
     mockSelectSource.mockClear();
     mockSelectEvent.mockClear();
     mockSetIsReadyForSyncLayout.mockClear();
     mockSetLastExternalInitConfig.mockReset();
     mockDataSourceClose.mockClear();
-    mockSetExternalInitConfig.mockReset();
+    mockSetExternalInitConfig.mockReset().mockResolvedValue(true);
+    mockCoreDataSetExternalInitConfig.mockReset();
+    mockCoreDataSetProject.mockReset();
+    mockCoreDataSetBaseUrl.mockReset();
+    mockSetFocusedTask.mockReset();
     mockBeginExternalInitConfigUpdate.mockReset();
     mockGetProject.mockReset();
     mockToastError.mockClear();
+    jest.mocked(getPromiseClient).mockReset();
 
     let updateGeneration = 0;
     mockBeginExternalInitConfigUpdate.mockImplementation(() => {
@@ -358,5 +396,147 @@ describe("<DeepLinksSyncAdapter /> share manifest handling", () => {
     await screen.findByText("分享链接已过期");
     expect(mockSelectSource).not.toHaveBeenCalled();
     expect(mockSetIsReadyForSyncLayout).not.toHaveBeenCalled();
+  });
+
+  it("starts logged-in data-platform source selection before GetUser resolves while gating remote layout sync", async () => {
+    mockLoginStatus = "alreadyLogin";
+    mockCurrentUser = undefined;
+    const url = `${window.location.origin}/viz?ds=coscene-data-platform&ds.key=record-key`;
+    const deepLinks = [url];
+
+    const view = render(<DeepLinksSyncAdapter deepLinks={deepLinks} />);
+
+    // selectSource runs immediately without blocking on currentUser.userId.
+    await waitFor(() => {
+      expect(mockSelectSource).toHaveBeenCalledTimes(1);
+    });
+    expect(mockSelectSource).toHaveBeenCalledWith("coscene-data-platform", {
+      type: "connection",
+      params: { key: "record-key" },
+    });
+    expect(useSyncLayoutFromUrl).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ds: "coscene-data-platform" }),
+      { isUserContextReady: false },
+    );
+
+    mockCurrentUser = { userId: "users/current-user" };
+    view.rerender(<DeepLinksSyncAdapter deepLinks={deepLinks} />);
+
+    await waitFor(() => {
+      expect(useSyncLayoutFromUrl).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ds: "coscene-data-platform" }),
+        { isUserContextReady: true },
+      );
+    });
+    expect(mockSelectSource).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  it("unblocks isReadyForSyncLayout when an independent setApiBaseInfo supersedes cached startup restoration", async () => {
+    jest.useRealTimers();
+    useRealSetExternalInitConfig = true;
+    mockCurrentUser = { userId: "users/current-user" };
+    mockLoginStatus = "alreadyLogin";
+    mockLastExternalInitConfig = JSON.stringify({
+      warehouseId: "warehouse-cached",
+      projectId: "project-cached",
+    });
+
+    let resolveCachedRoles: (() => void) | undefined;
+    const cachedRolesGate = new Promise<void>((resolve) => {
+      resolveCachedRoles = resolve;
+    });
+    const listUserRoles = jest.fn(async ({ parent }: { parent?: string }) => {
+      if (parent === "warehouses/warehouse-cached/projects/project-cached") {
+        await cachedRolesGate;
+      }
+      return { userRoles: [] };
+    });
+    jest.mocked(getPromiseClient).mockReturnValue({
+      listUserRoles,
+      getProject: jest.fn(async () => ({
+        name: "warehouses/warehouse-cached/projects/project-cached",
+        storageCluster: "clusters/cluster-cached",
+      })),
+      getStorageCluster: jest.fn(async () => ({
+        endpoints: [{ honeybeeAddress: "https://cached-cluster.example.com" }],
+      })),
+    } as never);
+
+    const realConsoleApi = new CoSceneConsoleApi(
+      "https://initial.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+    mockConsoleApiOverride = realConsoleApi;
+
+    const view = render(<DeepLinksSyncAdapter />);
+
+    // Wait until cached startup restoration starts setApiBaseInfo for project-cached.
+    await waitFor(() => {
+      expect(listUserRoles).toHaveBeenCalledWith(
+        expect.objectContaining({
+          parent: "warehouses/warehouse-cached/projects/project-cached",
+        }),
+      );
+    });
+
+    // An independent caller (e.g. DataCollection) updates consoleApi without bumping CoreData generation.
+    const otherProject = {
+      warehouseId: "warehouse-dc",
+      projectId: "project-dc",
+    };
+    await expect(realConsoleApi.setApiBaseInfo(otherProject)).resolves.toBe(true);
+
+    // Let the superseded startup restoration settle.
+    resolveCachedRoles?.();
+    await waitFor(() => {
+      expect(mockSetIsReadyForSyncLayout).toHaveBeenCalledWith({ isReadyForSyncLayout: true });
+    });
+
+    // Cached project must not clobber the superseding API update, yet layout sync is unblocked.
+    expect(realConsoleApi.getApiBaseInfo()).toEqual(otherProject);
+    expect(realConsoleApi.getBaseUrl()).toBe("https://initial.example.com");
+    expect(mockCoreDataSetExternalInitConfig).not.toHaveBeenCalled();
+    expect(mockCoreDataSetProject).not.toHaveBeenCalled();
+    expect(mockCoreDataSetBaseUrl).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("does not unblock isReadyForSyncLayout when a newer CoreData update supersedes setExternalInitConfig", async () => {
+    mockCurrentUser = { userId: "users/current-user" };
+    mockLoginStatus = "alreadyLogin";
+    mockLastExternalInitConfig = JSON.stringify({
+      warehouseId: "warehouse-cached",
+      projectId: "project-cached",
+    });
+    mockGetProject.mockResolvedValue({
+      name: "warehouses/warehouse-cached/projects/project-cached",
+    });
+
+    let finishSupersededRestore: (() => void) | undefined;
+    mockSetExternalInitConfig.mockImplementation(
+      async () =>
+        await new Promise<boolean>((resolve) => {
+          finishSupersededRestore = () => {
+            resolve(false);
+          };
+        }),
+    );
+
+    const view = render(<DeepLinksSyncAdapter />);
+    await waitFor(() => {
+      expect(mockSetExternalInitConfig).toHaveBeenCalledTimes(1);
+    });
+
+    // A newer CoreData update starts before setExternalInitConfig finishes.
+    mockBeginExternalInitConfigUpdate();
+    await act(async () => {
+      finishSupersededRestore?.();
+      await Promise.resolve();
+    });
+
+    expect(mockSetIsReadyForSyncLayout).not.toHaveBeenCalled();
+    view.unmount();
   });
 });

@@ -421,4 +421,371 @@ describe("CoSceneConsoleApi", () => {
     expect(result.metaData[0]).not.toHaveProperty("schema");
     expect(Array.from(result.metaData[1]?.schema ?? [])).toEqual([1, 2]);
   });
+
+  it("fetches org and project roles in parallel, deduplicates within one setApiBaseInfo cycle, and refreshes on reopen", async () => {
+    let resolveOrgRoles: ((value: { userRoles: [] }) => void) | undefined;
+    let resolveProjectRoles: ((value: { userRoles: [] }) => void) | undefined;
+    listUserRolesMock.mockImplementation(async ({ parent }: { parent?: string }) => {
+      if (!parent) {
+        return await new Promise<{ userRoles: [] }>((resolve) => {
+          resolveOrgRoles = resolve;
+        });
+      }
+      return await new Promise<{ userRoles: [] }>((resolve) => {
+        resolveProjectRoles = resolve;
+      });
+    });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    const setBaseInfoPromise = api.setApiBaseInfo(completeBaseInfo);
+
+    // Both org and project ListUserRoles RPCs should be in flight concurrently.
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+    expect(resolveOrgRoles).toBeDefined();
+    expect(resolveProjectRoles).toBeDefined();
+
+    // Concurrent callers for the same org/project share the in-flight promises.
+    const duplicateProjectPromise = api.listUserRoles({
+      isProjectRole: true,
+      baseInfo: completeBaseInfo,
+    });
+    const duplicateOrgPromise = api.listUserRoles({
+      isProjectRole: false,
+      baseInfo: completeBaseInfo,
+    });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+
+    resolveOrgRoles?.({ userRoles: [] });
+    resolveProjectRoles?.({ userRoles: [] });
+    await Promise.all([setBaseInfoPromise, duplicateProjectPromise, duplicateOrgPromise]);
+
+    // Subsequent calls within the same setApiBaseInfo cycle reuse the snapshot (0 extra RPCs).
+    await api.listUserRoles({ isProjectRole: true });
+    await api.listUserRoles({ isProjectRole: false });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+
+    // Updating the auth header invalidates the role snapshot.
+    listUserRolesMock.mockResolvedValue({ userRoles: [] });
+    api.setAuthHeader("Bearer next-token");
+    await api.listUserRoles({ isProjectRole: false });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes server permissions when reopening the same project after roles change", async () => {
+    const allowRuleConfig = {
+      userRoles: [
+        {
+          code: "PROJECT_ADMIN",
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [EndpointDataplatformV1alph3.SetMomentCustomFieldRules],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const revokedRuleConfig = {
+      userRoles: [
+        {
+          code: "PROJECT_READER",
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [],
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    listUserRolesMock.mockResolvedValue(allowRuleConfig);
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    await api.setApiBaseInfo(completeBaseInfo);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(true);
+    expect((await api.listUserRoles({ isProjectRole: true })).userRoles[0]?.code).toBe(
+      "PROJECT_ADMIN",
+    );
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+
+    // Simulate server revoking permissions before the user reopens the same project.
+    listUserRolesMock.mockResolvedValue(revokedRuleConfig);
+    await api.setApiBaseInfo(completeBaseInfo);
+
+    expect(listUserRolesMock).toHaveBeenCalledTimes(4);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+    expect((await api.listUserRoles({ isProjectRole: true })).userRoles[0]?.code).toBe(
+      "PROJECT_READER",
+    );
+    expect(listUserRolesMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not indefinitely cache direct listUserRoles calls outside setApiBaseInfo", async () => {
+    listUserRolesMock
+      .mockResolvedValueOnce({ userRoles: [{ code: "ORGANIZATION_READER" }] })
+      .mockResolvedValueOnce({ userRoles: [{ code: "ORGANIZATION_ADMIN" }] });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    expect((await api.listUserRoles({ isProjectRole: false })).userRoles[0]?.code).toBe(
+      "ORGANIZATION_READER",
+    );
+    expect((await api.listUserRoles({ isProjectRole: false })).userRoles[0]?.code).toBe(
+      "ORGANIZATION_ADMIN",
+    );
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not commit base info or permissions when commitAfter rejects", async () => {
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+    await api.setApiBaseInfo(completeBaseInfo, { fetchPermissionList: false });
+
+    listUserRolesMock.mockResolvedValue({
+      userRoles: [
+        {
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [EndpointDataplatformV1alph3.SetMomentCustomFieldRules],
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    let rejectCommit!: (error: Error) => void;
+    const commitAfter = new Promise<void>((_resolve, reject) => {
+      rejectCommit = reject;
+    });
+    const pending = api.setApiBaseInfo(
+      { warehouseId: "warehouse-id", projectId: "project-b", recordId: "record-b" },
+      { commitAfter },
+    );
+
+    // Permissions resolve first, but base info and permissions must wait for commitAfter.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(api.getApiBaseInfo()).toEqual(completeBaseInfo);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+
+    rejectCommit(new Error("project lookup failed"));
+    await expect(pending).rejects.toThrow("project lookup failed");
+
+    expect(api.getApiBaseInfo()).toEqual(completeBaseInfo);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+  });
+
+  it("prevents a late unguarded setApiBaseInfo call from overwriting a newer project", async () => {
+    const projectA: ApiBaseInfo = {
+      warehouseId: "warehouse-a",
+      projectId: "project-a",
+      recordId: "record-a",
+    };
+    const projectB: ApiBaseInfo = {
+      warehouseId: "warehouse-b",
+      projectId: "project-b",
+      recordId: "record-b",
+    };
+
+    let resolveProjectARoles: ((value: unknown) => void) | undefined;
+    listUserRolesMock.mockImplementation(async ({ parent }: { parent?: string }) => {
+      if (parent === "warehouses/warehouse-a/projects/project-a") {
+        return await new Promise((resolve) => {
+          resolveProjectARoles = resolve;
+        });
+      }
+      if (parent === "warehouses/warehouse-b/projects/project-b") {
+        return {
+          userRoles: [
+            {
+              code: "PROJECT_READER",
+              policy: {
+                statements: [{ effect: Policy_Effect.ALLOW, actions: [] }],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        userRoles: [
+          {
+            code: "ORGANIZATION_READER",
+            policy: {
+              statements: [{ effect: Policy_Effect.ALLOW, actions: [] }],
+            },
+          },
+        ],
+      };
+    });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    // Call A starts first without an external isCurrent guard and stays slow.
+    const updateA = api.setApiBaseInfo(projectA);
+    // Call B starts second (also unguarded) and finishes before A.
+    const updateB = api.setApiBaseInfo(projectB);
+
+    await expect(updateB).resolves.toBe(true);
+    expect(api.getApiBaseInfo()).toEqual(projectB);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+
+    // A resolves late with elevated permissions; it must not overwrite B's base info or permissions.
+    resolveProjectARoles?.({
+      userRoles: [
+        {
+          code: "PROJECT_ADMIN",
+          policy: {
+            statements: [
+              {
+                effect: Policy_Effect.ALLOW,
+                actions: [EndpointDataplatformV1alph3.SetMomentCustomFieldRules],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await expect(updateA).resolves.toBe(false);
+
+    expect(api.getApiBaseInfo()).toEqual(projectB);
+    expect(api.canConfigureMomentCustomFieldRules()).toBe(false);
+    expect((await api.listUserRoles({ isProjectRole: true })).userRoles[0]?.code).toBe(
+      "PROJECT_READER",
+    );
+  });
+
+  it("evicts failed listUserRoles requests from cache so retries succeed", async () => {
+    listUserRolesMock
+      .mockRejectedValueOnce(new Error("transient role error"))
+      .mockResolvedValueOnce({ userRoles: [] });
+
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    await expect(api.listUserRoles({ isProjectRole: false })).rejects.toThrow(
+      "transient role error",
+    );
+    await expect(api.listUserRoles({ isProjectRole: false })).resolves.toEqual({ userRoles: [] });
+    expect(listUserRolesMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares in-flight syncMedia even with force: true and refreshes only after settlement", async () => {
+    const api = await createApi(completeBaseInfo);
+    const callOrder: string[] = [];
+    let resolveSync: ((value: Response) => void) | undefined;
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/v1/data/sync")) {
+        callOrder.push("sync:start");
+        return await new Promise<Response>((resolve) => {
+          resolveSync = (response) => {
+            callOrder.push("sync:end");
+            resolve(response);
+          };
+        });
+      }
+      if (url.endsWith("/v1/data/getPlaylist")) {
+        callOrder.push("playlist:start");
+        return jsonResponse({ fileList: [] });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const firstSync = api.syncMedia({ key: "record-key", force: true });
+    // A concurrent force: true call while the first sync is still in flight must reuse it
+    // instead of firing a second PATCH that could race with a 409 response.
+    const concurrentForcedSync = api.syncMedia({ key: "record-key", force: true });
+    const sharedSync = api.syncMedia({ key: "record-key" });
+    const playlistPromise = api.getPlaylist("record-key");
+
+    // Only one PATCH /v1/data/sync is sent, and getPlaylist has not started yet.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(callOrder).toEqual(["sync:start"]);
+
+    resolveSync?.(jsonResponse({}));
+    const [, , , playlist] = await Promise.all([
+      firstSync,
+      concurrentForcedSync,
+      sharedSync,
+      playlistPromise,
+    ]);
+
+    expect(playlist).toEqual({ fileList: [] });
+    expect(callOrder).toEqual(["sync:start", "sync:end", "playlist:start"]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Calling syncMedia again with force: true AFTER settlement triggers a fresh sync request.
+    const refreshedSync = api.syncMedia({ key: "record-key", force: true });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    resolveSync?.(jsonResponse({}));
+    await refreshedSync;
+  });
+
+  it("evicts failed syncMedia requests from cache so subsequent calls retry", async () => {
+    const api = await createApi(completeBaseInfo);
+    fetchMock
+      .mockRejectedValueOnce(new Error("sync network failure"))
+      .mockResolvedValueOnce(jsonResponse({}));
+
+    await expect(api.syncMedia({ key: "record-key" })).rejects.toThrow("sync network failure");
+    await expect(api.syncMedia({ key: "record-key" })).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("exposes a monotonic apiBaseInfoGeneration across setApiBaseInfo and setAuthHeader changes", async () => {
+    const api = new CoSceneConsoleApi(
+      "https://console.example.com",
+      "https://bff.example.com",
+      "Bearer test-token",
+    );
+
+    expect(api.getApiBaseInfoGeneration()).toBe(0);
+
+    const firstCommit = api.setApiBaseInfo(completeBaseInfo);
+    expect(api.getApiBaseInfoGeneration()).toBe(1);
+    await expect(firstCommit).resolves.toBe(true);
+
+    await expect(
+      api.setApiBaseInfo(
+        { warehouseId: "warehouse-2", projectId: "project-2" },
+        { fetchPermissionList: false },
+      ),
+    ).resolves.toBe(true);
+    expect(api.getApiBaseInfoGeneration()).toBe(2);
+
+    api.setAuthHeader("Bearer next-token");
+    expect(api.getApiBaseInfoGeneration()).toBe(3);
+  });
 });
