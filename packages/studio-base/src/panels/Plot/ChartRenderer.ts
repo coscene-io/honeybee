@@ -575,7 +575,10 @@ export class ChartRenderer {
     return this.#getScales();
   }
 
-  public getElementsAtPixel(pixel: { x: number; y: number }): HoverElement[] {
+  public getElementsAtPixel(
+    pixel: { x: number; y: number },
+    mode: "x" | "nearest" = "x",
+  ): HoverElement[] {
     const x = pixel.x;
     const y = pixel.y;
 
@@ -589,8 +592,8 @@ export class ChartRenderer {
     // ev is specified as a dom Event - but the implementation does not require it for the basic platform
     const elements = this.#chartInstance.getElementsAtEventForMode(
       ev as unknown as Event,
-      this.#chartInstance.options.interaction?.mode ?? "intersect",
-      this.#chartInstance.options.interaction ?? {},
+      mode,
+      { intersect: false, axis: mode === "nearest" ? "xy" : "x" },
       false,
     );
 

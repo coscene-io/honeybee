@@ -81,11 +81,14 @@ export class OffscreenCanvasRenderer {
     return await (await this.#remote).update(action);
   }
 
-  public async getElementsAtPixel(pixel: { x: number; y: number }): Promise<HoverElement[]> {
+  public async getElementsAtPixel(
+    pixel: { x: number; y: number },
+    mode: "x" | "nearest" = "x",
+  ): Promise<HoverElement[]> {
     if (this.#destroyed) {
       return [];
     }
-    return await (await this.#remote).getElementsAtPixel(pixel);
+    return await (await this.#remote).getElementsAtPixel(pixel, mode);
   }
 
   public async updateDatasets(datasets: Dataset[]): Promise<ChartScales | undefined> {

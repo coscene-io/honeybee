@@ -233,6 +233,7 @@ export function Plot(props: Props): React.JSX.Element {
   const isMeasureModeRef = useRef(false);
   isMeasureModeRef.current = isMeasureMode;
   const [measurementPoints, setMeasurementPoints] = useState<MeasurementPoint[]>([]);
+  const measurementRevision = useRef(0);
   const measurementPointsRef = useRef<MeasurementPoint[]>([]);
   measurementPointsRef.current = measurementPoints;
   const [hoveredChartSeriesIndex, setHoveredChartSeriesIndex] = useState<number | undefined>(
@@ -247,8 +248,10 @@ export function Plot(props: Props): React.JSX.Element {
   const panRecognizerRef = useRef<PanRecognizer | undefined>(undefined);
 
   useEffect(() => {
-    setMeasurementPoints([]);
-  }, [playerId, xAxisMode]);
+    // Stored config indices and axis assignments belong to the series that was measured.
+    measurementRevision.current++;
+    setMeasurementPoints((points) => (points.length ? [] : points));
+  }, [playerId, series, xAxisMode]);
 
   useEffect(() => {
     return () => {
@@ -375,9 +378,18 @@ export function Plot(props: Props): React.JSX.Element {
         }
 
         const activeCoordinator = coordinator;
+        const revision = measurementRevision.current;
         void (async () => {
-          const elements = await renderer?.getElementsAtPixel({ x: canvasX, y: canvasY });
-          if (!isMounted() || coordinatorRef.current !== activeCoordinator) {
+          const elements = await renderer?.getElementsAtPixel(
+            { x: canvasX, y: canvasY },
+            "nearest",
+          );
+          if (
+            !isMounted() ||
+            coordinatorRef.current !== activeCoordinator ||
+            measurementRevision.current !== revision ||
+            !isMeasureModeRef.current
+          ) {
             return;
           }
 
@@ -876,6 +888,7 @@ export function Plot(props: Props): React.JSX.Element {
   }, [cancelBoxZoomDrag]);
 
   const clearMeasurement = useCallback(() => {
+    measurementRevision.current++;
     setMeasurementPoints([]);
     setIsMeasureMode(false);
   }, []);
@@ -1801,16 +1814,18 @@ export function Plot(props: Props): React.JSX.Element {
                 }}
               />
             )}
-            <PlotMeasurementOverlay
-              coordinator={coordinator}
-              points={measurementPoints}
-              xAxisMode={xAxisMode}
-              colorsByConfigIndex={colorsByDatasetIndex}
-              labelsByConfigIndex={labelsByDatasetIndex}
-              formatXValue={formatMeasurementXValue}
-              legendDisplay={legendDisplay}
-              onClear={clearMeasurement}
-            />
+            {measurementPoints.length > 0 && (
+              <PlotMeasurementOverlay
+                coordinator={coordinator}
+                points={measurementPoints}
+                xAxisMode={xAxisMode}
+                colorsByConfigIndex={colorsByDatasetIndex}
+                labelsByConfigIndex={labelsByDatasetIndex}
+                formatXValue={formatMeasurementXValue}
+                legendDisplay={legendDisplay}
+                onClear={clearMeasurement}
+              />
+            )}
             <VerticalBars
               coordinator={coordinator}
               hoverComponentId={subscriberId}

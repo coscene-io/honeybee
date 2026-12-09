@@ -268,6 +268,14 @@ it("supports dual Y-axis scaling, reference lines, isolated y/y1 wheel zoom, and
     expect(hits[0]?.data.y).toBe(900);
     expect(hits[0]?.distancePx).toBeLessThan(1);
 
+    // The tooltip still groups by X. A measurement snaps in two dimensions even when
+    // the click falls just outside the point's horizontal hit radius.
+    const offset = { x: px + 8, y: pyFor900 };
+    expect(renderer.getElementsAtPixel(offset)).toHaveLength(0);
+    const [nearest] = renderer.getElementsAtPixel(offset, "nearest");
+    expect(nearest).toMatchObject({ configIndex: 1, yAxisID: "y1", data: { y: 900 } });
+    expect(nearest?.distancePx).toBeCloseTo(8);
+
     // Disabling secondary Y-axis removes y1 from reported scales.
     renderer.updateDatasets([
       {
