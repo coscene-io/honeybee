@@ -152,13 +152,12 @@ const useStyles = makeStyles()((theme) => ({
   },
 }));
 
+const EMPTY_HOVERED_EVENTS: Record<string, TimelinePositionedEvent> = {};
 const selectSeek = (ctx: MessagePipelineContext) => ctx.seekPlayback;
 const selectEventFilter = (store: EventsStore) => store.filter;
 const selectSetEventFilter = (store: EventsStore) => store.setFilter;
 const selectEvents = (store: EventsStore) => store.events;
-const selectHoveredEvent = (store: TimelineInteractionStateStore) => store.hoveredEvent;
 const selectSetHoveredEvent = (store: TimelineInteractionStateStore) => store.setHoveredEvent;
-const selectEventsAtHoverValue = (store: TimelineInteractionStateStore) => store.eventsAtHoverValue;
 const selectSelectedEventId = (store: EventsStore) => store.selectedEventId;
 const selectSelectEvent = (store: EventsStore) => store.selectEvent;
 const selectRefreshEvents = (store: EventsStore) => store.refreshEvents;
@@ -246,8 +245,22 @@ export function EventsList(): React.JSX.Element {
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
 
-  const eventsAtHoverValue = useTimelineInteractionState(selectEventsAtHoverValue);
-  const hoveredEvent = useTimelineInteractionState(selectHoveredEvent);
+  const [disabledScroll, setDisabledScroll] = useState(false);
+  const pointerInside = useRef(false);
+
+  const eventsAtHoverValue = useTimelineInteractionState(
+    useCallback(
+      (store: TimelineInteractionStateStore) =>
+        disabledScroll ? EMPTY_HOVERED_EVENTS : store.eventsAtHoverValue,
+      [disabledScroll],
+    ),
+  );
+  const hoveredEvent = useTimelineInteractionState(
+    useCallback(
+      (store: TimelineInteractionStateStore) => (disabledScroll ? undefined : store.hoveredEvent),
+      [disabledScroll],
+    ),
+  );
   const setHoveredEvent = useTimelineInteractionState(selectSetHoveredEvent);
   const filter = useEvents(selectEventFilter);
   const setFilter = useEvents(selectSetEventFilter);
@@ -265,8 +278,6 @@ export function EventsList(): React.JSX.Element {
   const setToModifyEvent = useEvents(selectSetToModifyEvent);
   const setEventMarks = useEvents(selectSetEventMarks);
 
-  const [disabledScroll, setDisabledScroll] = useState(false);
-  const pointerInside = useRef(false);
   const [isDeletingAllEvents, setIsDeletingAllEvents] = useState(false);
   const allEventCount = events.value?.length ?? 0;
   const canDeleteEvents =
@@ -310,16 +321,27 @@ export function EventsList(): React.JSX.Element {
       api: consoleApi,
       version: events.value,
       requests: new Map<string, Promise<string>>(),
+      values: new Map<string, string>(),
     }),
     [consoleApi, events.value],
   );
+  const getCachedCreator = useCallback(
+    (name: string) => creatorCache.values.get(name),
+    [creatorCache],
+  );
   const getCreator = useCallback(
     async (name: string) => {
+      const cached = creatorCache.values.get(name);
+      if (cached != undefined) {
+        return cached;
+      }
       let pending = creatorCache.requests.get(name);
       if (pending == undefined) {
-        pending = consoleApi
-          .batchGetUsers([name])
-          .then((response) => response.users[0]?.nickname ?? "");
+        pending = consoleApi.batchGetUsers([name]).then((response) => {
+          const nickname = response.users[0]?.nickname ?? "";
+          creatorCache.values.set(name, nickname);
+          return nickname;
+        });
         creatorCache.requests.set(name, pending);
         void pending.catch(() => creatorCache.requests.delete(name));
       }
@@ -496,6 +518,7 @@ export function EventsList(): React.JSX.Element {
                 event={event}
                 filter={filter}
                 details={detail}
+                getCachedCreator={getCachedCreator}
                 getCreator={getCreator}
                 variant={momentVariant}
                 diagnosisRuleData={diagnosisRuleData.value}
@@ -524,6 +547,7 @@ export function EventsList(): React.JSX.Element {
     classes,
     t,
     details,
+    getCachedCreator,
     getCreator,
     momentVariant,
     diagnosisRuleData.value,

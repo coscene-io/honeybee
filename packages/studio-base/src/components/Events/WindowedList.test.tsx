@@ -469,6 +469,58 @@ describe("resize delivery", () => {
       expect(viewport.scrollTop).toBe(offset);
     },
   );
+
+  it("keeps visible rows anchored when a top overscan row shrinks on remount and grows asynchronously while scrolling up", () => {
+    const rowHeights = new Map<string, number>();
+    jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const text =
+        this.firstElementChild?.tagName === "BUTTON"
+          ? this.firstElementChild.textContent
+          : undefined;
+      if (text != undefined) {
+        return DOMRect.fromRect({ width: 300, height: rowHeights.get(text) ?? 100 });
+      }
+      const { width = 0, height = 0 } = rectangles.get(this) ?? {};
+      return DOMRect.fromRect({ width, height });
+    });
+
+    const longItems = Array.from({ length: 40 }, (_, index) => ({
+      key: `row-${index}`,
+      estimatedSize: 100,
+      content: <StatefulRow name={`row-${index}`} />,
+    }));
+    const { container } = render(<WindowedList items={longItems} />);
+    const viewport = container.firstElementChild!.firstElementChild as HTMLElement;
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 600 },
+      scrollHeight: { value: 10000 },
+    });
+
+    // Measure row-10 at 160px while visible, then scroll down until it unmounts.
+    rowHeights.set("row-10:0", 160);
+    fireEvent.scroll(viewport, { target: { scrollTop: 1000 } });
+    fireEvent.scroll(viewport, { target: { scrollTop: 1500 } });
+    expect(screen.queryByText("row-10:0")).toBeNull();
+
+    // Simulate remounting row-10 temporarily shorter (120px) as we scroll upward by 120px.
+    const row16 = () => screen.getByText("row-16:0").parentElement!.parentElement!;
+    const screenTop = () => parseFloat(row16().style.top) - viewport.scrollTop;
+    const beforeUp = screenTop();
+    rowHeights.set("row-10:0", 120);
+    fireEvent.scroll(viewport, { target: { scrollTop: viewport.scrollTop - 120 } });
+    expect(screenTop()).toBe(beforeUp + 120);
+
+    // Now row-10 finishes loading asynchronously and grows back to 160px in rAF.
+    const measuredRow10 = screen.getByText("row-10:0").parentElement!;
+    act(() => {
+      rowHeights.set("row-10:0", 160);
+      notifications.get(measuredRow10)!();
+    });
+    flushFrame();
+    expect(screenTop()).toBe(beforeUp + 120);
+  });
 });
 
 describe("scroll anchoring", () => {
@@ -591,6 +643,46 @@ describe("scroll anchoring", () => {
         `${expectedPosition}px`,
       );
       expect(viewport.scrollTop).toBe(expectedPosition + 37);
+    },
+  );
+
+  it.each([140, 70])(
+    "anchors visible rows without snapping backward when scrolling upward into unmeasured rows (height=%ipx)",
+    (actualHeight) => {
+      const heights = new Map<string, number>();
+      // Leave initially mounted rows (0..8) at 100px so jumping to 3000 lands on row-30
+      // while rows 10..28 above remain unmeasured with a height different from the estimate.
+      for (let i = 10; i < 29; i++) {
+        heights.set(`row-${i}:0`, actualHeight);
+      }
+      jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+        this: HTMLElement,
+      ) {
+        const text =
+          this.firstElementChild?.tagName === "BUTTON"
+            ? this.firstElementChild.textContent
+            : undefined;
+        return DOMRect.fromRect({
+          width: 300,
+          height: text == undefined ? 0 : (heights.get(text) ?? 100),
+        });
+      });
+      const { container } = render(<WindowedList items={items} />);
+      const viewport = viewportOf(container);
+      expect(viewport.style.overflowAnchor).toBe("none");
+
+      // Jump directly to row 30 so rows 10..28 above remain unmeasured.
+      fireEvent.scroll(viewport, { target: { scrollTop: 3000 } });
+      const row30 = () => screen.getByText("row-30:0").parentElement!.parentElement!;
+      const screenTop = () => parseFloat(row30().style.top) - viewport.scrollTop;
+
+      const beforeStep1 = screenTop();
+      fireEvent.scroll(viewport, { target: { scrollTop: viewport.scrollTop - 120 } });
+      expect(screenTop()).toBe(beforeStep1 + 120);
+
+      const beforeStep2 = screenTop();
+      fireEvent.scroll(viewport, { target: { scrollTop: viewport.scrollTop - 120 } });
+      expect(screenTop()).toBe(beforeStep2 + 120);
     },
   );
 });

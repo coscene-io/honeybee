@@ -6,15 +6,28 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { timestampDate } from "@bufbuild/protobuf/wkt";
+import type { User as CoUser } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha1/resources/user_pb";
 import type { CustomFieldValue } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { Avatar, Badge, Box, Stack } from "@mui/material";
 import dayjs from "dayjs";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useAsyncFn } from "react-use";
 import { makeStyles } from "tss-react/mui";
 
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
+
+type ConsoleApi = ReturnType<typeof useConsoleApi>;
+
+const userCacheByApi = new WeakMap<ConsoleApi, Map<string, CoUser | undefined>>();
+
+function getApiUserCache(api: ConsoleApi): Map<string, CoUser | undefined> {
+  let cache = userCacheByApi.get(api);
+  if (cache == undefined) {
+    cache = new Map();
+    userCacheByApi.set(api, cache);
+  }
+  return cache;
+}
 
 const useStyles = makeStyles()((theme) => ({
   layout1: {
@@ -43,26 +56,55 @@ export function ConvertCustomFieldValue({
 
   const consoleApi = useConsoleApi();
   const { t } = useTranslation("general");
+  const [, setCacheVersion] = useState(0);
 
-  const [users, getUsers] = useAsyncFn(
-    async (userIds?: string[]) => {
-      if (userIds == undefined) {
-        return;
-      }
-
-      const user = await consoleApi.batchGetUsers(userIds.map((id) => `users/${id}`));
-      return user.users;
-    },
-    [consoleApi],
-  );
+  const userIds =
+    customFieldValue?.value.case === "user" ? customFieldValue.value.value.ids : undefined;
+  const userIdsKey = userIds?.join("\0") ?? "";
+  const userCache = getApiUserCache(consoleApi);
 
   useEffect(() => {
-    if (customFieldValue?.value.case === "user") {
-      getUsers(customFieldValue.value.value.ids).catch((err: unknown) => {
+    if (userIds == undefined || userIds.length === 0) {
+      return;
+    }
+    const missingNames = Array.from(
+      new Set(
+        userIds
+          .map((id) => (id.startsWith("users/") ? id : `users/${id}`))
+          .filter((name) => !userCache.has(name)),
+      ),
+    );
+    if (missingNames.length === 0) {
+      return;
+    }
+    let active = true;
+    consoleApi
+      .batchGetUsers(missingNames)
+      .then((response) => {
+        const fetchedByName = new Map(response.users.map((entry) => [entry.name, entry]));
+        for (const name of missingNames) {
+          userCache.set(name, fetchedByName.get(name));
+        }
+        if (active) {
+          setCacheVersion((version) => version + 1);
+        }
+      })
+      .catch((err: unknown) => {
         console.error(err);
       });
-    }
-  }, [customFieldValue, getUsers]);
+    return () => {
+      active = false;
+    };
+    // Depend on serialized userIdsKey to avoid refetches when parent recreates identical arrays.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [consoleApi, userCache, userIdsKey]);
+
+  const resolvedUsers =
+    userIds == undefined
+      ? undefined
+      : userIds
+          .map((id) => userCache.get(id.startsWith("users/") ? id : `users/${id}`))
+          .filter((entry): entry is CoUser => entry != undefined);
 
   // 包装内容以支持noWrap
   const wrapContent = (content: ReactNode): ReactNode => {
@@ -137,11 +179,12 @@ export function ConvertCustomFieldValue({
           direction="row"
           style={{
             flexWrap: noWrap ? "nowrap" : "wrap",
+            minHeight: userIds != undefined && userIds.length > 0 ? 24 : undefined,
             ...(noWrap ? { overflow: "hidden" } : undefined),
           }}
           className={classes.layout1}
         >
-          {users.value?.map((user) => (
+          {resolvedUsers?.map((user) => (
             <Stack direction="row" key={user.name} className={classes.layout2}>
               <Avatar
                 src={user.avatar ?? undefined}

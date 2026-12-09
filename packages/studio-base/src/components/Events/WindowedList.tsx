@@ -46,6 +46,37 @@ type RowData = {
 const PinnedContext = createContext<{ data: RowData; index: number | undefined } | undefined>(
   undefined,
 );
+const OuterContext = createContext<((event: React.UIEvent<HTMLDivElement>) => void) | undefined>(
+  undefined,
+);
+
+function clampedScrollOffset(element: HTMLElement, axis: "horizontal" | "vertical"): number {
+  const offset = axis === "horizontal" ? element.scrollLeft : element.scrollTop;
+  const maxOffset =
+    axis === "horizontal"
+      ? element.scrollWidth - element.clientWidth
+      : element.scrollHeight - element.clientHeight;
+  return maxOffset > 0 ? Math.max(0, Math.min(offset, maxOffset)) : Math.max(0, offset);
+}
+
+const Outer = forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(function Outer(
+  { onScroll, style, ...props },
+  ref,
+) {
+  const onNativeScroll = useContext(OuterContext);
+  return (
+    <div
+      {...props}
+      ref={ref}
+      // WindowedList anchors scroll offsets explicitly; browser scroll anchoring can conflict.
+      style={{ ...style, overflowAnchor: "none" }}
+      onScroll={(event) => {
+        onNativeScroll?.(event);
+        onScroll?.(event);
+      }}
+    />
+  );
+});
 
 /** Layout writes must run outside ResizeObserver's delivery cycle. */
 function observeSize(element: HTMLElement, measure: () => void): () => void {
@@ -241,6 +272,7 @@ export function WindowedList({
   const sizes = useRef(new Map<string, number>());
   const styles = useRef(new Map<string, React.CSSProperties>());
   const scrollOffset = useRef(0);
+  const pendingScrollOffset = useRef<number | undefined>(undefined);
   const visibleStart = useRef(0);
   // Only a list with sticky rows renders again as it scrolls.
   const [position, setPosition] = useState({ startIndex: 0, scrollOffset: 0 });
@@ -333,9 +365,14 @@ export function WindowedList({
         nextOffset += sizes.current.get(item.key) ?? item.estimatedSize;
       }
       // New rows measure before react-window reports this requested scroll in its next commit.
-      scrollOffset.current = Math.max(0, nextOffset);
+      const nextScroll = Math.max(0, nextOffset);
+      const prevScroll = scrollOffset.current;
+      scrollOffset.current = nextScroll;
       visibleStart.current = nextIndex;
-      list.current?.scrollTo(scrollOffset.current);
+      if (nextScroll !== prevScroll) {
+        pendingScrollOffset.current = nextScroll;
+        list.current?.scrollTo(nextScroll);
+      }
     }
     list.current?.resetAfterIndex(0);
     return () => {
@@ -370,13 +407,49 @@ export function WindowedList({
       if (targetIndex != undefined) {
         // Newly mounted rows can move a target far beyond its estimated position.
         // Keep aligning while measurements settle, until the user scrolls away.
+        pendingScrollOffset.current = undefined;
         list.current?.scrollToItem(targetIndex, "center");
-      } else if (index < visibleStart.current) {
-        scrollOffset.current += size - old;
-        list.current?.scrollTo(scrollOffset.current);
+        return;
+      }
+      const currentOffset =
+        pendingScrollOffset.current ??
+        (outer.current != undefined
+          ? clampedScrollOffset(outer.current, horizontal ? "horizontal" : "vertical")
+          : scrollOffset.current);
+      if (currentOffset <= 0) {
+        return;
+      }
+      // Child layout effects run before react-window's onScroll/onItemsRendered callbacks,
+      // so determine whether this row sits above the viewport from live offsets.
+      let rowTop = 0;
+      for (let i = 0; i < index; i++) {
+        const entry = items[i]!;
+        rowTop += sizes.current.get(entry.key) ?? entry.estimatedSize;
+      }
+      if (rowTop < currentOffset) {
+        const next = Math.max(0, currentOffset + size - old);
+        if (next !== currentOffset) {
+          scrollOffset.current = next;
+          pendingScrollOffset.current = next;
+          list.current?.scrollTo(next);
+        }
       }
     },
-    [hasStickyRows, indices, items],
+    [hasStickyRows, horizontal, indices, items],
+  );
+  const onNativeScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      const nextOffset = clampedScrollOffset(
+        event.currentTarget,
+        horizontal ? "horizontal" : "vertical",
+      );
+      if (nextOffset !== scrollOffset.current) {
+        scrollTarget.current = undefined;
+      }
+      pendingScrollOffset.current = undefined;
+      scrollOffset.current = nextOffset;
+    },
+    [horizontal],
   );
   const pin = useCallback(
     (index: number) => {
@@ -387,6 +460,7 @@ export function WindowedList({
   const reveal = useCallback((index: number) => {
     // Restoring focus takes precedence over the previous hover/selection scroll request.
     scrollTarget.current = undefined;
+    pendingScrollOffset.current = undefined;
     list.current?.scrollToItem(index, "smart");
   }, []);
   const stickyOffsets = useMemo(() => {
@@ -429,6 +503,7 @@ export function WindowedList({
     const index =
       scrollTarget.current == undefined ? undefined : indices.get(scrollTarget.current.key);
     if (index != undefined) {
+      pendingScrollOffset.current = undefined;
       list.current?.scrollToItem(index, horizontal ? "smart" : "center");
     }
   }, [scrollRequest, indices, horizontal]);
@@ -461,34 +536,58 @@ export function WindowedList({
           ))}
         </div>
       )}
-      <PinnedContext.Provider value={pinned}>
-        <VariableSizeList<RowData>
-          ref={list}
-          outerRef={outer}
-          innerElementType={Inner}
-          layout={horizontal ? "horizontal" : "vertical"}
-          width={bounds.width}
-          height={horizontal ? horizontalHeight : bounds.height}
-          itemCount={items.length}
-          itemData={data}
-          itemKey={(index) => items[index]!.key}
-          itemSize={(index) => sizes.current.get(items[index]!.key) ?? items[index]!.estimatedSize}
-          overscanCount={3}
-          onScroll={(state) => {
-            if (!state.scrollUpdateWasRequested && state.scrollOffset !== scrollOffset.current) {
-              scrollTarget.current = undefined;
+      <OuterContext.Provider value={onNativeScroll}>
+        <PinnedContext.Provider value={pinned}>
+          <VariableSizeList<RowData>
+            ref={list}
+            outerRef={outer}
+            outerElementType={Outer}
+            innerElementType={Inner}
+            layout={horizontal ? "horizontal" : "vertical"}
+            width={bounds.width}
+            height={horizontal ? horizontalHeight : bounds.height}
+            itemCount={items.length}
+            itemData={data}
+            itemKey={(index) => items[index]!.key}
+            itemSize={(index) =>
+              sizes.current.get(items[index]!.key) ?? items[index]!.estimatedSize
             }
-            scrollOffset.current = state.scrollOffset;
-            follow({ scrollOffset: state.scrollOffset });
-          }}
-          onItemsRendered={(state) => {
-            visibleStart.current = state.visibleStartIndex;
-            follow({ startIndex: state.visibleStartIndex });
-          }}
-        >
-          {Row}
-        </VariableSizeList>
-      </PinnedContext.Provider>
+            overscanCount={3}
+            onScroll={(state) => {
+              if (pendingScrollOffset.current != undefined) {
+                if (
+                  state.scrollUpdateWasRequested &&
+                  state.scrollOffset === pendingScrollOffset.current
+                ) {
+                  pendingScrollOffset.current = undefined;
+                  const applied =
+                    outer.current != undefined
+                      ? clampedScrollOffset(outer.current, horizontal ? "horizontal" : "vertical")
+                      : state.scrollOffset;
+                  scrollOffset.current = applied;
+                  follow({ scrollOffset: applied });
+                }
+                return;
+              }
+              if (!state.scrollUpdateWasRequested && state.scrollOffset !== scrollOffset.current) {
+                scrollTarget.current = undefined;
+              }
+              const applied =
+                state.scrollUpdateWasRequested && outer.current != undefined
+                  ? clampedScrollOffset(outer.current, horizontal ? "horizontal" : "vertical")
+                  : state.scrollOffset;
+              scrollOffset.current = applied;
+              follow({ scrollOffset: applied });
+            }}
+            onItemsRendered={(state) => {
+              visibleStart.current = state.visibleStartIndex;
+              follow({ startIndex: state.visibleStartIndex });
+            }}
+          >
+            {Row}
+          </VariableSizeList>
+        </PinnedContext.Provider>
+      </OuterContext.Provider>
     </div>
   );
 }

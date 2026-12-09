@@ -19,7 +19,6 @@ import { alpha, Stack, IconButton, Link, Typography, type PopoverPosition } from
 import { useCallback, useEffect, useRef, memo, Fragment, useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import { useTranslation } from "react-i18next";
-import { useAsyncFn } from "react-use";
 import { makeStyles } from "tss-react/mui";
 
 import Logger from "@foxglove/log";
@@ -241,6 +240,7 @@ function EventViewComponent(params: {
   variant: "small" | "learge";
   disabledScroll?: boolean;
   details?: ReturnType<typeof eventListDetails>;
+  getCachedCreator?: (name: string) => string | undefined;
   getCreator?: (name: string) => Promise<string>;
   diagnosisRuleData?: DiagnosisRule;
   onClick: (event: TimelinePositionedEvent) => void;
@@ -258,6 +258,7 @@ function EventViewComponent(params: {
     isLoopedEvent,
     variant,
     diagnosisRuleData,
+    getCachedCreator,
     getCreator,
     onClick,
     onHoverStart,
@@ -433,20 +434,37 @@ function EventViewComponent(params: {
     return undefined;
   }, [organizationSlug, projectSlug, event.event.device]);
 
-  const [humanCreator, getHumanCreator] = useAsyncFn(async () => {
-    if (getCreator != undefined) {
-      return await getCreator(event.event.creator);
-    }
-    const users = await consoleApi.batchGetUsers([event.event.creator]);
-    const user = users.users[0];
-    return user?.nickname ?? "";
-  }, [consoleApi, event.event.creator, getCreator]);
+  const creatorName = event.event.creator;
+  const cachedCreator = getCachedCreator?.(creatorName);
+  const [loadedCreator, setLoadedCreator] = useState<{ name: string; nickname: string }>();
+  const humanCreator =
+    cachedCreator ?? (loadedCreator?.name === creatorName ? loadedCreator.nickname : undefined);
 
   useEffect(() => {
-    getHumanCreator().catch((err: unknown) => {
-      log.error("getHumanCreator", err);
-    });
-  }, [getHumanCreator]);
+    if (deviceCreator != undefined || cachedCreator != undefined) {
+      return;
+    }
+    let active = true;
+    const fetchCreator = async () => {
+      if (getCreator != undefined) {
+        return await getCreator(creatorName);
+      }
+      const users = await consoleApi.batchGetUsers([creatorName]);
+      return users.users[0]?.nickname ?? "";
+    };
+    fetchCreator()
+      .then((nickname) => {
+        if (active) {
+          setLoadedCreator({ name: creatorName, nickname });
+        }
+      })
+      .catch((err: unknown) => {
+        log.error("getHumanCreator", err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [cachedCreator, consoleApi, creatorName, deviceCreator, getCreator]);
 
   return (
     <Stack ref={scrollRef} className={classes.layout1}>
@@ -637,7 +655,9 @@ function EventViewComponent(params: {
                 </Stack>
                 <Stack className={classes.layout21}>:</Stack>
                 <Stack>
-                  <Typography noWrap>{deviceCreator ?? humanCreator.value}</Typography>
+                  <Typography noWrap style={{ minHeight: "1.5em" }}>
+                    {deviceCreator ?? humanCreator}
+                  </Typography>
                 </Stack>
               </Stack>
 
