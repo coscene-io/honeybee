@@ -102,8 +102,13 @@ export const durationToNanoSeconds = (duration?: DurationLike): bigint => {
 
 export const secondsToDuration = (seconds: number): Duration => {
   const nonNegativeSeconds = Math.max(seconds, 0);
-  const sec = Math.floor(nonNegativeSeconds);
-  const nsec = Math.round((nonNegativeSeconds - sec) * 1e9);
+  let sec = Math.floor(nonNegativeSeconds);
+  let nsec = Math.round((nonNegativeSeconds - sec) * 1e9);
+
+  if (nsec >= 1e9) {
+    sec += Math.floor(nsec / 1e9);
+    nsec %= 1e9;
+  }
 
   const duration = create(DurationSchema, {
     seconds: BigInt(sec),
