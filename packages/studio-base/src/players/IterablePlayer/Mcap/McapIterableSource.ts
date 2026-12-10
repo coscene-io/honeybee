@@ -14,7 +14,7 @@ import { MessageEvent } from "@foxglove/studio-base/players/types";
 import { BlobReadable } from "./BlobReadable";
 import { McapIndexedIterableSource } from "./McapIndexedIterableSource";
 import { McapUnindexedIterableSource } from "./McapUnindexedIterableSource";
-import { RemoteFileReadable } from "./RemoteFileReadable";
+import { RemoteFileReadable, RemoteFileReadError } from "./RemoteFileReadable";
 import {
   GetBackfillMessagesArgs,
   ISerializedIterableSource,
@@ -47,6 +47,9 @@ async function tryCreateIndexedReader(
     }
     return reader;
   } catch (err) {
+    if (err instanceof RemoteFileReadError) {
+      throw err;
+    }
     if (options?.isTerminated?.() !== true) {
       log.error(err);
     }

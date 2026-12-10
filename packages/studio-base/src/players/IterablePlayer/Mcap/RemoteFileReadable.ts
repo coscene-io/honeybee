@@ -27,6 +27,9 @@ type PendingRead = {
   promise: Promise<Uint8Array>;
 };
 
+// Transport errors cannot tell the MCAP parser whether the file has an index.
+export class RemoteFileReadError extends Error {}
+
 export type RemoteFileReadableOptions = {
   fileReader?: FileReader;
   cacheSizeInBytes?: number;
@@ -178,7 +181,7 @@ export class RemoteFileReadable implements McapTypes.IReadable {
     });
   }
 
-  async #fetchRange(offset: number, size: number): Promise<Uint8Array> {
+  async #fetchRange(offset: number, size: number, retriesRemaining = 1): Promise<Uint8Array> {
     this.#throwIfDisposed();
     return await new Promise((resolve, reject) => {
       const data = new Uint8Array(size);
@@ -218,7 +221,9 @@ export class RemoteFileReadable implements McapTypes.IReadable {
         }
         if (bytesRead + chunk.byteLength > size) {
           rejectRead(
-            new Error(`Remote MCAP range response exceeded ${size} bytes at offset ${offset}`),
+            new RemoteFileReadError(
+              `Remote MCAP range response exceeded ${size} bytes at offset ${offset}`,
+            ),
           );
           return;
         }
@@ -238,13 +243,22 @@ export class RemoteFileReadable implements McapTypes.IReadable {
       stream.on("end", () => {
         if (!settled) {
           rejectRead(
-            new Error(
+            new RemoteFileReadError(
               `Short remote MCAP range read at offset ${offset}: expected ${size}, got ${bytesRead}`,
             ),
           );
         }
       });
-      stream.on("error", rejectRead);
+      stream.on("error", (error) => {
+        if (!settle({ destroyStream: true })) {
+          return;
+        }
+        if (retriesRemaining > 0) {
+          resolve(this.#fetchRange(offset, size, retriesRemaining - 1));
+        } else {
+          reject(new RemoteFileReadError(error.message, { cause: error }));
+        }
+      });
     });
   }
 

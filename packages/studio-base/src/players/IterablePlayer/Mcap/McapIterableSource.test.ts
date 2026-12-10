@@ -230,6 +230,46 @@ describe("McapIterableSource", () => {
     ]);
   });
 
+  it.each(["transient", "persistent"] as const)(
+    "does not infer an unindexed file from a %s range error",
+    async (kind) => {
+      const file = await buildLargeIndexedMcap();
+      installRangeFetchMock(file);
+      const fetchRange = globalThis.fetch;
+      let failures = 0;
+      let fullGets = 0;
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const range = new Headers(init?.headers).get("range");
+        if (range == undefined) {
+          ++fullGets;
+          return new Response(undefined, { status: 503 });
+        }
+        if (range !== "bytes=0-0" && (failures === 0 || kind === "persistent")) {
+          ++failures;
+          throw new TypeError("connection lost");
+        }
+        return await fetchRange(input, init);
+      });
+      const source = new McapIterableSource({
+        type: "url",
+        url: "https://example.com/indexed.mcap",
+      });
+      try {
+        if (kind === "transient") {
+          const metadata = await source.initialize();
+          expect(metadata.topics).toHaveLength(3);
+          expect(failures).toBe(1);
+        } else {
+          await expect(source.initialize()).rejects.toThrow("connection lost");
+          expect(failures).toBe(2);
+        }
+        expect(fullGets).toBe(0);
+      } finally {
+        await source.terminate();
+      }
+    },
+  );
+
   it("loads a 144.7 MB indexed remote MCAP with exact ranges, zero 200 GETs, zero aborts, and cache reuse on seeks", async () => {
     const mcapFile = await buildLargeIndexedMcap();
     expect(mcapFile.totalSize()).toBeGreaterThan(144_000_000);

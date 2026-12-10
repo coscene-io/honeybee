@@ -284,11 +284,12 @@ describe("RemoteFileReadable", () => {
     await expect(overflowPromise).rejects.toThrow(/exceeded 10 bytes/);
     expect(streams[1]!.destroySpy).toHaveBeenCalledTimes(1);
 
-    // Stream error destroys the stream and rejects.
+    // Retry a stream error once; discard both failed streams.
     const errorPromise = readable.read(0n, 10n);
     await Promise.resolve();
     await Promise.resolve();
     streams[2]!.emitError(new Error("network reset"));
+    streams[3]!.emitError(new Error("network reset"));
     await expect(errorPromise).rejects.toThrow("network reset");
     expect(streams[2]!.destroySpy).toHaveBeenCalledTimes(1);
 
@@ -296,8 +297,8 @@ describe("RemoteFileReadable", () => {
     const retryPromise = readable.read(0n, 10n);
     await Promise.resolve();
     await Promise.resolve();
-    streams[3]!.emitData(Uint8Array.from({ length: 10 }, (_v, idx) => idx));
-    streams[3]!.emitEnd();
+    streams[4]!.emitData(Uint8Array.from({ length: 10 }, (_v, idx) => idx));
+    streams[4]!.emitEnd();
     await expect(retryPromise).resolves.toEqual(Uint8Array.from({ length: 10 }, (_v, idx) => idx));
   });
 
