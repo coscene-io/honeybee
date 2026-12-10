@@ -537,6 +537,30 @@ describe("FastImageViewport", () => {
     viewport.dispose();
   });
 
+  it("composes track rotation with the view and keeps native segmentation pixels unrotated", async () => {
+    const viewport = new FastImageViewport();
+    viewport.mount(document.createElement("div"));
+    const frame = new MockVideoFrame(320, 240) as unknown as VideoFrame;
+    const input = { kind: "video-frame" as const, frame, borrowed: true, width: 320, height: 240 };
+    viewport.presentFrame(input, { ...makeMeta(), trackRotation: 90 });
+    await viewport.exportPngBlob(frame);
+    let canvas = toBlobSpy.mock.instances.at(-1) as HTMLCanvasElement;
+    expect([canvas.width, canvas.height]).toEqual([240, 320]);
+    expect(contextsByCanvas.get(canvas)!.rotate).toHaveBeenCalledWith(Math.PI / 2);
+    expect(viewport.getDisplayedMetadata()).toEqual(
+      expect.objectContaining({ imageWidth: 320, imageHeight: 240 }),
+    );
+    viewport.setSettings(makeSettings({ rotation: 270 }));
+    await viewport.exportPngBlob(frame);
+    canvas = toBlobSpy.mock.instances.at(-1) as HTMLCanvasElement;
+    expect([canvas.width, canvas.height]).toEqual([320, 240]);
+    viewport.presentFrame(input, makeMeta());
+    await viewport.exportPngBlob(frame);
+    canvas = toBlobSpy.mock.instances.at(-1) as HTMLCanvasElement;
+    expect(contextsByCanvas.get(canvas)!.rotate).toHaveBeenCalledWith((3 * Math.PI) / 2);
+    viewport.dispose();
+  });
+
   it("exports PNG blobs with 90/270-degree dimension swap + flip and synchronously encodes native data URLs", async () => {
     const container = document.createElement("div");
     jest.spyOn(container, "clientWidth", "get").mockReturnValue(400);

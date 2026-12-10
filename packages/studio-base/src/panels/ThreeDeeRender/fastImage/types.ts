@@ -38,6 +38,7 @@ export type FastImageFrameMeta = Readonly<{
   receiveTime: Time;
   timestamp: Time;
   event: MessageEvent<AnyImage>;
+  trackRotation?: number;
 }>;
 
 export type FastImageViewSettings = Readonly<{

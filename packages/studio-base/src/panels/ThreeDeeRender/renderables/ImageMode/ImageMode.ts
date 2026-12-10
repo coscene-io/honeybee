@@ -85,6 +85,8 @@ import {
 import { t3D } from "@foxglove/studio-base/panels/ThreeDeeRender/t3D";
 import { AnyFrameId, makePose } from "@foxglove/studio-base/panels/ThreeDeeRender/transforms";
 import {
+  isRemoteVideoFrameReference,
+  remoteVideoViewRotation,
   REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES,
   type RemoteVideoFrameReference,
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
@@ -159,6 +161,20 @@ export class ImageMode
 
   protected readonly messageHandler: IMessageHandler;
   #compressedVideoTopic: string | undefined;
+  #viewRotation: 0 | 90 | 180 | 270 | undefined;
+
+  #syncViewRotation(): void {
+    const image = this.imageRenderable?.userData.image;
+    const rotation = remoteVideoViewRotation(
+      this.renderer.config.imageMode.rotation ?? DEFAULT_IMAGE_CONFIG.rotation,
+      isRemoteVideoFrameReference(image) ? image.rotation : 0,
+    );
+    if (this.#viewRotation !== rotation) {
+      this.#viewRotation = rotation;
+      this.#camera.setRotation(rotation);
+    }
+  }
+
   #compressedVideoController: CompressedVideoController | undefined;
   #syncRegisteredTopic: string | undefined;
   #observedSeekEpoch: number | undefined;
@@ -187,7 +203,7 @@ export class ImageMode
     this.#synchronize = config.synchronize;
 
     this.#camera.setCanvasSize(canvasSize.width, canvasSize.height);
-    this.#camera.setRotation(config.rotation);
+    this.#syncViewRotation();
     this.#camera.setFlipHorizontal(config.flipHorizontal);
     this.#camera.setFlipVertical(config.flipVertical);
 
@@ -496,6 +512,7 @@ export class ImageMode
     this.imageRenderable?.dispose();
     this.imageRenderable?.removeFromParent();
     this.imageRenderable = undefined;
+    this.#syncViewRotation();
     // The retained image just left the canvas; re-evaluate the "waiting for image" overlay so it
     // can switch from the non-blocking notice to the full-panel empty state.
     if (hadImage) {
@@ -778,6 +795,7 @@ export class ImageMode
         coordinator != undefined ? !coordinator.isCommitCancelled(commitId) : true,
       canDisplay: () => this.messageHandler.canDisplayImage(event),
       onDecoded: () => {
+        this.#syncViewRotation();
         if (this.#fallbackCameraModelActive()) {
           if (this.#updateFallbackCameraModel(renderable)) {
             this.#updateViewAndRenderables();
@@ -1074,7 +1092,7 @@ export class ImageMode
     }
 
     if (config.rotation !== prevImageModeConfig.rotation) {
-      this.#camera.setRotation(config.rotation);
+      this.#syncViewRotation();
     }
     if (config.flipHorizontal !== prevImageModeConfig.flipHorizontal) {
       this.#camera.setFlipHorizontal(config.flipHorizontal);
@@ -1304,6 +1322,7 @@ export class ImageMode
       ...options,
       canDisplayFrame: (event) => this.messageHandler.canDisplayImage(event),
       onDecoded: () => {
+        this.#syncViewRotation();
         options?.onDecoded?.();
         if (this.#fallbackCameraModelActive()) {
           if (this.#updateFallbackCameraModel(renderable)) {
@@ -1396,6 +1415,7 @@ export class ImageMode
       image,
       /*resizeWidth=*/ undefined,
       () => {
+        this.#syncViewRotation();
         this.#annotations.updateFromMessageState(state);
         if (this.#fallbackCameraModelActive()) {
           if (this.#updateFallbackCameraModel(renderable)) {
@@ -1763,7 +1783,11 @@ export class ImageMode
         return;
       }
       const settings = this.getImageModeSettings();
-      const { rotation, flipHorizontal, flipVertical } = settings;
+      const { flipHorizontal, flipVertical } = settings;
+      const rotation = remoteVideoViewRotation(
+        settings.rotation,
+        isRemoteVideoFrameReference(imageMessage) ? imageMessage.rotation : 0,
+      );
       const stamp = "header" in imageMessage ? imageMessage.header.stamp : imageMessage.timestamp;
       try {
         const { width: imageWidth, height: imageHeight } = getDecodedImageDimensions(currentImage);

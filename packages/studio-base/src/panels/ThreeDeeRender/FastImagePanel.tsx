@@ -1015,7 +1015,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       if (REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES.has(event.schemaName)) {
         const ref = event.message as RemoteVideoFrameReference;
         try {
-          const frame = await getRemoteVideoFrame(ref);
+          const frame = await getRemoteVideoFrame(ref, panelId);
           const viewport = viewportRef.current;
           if (!isStillCurrent() || !viewport) {
             closeVideoFrameSafe(frame);
@@ -1028,6 +1028,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             receiveTime: event.receiveTime,
             timestamp: getTimestampFromImage(event.message),
             event,
+            trackRotation: ref.rotation,
           };
           clearRemoveImageTimeout();
           lastRawImageEventRef.current = undefined;

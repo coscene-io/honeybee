@@ -11,6 +11,10 @@ import * as THREE from "three";
 
 import { PinholeCameraModel } from "@foxglove/den/image";
 import { IRenderer } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
+import {
+  type RemoteVideoFrameReference,
+  registerRemoteVideoFrameProvider,
+} from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
 import { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
 
 import {
@@ -176,6 +180,16 @@ class TestVideoBatchRenderable extends ImageRenderable {
   public constructor(decoder: WorkerImageDecoder) {
     super(mockUserData.topic, mockRenderer, makeUserData());
     this.decoder = decoder;
+  }
+}
+
+class TestRemoteFrameRenderable extends ImageRenderable {
+  public constructor() {
+    super(mockUserData.topic, mockRenderer, makeUserData());
+  }
+
+  public async decodeRemoteFrame(image: RemoteVideoFrameReference): Promise<TestDecodedImage> {
+    return await this.decodeImage(image);
   }
 }
 
@@ -794,6 +808,34 @@ describe("ImageRenderable candidate scheduling", () => {
     const newSettings = { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS, distance: 2 };
     renderable.setSettings(newSettings);
     expect(renderable.userData.settings.distance).toBe(2);
+  });
+
+  it("preserves native pixels for a calibrated projection and supplies a stable consumer id", async () => {
+    const frame = new MockVideoFrame(1920, 1080) as unknown as VideoFrame;
+    const reference: RemoteVideoFrameReference = {
+      timestamp: { sec: 1, nsec: 0 },
+      duration: { sec: 0, nsec: 1 },
+      frame_id: "camera",
+      provider_id: "calibrated-mp4",
+      rotation: 90,
+    };
+    const provider = { getFrame: jest.fn(async () => frame) };
+    const unregister = registerRemoteVideoFrameProvider(reference.provider_id, provider);
+    try {
+      const renderable = new TestRemoteFrameRenderable();
+      await expect(renderable.decodeRemoteFrame(reference)).resolves.toBe(frame);
+      await expect(renderable.decodeRemoteFrame(reference)).resolves.toBe(frame);
+      const otherRenderable = new TestRemoteFrameRenderable();
+      await expect(otherRenderable.decodeRemoteFrame(reference)).resolves.toBe(frame);
+      expect(provider.getFrame.mock.calls).toEqual([
+        [reference.timestamp, `image-renderable-${renderable.id}`],
+        [reference.timestamp, `image-renderable-${renderable.id}`],
+        [reference.timestamp, `image-renderable-${otherRenderable.id}`],
+      ]);
+      expect(otherRenderable.id).not.toBe(renderable.id);
+    } finally {
+      unregister();
+    }
   });
 
   it("does not start a new compressed video decode when display settings change", () => {

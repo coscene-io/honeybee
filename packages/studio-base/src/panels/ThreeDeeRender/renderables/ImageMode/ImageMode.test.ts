@@ -32,6 +32,7 @@ import { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/m
 import { createSegmentationPanelBridge } from "@foxglove/studio-base/segmentation/panelBridge";
 
 import { ImageMode } from "./ImageMode";
+import { ImageModeCamera } from "./ImageModeCamera";
 import {
   IMessageHandler,
   MessageRenderState,
@@ -445,6 +446,53 @@ describe("ImageMode compressed video seek replay", () => {
     expect(messageHandler.setConfig).toHaveBeenLastCalledWith(
       expect.objectContaining({ synchronize: true }),
     );
+  });
+
+  it("applies MP4 orientation to the camera on presentation and clears it for ordinary frames", async () => {
+    const handler = new FakeMessageHandler();
+    nextMessageHandler = handler;
+    const renderer = makeRenderer({
+      topics: [{ name: "/camera", schemaName: "coscene.RemoteVideoFrameReference" }],
+    });
+    renderer.config = {
+      ...renderer.config,
+      imageMode: { ...renderer.config.imageMode, calibrationTopic: "/camera/info" },
+    };
+    const setRotation = jest.spyOn(ImageModeCamera.prototype, "setRotation");
+    const setImage = jest
+      .spyOn(TestImageRenderable.prototype, "setImage")
+      .mockImplementation(async function (this: TestImageRenderable, image, _width, onDecoded) {
+        this.userData.image = image;
+        onDecoded?.();
+        return { ok: true };
+      });
+    try {
+      new TestImageMode(renderer);
+      const event = makeRawImageMessage(1n);
+      handler.emitState(
+        {
+          image: {
+            ...event,
+            message: {
+              provider_id: "mp4",
+              frame_id: "camera",
+              timestamp: event.receiveTime,
+              duration: event.receiveTime,
+              rotation: 90,
+            },
+          },
+        },
+        undefined,
+      );
+      await flushAsyncWork();
+      expect(setRotation).toHaveBeenLastCalledWith(90);
+      handler.emitState({ image: makeRawImageMessage(2n) }, undefined);
+      await flushAsyncWork();
+      expect(setRotation).toHaveBeenLastCalledWith(0);
+    } finally {
+      setImage.mockRestore();
+      setRotation.mockRestore();
+    }
   });
 
   it("captures original decoded frame pixels for segmentation independently of viewport transforms", async () => {

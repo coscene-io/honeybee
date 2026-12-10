@@ -208,6 +208,8 @@ export type ImageUserData = BaseUserData & {
 };
 
 export class ImageRenderable extends Renderable<ImageUserData> {
+  readonly #remoteVideoFrameConsumerId = `image-renderable-${this.id}`;
+
   // Make sure that everything is build the first time we render
   // set when camera info or image changes
   #geometryNeedsUpdate = true;
@@ -892,7 +894,8 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     resizeWidth?: number,
   ): Promise<DecodedImageResult> {
     if (isRemoteVideoFrameReference(image)) {
-      return { image: await getRemoteVideoFrame(image), ok: true };
+      const frame = await getRemoteVideoFrame(image, this.#remoteVideoFrameConsumerId);
+      return { image: frame, ok: true };
     }
     if ("format" in image) {
       if (!VIDEO_FORMATS.has(image.format)) {

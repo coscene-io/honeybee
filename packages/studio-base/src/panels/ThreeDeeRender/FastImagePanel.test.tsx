@@ -41,6 +41,10 @@ import MockUrdfStorageContextProvider from "@foxglove/studio-base/context/MockUr
 import { PanelStateContext } from "@foxglove/studio-base/context/PanelStateContext";
 import { TabVisibilityContext } from "@foxglove/studio-base/context/TabVisibilityContext";
 import {
+  registerRemoteVideoFrameProvider,
+  REMOTE_VIDEO_FRAME_REFERENCE_SCHEMA_NAME,
+} from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
+import {
   PlayerCapabilities,
   PlayerPresence,
   type PlaybackSpeed,
@@ -1171,6 +1175,54 @@ describe("FastImagePanel", () => {
 
     harness.unmount();
     expect(unpublish).toHaveBeenCalledTimes(1);
+  });
+
+  it("requests a remote MP4 frame for this panel and passes its track orientation to the view", async () => {
+    const topic = "/remote";
+    const schemaName = REMOTE_VIDEO_FRAME_REFERENCE_SCHEMA_NAME;
+    const topics = [{ name: topic, schemaName }];
+    const harness = setupHarness({
+      panelId: "Image!mp4",
+      config: { imageMode: { imageTopic: topic } },
+      topics,
+      initiallyManaged: false,
+    });
+    const frame = createMockVideoFrame(320, 240);
+    const getFrame = jest.fn(async () => frame);
+    const unregister = registerRemoteVideoFrameProvider("mp4-test", { getFrame });
+    try {
+      const time = { sec: 2, nsec: 0 };
+      await act(async () => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            topics,
+            messages: [
+              {
+                topic,
+                schemaName,
+                receiveTime: time,
+                sizeInBytes: 100,
+                message: {
+                  timestamp: time,
+                  duration: { sec: 0, nsec: 0 },
+                  frame_id: "cam",
+                  provider_id: "mp4-test",
+                  rotation: 90,
+                },
+              },
+            ],
+          }),
+        });
+      });
+      expect(getFrame).toHaveBeenCalledWith(time, "Image!mp4");
+      expect(harness.getViewport().presentFrame).toHaveBeenCalledWith(
+        { kind: "video-frame", frame, borrowed: false, width: 320, height: 240 },
+        expect.objectContaining({ topic, trackRotation: 90 }),
+      );
+    } finally {
+      unregister();
+    }
   });
 
   it("decodes non-managed RawImage messages and enforces foxgloveConfigVersion <= 1", async () => {

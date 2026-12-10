@@ -7,6 +7,7 @@
 
 /* eslint-disable @coscene-io/prefer-hash-private -- SWC lowers JS #private to WeakMap lookups; TS private compiles to direct V8 hidden-class slots on hot render paths. */
 
+import { remoteVideoViewRotation } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
 import type { SegmentationImageMetadata } from "@foxglove/studio-base/segmentation/imageSource";
 import type { NativeImageView } from "@foxglove/studio-base/segmentation/nativeImageTransform";
 import { palette } from "@foxglove/theme";
@@ -181,6 +182,11 @@ export class FastImageViewport implements IFastImageViewport {
   private ctx: CanvasRenderingContext2D | undefined;
   private imageDataStagingCanvas: HTMLCanvasElement | undefined;
   private imageDataStagingCtx: CanvasRenderingContext2D | undefined;
+
+  private trackRotation = 0;
+  private viewRotation(): FastImageViewSettings["rotation"] {
+    return remoteVideoViewRotation(this.settings.rotation, this.trackRotation);
+  }
 
   private settings: FastImageViewSettings = DEFAULT_SETTINGS;
   private bgCss: string = DARK_DEFAULT_BG;
@@ -374,7 +380,7 @@ export class FastImageViewport implements IFastImageViewport {
       prev.backgroundColor !== settings.backgroundColor ||
       prev.colorScheme !== settings.colorScheme;
 
-    if (this.transform.setRotation(settings.rotation)) {
+    if (this.transform.setRotation(this.viewRotation())) {
       changed = true;
     }
     if (this.transform.setFlipHorizontal(settings.flipHorizontal)) {
@@ -429,6 +435,18 @@ export class FastImageViewport implements IFastImageViewport {
         closeSafe(input.bitmap);
       }
       return;
+    }
+
+    const trackRotation = meta.trackRotation ?? 0;
+    if (this.trackRotation !== trackRotation) {
+      this.trackRotation = trackRotation;
+      const wasModified = this.transform.hasModifiedView();
+      this.transform.setRotation(this.viewRotation());
+      if (wasModified !== this.transform.hasModifiedView()) {
+        this.callbacks.onViewModifiedChange?.(this.transform.hasModifiedView());
+      }
+      this.cachedNeedsTier2 = this.needsTier2Compositor();
+      this.invalidateDrawPlan();
     }
 
     // Steady-state Tier-1 borrowed VideoFrame path: cached geometry,
@@ -610,7 +628,8 @@ export class FastImageViewport implements IFastImageViewport {
       if (imageWidth <= 0 || imageHeight <= 0) {
         throw new Error("Cannot export empty image frame");
       }
-      const { rotation, flipHorizontal, flipVertical } = this.settings;
+      const { flipHorizontal, flipVertical } = this.settings;
+      const rotation = this.viewRotation();
       const width = rotation === 90 || rotation === 270 ? imageHeight : imageWidth;
       const height = rotation === 90 || rotation === 270 ? imageWidth : imageHeight;
 
@@ -712,7 +731,7 @@ export class FastImageViewport implements IFastImageViewport {
       return { width: targetW, height: targetH };
     }
 
-    const rotated = this.settings.rotation === 90 || this.settings.rotation === 270;
+    const rotated = this.viewRotation() === 90 || this.viewRotation() === 270;
     const orientedSrcW = rotated ? sourceHeight : sourceWidth;
     const orientedSrcH = rotated ? sourceWidth : sourceHeight;
 
@@ -849,7 +868,7 @@ export class FastImageViewport implements IFastImageViewport {
           targetWidth: backingW,
           targetHeight: backingH,
           frustum: this.transform.getFrustum(),
-          rotation: this.settings.rotation,
+          rotation: this.viewRotation(),
           cameraModel: this.transform.getCameraModel(),
           planeBounds: this.transform.getUndistortedPlaneBounds(),
           brightnessOffset: clampBrightness(this.settings.brightness),
