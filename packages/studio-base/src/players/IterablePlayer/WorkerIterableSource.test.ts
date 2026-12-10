@@ -74,17 +74,29 @@ function setupWorkerRemote() {
     end: jest.fn(async () => {}),
     [Comlink.releaseProxy]: releaseProxy,
   };
+  let cursorAbortSignal: AbortSignal | undefined;
   const sourceWorkerRemote = {
     initialize: jest.fn(async () => initResult),
     getBackfillMessages: jest.fn(async () => []),
-    getMessageCursor: jest.fn(async () => remoteCursor),
+    getMessageCursor: jest.fn(async (_args: MessageIteratorArgs, abortSignal?: AbortSignal) => {
+      cursorAbortSignal = abortSignal;
+      return remoteCursor;
+    }),
     terminate: jest.fn(async () => {}),
   };
   const initializeWorker = jest.fn(async () => sourceWorkerRemote);
   const dispose = jest.fn();
   (ComlinkWrap as jest.Mock).mockReturnValue({ remote: initializeWorker, dispose });
 
-  return { dispose, first, second, remoteCursor, releaseProxy, sourceWorkerRemote };
+  return {
+    dispose,
+    first,
+    second,
+    remoteCursor,
+    releaseProxy,
+    sourceWorkerRemote,
+    getCursorAbortSignal: () => cursorAbortSignal,
+  };
 }
 
 describe("WorkerIterableSource", () => {
@@ -241,6 +253,48 @@ describe("WorkerIterableSource", () => {
     expect(sourceWorkerRemote.initialize).not.toHaveBeenCalled();
     expect(dispose).toHaveBeenCalledTimes(1);
   });
+
+  it.each([true, false])(
+    "forwards the caller's abort (already aborted: %s)",
+    async (beforeRead) => {
+      const { first, getCursorAbortSignal } = setupWorkerRemote();
+      const source = new WorkerIterableSource({ initWorker: () => ({}) as Worker, initArgs: {} });
+      await source.initialize();
+      const controller = new AbortController();
+      if (beforeRead) {
+        controller.abort();
+      }
+      const iterator = source.messageIterator({ ...iteratorArgs, abortSignal: controller.signal });
+      const read = iterator.next();
+      await flushPromises();
+      expect(getCursorAbortSignal()?.aborted).toBe(beforeRead);
+      controller.abort();
+      expect(getCursorAbortSignal()?.aborted).toBe(true);
+      first.resolve(undefined);
+      await read;
+    },
+  );
+
+  it("aborts an in-flight prefetched batch when message iteration ends", async () => {
+    const { first, getCursorAbortSignal, remoteCursor } = setupWorkerRemote();
+    const source = new WorkerIterableSource({
+      initWorker: () => ({}) as Worker,
+      initArgs: {},
+    });
+    await source.initialize();
+
+    const iterator = source.messageIterator(iteratorArgs);
+    const firstRead = iterator.next();
+    first.resolve([stamp(1)]);
+    await firstRead;
+
+    const iteratorEnd = iterator.return?.();
+    await flushPromises();
+
+    expect(getCursorAbortSignal()?.aborted).toBe(true);
+    await iteratorEnd;
+    expect(remoteCursor.end).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("WorkerSerializedIterableSource", () => {
@@ -288,5 +342,26 @@ describe("WorkerSerializedIterableSource", () => {
     await iterator.next();
 
     expect(remoteCursor.nextBatch).toHaveBeenCalledWith(100);
+  });
+
+  it("aborts an in-flight serialized prefetch when message iteration ends", async () => {
+    const { first, getCursorAbortSignal, remoteCursor } = setupWorkerRemote();
+    const source = new WorkerSerializedIterableSource({
+      initWorker: () => ({}) as Worker,
+      initArgs: {},
+    });
+    await source.initialize();
+
+    const iterator = source.messageIterator(iteratorArgs);
+    const firstRead = iterator.next();
+    first.resolve([stamp(1)]);
+    await firstRead;
+
+    const iteratorEnd = iterator.return?.();
+    await flushPromises();
+
+    expect(getCursorAbortSignal()?.aborted).toBe(true);
+    await iteratorEnd;
+    expect(remoteCursor.end).toHaveBeenCalledTimes(1);
   });
 });
