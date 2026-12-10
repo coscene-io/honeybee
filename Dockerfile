@@ -15,7 +15,7 @@ COPY . ./
 
 RUN yarn install --immutable
 
-RUN yarn run web:build:prod
+RUN yarn run web:build:prod && node web/precompressAssets.mjs /src/web/.webpack
 
 # Release stage
 FROM caddy:2.5.2-alpine

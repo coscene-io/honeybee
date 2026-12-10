@@ -1,10 +1,26 @@
 {
-  servers {
-    max_header_size 1mb
-  }
+	servers {
+		max_header_size 1mb
+	}
 }
 
 :8080 {
-  file_server
-  try_files {path} /index.html
+	route {
+		try_files {path} /index.html
+
+		# Apply headers after the SPA rewrite so missing hash-like URLs revalidate the HTML.
+		header Cache-Control "no-cache"
+		@hashed {
+			path_regexp (^|/)([^/]+\.)?[0-9a-f]{16,}\.(js|mjs|css|wasm|ttf|glb|bin|png|jpe?g|gif|woff2?)$
+			file {path}
+		}
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		header @hashed ?Vary "Accept-Encoding"
+		# Caddy 2.5 uses the same strong ETag for the identity and precompressed bodies.
+		header @hashed -ETag
+
+		file_server {
+			precompressed br gzip
+		}
+	}
 }

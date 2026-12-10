@@ -14,3 +14,13 @@ HONEYBEE_WEB_PUBLIC_PATH=/ INTEGRATION_SKIP_BUILD=1 yarn test:web-integration --
 ```
 
 The browser tests use synthetic credentials and mocked Console/API endpoints.
+
+## Static file delivery
+
+The release image generates Brotli and gzip sidecars for fingerprinted JavaScript, CSS and WASM larger than or equal to 1 KiB. Clients can still request the original files. Content-hashed assets can be cached for a year. HTML, runtime configuration and SPA fallback responses must revalidate. The reverse proxy continues to own any deployment prefix.
+
+To check the production Caddyfile locally, use Node from `.node-version`, curl, and the same Caddy version as the release image.
+
+```sh
+CADDY_BIN=/path/to/caddy-2.5.2 bash web/test-static-delivery.sh
+```
