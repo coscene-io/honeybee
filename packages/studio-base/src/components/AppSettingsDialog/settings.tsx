@@ -951,9 +951,10 @@ export function ReadAheadDuration(): React.ReactElement {
     AppSetting.READ_AHEAD_DURATION,
   );
   const dataSource = useCoreData(selectDataSource);
-  const remoteFile = dataSource?.id === "remote-file" || dataSource?.id === "remote-mp4";
-  const shouldShowReloadTip = remoteFile || dataSource?.id === "coscene-data-platform";
-  const { reloadCurrentSource } = usePlayerSelection();
+  const { reloadCurrentSource, selectedSource } = usePlayerSelection();
+  const sourceId = selectedSource?.id ?? dataSource?.id;
+  const remoteFile = sourceId === "remote-file" || sourceId === "remote-mp4";
+  const shouldShowReloadTip = remoteFile || sourceId === "coscene-data-platform";
   const [showTips, setShowTips] = useState(false);
 
   const onChangeReadAheadDuration = useCallback(
