@@ -284,16 +284,18 @@ function Wrapper({
 }
 
 function makeConsoleApi({
+  batchGetUsers = jest.fn().mockResolvedValue({ users: [] }),
   deleteEvent = jest.fn().mockResolvedValue({}),
   deleteFile = jest.fn().mockResolvedValue({}),
   canDelete = true,
 }: {
+  batchGetUsers?: jest.Mock;
   canDelete?: boolean;
   deleteEvent?: jest.MockedFunction<DeleteEvent>;
   deleteFile?: jest.MockedFunction<DeleteFile>;
 } = {}): React.ContextType<typeof CoSceneConsoleApiContext> {
   return {
-    batchGetUsers: jest.fn().mockResolvedValue({ users: [] }),
+    batchGetUsers,
     deleteEvent: Object.assign(deleteEvent, { permission: () => canDelete }),
     deleteFile,
     getDiagnosisRule: jest.fn().mockResolvedValue(undefined),
@@ -1089,4 +1091,74 @@ it("searches by the displayed target label and refreshes matches after a rename"
   } finally {
     runtime.dispose();
   }
+});
+
+it("clears the previous creator nickname when the refreshed dataset lookup fails", async () => {
+  const error = new Error("Creator unavailable");
+  const batchGetUsers = jest
+    .fn()
+    .mockResolvedValueOnce({ users: [{ name: "users/alice", nickname: "Alice" }] })
+    .mockRejectedValueOnce(error);
+  const consoleApi = makeConsoleApi({ batchGetUsers });
+  const event = makeEvent({ name: "events/same", startSec: 1 });
+  event.event.creator = "users/alice";
+  const { rerender } = render(<Wrapper consoleApi={consoleApi} events={[event]} />);
+  expect(await screen.findByText("Alice")).toBeTruthy();
+  rerender(<Wrapper consoleApi={consoleApi} events={[event]} />);
+  await waitFor(() => {
+    expect(console.error).toHaveBeenCalledWith("getHumanCreator", error);
+  });
+  jest.mocked(console.error).mockClear();
+  expect(batchGetUsers).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("Alice")).toBeNull();
+});
+
+it("renders cached creators synchronously on remount and keeps local hover scrolling stable", async () => {
+  const batchGetUsers = jest.fn().mockResolvedValue({
+    users: [{ name: "users/alice", nickname: "Alice" }],
+  });
+  const consoleApi = makeConsoleApi({ batchGetUsers });
+  const events = Array.from({ length: 40 }, (_, index) => {
+    const entry = makeEvent({ name: `events/row-${index}`, startSec: index });
+    entry.event.creator = "users/alice";
+    return entry;
+  });
+  render(<Wrapper consoleApi={consoleApi} events={events} externalHoverEvent={events[35]} />);
+
+  // Initial mount resolves Alice once via creatorCache and reserves line height.
+  const firstLabel = await screen.findByText("events/row-0");
+  await waitFor(() => {
+    expect(screen.getAllByText("Alice").length).toBeGreaterThan(0);
+  });
+  expect(screen.getAllByText("Alice")[0]!.style.minHeight).toBe("1.5em");
+  expect(batchGetUsers).toHaveBeenCalledTimes(1);
+
+  let viewport = firstLabel.parentElement;
+  while (viewport != undefined && viewport.style.overflow !== "auto") {
+    viewport = viewport.parentElement;
+  }
+  expect(viewport).not.toBeNull();
+  Object.defineProperties(viewport!, {
+    clientHeight: { value: 600 },
+    scrollHeight: { value: 12000 },
+  });
+
+  // Hover inside the list, scroll down so row-0 unmounts, then scroll back up to remount row-0.
+  fireEvent.mouseEnter(firstLabel);
+  fireEvent.scroll(viewport!, { target: { scrollTop: 5000 } });
+  expect(screen.queryByText("events/row-0")).toBeNull();
+  fireEvent.scroll(viewport!, { target: { scrollTop: 0 } });
+
+  // Cached nickname is present immediately without triggering another user fetch.
+  const remountedCard = screen.getByText("events/row-0").closest('[data-testid="sidebar-event"]')!;
+  expect(within(remountedCard as HTMLElement).getByText("Alice")).toBeTruthy();
+  expect(batchGetUsers).toHaveBeenCalledTimes(1);
+
+  // Leaving the list restores external hover auto-scrolling.
+  fireEvent.mouseLeave(remountedCard);
+  fireEvent.click(screen.getByRole("button", { name: "Hover external moment" }));
+  await waitFor(() => {
+    expect(screen.getByText("events/row-35")).toBeTruthy();
+    expect(viewport!.scrollTop).toBeGreaterThan(0);
+  });
 });
