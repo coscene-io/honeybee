@@ -31,8 +31,14 @@ type McapSource = { type: "file"; file: Blob } | { type: "url"; url: string };
  * Create a McapIndexedReader if it will be possible to do an indexed read. If the file is not
  * indexed or is empty, returns undefined.
  */
-async function tryCreateIndexedReader(readable: McapTypes.IReadable) {
+async function tryCreateIndexedReader(
+  readable: McapTypes.IReadable,
+  options?: { isTerminated?: () => boolean },
+) {
   const decompressHandlers = await loadDecompressHandlers();
+  if (options?.isTerminated?.() === true) {
+    return undefined;
+  }
   try {
     const reader = await McapIndexedReader.Initialize({ readable, decompressHandlers });
 
@@ -41,14 +47,21 @@ async function tryCreateIndexedReader(readable: McapTypes.IReadable) {
     }
     return reader;
   } catch (err) {
-    log.error(err);
+    if (options?.isTerminated?.() !== true) {
+      log.error(err);
+    }
     return undefined;
   }
 }
 
+const TERMINATED_ERROR_MESSAGE = "McapIterableSource has been terminated";
+
 export class McapIterableSource implements ISerializedIterableSource {
   #source: McapSource;
   #sourceImpl: ISerializedIterableSource | undefined;
+  #remoteReadable: RemoteFileReadable | undefined;
+  #unindexedAbortController: AbortController | undefined;
+  #terminated = false;
 
   public constructor(source: McapSource) {
     this.#source = source;
@@ -57,6 +70,7 @@ export class McapIterableSource implements ISerializedIterableSource {
   public readonly sourceType = "serialized";
 
   public async initialize(): Promise<Initalization> {
+    this.#throwIfTerminated();
     const source = this.#source;
 
     switch (source.type) {
@@ -65,9 +79,13 @@ export class McapIterableSource implements ISerializedIterableSource {
         // error). Workaround for the fact that `file.stream().getReader()` returns a generic
         // "network error" in the event of a permission error.
         await source.file.slice(0, 1).arrayBuffer();
+        this.#throwIfTerminated();
 
         const readable = new BlobReadable(source.file);
-        const reader = await tryCreateIndexedReader(readable);
+        const reader = await tryCreateIndexedReader(readable, {
+          isTerminated: () => this.#terminated,
+        });
+        this.#throwIfTerminated();
         if (reader) {
           this.#sourceImpl = new McapIndexedIterableSource(reader);
         } else {
@@ -79,31 +97,68 @@ export class McapIterableSource implements ISerializedIterableSource {
         break;
       }
       case "url": {
+        this.#remoteReadable?.dispose();
         const readable = new RemoteFileReadable(source.url);
-        await readable.open();
-        const reader = await tryCreateIndexedReader(readable);
-        if (reader) {
-          this.#sourceImpl = new McapIndexedIterableSource(reader);
-        } else {
-          const response = await fetch(source.url);
-          if (!response.body) {
-            throw new Error(`Unable to stream remote file. <${source.url}>`);
-          }
-          const size = response.headers.get("content-length");
-          if (size == undefined) {
-            throw new Error(`Remote file is missing Content-Length header. <${source.url}>`);
-          }
-
-          this.#sourceImpl = new McapUnindexedIterableSource({
-            size: parseInt(size),
-            stream: response.body,
+        this.#remoteReadable = readable;
+        try {
+          await readable.open();
+          this.#throwIfTerminated();
+          const reader = await tryCreateIndexedReader(readable, {
+            isTerminated: () => this.#terminated,
           });
+          this.#throwIfTerminated();
+          if (reader) {
+            this.#sourceImpl = new McapIndexedIterableSource(reader);
+          } else {
+            readable.dispose();
+            if (this.#remoteReadable === readable) {
+              this.#remoteReadable = undefined;
+            }
+            const abortController = new AbortController();
+            this.#unindexedAbortController = abortController;
+            const response = await fetch(source.url, { signal: abortController.signal });
+            this.#throwIfTerminated();
+            if (!response.ok) {
+              throw new Error(`Unable to stream remote MCAP file (HTTP ${response.status})`);
+            }
+            if (!response.body) {
+              throw new Error(`Unable to stream remote file. <${source.url}>`);
+            }
+            const size = response.headers.get("content-length");
+            if (size == undefined) {
+              throw new Error(`Remote file is missing Content-Length header. <${source.url}>`);
+            }
+
+            this.#sourceImpl = new McapUnindexedIterableSource({
+              size: parseInt(size),
+              stream: response.body,
+            });
+          }
+        } catch (err) {
+          if (this.#remoteReadable === readable) {
+            readable.dispose();
+            this.#remoteReadable = undefined;
+          }
+          this.#unindexedAbortController?.abort();
+          this.#unindexedAbortController = undefined;
+          throw err;
         }
         break;
       }
     }
 
-    return await this.#sourceImpl.initialize();
+    try {
+      const initResult = await this.#sourceImpl.initialize();
+      this.#throwIfTerminated();
+      return initResult;
+    } catch (error) {
+      this.#remoteReadable?.dispose();
+      this.#remoteReadable = undefined;
+      this.#unindexedAbortController?.abort();
+      throw error;
+    } finally {
+      this.#unindexedAbortController = undefined;
+    }
   }
 
   public messageIterator(
@@ -124,5 +179,22 @@ export class McapIterableSource implements ISerializedIterableSource {
     }
 
     return await this.#sourceImpl.getBackfillMessages(args);
+  }
+
+  public async terminate(): Promise<void> {
+    this.#terminated = true;
+    this.#remoteReadable?.dispose();
+    this.#remoteReadable = undefined;
+    this.#unindexedAbortController?.abort();
+    this.#unindexedAbortController = undefined;
+    const sourceImpl = this.#sourceImpl;
+    this.#sourceImpl = undefined;
+    await sourceImpl?.terminate?.();
+  }
+
+  #throwIfTerminated(): void {
+    if (this.#terminated) {
+      throw new Error(TERMINATED_ERROR_MESSAGE);
+    }
   }
 }

@@ -30,7 +30,11 @@ export default class FetchReader extends EventEmitter<EventTypes> {
   #aborted: boolean = false;
   #url: string;
 
-  public constructor(url: string, options?: RequestInit) {
+  public constructor(
+    url: string,
+    options?: RequestInit,
+    private readonly validateResponse?: (response: Response) => void,
+  ) {
     super();
     this.#url = url;
     this.#controller = new AbortController();
@@ -58,6 +62,14 @@ export default class FetchReader extends EventEmitter<EventTypes> {
           `GET <$${this.#url}> failed with status ${data.status}${errMsg ? ` (${errMsg})` : ``}`,
         ),
       );
+      return undefined;
+    }
+
+    try {
+      this.validateResponse?.(data);
+    } catch (error) {
+      this.destroy();
+      this.emit("error", error instanceof Error ? error : new Error(String(error)));
       return undefined;
     }
 
