@@ -6,10 +6,11 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { useSnackbar } from "notistack";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAsync } from "react-use";
 
+import Log from "@foxglove/log";
 import { useLayoutManager } from "@foxglove/studio-base/context/CoSceneLayoutManagerContext";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
 import {
@@ -27,6 +28,7 @@ import {
 } from "@foxglove/studio-base/providers/CurrentLayoutProvider/defaultRemoteMp4Layout";
 import { AppURLState } from "@foxglove/studio-base/util/appURLState";
 
+const log = Log.getLogger(__filename);
 const selectedLayoutIdSelector = (state: LayoutState) => state.selectedLayout?.id;
 const selectIsReadyForSyncLayout = (state: CoreDataStore) => state.isReadyForSyncLayout;
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
@@ -54,6 +56,12 @@ export function useSyncLayoutFromUrl(
 
   const isLayoutIdProcessed = useRef(false);
   const syncRunIdRef = useRef(0);
+  useLayoutEffect(() => {
+    return () => {
+      // Ignore pending layout reads once their workspace is detached.
+      ++syncRunIdRef.current;
+    };
+  }, []);
   const appliedRemoteMp4TopicRef = useRef<string | undefined>(undefined);
   const hasSeenDataSourceRef = useRef(false);
   if (dataSource != undefined) {
@@ -175,7 +183,15 @@ export function useSyncLayoutFromUrl(
           }
         }
       } else {
-        const urlLayout = await layoutManager.getLayout({ id: layoutId });
+        let urlLayout: Awaited<ReturnType<typeof layoutManager.getLayout>>;
+        try {
+          urlLayout = await layoutManager.getLayout({ id: layoutId });
+        } catch (error) {
+          if (syncRunId !== syncRunIdRef.current) {
+            return;
+          }
+          log.warn("Failed to load layout specified in URL", error);
+        }
         if (syncRunId !== syncRunIdRef.current) {
           return;
         }
@@ -194,7 +210,15 @@ export function useSyncLayoutFromUrl(
     }
 
     // 尝试从历史记录中恢复 layout
-    const layout = await layoutManager.getHistory();
+    let layout: Awaited<ReturnType<typeof layoutManager.getHistory>>;
+    try {
+      layout = await layoutManager.getHistory();
+    } catch (error) {
+      if (syncRunId !== syncRunIdRef.current) {
+        return;
+      }
+      log.warn("Failed to restore layout from history", error);
+    }
     if (syncRunId !== syncRunIdRef.current) {
       return;
     }

@@ -233,6 +233,63 @@ describe("useSyncLayoutFromUrl", () => {
     expect(openLayoutDrawer).not.toHaveBeenCalled();
   });
 
+  it("restores history when the URL layout lookup rejects", async () => {
+    const history = layout("users/u/layouts/history");
+    jest.mocked(layoutManager.getLayout).mockRejectedValue(new Error("unavailable"));
+    jest.mocked(layoutManager.getHistory).mockResolvedValue(history);
+    renderHook(() => useSyncLayoutFromUrl({ layoutId: "users/u/layouts/missing" as LayoutID }));
+    await waitFor(() => expect(setSelectedLayoutId).toHaveBeenCalledWith(history.id));
+    expect(openLayoutDrawer).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+  });
+
+  it("loads the automatic layout when history storage rejects", async () => {
+    const descriptor = recommendedLayout("h264");
+    recommendedLayoutState = {
+      status: "ready",
+      layouts: [descriptor],
+      automaticLayout: descriptor,
+      loadLayout: jest.fn().mockResolvedValue({ layout: "Panel!1" }),
+    };
+    jest.mocked(layoutManager.getHistory).mockRejectedValue(new Error("history unavailable"));
+    renderHook(() => useSyncLayoutFromUrl(undefined));
+    await waitFor(() =>
+      expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith(
+        expect.objectContaining({ id: descriptor.id }),
+      ),
+    );
+    expect(console.warn).toHaveBeenCalled();
+    jest.mocked(console.warn).mockClear();
+  });
+
+  it.each(["resolve", "reject"] as const)(
+    "ignores a %s from history after workspace unmount",
+    async (outcome) => {
+      let finish: () => void = () => {
+        throw new Error("history was not requested");
+      };
+      jest.mocked(layoutManager.getHistory).mockImplementation(
+        async () =>
+          await new Promise<Layout | undefined>((resolve, reject) => {
+            finish =
+              outcome === "resolve"
+                ? () => resolve(layout("users/u/layouts/history"))
+                : () => reject(new Error("history unavailable"));
+          }),
+      );
+      const { unmount } = renderHook(() => useSyncLayoutFromUrl(undefined));
+      await waitFor(() => expect(layoutManager.getHistory).toHaveBeenCalled());
+      unmount();
+      await act(async () => {
+        finish();
+      });
+      expect(setSelectedLayoutId).not.toHaveBeenCalled();
+      expect(openLayoutDrawer).not.toHaveBeenCalled();
+      expect(mockEnqueueSnackbar).not.toHaveBeenCalled();
+    },
+  );
+
   it("selects a valid ordinary URL layout without reading history or recommendations", async () => {
     const urlLayout = layout("users/u/layouts/url");
     jest.mocked(layoutManager.getLayout).mockResolvedValue(urlLayout);
