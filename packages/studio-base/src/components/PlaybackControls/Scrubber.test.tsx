@@ -14,6 +14,7 @@ import { useContext, useEffect } from "react";
 
 import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
+import PlaybackSpeedControls from "@foxglove/studio-base/components/PlaybackSpeedControls";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import { type CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
@@ -934,6 +935,37 @@ describe("<Scrubber />", () => {
 
     const tooltip = await screen.findByTestId("timeline-hover-tooltip");
     expect(tooltip.style.transform).toContain("translate3d(200px, 35px, 0)");
+  });
+
+  it("ignores pointer moves over the timeline through the playback speed backdrop", async () => {
+    render(
+      <Wrapper>
+        <Scrubber onSeek={jest.fn()} speed={<PlaybackSpeedControls />} />
+      </Wrapper>,
+    );
+    const timeline = screen.getByTestId("timeline-content");
+    jest.spyOn(timeline, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 80));
+
+    fireEvent.click(screen.getByTestId("PlaybackSpeedControls-Dropdown"));
+    const backdrop = document.querySelector(".MuiBackdrop-root")!;
+    const move = (target: Element, clientY: number) =>
+      fireEvent(target, new MouseEvent("pointermove", { bubbles: true, clientX: 100, clientY }));
+    move(backdrop, 40);
+    move(backdrop, 100);
+    await act(async () => {
+      await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(screen.queryByTestId("timeline-hover-tooltip")).toBeNull();
+
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    move(timeline, 40);
+    expect(await screen.findByTestId("timeline-hover-tooltip")).toBeTruthy();
+    fireEvent.pointerOut(timeline, { relatedTarget: document.body });
+    expect(screen.queryByTestId("timeline-hover-tooltip")).toBeNull();
   });
 
   it("clears the lightweight hover tooltip when an event drag leaves the timeline", async () => {

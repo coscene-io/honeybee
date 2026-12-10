@@ -735,18 +735,19 @@ export default function Scrubber(props: Props): React.JSX.Element {
     cleanupTimelineDragPointerUpRef.current = undefined;
   }, []);
 
-  const onScrubberPointerMoveCapture = useCallback(
+  const onTimelineContentPointerMoveCapture = useCallback(
     (event: React.PointerEvent<HTMLDivElement>): void => {
       if (resolvedViewport == undefined || disableControls) {
         return;
       }
 
-      const timelineContent = timelineContentRef.current;
-      if (timelineContent == undefined) {
+      const { currentTarget, target } = event;
+      // Events from portalled menus still propagate through their React ancestors.
+      if (!(target instanceof Node) || !currentTarget.contains(target)) {
         return;
       }
 
-      const rect = timelineContent.getBoundingClientRect();
+      const rect = currentTarget.getBoundingClientRect();
       if (
         event.clientX < rect.left ||
         event.clientX > rect.right ||
@@ -758,8 +759,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
 
       timelineDragLeftRef.current = false;
 
-      const target = event.target;
-      if (target instanceof Node && sliderLayerRef.current?.contains(target) === true) {
+      if (sliderLayerRef.current?.contains(target) === true) {
         return;
       }
 
@@ -1216,7 +1216,6 @@ export default function Scrubber(props: Props): React.JSX.Element {
     <div
       ref={scrubberRef}
       className={classes.root}
-      onPointerMoveCapture={onScrubberPointerMoveCapture}
       tabIndex={0}
       data-timeline-scrubber="true"
       // Focus the timeline on any pointer interaction so its keyboard shortcuts activate.
@@ -1405,6 +1404,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
             className={classes.timelineContent}
             data-testid="timeline-content"
             style={{ minHeight: timelineContentHeight }}
+            onPointerMoveCapture={onTimelineContentPointerMoveCapture}
             onPointerLeave={onTimelineContentPointerLeave}
             onPointerUp={finishTimelinePointerInteraction}
           >
