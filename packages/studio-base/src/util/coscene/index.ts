@@ -110,7 +110,7 @@ const setAuthorizationUnaryInterceptor =
 
       session?.assertCurrent();
       // Cancellations and codes the caller handles itself (expectingCodes) are not failures.
-      if (!isExpectedRpcError(error, req.contextValues)) {
+      if (!isExpectedRpcError(error, req.contextValues, req.signal)) {
         console.error(error);
         try {
           console.error(

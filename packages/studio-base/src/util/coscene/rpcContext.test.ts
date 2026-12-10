@@ -25,5 +25,9 @@ describe("isExpectedRpcError", () => {
       isExpectedRpcError(new ConnectError("x", Code.AlreadyExists), createContextValues()),
     ).toBe(false);
     expect(isExpectedRpcError(new Error("network"), contextValues)).toBe(false);
+    expect(isExpectedRpcError({ code: Code.Canceled }, contextValues)).toBe(true);
+    expect(isExpectedRpcError(new DOMException("range", "IndexSizeError"), contextValues)).toBe(
+      false,
+    );
   });
 });
