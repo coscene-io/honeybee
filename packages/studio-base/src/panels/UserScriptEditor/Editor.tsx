@@ -14,6 +14,7 @@
 //   found at http://www.apache.org/licenses/LICENSE-2.0
 //   You may not use this file except in compliance with the License.
 
+import MonacoEditor, { BeforeMount, OnMount, loader } from "@monaco-editor/react";
 import { useTheme } from "@mui/material";
 // @ts-expect-error ICodeEditorService does not have type information in the monaco-editor package
 import { ICodeEditorService } from "monaco-editor/esm/vs/editor/browser/services/codeEditorService.js";
@@ -25,7 +26,6 @@ import * as monacoTypescript from "monaco-editor/esm/vs/language/typescript/mona
 import * as path from "path";
 import React, { Suspense, ReactElement, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import MonacoEditor, { EditorDidMount, EditorWillMount } from "react-monaco-editor";
 import { ResizePayload, useResizeDetector } from "react-resize-detector";
 import { useLatest } from "react-use";
 // Keep these enum values on the same TypeScript version as Monaco's embedded language service.
@@ -35,6 +35,7 @@ import ErrorBoundary from "@foxglove/studio-base/components/ErrorBoundary";
 import getPrettifiedCode from "@foxglove/studio-base/panels/UserScriptEditor/getPrettifiedCode";
 import { Script } from "@foxglove/studio-base/panels/UserScriptEditor/script";
 import { getUserScriptProjectConfig } from "@foxglove/studio-base/players/UserScriptPlayer/transformerWorker/typescript/projectConfig";
+import type { UserScriptProjectFile } from "@foxglove/studio-base/players/UserScriptPlayer/transformerWorker/typescript/types";
 import { DEFAULT_STUDIO_SCRIPT_PREFIX } from "@foxglove/studio-base/util/globalConstants";
 import { mightActuallyBePartial } from "@foxglove/studio-base/util/mightActuallyBePartial";
 
@@ -45,10 +46,14 @@ const codeEditorService = StandaloneServices.get(ICodeEditorService);
 // same TypeScript contribution shape.
 const monacoTypescriptContribution = monacoTypescript as unknown as typeof monacoMain.typescript;
 
+// Use the bundled editor and workers; the loader must never fetch Monaco from a CDN.
+loader.config({ monaco: monacoApi });
+
 type CodeEditor = monacoApi.editor.ICodeEditor;
 
 type Props = {
   script?: Script;
+  files?: readonly Pick<UserScriptProjectFile, "fileName" | "sourceCode">[];
   setScriptCode: (code: string) => void;
   autoFormatOnSave: boolean;
   rosLib: string;
@@ -91,7 +96,81 @@ const projectConfig = getUserScriptProjectConfig();
 // TypeScript suggestion diagnostic: "All imports in import declaration are unused."
 // This is noisy when users uncomment template imports before wiring them into their script.
 const ignoredTypeScriptDiagnosticCodes = [6192];
+// Language defaults and formatting providers belong to Monaco, and outlive the sidebar.
+let configuredMonaco: typeof monacoApi | undefined;
+const configureMonaco: BeforeMount = (monaco) => {
+  if (monaco === configuredMonaco) {
+    return;
+  }
+  for (const theme of themes) {
+    monaco.editor.defineTheme(theme.name, theme.theme);
+  }
+
+  // Set eager model sync to enable intellisense between the user code and utility files
+  monacoTypescriptContribution.typescriptDefaults.setEagerModelSync(true);
+  monacoTypescriptContribution.javascriptDefaults.setEagerModelSync(true);
+
+  monaco.languages.registerDocumentFormattingEditProvider("typescript", {
+    provideDocumentFormattingEdits: async (model: monacoApi.editor.ITextModel) => {
+      try {
+        return [
+          {
+            range: model.getFullModelRange(),
+            text: await getPrettifiedCode(model.getValue()),
+          },
+        ];
+      } catch (err: unknown) {
+        console.error(err);
+        return [];
+      }
+    },
+  });
+
+  const diagnosticOptions = { diagnosticCodesToIgnore: ignoredTypeScriptDiagnosticCodes };
+
+  monacoTypescriptContribution.typescriptDefaults.setDiagnosticsOptions(diagnosticOptions);
+
+  // Load declarations and additional utility files from project config
+
+  // This ensures the type defs we enforce in
+  // the 'compile' step match that of monaco. Adding the 'lib'
+  // this way (instead of specifying it in the compiler options)
+  // is a hack to overwrite the default type defs since the
+  // typescript language service does not expose such a method.
+  projectConfig.declarations.forEach((lib) => {
+    if (lib.fileName.startsWith("@foxglove/schemas")) {
+      monacoTypescriptContribution.typescriptDefaults.addExtraLib(
+        lib.sourceCode,
+        `file:///node_modules/${lib.fileName}`,
+      );
+    } else {
+      monacoTypescriptContribution.typescriptDefaults.addExtraLib(
+        lib.sourceCode,
+        `file:///node_modules/@types/${lib.fileName}`,
+      );
+    }
+  });
+  monacoTypescriptContribution.typescriptDefaults.setCompilerOptions({
+    ...monacoTypescriptContribution.typescriptDefaults.getCompilerOptions(),
+    // User script files are backed by Monaco virtual file:// models, not a real Node package
+    // tree. Bundler resolution keeps extensionless local imports working while paths maps the
+    // virtual @foxglove/schemas package root to its generated index file.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    module: ModuleKind.ESNext as any,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    moduleResolution: ModuleResolutionKind.Bundler as any,
+    allowImportingTsExtensions: true,
+    baseUrl: "file:///",
+    paths: {
+      "@foxglove/schemas": ["node_modules/@foxglove/schemas/index.ts"],
+      "@foxglove/schemas/*": ["node_modules/@foxglove/schemas/*.ts"],
+    },
+  });
+  configuredMonaco = monaco;
+};
+
 const Editor = ({
+  files = projectConfig.utilityFiles,
   autoFormatOnSave,
   script,
   setScriptCode,
@@ -104,6 +183,24 @@ const Editor = ({
   const editorRef = React.useRef<CodeEditor>(ReactNull);
   const autoFormatOnSaveRef = React.useRef(autoFormatOnSave);
   autoFormatOnSaveRef.current = autoFormatOnSave;
+
+  useEffect(() => {
+    const models = files.map(({ fileName, sourceCode }) => {
+      const uri = monacoApi.Uri.parse(`file://${DEFAULT_STUDIO_SCRIPT_PREFIX}${fileName}`);
+      const model =
+        monacoApi.editor.getModel(uri) ??
+        monacoApi.editor.createModel(sourceCode, "typescript", uri);
+      if (model.getValue() !== sourceCode) {
+        model.setValue(sourceCode);
+      }
+      return model;
+    });
+    return () => {
+      for (const model of models) {
+        model.dispose();
+      }
+    };
+  }, [files]);
 
   const editorTheme = useTheme().palette.mode === "dark" ? "vs-studio-dark" : "vs-studio-light";
 
@@ -175,31 +272,42 @@ const Editor = ({
     return () => disposable.dispose();
   }, [script, setScriptOverride]);
 
+  const synchronizeScript = useCallback(
+    (editor: CodeEditor) => {
+      if (!script) {
+        return;
+      }
+
+      // For nodes, the name becomes the filePath.
+      // For the editor to resolve relative imports of the utilities (i.e. ./types), we need the
+      // user's code to be in a file next to the utility files. For this we grab the basename
+      // of the user's entered node name to remove any path-like sections.
+      const basename = path.basename(script.filePath);
+      const filePath = monacoApi.Uri.parse(`file://${DEFAULT_STUDIO_SCRIPT_PREFIX}${basename}`);
+      const model =
+        monacoApi.editor.getModel(filePath) ??
+        monacoApi.editor.createModel(script.code, "typescript", filePath);
+
+      model.updateOptions({ tabSize: 2 });
+
+      // Update the model's code if it was updated outside the Editor.
+      // Without this, monaco can continue to show old code if the userScripts are changed outside of the Editor
+      if (model.getValue() !== script.code) {
+        model.setValue(script.code);
+      }
+
+      editor.setModel(model);
+      gotoSelection(editor, script.selection);
+    },
+    [script],
+  );
+  const latestSynchronizeScript = useLatest(synchronizeScript);
+
   React.useEffect(() => {
-    const editor = editorRef.current;
-    if (!editor || !script) {
-      return;
+    if (editorRef.current) {
+      synchronizeScript(editorRef.current);
     }
-
-    // For nodes, the name becomes the filePath.
-    // For the editor to resolve relative imports of the utilities (i.e. ./types), we need the
-    // user's code to be in a file next to the utility files. For this we grab the basename
-    // of the user's entered node name to remove any path-like sections.
-    const basename = path.basename(script.filePath);
-    const filePath = monacoApi.Uri.parse(`file://${DEFAULT_STUDIO_SCRIPT_PREFIX}${basename}`);
-    const model =
-      monacoApi.editor.getModel(filePath) ??
-      monacoApi.editor.createModel(script.code, "typescript", filePath);
-
-    // Update the model's code if it was updated outside the Editor.
-    // Without this, monaco can continue to show old code if the userScripts are changed outside of the Editor
-    if (model.getValue() !== script.code) {
-      model.setValue(script.code);
-    }
-
-    editor.setModel(model);
-    gotoSelection(editor, script.selection);
-  }, [script]);
+  }, [synchronizeScript, files]);
 
   const options = React.useMemo<monacoApi.editor.IStandaloneEditorConstructionOptions>(() => {
     return {
@@ -211,82 +319,13 @@ const Editor = ({
     };
   }, [script]);
 
-  const willMount = React.useCallback<EditorWillMount>(
+  const willMount = React.useCallback<BeforeMount>(
     (monaco) => {
       if (!script) {
         return;
       }
 
-      for (const theme of themes) {
-        monaco.editor.defineTheme(theme.name, theme.theme);
-      }
-
-      // Set eager model sync to enable intellisense between the user code and utility files
-      monacoTypescriptContribution.typescriptDefaults.setEagerModelSync(true);
-      monacoTypescriptContribution.javascriptDefaults.setEagerModelSync(true);
-
-      monaco.languages.registerDocumentFormattingEditProvider("typescript", {
-        provideDocumentFormattingEdits: async (model: monacoApi.editor.ITextModel) => {
-          try {
-            return [
-              {
-                range: model.getFullModelRange(),
-                text: await getPrettifiedCode(model.getValue()),
-              },
-            ];
-          } catch (err: unknown) {
-            console.error(err);
-            return [];
-          }
-        },
-      });
-
-      const diagnosticOptions = { diagnosticCodesToIgnore: ignoredTypeScriptDiagnosticCodes };
-
-      monacoTypescriptContribution.typescriptDefaults.setDiagnosticsOptions(diagnosticOptions);
-
-      // Load declarations and additional utility files from project config
-
-      // This ensures the type defs we enforce in
-      // the 'compile' step match that of monaco. Adding the 'lib'
-      // this way (instead of specifying it in the compiler options)
-      // is a hack to overwrite the default type defs since the
-      // typescript language service does not expose such a method.
-      projectConfig.declarations.forEach((lib) => {
-        if (lib.fileName.startsWith("@foxglove/schemas")) {
-          monacoTypescriptContribution.typescriptDefaults.addExtraLib(
-            lib.sourceCode,
-            `file:///node_modules/${lib.fileName}`,
-          );
-        } else {
-          monacoTypescriptContribution.typescriptDefaults.addExtraLib(
-            lib.sourceCode,
-            `file:///node_modules/@types/${lib.fileName}`,
-          );
-        }
-      });
-      monacoTypescriptContribution.typescriptDefaults.setCompilerOptions({
-        ...monacoTypescriptContribution.typescriptDefaults.getCompilerOptions(),
-        // User script files are backed by Monaco virtual file:// models, not a real Node package
-        // tree. Bundler resolution keeps extensionless local imports working while paths maps the
-        // virtual @foxglove/schemas package root to its generated index file.
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        module: ModuleKind.ESNext as any,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        moduleResolution: ModuleResolutionKind.Bundler as any,
-        baseUrl: "file:///",
-        paths: {
-          "@foxglove/schemas": ["node_modules/@foxglove/schemas/index.ts"],
-          "@foxglove/schemas/*": ["node_modules/@foxglove/schemas/*.ts"],
-        },
-      });
-      projectConfig.utilityFiles.forEach((sourceFile) => {
-        const filePath = monacoApi.Uri.parse(`file://${sourceFile.filePath}`);
-        const model =
-          monaco.editor.getModel(filePath) ??
-          monaco.editor.createModel(sourceFile.sourceCode, "typescript", filePath);
-        model.updateOptions({ tabSize: 2 });
-      });
+      configureMonaco(monaco);
 
       // For nodes, the name becomes the filePath.
       // For the editor to resolve relative imports of the utilities (i.e. ./types), we need the
@@ -300,10 +339,6 @@ const Editor = ({
 
       // Because anything else is blasphemy.
       model.updateOptions({ tabSize: 2 });
-
-      return {
-        model,
-      };
     },
     [script],
   );
@@ -315,15 +350,19 @@ const Editor = ({
       if (autoFormatOnSaveRef.current) {
         await editorRef.current?.getAction("editor.action.formatDocument")?.run();
       }
-      save(model.getValue());
+      if (editorRef.current?.getModel() === model) {
+        save(model.getValue());
+      }
     }
   }, [save, script]);
 
   const saveCodeRef = useRef(saveCode);
   saveCodeRef.current = saveCode;
-  const didMount = React.useCallback<EditorDidMount>(
+  const didMount = React.useCallback<OnMount>(
     (editor) => {
       editorRef.current = editor;
+      // The wrapper initializes asynchronously. Script/selection may have changed while loading.
+      latestSynchronizeScript.current(editor);
       editor.addAction({
         id: "ctrl-s",
         label: t("saveCurrentNode"),
@@ -336,15 +375,17 @@ const Editor = ({
         },
       });
     },
-    [t],
+    [t, latestSynchronizeScript],
   );
 
   // Refer to setScriptCode by reference so that the onChange callback isn't invalidated
   // on every edit.
   const latestSetScriptCode = useLatest(setScriptCode);
   const onChange = useCallback(
-    (srcCode: string) => {
-      latestSetScriptCode.current(srcCode);
+    (srcCode: string | undefined) => {
+      if (srcCode != undefined) {
+        latestSetScriptCode.current(srcCode);
+      }
     },
     [latestSetScriptCode],
   );
@@ -381,9 +422,12 @@ const Editor = ({
         <Suspense fallback={<p>{t("loadingEditor")}</p>}>
           <MonacoEditor
             language="typescript"
+            path={`file://${DEFAULT_STUDIO_SCRIPT_PREFIX}${path.basename(script.filePath)}`}
+            defaultValue={script.code}
+            keepCurrentModel
             theme={editorTheme}
-            editorWillMount={willMount}
-            editorDidMount={didMount}
+            beforeMount={willMount}
+            onMount={didMount}
             options={options}
             onChange={onChange}
           />

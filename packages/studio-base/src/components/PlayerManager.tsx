@@ -21,6 +21,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useContext,
   useLayoutEffect,
@@ -69,6 +70,7 @@ import UserScriptPlayer from "@foxglove/studio-base/players/UserScriptPlayer";
 import { Player } from "@foxglove/studio-base/players/types";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { UserScripts } from "@foxglove/studio-base/types/panels";
+import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 import { SHARE_MANIFEST_DATA_SOURCE_ID } from "@foxglove/studio-base/util/shareManifest";
 
 const log = Logger.getLogger(__filename);
@@ -89,15 +91,16 @@ const selectUserScriptActions = (store: UserScriptStore) => store.actions;
 
 const selectSetCurrentFile = (store: UploadFilesStore) => store.setCurrentFile;
 const selectSetDataSource = (store: CoreDataStore) => store.setDataSource;
+const selectSetIsReadyForSyncLayout = (store: CoreDataStore) => store.setIsReadyForSyncLayout;
 
 const selectRecord = (store: CoreDataStore) => store.record;
 const selectProject = (store: CoreDataStore) => store.project;
 const selectJobRun = (store: CoreDataStore) => store.jobRun;
-const selectDataSource = (store: CoreDataStore) => store.dataSource;
 
-/** Close the current player without letting teardown failures block a source replacement. */
+/** Close the current player, optionally requiring teardown to complete before source replacement. */
 export async function closePlayerForSourceSwitch(
   player: Pick<Player, "close"> | undefined,
+  { propagateError = false }: { propagateError?: boolean } = {},
 ): Promise<void> {
   if (player == undefined) {
     return;
@@ -107,24 +110,33 @@ export async function closePlayerForSourceSwitch(
     await player.close();
   } catch (error) {
     log.warn("Failed to close current player while switching sources:", error);
+    if (propagateError) {
+      throw error;
+    }
   }
 }
 
 function useBeforeConnectionSource(): (
   sourceId: string,
   params: Record<string, string | undefined>,
+  isCurrent?: () => boolean,
+  onApiBaseInfoCommitted?: (generation: number) => void,
 ) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useSetShowtUrlKey();
+  const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
 
   const syncBaseInfo = useCallback(
-    async (baseInfoKey: string) => {
-      consoleApi.setType("playback");
-      try {
-        await setShowtUrlKey(baseInfoKey);
-      } catch (error) {
-        log.error("setShowtUrlKey failed", error);
+    async (
+      baseInfoKey: string,
+      isCurrent: () => boolean,
+      onApiBaseInfoCommitted?: (generation: number) => void,
+    ): Promise<boolean> => {
+      if (!isCurrent()) {
+        return false;
       }
+      consoleApi.setType("playback");
+      return await setShowtUrlKey(baseInfoKey, { isCurrent, onApiBaseInfoCommitted });
     },
     [consoleApi, setShowtUrlKey],
   );
@@ -132,33 +144,81 @@ function useBeforeConnectionSource(): (
   const beforeConnectionSource: (
     sourceId: string,
     params: Record<string, string | undefined>,
+    isCurrent?: () => boolean,
+    onApiBaseInfoCommitted?: (generation: number) => void,
   ) => Promise<boolean> = useCallback(
-    async (sourceId: string, params: Record<string, string | undefined>) => {
+    async (
+      sourceId: string,
+      params: Record<string, string | undefined>,
+      isCurrent = () => true,
+      onApiBaseInfoCommitted,
+    ) => {
+      if (!isCurrent()) {
+        return false;
+      }
+      let committedApiBaseInfoGeneration: number | undefined;
+      const recordCommittedGeneration = (generation: number) => {
+        committedApiBaseInfoGeneration = generation;
+        onApiBaseInfoCommitted?.(generation);
+      };
+      const isApiBaseInfoCurrent = () =>
+        committedApiBaseInfoGeneration == undefined ||
+        consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
+
       switch (sourceId) {
         case "coscene-data-platform":
-          consoleApi.setType("playback");
           if (!params.key) {
             throw new Error("coscene-data-platform params.key is required");
           }
           // sync base info from bff to state manager
-          await syncBaseInfo(params.key);
-          // notify honeybeeServer to sync media
-          await consoleApi.syncMedia({ key: params.key });
+          if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
+            return false;
+          }
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
+            return false;
+          }
+          // Start honeybeeServer media sync in the background so direct-read sources
+          // (e.g. ShardManifest) are not blocked, while overlapping with manifestExists
+          // HEAD probing. DataPlatform fallback and getPlaylist await this shared promise.
+          void consoleApi.syncMedia({ key: params.key, force: true }).catch((error: unknown) => {
+            log.warn("Background syncMedia failed:", error);
+          });
           break;
         case "coscene-websocket":
-          if (params.key) {
-            await syncBaseInfo(params.key);
+          if (
+            params.key &&
+            !(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))
+          ) {
+            return false;
+          }
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
+            return false;
           }
           consoleApi.setType("realtime");
+          break;
+        case "remote-mp4":
+          if (params.key) {
+            if (!(await syncBaseInfo(params.key, isCurrent, recordCommittedGeneration))) {
+              return false;
+            }
+          } else {
+            // Standalone remote-mp4 only needs a URL. Without a key there is no
+            // project context to load, but layout sync still waits on this flag.
+            setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
+          }
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
+            return false;
+          }
+          consoleApi.setType(undefined);
           break;
         default:
           consoleApi.setType(undefined);
           break;
       }
 
-      return true;
+      return isCurrent() && isApiBaseInfoCurrent();
     },
-    [consoleApi, syncBaseInfo],
+    [consoleApi, setIsReadyForSyncLayout, syncBaseInfo],
   );
 
   return beforeConnectionSource;
@@ -229,17 +289,31 @@ export default function PlayerManager(
     { topicAliasPlayer: TopicAliasingPlayer; player: UserScriptPlayer } | undefined
   >();
 
+  // Track installations synchronously: React can batch away an intermediate player before
+  // MessagePipelineProvider mounts it and can register its close-on-replacement cleanup.
+  const currentPlayerRef = useRef<{
+    player: Player;
+    dataSource: NonNullable<CoreDataStore["dataSource"]>;
+  }>(undefined);
+  const setDataSource = useCoreData(selectSetDataSource);
+
   const { recents, addRecent } = useIndexedDbRecents();
 
   const userScripts = useCurrentLayoutSelector(userScriptsSelector);
   const globalVariables = useCurrentLayoutSelector(globalVariablesSelector);
   const globalVariablesRef = useLatest(globalVariables);
 
-  const constructPlayers = useCallback(
-    (newPlayer: Player | undefined) => {
-      if (!newPlayer) {
+  const installPlayer = useCallback(
+    (newPlayer: Player | undefined, dataSource: CoreDataStore["dataSource"]) => {
+      const previousSessionId = currentPlayerRef.current?.dataSource.sessionId;
+      if (previousSessionId != undefined && previousSessionId !== dataSource?.sessionId) {
+        void markRealtimeCacheForCleanup(previousSessionId);
+      }
+      if (newPlayer == undefined || dataSource == undefined) {
+        currentPlayerRef.current = undefined;
         setPlayerInstances(undefined);
-        return undefined;
+        setDataSource(undefined);
+        return;
       }
 
       const topicAliasingPlayer = new TopicAliasingPlayer(newPlayer);
@@ -251,22 +325,39 @@ export default function PlayerManager(
 
       userScriptPlayer.setGlobalVariables(globalVariablesRef.current);
 
+      currentPlayerRef.current = { player: userScriptPlayer, dataSource };
+      setDataSource(dataSource);
       setPlayerInstances({
         topicAliasPlayer: topicAliasingPlayer,
         player: userScriptPlayer,
       });
     },
-    [globalVariablesRef, perfRegistry, userScriptActions],
+    [globalVariablesRef, perfRegistry, userScriptActions, setDataSource],
   );
 
-  useLayoutEffect(
-    () => void playerInstances?.player.setUserScripts(userScripts),
-    [playerInstances?.player, userScripts],
-  );
+  useLayoutEffect(() => {
+    userScriptActions.setTimings(playerInstances?.player.timings);
+    return () => {
+      userScriptActions.setTimings(undefined);
+    };
+  }, [playerInstances?.player, userScriptActions]);
 
-  // Update the alias functions when they change. We do not need to re-render the player manager
-  // since nothing in the local state has changed.
   const extensionCatalogContext = useContext(ExtensionCatalogContext);
+  useLayoutEffect(() => {
+    const player = playerInstances?.player;
+    if (!player) {
+      return;
+    }
+    let utilities = extensionCatalogContext?.getState().installedUserScriptUtilities;
+    void player.setUserScripts(userScripts, utilities);
+    return extensionCatalogContext?.subscribe((state) => {
+      if (utilities !== state.installedUserScriptUtilities) {
+        utilities = state.installedUserScriptUtilities;
+        void player.setUserScripts(userScripts, utilities);
+      }
+    });
+  }, [extensionCatalogContext, playerInstances?.player, userScripts]);
+
   useEffect(() => {
     // Stable empty alias functions if we don't have any
     const emptyAliasFunctions: Immutable<TopicAliasFunctions> = [];
@@ -287,8 +378,6 @@ export default function PlayerManager(
   const recordState = useCoreData(selectRecord);
   const projectState = useCoreData(selectProject);
   const jobRunState = useCoreData(selectJobRun);
-  const dataSourceState = useCoreData(selectDataSource);
-  const setDataSource = useCoreData(selectSetDataSource);
 
   const recordDisplayName = useMemo(() => {
     return recordState.value?.title ?? "";
@@ -323,6 +412,7 @@ export default function PlayerManager(
   const { enqueueSnackbar } = useSnackbar();
 
   const [selectedSource, setSelectedSource] = useState<IDataSourceFactory | undefined>();
+  const [sourceError, setSourceError] = useState<Error | undefined>();
 
   const [retentionWindowMs] = useAppConfigurationValue<number>(AppSetting.RETENTION_WINDOW_MS);
   const [requestWindow] = useAppConfigurationValue<number>(AppSetting.REQUEST_WINDOW);
@@ -343,13 +433,43 @@ export default function PlayerManager(
   const [currentSourceParams, setCurrentSourceParams] = useState<
     { sourceId: string; args?: DataSourceArgs } | undefined
   >();
+  const sourceSelectionGenerationRef = useRef(0);
+  useEffect(() => {
+    const session = getBrowserSession();
+    if (session == undefined) {
+      return;
+    }
+    const stop = () => {
+      if (session.preservesPlayback()) {
+        return;
+      }
+      sourceSelectionGenerationRef.current += 1;
+      void closePlayerForSourceSwitch(currentPlayerRef.current?.player);
+      currentPlayerRef.current = undefined;
+    };
+    return session.subscribe(stop);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      // isMounted() rejects pending selections after a real unmount. Do not invalidate
+      // their generation here: StrictMode replays effect cleanup during initial mount.
+      void closePlayerForSourceSwitch(currentPlayerRef.current?.player);
+      currentPlayerRef.current = undefined;
+    };
+  }, []);
 
   const selectSource = useCallback(
     async (sourceId: string | undefined, args?: DataSourceArgs) => {
       log.debug(`Select Source: ${sourceId}`);
 
+      const isPersistentCacheSource = args?.type === "persistent-cache";
+
       // If sourceId is undefined, clear the current source selection
       if (sourceId == undefined) {
+        // A real teardown must invalidate in-flight source switches.
+        sourceSelectionGenerationRef.current += 1;
+        void closePlayerForSourceSwitch(currentPlayerRef.current?.player);
         // Flush any tracked sampled seek before the player goes away: this path bypasses both
         // setProperty("player", ...) and the collector's close(), so without the flush a stale
         // seek could later emit as settled/timeout with counters from a player that no longer
@@ -357,14 +477,12 @@ export default function PlayerManager(
         playbackPerformanceMetrics.handlePlayerChange();
         setCurrentSourceId(undefined);
         setSelectedSource(undefined);
+        setSourceError(undefined);
         setCurrentSourceArgs(undefined);
         setCurrentSourceParams(undefined);
-        constructPlayers(undefined);
-        setDataSource(undefined);
+        installPlayer(undefined, undefined);
         return;
       }
-
-      setCurrentSourceId(sourceId);
 
       const foundSource = playerSources.find(
         (source) => source.id === sourceId || (source.legacyIds?.includes(sourceId) ?? false),
@@ -375,46 +493,170 @@ export default function PlayerManager(
         return;
       }
 
-      metricsCollector.setProperty("player", sourceId, args);
-      setSelectedSource(foundSource);
-
-      // Sample sources don't need args or prompts to initialize
-      if (foundSource.type === "sample") {
-        setDataSource({ id: sourceId, type: "sample" });
-        setCurrentSourceParams({ sourceId, args });
-
-        const newPlayer = await foundSource.initialize({
-          metricsCollector,
-        });
-
-        constructPlayers(newPlayer);
-        return;
-      }
-
-      if (!args) {
+      if (foundSource.type !== "sample" && args == undefined) {
         enqueueSnackbar("Unable to initialize player: no args", { variant: "error" });
-        setSelectedSource(undefined);
         return;
       }
 
-      await closePlayerForSourceSwitch(playerInstances?.player);
+      if (foundSource.type !== "sample" && args != undefined && args.type !== foundSource.type) {
+        enqueueSnackbar(`Unable to initialize player: ${foundSource.type} arguments are required`, {
+          variant: "error",
+        });
+        return;
+      }
+      if (
+        foundSource.type === "file" &&
+        args?.type === "file" &&
+        args.handle == undefined &&
+        (args.files?.length ?? 0) === 0
+      ) {
+        enqueueSnackbar("Unable to initialize player: a file or file handle is required", {
+          variant: "error",
+        });
+        return;
+      }
+      if (
+        foundSource.id === "coscene-data-platform" &&
+        args?.type === "connection" &&
+        !args.params?.key
+      ) {
+        enqueueSnackbar("coscene-data-platform params.key is required", { variant: "error" });
+        return;
+      }
 
-      setCurrentSourceArgs(args);
+      if (foundSource.type === "connection" && args?.type === "connection") {
+        const missingParam = foundSource.requiredParams?.find(
+          (param) => (args.params?.[param]?.trim().length ?? 0) === 0,
+        );
+        if (missingParam != undefined) {
+          enqueueSnackbar(`Unable to initialize player: ${missingParam} is required`, {
+            variant: "error",
+          });
+          return;
+        }
+      }
+
+      const previousPlayer = currentPlayerRef.current;
+      const requestedReplaySessionId =
+        args?.type === "persistent-cache" ? args.params?.sessionId : undefined;
+      const replaySessionId =
+        requestedReplaySessionId != undefined && requestedReplaySessionId !== ""
+          ? requestedReplaySessionId
+          : previousPlayer?.dataSource.sessionId;
+      const replayRecentId = previousPlayer?.dataSource.recentId;
+      if (args?.type === "persistent-cache" && replaySessionId == undefined) {
+        enqueueSnackbar("sessionId is required for persistent cache source", {
+          variant: "error",
+        });
+        return;
+      }
+
+      const selectionGeneration = ++sourceSelectionGenerationRef.current;
+      setSourceError(undefined);
+      const isCurrentSelection = () => {
+        const session = getBrowserSession();
+        session?.reconcile();
+        return (
+          isMounted() &&
+          selectionGeneration === sourceSelectionGenerationRef.current &&
+          (session == undefined || session.getStatus() === "current" || session.preservesPlayback())
+        );
+      };
+      const isOwnRealtimeReplay =
+        isPersistentCacheSource &&
+        previousPlayer?.dataSource.type === "connection" &&
+        previousPlayer.dataSource.sessionId === replaySessionId;
+
+      // Publish the source identity only after the winning request finishes initialization.
+      // A superseded request must not change the selection or reload target of the live player.
+      const commitSourceState = () => {
+        setCurrentSourceId(sourceId);
+        metricsCollector.setProperty("player", sourceId, args);
+        setSelectedSource(foundSource);
+        setCurrentSourceArgs(args);
+        if (args?.type !== "persistent-cache") {
+          setCurrentSourceParams({
+            sourceId,
+            args: args?.type === "connection" ? { ...args, params: { ...args.params } } : args,
+          });
+        }
+      };
+
+      const commitFailedSource = (error?: Error) => {
+        if (!isCurrentSelection()) {
+          return;
+        }
+        commitSourceState();
+        setSourceError(error ?? new Error("Unable to initialize player"));
+        installPlayer(undefined, undefined);
+      };
 
       try {
+        await closePlayerForSourceSwitch(previousPlayer?.player, {
+          // Realtime replay must never open a session whose final cache flush failed. Other source
+          // switches retain the existing best-effort teardown behavior for compatibility.
+          propagateError: isOwnRealtimeReplay,
+        });
+      } catch (error) {
+        if (!isCurrentSelection()) {
+          return;
+        }
+        if (currentPlayerRef.current === previousPlayer) {
+          previousPlayer?.player.reOpen();
+          setDataSource(previousPlayer?.dataSource);
+        }
+        enqueueSnackbar(`Unable to switch to playback: ${(error as Error).message}`, {
+          variant: "error",
+        });
+        return;
+      }
+      if (!isCurrentSelection()) {
+        return;
+      }
+      if (!isPersistentCacheSource) {
+        setDataSource(undefined);
+      }
+
+      try {
+        if (foundSource.type === "sample") {
+          const newPlayer = await foundSource.initialize({ metricsCollector });
+          if (!isCurrentSelection()) {
+            await closePlayerForSourceSwitch(newPlayer);
+            return;
+          }
+          if (newPlayer == undefined) {
+            throw new Error("Unable to initialize sample player");
+          }
+          commitSourceState();
+          installPlayer(newPlayer, { id: sourceId, type: "sample" });
+          return;
+        }
+
+        if (args == undefined) {
+          return;
+        }
         switch (args.type) {
           case "connection": {
-            void markRealtimeCacheForCleanup(dataSourceState?.sessionId);
-            const params: Record<string, string | undefined> = {
-              ...args.params,
-            };
-
             const sessionId = uuidv4();
+            setDataSource({ id: sourceId, type: "connection", sessionId, params: args.params });
 
-            setCurrentSourceParams({ sourceId, args: { type: "connection", params } });
-
-            const isReady = await beforeConnectionSource(sourceId, args.params ?? {});
-            if (!isReady) {
+            let committedApiBaseInfoGeneration: number | undefined;
+            const isReady = await beforeConnectionSource(
+              sourceId,
+              args.params ?? {},
+              isCurrentSelection,
+              (generation) => {
+                committedApiBaseInfoGeneration = generation;
+              },
+            );
+            const isApiBaseInfoCurrent = () =>
+              committedApiBaseInfoGeneration == undefined ||
+              consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
+            if (!isCurrentSelection()) {
+              return;
+            }
+            if (!isReady || !isApiBaseInfoCurrent()) {
+              commitFailedSource();
               return;
             }
 
@@ -448,14 +690,24 @@ export default function PlayerManager(
               autoConnectToLan,
               checkOutboundTrafficEntitlement,
             });
-
-            if (!newPlayer) {
-              constructPlayers(undefined);
+            if (!isCurrentSelection()) {
+              await closePlayerForSourceSwitch(newPlayer);
+              return;
+            }
+            if (!isApiBaseInfoCurrent()) {
+              await closePlayerForSourceSwitch(newPlayer);
+              if (!isCurrentSelection()) {
+                return;
+              }
+              commitFailedSource();
               return;
             }
 
-            constructPlayers(newPlayer);
+            if (newPlayer == undefined) {
+              throw new Error("Unable to initialize connection player");
+            }
 
+            commitSourceState();
             const recentId =
               sourceId === SHARE_MANIFEST_DATA_SOURCE_ID
                 ? undefined
@@ -467,30 +719,18 @@ export default function PlayerManager(
                     extra: args.params,
                   });
 
-            setDataSource({
+            installPlayer(newPlayer, {
               id: sourceId,
               type: "connection",
               sessionId,
               recentId,
+              params: args.params,
             });
 
             return;
           }
 
           case "persistent-cache": {
-            if (!dataSourceState?.sessionId) {
-              enqueueSnackbar("sessionId is required for persistent cache source", {
-                variant: "error",
-              });
-              return;
-            }
-
-            setDataSource({
-              id: sourceId,
-              type: "persistent-cache",
-              sessionId: dataSourceState.sessionId,
-              previousRecentId: dataSourceState.recentId,
-            });
             const newPlayer = await foundSource.initialize({
               metricsCollector,
               confirm,
@@ -498,25 +738,35 @@ export default function PlayerManager(
                 ...args.params,
               },
               consoleApi,
-              sessionId: dataSourceState.sessionId,
+              sessionId: replaySessionId,
               retentionWindowMs,
             });
+            if (!isCurrentSelection()) {
+              await closePlayerForSourceSwitch(newPlayer);
+              return;
+            }
+            if (!newPlayer) {
+              throw new Error("Unable to initialize persistent cache player");
+            }
 
-            constructPlayers(newPlayer);
+            commitSourceState();
+            installPlayer(newPlayer, {
+              id: sourceId,
+              type: "persistent-cache",
+              sessionId: replaySessionId,
+              previousRecentId: replayRecentId,
+            });
             return;
           }
 
           case "file": {
-            void markRealtimeCacheForCleanup(dataSourceState?.sessionId);
-            setCurrentSourceParams({ sourceId, args });
-
             const handle = args.handle;
             const files = args.files;
 
             // files we can try loading immediately
             // We do not add these to recents entries because putting File in indexedb results in
             // the entire file being stored in the database.
-            if (files) {
+            if (files != undefined && files.length > 0) {
               let file = files[0];
               const fileList: File[] = [];
 
@@ -533,26 +783,36 @@ export default function PlayerManager(
                 files: multiFile ? fileList : undefined,
                 metricsCollector,
               });
+              if (!isCurrentSelection()) {
+                await closePlayerForSourceSwitch(newPlayer);
+                return;
+              }
 
-              constructPlayers(newPlayer);
+              if (newPlayer == undefined) {
+                throw new Error("Unable to initialize file player");
+              }
 
-              setDataSource({ id: sourceId, type: "file" });
+              commitSourceState();
+              installPlayer(newPlayer, { id: sourceId, type: "file" });
               return;
             } else if (handle) {
               const permission = await handle.queryPermission({ mode: "read" });
-              if (!isMounted()) {
+              if (!isMounted() || !isCurrentSelection()) {
                 return;
               }
 
               if (permission !== "granted") {
                 const newPerm = await handle.requestPermission({ mode: "read" });
+                if (!isCurrentSelection()) {
+                  return;
+                }
                 if (newPerm !== "granted") {
                   throw new Error(`Permission denied: ${handle.name}`);
                 }
               }
 
               const file = await handle.getFile();
-              if (!isMounted()) {
+              if (!isMounted() || !isCurrentSelection()) {
                 return;
               }
 
@@ -562,8 +822,16 @@ export default function PlayerManager(
                 file,
                 metricsCollector,
               });
+              if (!isCurrentSelection()) {
+                await closePlayerForSourceSwitch(newPlayer);
+                return;
+              }
 
-              constructPlayers(newPlayer);
+              if (newPlayer == undefined) {
+                throw new Error("Unable to initialize file player");
+              }
+
+              commitSourceState();
               const recentId = addRecent({
                 type: "file",
                 title: handle.name,
@@ -571,7 +839,7 @@ export default function PlayerManager(
                 handle,
               });
 
-              setDataSource({ id: sourceId, type: "file", recentId });
+              installPlayer(newPlayer, { id: sourceId, type: "file", recentId });
               return;
             }
           }
@@ -579,18 +847,28 @@ export default function PlayerManager(
 
         enqueueSnackbar("Unable to initialize player", { variant: "error" });
       } catch (error) {
-        enqueueSnackbar((error as Error).message, { variant: "error" });
+        if (!isCurrentSelection()) {
+          return;
+        }
+        if (isOwnRealtimeReplay && currentPlayerRef.current === previousPlayer) {
+          previousPlayer.player.reOpen();
+          setDataSource(previousPlayer.dataSource);
+        } else {
+          commitFailedSource(
+            error instanceof Error ? error : new Error("Unable to initialize player"),
+          );
+        }
+        enqueueSnackbar(error instanceof Error ? error.message : "Unable to initialize player", {
+          variant: "error",
+        });
       }
     },
     [
       playerSources,
       metricsCollector,
-      playerInstances,
-      constructPlayers,
+      installPlayer,
       setDataSource,
       enqueueSnackbar,
-      dataSourceState?.sessionId,
-      dataSourceState?.recentId,
       beforeConnectionSource,
       confirm,
       consoleApi,
@@ -657,6 +935,7 @@ export default function PlayerManager(
     selectSource,
     selectRecent,
     selectedSource,
+    sourceError,
     availableSources: playerSources,
     recentSources,
     reloadCurrentSource,

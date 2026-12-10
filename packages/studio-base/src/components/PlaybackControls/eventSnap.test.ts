@@ -13,6 +13,7 @@ import { add, fromSec } from "@foxglove/rostime";
 import type { TimelinePositionedEvent } from "@foxglove/studio-base/context/EventsContext";
 
 import { EVENT_SNAP_THRESHOLD, getSnappedEventMark } from "./eventSnap";
+import { referenceGetSnappedEventMark } from "./eventSnap.testUtils";
 
 function makeEvent(name: string, startSec: number, durationSec: number): TimelinePositionedEvent {
   const startTime = fromSec(startSec);
@@ -100,6 +101,34 @@ describe("getSnappedEventMark", () => {
     });
   });
 
+  it("picks the nearest boundary on the requested side when both sides are in range", () => {
+    const events = [makeEvent("previous", 1, 1.45), makeEvent("next", 2.54, 1)];
+    const mark = { key: "mark", position: 0.25, time: fromSec(2.5) };
+
+    expect(getSnappedEventMark({ events, mark, direction: "earlier" }).time).toEqual(
+      events[0]!.endTime,
+    );
+    expect(getSnappedEventMark({ events, mark, direction: "later" }).time).toEqual(
+      events[1]!.startTime,
+    );
+  });
+
+  it("uses timestamps to distinguish boundaries at the same timeline position", () => {
+    const sec = 1_800_000_000;
+    const event = {
+      ...makeEvent("short", 1, 0),
+      startTime: { sec, nsec: 1 },
+      endTime: { sec, nsec: 3 },
+    };
+    const mark = { key: "mark", position: event.startPosition, time: { sec, nsec: 2 } };
+    expect(getSnappedEventMark({ events: [event], mark, direction: "earlier" }).time).toEqual(
+      event.startTime,
+    );
+    expect(getSnappedEventMark({ events: [event], mark, direction: "later" }).time).toEqual(
+      event.endTime,
+    );
+  });
+
   it("excludes the edited event from snap candidates", () => {
     const events = makeEvents(4);
     const targetEvent = events[2]!;
@@ -135,5 +164,26 @@ describe("getSnappedEventMark", () => {
         events,
       }),
     ).toEqual(mark);
+  });
+});
+
+describe("snap equivalence", () => {
+  it("preserves original order, equal distance priority, exclusions and exact thresholds", () => {
+    const events = Array.from({ length: 200 }, (_, index) =>
+      makeEvent(`event-${index}`, (index % 25) / 4, index % 3),
+    ).reverse();
+    for (let index = 0; index < 500; index++) {
+      const args = {
+        events,
+        mark: { key: "mark", position: index / 499, time: { sec: 0, nsec: 0 } },
+        threshold: [0, 0.01, 0.125][index % 3]!,
+        excludedEventName: events[index % events.length]!.event.name,
+        eligibleEventNames:
+          index % 2 === 0
+            ? undefined
+            : new Set(events.filter((_, i) => i % 2 === 0).map((event) => event.event.name)),
+      };
+      expect(getSnappedEventMark(args)).toEqual(referenceGetSnappedEventMark(args));
+    }
   });
 });

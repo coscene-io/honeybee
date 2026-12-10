@@ -72,3 +72,22 @@ export function isRemoteVideoFrameReference(value: unknown): value is RemoteVide
     typeof value.provider_id === "string"
   );
 }
+
+/** Combine MP4 track orientation with the user's view rotation, in clockwise degrees. */
+export function remoteVideoViewRotation(
+  viewRotation: 0 | 90 | 180 | 270,
+  trackRotation: number,
+): 0 | 90 | 180 | 270 {
+  switch ((((viewRotation + trackRotation) % 360) + 360) % 360) {
+    case 0:
+      return 0;
+    case 90:
+      return 90;
+    case 180:
+      return 180;
+    case 270:
+      return 270;
+    default:
+      return viewRotation;
+  }
+}

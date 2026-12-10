@@ -16,6 +16,7 @@ import {
   Typography,
 } from "@mui/material";
 import { ReactElement, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import { useSessionStorageValue } from "@foxglove/hooks";
@@ -33,18 +34,29 @@ const useStyles = makeStyles()((theme) => ({
     borderColor: theme.palette.divider,
     height: "100%",
   },
+
   paper: {
     maxWidth: 480,
   },
+
   dialogTitle: {
     textAlign: "center",
     fontSize: theme.typography.h2.fontSize,
     paddingBlock: theme.spacing(3),
   },
+
+  layout1: {
+    color: theme.palette.text.primary,
+  },
+
+  layout2: {
+    color: theme.palette.text.secondary,
+  },
 }));
 
 export function LaunchPreferenceScreen(): ReactElement {
   const { classes } = useStyles();
+  const { t } = useTranslation("openDialog");
   const [globalPreference, setGlobalPreference] = useAppConfigurationValue<string | undefined>(
     AppSetting.LAUNCH_PREFERENCE,
   );
@@ -68,21 +80,21 @@ export function LaunchPreferenceScreen(): ReactElement {
   const actions = [
     {
       key: LaunchPreferenceValue.WEB,
-      primary: "Web",
-      secondary: "Requires Chrome v76+",
+      primary: t("web"),
+      secondary: t("requiresChrome"),
       onClick: () => void launchInWeb(),
     },
     {
       key: LaunchPreferenceValue.DESKTOP,
-      primary: "Desktop App",
-      secondary: "For Linux, Windows, and macOS",
+      primary: t("desktopApp"),
+      secondary: t("forLinuxWindowsMacos"),
       onClick: () => void launchInDesktop(),
     },
   ];
 
   return (
     <Dialog open classes={{ paper: classes.paper }}>
-      <DialogTitle className={classes.dialogTitle}>Launch coScene Studio</DialogTitle>
+      <DialogTitle className={classes.dialogTitle}>{t("launchCoSceneStudio")}</DialogTitle>
       <DialogContent>
         <Grid container spacing={1}>
           {actions.map((action) => (
@@ -95,10 +107,10 @@ export function LaunchPreferenceScreen(): ReactElement {
                 onClick={action.onClick}
               >
                 <Stack flex="auto" zeroMinWidth>
-                  <Typography variant="subtitle1" color="text.primary">
+                  <Typography variant="subtitle1" className={classes.layout1}>
                     {action.primary}
                   </Typography>
-                  <Typography variant="body2" color="text.secondary">
+                  <Typography variant="body2" className={classes.layout2}>
                     {action.secondary}
                   </Typography>
                 </Stack>
@@ -107,7 +119,7 @@ export function LaunchPreferenceScreen(): ReactElement {
           ))}
           <Grid size={{ xs: 12 }}>
             <FormControlLabel
-              label="Remember my preference"
+              label={t("rememberMyPreference")}
               control={
                 <Checkbox
                   color="primary"

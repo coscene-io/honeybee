@@ -12,7 +12,9 @@ import { useStore } from "zustand";
 import { useGuaranteedContext } from "@foxglove/hooks";
 import type { AppSettingsTab } from "@foxglove/studio-base/components/AppSettingsDialog/AppSettingsDialog";
 import type { DataSourceDialogItem } from "@foxglove/studio-base/components/DataSourceDialog";
+import type { MomentTimelineSettings } from "@foxglove/studio-base/components/PlaybackControls/momentTracks";
 import type { IDataSourceFactory } from "@foxglove/studio-base/context/PlayerSelectionContext";
+import type UserScriptEditorConfig from "@foxglove/studio-base/panels/UserScriptEditor/Config";
 import type { PlaybackSpeed } from "@foxglove/studio-base/players/types";
 
 export type MomentSubtitlePosition = {
@@ -32,6 +34,7 @@ export const LeftSidebarItemKeys = [
   "problems",
   "playlist",
   "moment",
+  "space",
   "tasks",
 ] as const;
 export type LeftSidebarItemKey = (typeof LeftSidebarItemKeys)[number];
@@ -39,6 +42,7 @@ export type LeftSidebarItemKey = (typeof LeftSidebarItemKeys)[number];
 export const RightSidebarItemKeys = [
   "extensions",
   "variables",
+  "user-scripts",
   "studio-logs-settings",
   "performance",
   "record-info",
@@ -56,6 +60,9 @@ export type WorkspaceContextStore = {
       initialTab: undefined | AppSettingsTab;
       open: boolean;
     };
+    keyboardShortcuts: {
+      open: boolean;
+    };
   };
   featureTours: {
     active: undefined | string;
@@ -67,6 +74,7 @@ export type WorkspaceContextStore = {
     speed: PlaybackSpeed;
     timelineHeight: number;
     momentSubtitle: MomentSubtitleSettings;
+    momentTimeline?: MomentTimelineSettings;
   };
   sidebars: {
     left: {
@@ -76,12 +84,24 @@ export type WorkspaceContextStore = {
     };
     right: {
       item: undefined | RightSidebarItemKey;
+      userScriptEditor?: UserScriptEditorConfig;
       open: boolean;
       size: undefined | number;
     };
   };
   layoutDrawer: {
     open: boolean;
+  };
+};
+
+// Factory instances are atomic services, not partially initialized preference objects.
+export type WorkspaceInitialState = import("ts-essentials").DeepPartial<
+  Omit<WorkspaceContextStore, "dialogs">
+> & {
+  dialogs?: {
+    dataSource?: Partial<WorkspaceContextStore["dialogs"]["dataSource"]>;
+    preferences?: Partial<WorkspaceContextStore["dialogs"]["preferences"]>;
+    keyboardShortcuts?: Partial<WorkspaceContextStore["dialogs"]["keyboardShortcuts"]>;
   };
 };
 

@@ -5,9 +5,11 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import type { CustomFieldValue } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
+import cloneDeep from "lodash-es/cloneDeep";
 import { useEffect, useState } from "react";
 
-import { toDate, subtract, isLessThan, isGreaterThan, toSec } from "@foxglove/rostime";
+import { subtract, isLessThan, isGreaterThan, toSec, Time } from "@foxglove/rostime";
 import { convertCustomFieldValuesToMap } from "@foxglove/studio-base/components/CustomFieldProperty/utils/convertCustomFieldForm";
 import {
   BagFileInfo,
@@ -16,6 +18,7 @@ import {
 } from "@foxglove/studio-base/context/CoScenePlaylistContext";
 import { EventsStore, useEvents } from "@foxglove/studio-base/context/EventsContext";
 
+import { isMomentDoubtful } from "../momentDoubtful";
 import { CreateEventForm } from "./types";
 
 const selectEventMarks = (store: EventsStore) => store.eventMarks;
@@ -44,13 +47,18 @@ export const useGetPassingFile = (): BagFileInfo[] | undefined => {
   });
 };
 
-export const useDefaultEventForm = (): CreateEventForm => {
+export const useDefaultEventForm = (
+  customFieldValues: Record<string, CustomFieldValue> = {},
+): CreateEventForm => {
   const eventMarks = useEvents(selectEventMarks);
   const toModifyEvent = useEvents(selectToModifyEvent);
 
   const passingFile = useGetPassingFile();
 
   const markStartTime = eventMarks[0]?.time;
+
+  const editableMetadata =
+    toModifyEvent?.metadataEntries.filter((entry) => entry.key !== "_doubtful") ?? [];
 
   if (toModifyEvent != undefined) {
     return {
@@ -59,10 +67,10 @@ export const useDefaultEventForm = (): CreateEventForm => {
       duration: toModifyEvent.duration,
       durationUnit: toModifyEvent.durationUnit,
       description: toModifyEvent.description,
-      metadataEntries:
-        toModifyEvent.metadataEntries.length > 0
-          ? toModifyEvent.metadataEntries
-          : [{ key: "", value: "" }],
+      isDoubtful: isMomentDoubtful(
+        Object.fromEntries(toModifyEvent.metadataEntries.map(({ key, value }) => [key, value])),
+      ),
+      metadataEntries: editableMetadata.length > 0 ? editableMetadata : [{ key: "", value: "" }],
       enabledCreateNewTask: toModifyEvent.enabledCreateNewTask,
       fileName: toModifyEvent.record,
       imgUrl: toModifyEvent.imgUrl,
@@ -73,8 +81,9 @@ export const useDefaultEventForm = (): CreateEventForm => {
   }
 
   return {
+    isDoubtful: false,
     eventName: "",
-    startTime: markStartTime ? toDate(markStartTime) : undefined,
+    startTime: markStartTime,
     duration: 1,
     durationUnit: "sec",
     description: "",
@@ -83,12 +92,12 @@ export const useDefaultEventForm = (): CreateEventForm => {
     fileName: passingFile?.[0]?.name ?? "",
     files: [],
     record: "",
-    customFieldValues: {},
+    customFieldValues: cloneDeep(customFieldValues),
   };
 };
 
-export const useTimeRange = (): { startTime: Date | undefined; duration: number } => {
-  const [startTime, setStartTime] = useState<Date | undefined>(undefined);
+export const useTimeRange = (): { startTime: Time | undefined; duration: number } => {
+  const [startTime, setStartTime] = useState<Time | undefined>(undefined);
   const [duration, setDuration] = useState<number>(0);
 
   const eventMarks = useEvents(selectEventMarks);
@@ -97,7 +106,7 @@ export const useTimeRange = (): { startTime: Date | undefined; duration: number 
   const markEndTime = eventMarks[1]?.time;
 
   useEffect(() => {
-    setStartTime(markStartTime ? toDate(markStartTime) : undefined);
+    setStartTime(markStartTime);
 
     setDuration(markEndTime && markStartTime ? toSec(subtract(markEndTime, markStartTime)) : 0);
   }, [markStartTime, markEndTime]);

@@ -70,6 +70,9 @@ export interface IDataSourceFactory {
 
   sampleLayout?: LayoutData;
 
+  /** Connection parameters that must be non-empty before the active player is closed. */
+  requiredParams?: readonly string[];
+
   formConfig?: {
     // Initialization args are populated with keys of the _id_ field
     fields: Field[];
@@ -116,9 +119,7 @@ type PersistentCacheDataSourceArgs = {
 };
 
 export type DataSourceArgs =
-  | FileDataSourceArgs
-  | ConnectionDataSourceArgs
-  | PersistentCacheDataSourceArgs;
+  FileDataSourceArgs | ConnectionDataSourceArgs | PersistentCacheDataSourceArgs;
 
 /**
  * PlayerSelectionContext exposes the available data sources and a function to set the current data source
@@ -130,6 +131,9 @@ export interface PlayerSelection {
 
   /** Currently selected data source */
   selectedSource?: IDataSourceFactory;
+
+  /** Error from the most recent failed source selection/initialization, if any */
+  sourceError?: Error;
 
   /** List of available data sources */
   availableSources: readonly IDataSourceFactory[];

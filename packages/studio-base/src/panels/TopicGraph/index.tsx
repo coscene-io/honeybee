@@ -30,7 +30,8 @@ import {
 } from "@mui/material";
 import Cytoscape from "cytoscape";
 import { useCallback, useMemo, useRef, useState } from "react";
-import textMetrics from "text-metrics";
+import { useTranslation } from "react-i18next";
+import * as textMetrics from "text-metrics";
 import { makeStyles } from "tss-react/mui";
 
 import EmptyState from "@foxglove/studio-base/components/EmptyState";
@@ -168,6 +169,7 @@ function unionInto<T>(dest: Set<T>, ...iterables: ReadonlySet<T>[]): void {
 }
 
 function TopicGraph() {
+  const { t } = useTranslation("dataSourceInfo");
   const { classes } = useStyles();
   const [selectedTab, setSelectedTab] = useState<"Topics" | undefined>(undefined);
 
@@ -343,7 +345,7 @@ function TopicGraph() {
     showServices,
   ]);
 
-  const graph = useRef<GraphMutation>();
+  const graph = useRef<GraphMutation>(undefined);
 
   const onZoomFit = useCallback(() => {
     graph.current?.fit();
@@ -367,7 +369,7 @@ function TopicGraph() {
     return (
       <>
         <PanelToolbar />
-        <EmptyState>Waiting for data…</EmptyState>
+        <EmptyState>{t("waitingForData")}</EmptyState>
       </>
     );
   }

@@ -7,7 +7,7 @@
 
 import { create } from "@bufbuild/protobuf";
 import { FileSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/resources/file_pb";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useTranslation } from "react-i18next";
 import { useAsyncFn, useLatest } from "react-use";
@@ -17,14 +17,25 @@ import { scaleValue as scale } from "@foxglove/den/math";
 import Logger from "@foxglove/log";
 import { subtract, Time, toSec, fromNanoSec, add, isTimeInRangeInclusive } from "@foxglove/rostime";
 import { deleteEventWithFile } from "@foxglove/studio-base/components/Events/deleteEventWithFile";
+import { useVisibleEvents } from "@foxglove/studio-base/components/Events/useVisibleEvents";
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   useMessagePipeline,
   useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { getSnappedEventMark } from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
+import { timelineDurationSeconds } from "@foxglove/studio-base/components/PlaybackControls/eventTimeContainment";
 import { buildEventTimeUpdate } from "@foxglove/studio-base/components/PlaybackControls/eventTimeEdit";
+import { getEventTimeIndex } from "@foxglove/studio-base/components/PlaybackControls/eventTimeIndex";
+import {
+  getMomentTracks,
+  isMomentTrackCollapsed,
+  isMomentTrackHidden,
+  EMPTY_TRACK_VIEW,
+  type MomentTrack,
+} from "@foxglove/studio-base/components/PlaybackControls/momentTracks";
 import { isTimelineKeyboardEvent } from "@foxglove/studio-base/components/PlaybackControls/timelineKeyboardFocus";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import {
@@ -43,7 +54,12 @@ import {
   useHoverValue,
   useTimelineInteractionState,
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
+import {
+  useWorkspaceStore,
+  type WorkspaceContextStore,
+} from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
+import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import CoSceneConsoleApi, {
   SingleFileGetEventsRequest,
   EventList,
@@ -57,7 +73,7 @@ import {
 import { QueryFields } from "@foxglove/studio-base/util/queries";
 import { durationToNanoSeconds } from "@foxglove/studio-base/util/time";
 
-const HOVER_TOLERANCE = 0.01;
+import { getEventQueryBound } from "./eventQueryTime";
 
 const log = Logger.getLogger(__filename);
 
@@ -109,7 +125,7 @@ async function positionEvents(
         endPosition,
         startPosition,
         time: startTimeInSeconds,
-        secondsSinceStart: startTimeInSeconds - startSecs,
+        secondsSinceStart: timelineDurationSeconds(startTime, eventStartTime),
         color: stringToColor(event.record),
         imgUrl,
         recordDisplayName: eventInfo.recordDisplayName,
@@ -147,7 +163,6 @@ export function positionEventMark({
 }
 
 const selectEventFetchCount = (store: EventsStore) => store.eventFetchCount;
-const selectEvents = (store: EventsStore) => store.events;
 const selectSetEvents = (store: EventsStore) => store.setEvents;
 const selectSetEventsAtHoverValue = (store: TimelineInteractionStateStore) =>
   store.setEventsAtHoverValue;
@@ -156,7 +171,6 @@ const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeDat
 const selectBagFiles = (state: CoScenePlaylistStore) => state.bagFiles;
 const selectEventMarks = (store: EventsStore) => store.eventMarks;
 const selectSetEventMarks = (store: EventsStore) => store.setEventMarks;
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
 const selectPause = (ctx: MessagePipelineContext) => ctx.pausePlayback;
 const selectSeek = (ctx: MessagePipelineContext) => ctx.seekPlayback;
 const selectLoopedEvent = (store: TimelineInteractionStateStore) => store.loopedEvent;
@@ -169,29 +183,61 @@ const selectRefreshEvents = (store: EventsStore) => store.refreshEvents;
 const selectEnableList = (store: CoreDataStore) => store.getEnableList();
 const selectProject = (store: CoreDataStore) => store.project;
 const selectRecord = (store: CoreDataStore) => store.record;
+const selectRollingEditEnabled = (store: WorkspaceContextStore) =>
+  store.playbackControls.rollingEditEnabled;
 
-function LoopedEventPlaybackSync(): ReactNull {
-  const currentTime = useMessagePipeline(selectCurrentTime);
-  const seek = useMessagePipeline(selectSeek);
-  const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
+function ActiveLoopedEventPlaybackSync({
+  loopedEvent,
+}: {
+  loopedEvent: NonNullable<ReturnType<typeof selectLoopedEvent>>;
+}): ReactNull {
+  const getMessagePipeline = useMessagePipelineGetter();
+  const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const setLoopedEvent = useTimelineInteractionState(selectSetLoopedEvent);
+  const previousSeekTimeRef = useRef<number | undefined>(
+    getMessagePipeline().playerState.activeData?.lastSeekTime,
+  );
 
   useEffect(() => {
-    if (loopedEvent != undefined && currentTime != undefined && seek != undefined) {
-      if (
-        toSec(subtract(currentTime, loopedEvent.endTime)) > 0.1 ||
-        toSec(subtract(loopedEvent.startTime, currentTime)) > 0.1
-      ) {
-        setLoopedEvent(undefined);
-      } else {
+    const handlePipelineState = (ctx: MessagePipelineContext) => {
+      // A slow seek can acknowledge its target before lastSeekTime changes.
+      // Wait for completion so a manual seek is not mistaken for playback overshoot.
+      if (ctx.playerState.presence === PlayerPresence.BUFFERING) {
+        return;
+      }
+
+      const activeData = ctx.playerState.activeData;
+      const lastSeekTime = activeData?.lastSeekTime;
+      const hasSeeked = previousSeekTimeRef.current !== lastSeekTime;
+      previousSeekTimeRef.current = lastSeekTime;
+
+      const currentTime = activeData?.currentTime;
+      const seek = ctx.seekPlayback;
+      if (currentTime != undefined && seek != undefined) {
         if (!isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
-          seek(loopedEvent.startTime);
+          // Playback can overshoot the boundary at high speed; only a seek exits the loop.
+          if (hasSeeked) {
+            setLoopedEvent(undefined);
+          } else {
+            seek(loopedEvent.startTime);
+          }
         }
       }
-    }
-  }, [currentTime, loopedEvent, seek, setLoopedEvent]);
+    };
+
+    handlePipelineState(getMessagePipeline());
+    return subscribeMessagePipeline(handlePipelineState);
+  }, [getMessagePipeline, loopedEvent, setLoopedEvent, subscribeMessagePipeline]);
 
   return ReactNull;
+}
+
+function LoopedEventPlaybackSync(): React.JSX.Element | ReactNull {
+  const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
+  if (loopedEvent == undefined) {
+    return ReactNull;
+  }
+  return <ActiveLoopedEventPlaybackSync loopedEvent={loopedEvent} />;
 }
 
 /**
@@ -208,11 +254,11 @@ export function EventsSyncAdapter(): React.JSX.Element {
   const hoverValue = useHoverValue({ componentId: hoverComponentId, isPlaybackSeconds: true });
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
-  const events = useEvents(selectEvents);
   const eventFetchCount = useEvents(selectEventFetchCount);
   const bagFiles = usePlaylist(selectBagFiles);
   const pause = useMessagePipeline(selectPause);
   const seek = useMessagePipeline(selectSeek);
+  const rollingEditEnabled = useWorkspaceStore(selectRollingEditEnabled);
   const setCustomFieldSchema = useEvents(selectSetCustomFieldSchema);
   const selectedEventId = useEvents(selectSelectedEventId);
   const selectEvent = useEvents(selectSelectEvent);
@@ -224,6 +270,27 @@ export function EventsSyncAdapter(): React.JSX.Element {
   const enableList = useCoreData(selectEnableList);
   const project = useCoreData(selectProject);
   const record = useCoreData(selectRecord);
+  const schema = useEvents((store) => store.customFieldSchema);
+  const schemaProjectName = useEvents((store) => store.customFieldSchemaProjectName);
+  const visibleEvents = useVisibleEvents();
+  const trackScope = schemaProjectName ?? project.value?.name ?? "";
+  const trackView = useWorkspaceStore(
+    (store) => store.playbackControls.momentTimeline?.views[trackScope] ?? EMPTY_TRACK_VIEW,
+  );
+  const navigationEvents = useMemo(() => {
+    const names = new Set<string>();
+    const visit = (track: MomentTrack) => {
+      if (isMomentTrackCollapsed(track, trackView)) {
+        return;
+      }
+      if (!isMomentTrackHidden(track, trackView)) {
+        track.events.forEach((entry) => names.add(entry.event.name));
+      }
+      track.children.forEach(visit);
+    };
+    getMomentTracks(visibleEvents, schema, schemaProjectName).forEach(visit);
+    return visibleEvents.filter((entry) => names.has(entry.event.name));
+  }, [visibleEvents, schema, schemaProjectName, trackView]);
 
   // Mirror Scrubber.tsx: editing/deleting moments requires the feature enabled, the matching
   // permission, and a non-archived project and record.
@@ -244,16 +311,50 @@ export function EventsSyncAdapter(): React.JSX.Element {
     [consoleApi, enableList.event, project.value?.isArchived, record.value?.isArchived],
   );
 
-  const [, getMomentCustomFieldValues] = useAsyncFn(async () => {
-    if (!externalInitConfig?.warehouseId || !externalInitConfig.projectId) {
-      return;
+  useEffect(() => {
+    let active = true;
+    let requestVersion = 0;
+    setCustomFieldSchema(undefined);
+    if (externalInitConfig?.warehouseId && externalInitConfig.projectId) {
+      const projectName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`;
+      const refreshSchema = () => {
+        const version = ++requestVersion;
+        void consoleApi
+          .getMomentCustomFieldSchema(projectName)
+          .then((nextSchema) => {
+            if (active && version === requestVersion) {
+              setCustomFieldSchema(nextSchema, projectName);
+            }
+          })
+          .catch((error: unknown) => {
+            log.error(error);
+          });
+      };
+      refreshSchema();
+
+      // A tab return may fire both visibilitychange and focus. Refresh once per return,
+      // keeping the current rules visible while the new project snapshot is loading.
+      let foreground = document.visibilityState === "visible" && document.hasFocus();
+      const onForegroundChange = () => {
+        const nextForeground = document.visibilityState === "visible" && document.hasFocus();
+        if (nextForeground && !foreground) {
+          refreshSchema();
+        }
+        foreground = nextForeground;
+      };
+      window.addEventListener("focus", onForegroundChange);
+      window.addEventListener("blur", onForegroundChange);
+      document.addEventListener("visibilitychange", onForegroundChange);
+      return () => {
+        active = false;
+        window.removeEventListener("focus", onForegroundChange);
+        window.removeEventListener("blur", onForegroundChange);
+        document.removeEventListener("visibilitychange", onForegroundChange);
+      };
     }
-
-    const customFieldSchema = await consoleApi.getMomentCustomFieldSchema(
-      `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`,
-    );
-
-    setCustomFieldSchema(customFieldSchema);
+    return () => {
+      active = false;
+    };
   }, [
     consoleApi,
     externalInitConfig?.warehouseId,
@@ -261,20 +362,12 @@ export function EventsSyncAdapter(): React.JSX.Element {
     setCustomFieldSchema,
   ]);
 
-  useEffect(() => {
-    if (externalInitConfig?.warehouseId && externalInitConfig.projectId) {
-      getMomentCustomFieldValues().catch((error: unknown) => {
-        log.error(error);
-      });
-    }
-  }, [externalInitConfig?.warehouseId, externalInitConfig?.projectId, getMomentCustomFieldValues]);
-
   const timeRange = useMemo(() => {
     if (!startTime || !endTime) {
       return undefined;
     }
 
-    return toSec(subtract(endTime, startTime));
+    return timelineDurationSeconds(startTime, endTime);
   }, [endTime, startTime]);
 
   // Sync events with console API.
@@ -292,8 +385,8 @@ export function EventsSyncAdapter(): React.JSX.Element {
         }
 
         const fileSource = bagFile.name;
-        const currentBagStartTime = toSec(bagFile.startTime);
-        const currentBagEndTime = toSec(bagFile.endTime);
+        const currentBagStartTime = getEventQueryBound(bagFile.startTime, "lower");
+        const currentBagEndTime = getEventQueryBound(bagFile.endTime, "upper");
 
         if (bagFile.fileType === "GHOST_RESULT_FILE") {
           const projectName = fileSource.split("/workflowRuns/")[0];
@@ -363,26 +456,24 @@ export function EventsSyncAdapter(): React.JSX.Element {
 
   // Sync hovered value and hovered events.
   useEffect(() => {
-    if (hoverValue && timeRange != undefined && timeRange > 0) {
-      const hoverPosition = scale(hoverValue.value, 0, timeRange, 0, 1);
-      const hoveredEvents = (events.value ?? []).filter((event) => {
-        return (
-          hoverPosition >= event.startPosition * (1 - HOVER_TOLERANCE) &&
-          hoverPosition <= event.endPosition * (1 + HOVER_TOLERANCE)
-        );
-      });
+    if (hoverValue && startTime && endTime && timeRange != undefined && timeRange > 0) {
+      const index = getEventTimeIndex(navigationEvents, startTime);
+      const hoveredEvents =
+        hoverValue.absoluteSeconds != undefined
+          ? index.atAbsoluteTime(hoverValue.absoluteSeconds, endTime)
+          : index.atRelativeTime(hoverValue.value, timeRange);
       setEventsAtHoverValue(hoveredEvents);
     } else {
       setEventsAtHoverValue([]);
     }
-  }, [hoverValue, setEventsAtHoverValue, timeRange, events]);
+  }, [hoverValue, setEventsAtHoverValue, startTime, endTime, timeRange, navigationEvents]);
 
   const startTimeRef = useLatest(startTime);
   const endTimeRef = useLatest(endTime);
   const eventMarksRef = useLatest(eventMarks);
   const pauseRef = useLatest(pause);
   const selectedEventIdRef = useLatest(selectedEventId);
-  const eventsRef = useLatest(events.value);
+  const eventsRef = useLatest(navigationEvents);
   const seekRef = useLatest(seek);
 
   const handleDigit1 = useCallback(
@@ -402,17 +493,24 @@ export function EventsSyncAdapter(): React.JSX.Element {
       }
 
       const mark = positionEventMark({ currentTime: current, startTime: start, endTime: end });
-      const snappedMark = getSnappedEventMark({ mark, events: events.value ?? [] });
-      const nextMarks = [...marks, snappedMark].sort((a, b) => a.position - b.position);
+      const nextMark = rollingEditEnabled
+        ? getSnappedEventMark({
+            mark,
+            events: eventsRef.current,
+            direction: marks.length === 0 ? "earlier" : "later",
+          })
+        : mark;
+      const nextMarks = [...marks, nextMark].sort((a, b) => a.position - b.position);
 
       setEventMarks(nextMarks);
     },
     [
       endTimeRef,
       eventMarksRef,
-      events.value,
+      eventsRef,
       getMessagePipeline,
       pauseRef,
+      rollingEditEnabled,
       setEventMarks,
       startTimeRef,
     ],
@@ -423,13 +521,13 @@ export function EventsSyncAdapter(): React.JSX.Element {
     if (id == undefined) {
       return undefined;
     }
-    return (eventsRef.current ?? []).find((e) => e.event.name === id);
+    return eventsRef.current.find((e) => e.event.name === id);
   }, [eventsRef, selectedEventIdRef]);
 
   // ↑ / ↓ : select the previous / next moment (events are sorted by start) and seek to it.
   const selectAdjacentEvent = useCallback(
     (direction: 1 | -1) => {
-      const list = eventsRef.current ?? [];
+      const list = eventsRef.current;
       if (list.length === 0) {
         return;
       }

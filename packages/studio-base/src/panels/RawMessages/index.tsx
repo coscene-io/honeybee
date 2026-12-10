@@ -17,7 +17,6 @@
 import { Checkbox, FormControlLabel, Typography, useTheme } from "@mui/material";
 import * as _ from "lodash-es";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import ReactHoverObserver from "react-hover-observer";
 import { useTranslation } from "react-i18next";
 import Tree from "react-json-tree";
 import { makeStyles } from "tss-react/mui";
@@ -53,6 +52,7 @@ import { useJsonTreeTheme } from "@foxglove/studio-base/util/globalConstants";
 
 import { DiffSpan } from "./DiffSpan";
 import DiffStats from "./DiffStats";
+import { HoverValue } from "./HoverValue";
 import MaybeCollapsedValue from "./MaybeCollapsedValue";
 import Metadata from "./Metadata";
 import Value from "./Value";
@@ -85,9 +85,14 @@ const useStyles = makeStyles()((theme) => ({
     fontFamily: theme.typography.body1.fontFamily,
     fontFeatureSettings: `${theme.typography.fontFeatureSettings}, "zero"`,
   },
+
   hoverObserver: {
     display: "inline-flex",
     alignItems: "center",
+  },
+
+  layout1: {
+    whiteSpace: "pre-wrap",
   },
 }));
 
@@ -337,8 +342,8 @@ function RawMessages(props: Props) {
       itemValue: unknown,
       ...keyPath: (number | string)[]
     ) => (
-      <ReactHoverObserver className={classes.hoverObserver}>
-        {({ isHovering }: { isHovering: boolean }) => {
+      <HoverValue className={classes.hoverObserver}>
+        {({ isHovering }) => {
           const lastKeyPath = _.last(keyPath) as number;
           let valueAction: ValueAction | undefined;
           if (isHovering) {
@@ -386,7 +391,7 @@ function RawMessages(props: Props) {
             />
           );
         }}
-      </ReactHoverObserver>
+      </HoverValue>
     ),
     [classes.hoverObserver, enumMapping, getValueLabels, onTopicPathChange, openSiblingPanel],
   );
@@ -412,16 +417,14 @@ function RawMessages(props: Props) {
     };
 
     if (topicPath.length === 0) {
-      return <EmptyState>No topic selected</EmptyState>;
+      return <EmptyState>{t("noTopicSelected")}</EmptyState>;
     }
     if (diffEnabled && diffMethod === Constants.CUSTOM_METHOD && (!baseItem || !diffItem)) {
-      return (
-        <EmptyState>{`Waiting to diff next messages from "${topicPath}" and "${diffTopicPath}"`}</EmptyState>
-      );
+      return <EmptyState>{t("waitingToDiff", { topicPath, diffTopicPath })}</EmptyState>;
     }
 
     if (!baseItem) {
-      return <EmptyState>Waiting for next message…</EmptyState>;
+      return <EmptyState>{t("waitingForNextMessage")}</EmptyState>;
     }
 
     const data = dataWithoutWrappingArray(baseItem.queriedData.map(({ value }) => value));
@@ -463,14 +466,16 @@ function RawMessages(props: Props) {
         {shouldDisplaySingleVal ? (
           <Typography
             variant="h1"
-            fontSize={fontSize}
-            whiteSpace="pre-wrap"
-            style={{ wordWrap: "break-word" }}
+            style={{
+              fontSize,
+              ...{ wordWrap: "break-word" },
+            }}
+            className={classes.layout1}
           >
             <MaybeCollapsedValue itemLabel={String(singleVal)} />
           </Typography>
         ) : diffEnabled && _.isEqual({}, diff) ? (
-          <EmptyState>No difference found</EmptyState>
+          <EmptyState>{t("noDifferenceFound")}</EmptyState>
         ) : (
           <>
             {diffEnabled && (
@@ -653,25 +658,27 @@ function RawMessages(props: Props) {
       </Stack>
     );
   }, [
-    baseItem,
-    classes.topic,
-    fontSize,
+    topicPath,
     diffEnabled,
-    diffItem,
     diffMethod,
-    diffTopicPath,
-    expansion,
+    baseItem,
+    diffItem,
+    showFullMessageForDiff,
+    classes.topic,
+    classes.layout1,
+    topic,
+    fontSize,
+    t,
     getItemString,
     jsonTreeTheme,
-    onLabelClick,
-    renderDiffLabel,
-    rootStructureItem,
+    expansion,
+    diffTopicPath,
     saveConfig,
-    showFullMessageForDiff,
-    themePreference,
-    topic,
-    topicPath,
+    onLabelClick,
     valueRenderer,
+    rootStructureItem,
+    renderDiffLabel,
+    themePreference,
   ]);
 
   const actionHandler = useCallback(
@@ -695,13 +702,13 @@ function RawMessages(props: Props) {
       actionHandler,
       nodes: {
         general: {
-          label: "General",
+          label: t("general"),
           fields: {
             fontSize: {
-              label: "Font size",
+              label: t("fontSize"),
               input: "select",
               options: [
-                { label: "auto", value: undefined },
+                { label: t("auto"), value: undefined },
                 ...Constants.FONT_SIZE_OPTIONS.map((value) => ({
                   label: `${value} px`,
                   value,
@@ -713,7 +720,7 @@ function RawMessages(props: Props) {
         },
       },
     });
-  }, [actionHandler, fontSize, updatePanelSettingsTree]);
+  }, [actionHandler, fontSize, t, updatePanelSettingsTree]);
 
   return (
     <div

@@ -57,6 +57,9 @@ export function makeConfig(
         zlib: require.resolve("browserify-zlib"),
         crypto: require.resolve("crypto-browserify"),
 
+        // asn1.js falls back to an anonymous constructor when Node's vm is unavailable.
+        vm: false,
+
         // TypeScript tries to use this when running in node
         perf_hooks: false,
         // Yarn patches these imports into TypeScript for PnP support
@@ -144,7 +147,6 @@ export function makeConfig(
             },
           },
         },
-        { test: /\.ne$/, loader: "nearley-loader" }, // foxglove-depcheck-used: nearley-loader
         {
           test: /\.(png|jpg|gif)$/i,
           type: "asset",
@@ -217,7 +219,6 @@ export function makeConfig(
         // the buffer module exposes the Buffer class as a property
         Buffer: ["buffer", "Buffer"],
         process: ["@foxglove/studio-base/util/process", "default"],
-        setImmediate: ["@foxglove/studio-base/util/setImmediate", "default"],
       }),
       new rspack.DefinePlugin({
         // Should match webpack-defines.d.ts

@@ -42,22 +42,32 @@ import {
 import { LayerErrors } from "@foxglove/studio-base/panels/ThreeDeeRender/LayerErrors";
 import { ICameraHandler } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/ICameraHandler";
 import { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
+import type {
+  SegmentationImage,
+  SegmentationImageMetadata,
+  SegmentationPanelBridge,
+} from "@foxglove/studio-base/segmentation/imageSource";
 import IAnalytics from "@foxglove/studio-base/services/IAnalytics";
+import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import type { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import { palette, fontMonospace } from "@foxglove/theme";
-import { LabelMaterial, LabelPool } from "@foxglove/three-text";
+import { LabelMaterial } from "@foxglove/three-text";
 
 import {
   IRenderer,
   InstancedLineMaterial,
+  LAYER_DEFAULT,
+  LAYER_SELECTED,
   RendererConfig,
   RendererEvents,
+  RendererMessageEvents,
   RendererSubscription,
+  RendererSubscriptionContext,
   TestOptions,
 } from "./IRenderer";
 import { Input } from "./Input";
 import { DEFAULT_MESH_UP_AXIS, ModelCache } from "./ModelCache";
-import { PickedRenderable, Picker } from "./Picker";
-import type { Renderable } from "./Renderable";
+import { findPickedRenderable, PickedRenderable, Picker } from "./Picker";
 import { SceneExtension } from "./SceneExtension";
 import { SceneExtensionConfig } from "./SceneExtensionConfig";
 import { ScreenOverlay } from "./ScreenOverlay";
@@ -65,7 +75,12 @@ import { SettingsManager, SettingsTreeEntry } from "./SettingsManager";
 import { SharedGeometry } from "./SharedGeometry";
 import { CameraState } from "./camera";
 import { DARK_OUTLINE, LIGHT_OUTLINE, stringToRgb } from "./color";
-import { FRAME_TRANSFORMS_DATATYPES, FRAME_TRANSFORM_DATATYPES } from "./foxglove";
+import {
+  COMPRESSED_VIDEO_DATATYPES,
+  FRAME_TRANSFORMS_DATATYPES,
+  FRAME_TRANSFORM_DATATYPES,
+} from "./foxglove";
+import { ViewportLabelPool } from "./labels/labelUtils";
 import { DetailLevel, msaaSamples } from "./lod";
 import {
   normalizeFrameTransform,
@@ -78,6 +93,7 @@ import { ImageMode } from "./renderables/ImageMode/ImageMode";
 import { MeasurementTool } from "./renderables/MeasurementTool";
 import { PublishClickTool } from "./renderables/PublishClickTool";
 import { MarkerPool } from "./renderables/markers/MarkerPool";
+import { RenderablePrimitive } from "./renderables/primitives/RenderablePrimitive";
 import {
   Header,
   MarkerArray,
@@ -114,10 +130,6 @@ const MAX_SELECTIONS = 10;
 // affected by gamma correction
 const LIGHT_BACKDROP = new THREE.Color(palette.light.background?.default);
 const DARK_BACKDROP = new THREE.Color(palette.dark.background?.default);
-
-// Define rendering layers for multipass rendering used for the selection effect
-const LAYER_DEFAULT = 0;
-const LAYER_SELECTED = 1;
 
 const FOLLOW_TF_PATH = ["general", "followTf"];
 const NO_FRAME_SELECTED = "NO_FRAME_SELECTED";
@@ -239,17 +251,32 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   public currentTime = 0n;
   public startTime: bigint | undefined;
   public subscribeMessageRange: SubscribeMessageRange | undefined;
-  public acquireSeekKeyframeSearchPlaybackPause?: IRenderer["acquireSeekKeyframeSearchPlaybackPause"];
+  public getPlaybackIsPlaying?: () => boolean;
+  public diagnostics?: PanelDiagnostics;
+  public syncCoordinator?: SyncPresentationCoordinator;
+  public syncPanelId?: string;
+  public activePresentationCommitId?: number;
+  public acquireKeyframeSearchLock?: () => () => void;
+  public endTime?: bigint;
+
+  public isPlaybackStopped(): boolean {
+    return (
+      this.getPlaybackIsPlaying?.() === false ||
+      (this.endTime != undefined && this.currentTime >= this.endTime)
+    );
+  }
   public fixedFrameId: string | undefined;
   public followFrameId: string | undefined;
 
-  public labelPool = new LabelPool({ fontFamily: fontMonospace });
+  public labelPool = new ViewportLabelPool({ fontFamily: fontMonospace });
   public markerPool = new MarkerPool(this);
   public sharedGeometry = new SharedGeometry();
 
   #prevResolution = new THREE.Vector2();
   #pickingEnabled = false;
   #rendering = false;
+  #contextLost = false;
+  #disposed = false;
   #animationFrame?: number;
   #cameraSyncError: undefined | string;
   #devicePixelRatioMediaQuery?: MediaQueryList;
@@ -268,8 +295,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     fetchAsset: BuiltinPanelExtensionContext["unstable_fetchAsset"];
     displayTemporaryError?: (message: string) => void;
     testOptions: TestOptions;
+    syncCoordinator?: SyncPresentationCoordinator;
+    syncPanelId?: string;
   }) {
     super();
+    this.syncCoordinator = args.syncCoordinator;
+    this.syncPanelId = args.syncPanelId;
     this.displayTemporaryError = args.displayTemporaryError;
     // NOTE: Global side effect
     THREE.Object3D.DEFAULT_UP = new THREE.Vector3(0, 0, 1);
@@ -299,6 +330,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     if (!this.gl.capabilities.isWebGL2) {
       throw new Error("WebGL2 is not supported");
     }
+    canvas.addEventListener("webglcontextlost", this.#onWebGLContextLost);
+    canvas.addEventListener("webglcontextrestored", this.#onWebGLContextRestored);
     this.gl.toneMapping = THREE.NoToneMapping;
     this.gl.autoClear = false;
     this.gl.info.autoReset = false;
@@ -338,8 +371,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.#hemiLight = new THREE.HemisphereLight(0xffffff, 0xffffff, 0.5 * Math.PI);
     this.#hemiLight.layers.enableAll();
 
-    this.#scene.add(this.#dirLight);
-    this.#scene.add(this.#hemiLight);
+    // Pure uncalibrated Image panels only render an unlit ShaderMaterial quad + 2D annotations;
+    // skip attaching 3D lights until 3D overlays / calibration are active.
+    if (!(interfaceMode === "image" && config.imageMode.calibrationTopic == undefined)) {
+      this.#scene.add(this.#dirLight);
+      this.#scene.add(this.#hemiLight);
+    }
 
     this.input = new Input(canvas, () => this.cameraHandler.getActiveCamera());
     this.input.on("resize", (size) => {
@@ -409,14 +446,38 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     }
 
     this.#watchDevicePixelRatio();
+    this.labelPool.addEventListener("error", this.#handleLabelPoolError);
+    document.addEventListener("visibilitychange", this.#onVisibilityChange);
 
     this.setCameraState(config.cameraState);
     this.animationFrame();
   }
 
+  #handleLabelPoolError = (event: { error: Error }): void => {
+    log.warn(`3D label font atlas error: ${event.error.message}`);
+  };
+
   #onHUDItemsChange = () => {
     this.hudItems = this.hud.getHUDItems();
     this.emit("hudItemsChanged", this);
+  };
+
+  #onVisibilityChange = () => {
+    if (document.visibilityState !== "hidden") {
+      this.queueAnimationFrame();
+    }
+  };
+
+  #onWebGLContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.#contextLost = true;
+    log.warn("WebGL context lost");
+  };
+
+  #onWebGLContextRestored = (): void => {
+    this.#contextLost = false;
+    log.info("WebGL context restored");
+    this.queueAnimationFrame();
   };
 
   #onDevicePixelRatioChange = () => {
@@ -435,6 +496,18 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   }
 
   public dispose(): void {
+    if (this.#disposed) {
+      return;
+    }
+    this.#disposed = true;
+    if (this.#animationFrame != undefined) {
+      cancelAnimationFrame(this.#animationFrame);
+      this.#animationFrame = undefined;
+    }
+
+    document.removeEventListener("visibilitychange", this.#onVisibilityChange);
+    this.#canvas.removeEventListener("webglcontextlost", this.#onWebGLContextLost);
+    this.#canvas.removeEventListener("webglcontextrestored", this.#onWebGLContextRestored);
     log.warn(`Disposing renderer`);
     this.#devicePixelRatioMediaQuery?.removeEventListener("change", this.#onDevicePixelRatioChange);
     this.removeAllListeners();
@@ -449,6 +522,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.sharedGeometry.dispose();
     this.modelCache.dispose();
 
+    this.labelPool.removeEventListener("error", this.#handleLabelPoolError);
     this.labelPool.dispose();
     this.markerPool.dispose();
     this.#transformPool.clear();
@@ -611,7 +685,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     // in this case we should set the cursor to the end of allFrames
     cursor = Math.min(cursor, allFrames.length - 1);
 
-    let message;
+    let message: Immutable<MessageEvent>;
 
     let hasAddedMessageEvents = false;
     // load preloaded messages up to current time
@@ -629,7 +703,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
         hasAddedMessageEvents = true;
       }
 
-      this.addMessageEvent(message);
+      if (!COMPRESSED_VIDEO_DATATYPES.has(message.schemaName)) {
+        this.addMessageEvent(message);
+      }
       lastReadMessage = message;
       if (cursor === allFrames.length - 1) {
         cursorTimeReached = message.receiveTime;
@@ -654,8 +730,22 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   }
 
   public updateConfig(updateHandler: (draft: RendererConfig) => void): void {
-    this.config = produce(this.config, updateHandler);
-    this.emit("configChange", this);
+    this.setConfig(produce(this.config, updateHandler));
+  }
+
+  public setConfig(
+    config: Immutable<RendererConfig>,
+    options: { emitChange?: boolean } = {},
+  ): void {
+    const oldConfig = this.config;
+    if (oldConfig === config) {
+      return;
+    }
+    this.config = config;
+    this.emit("configApplied", this);
+    if (options.emitChange !== false) {
+      this.emit("configChange", this);
+    }
   }
 
   #addTransformSubscriptions(): void {
@@ -783,6 +873,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   public disableImageOnlySubscriptionMode = (): void => {
     // .clear() will clean up remaining errors on topics
     this.settings.removeNodeValidator(this.#imageOnlyModeTopicSettingsValidator);
+    if (this.#dirLight.parent == undefined) {
+      this.#scene.add(this.#dirLight);
+    }
+    if (this.#hemiLight.parent == undefined) {
+      this.#scene.add(this.#hemiLight);
+    }
     this.clear({
       clearTransforms: true,
       resetAllFramesCursor: true,
@@ -959,6 +1055,33 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.queueAnimationFrame();
   }
 
+  /** The displayed image of an Image panel, for the segmentation editor. */
+  public captureSegmentationImage(): SegmentationImage | undefined {
+    return this.#imageModeExtension?.captureSegmentationImage();
+  }
+
+  public captureSegmentationImageMetadata(): SegmentationImageMetadata | undefined {
+    return this.#imageModeExtension?.captureSegmentationImageMetadata();
+  }
+
+  public cachedSegmentationFrames(): MessageEvent[] {
+    return this.#imageModeExtension?.cachedSegmentationFrames() ?? [];
+  }
+
+  /** Multiplies the image zoom around a point in canvas pixels. */
+  public zoomImageViewAt(ratio: number, canvasX: number, canvasY: number): void {
+    this.#imageModeExtension?.zoomViewAt(ratio, canvasX, canvasY);
+  }
+
+  public panImageViewBy(dx: number, dy: number): void {
+    this.#imageModeExtension?.panViewBy(dx, dy);
+  }
+
+  /** Connects the Image panel to the segmentation editor; without a bridge none of it runs. */
+  public setSegmentationBridge(bridge: SegmentationPanelBridge | undefined): void {
+    this.#imageModeExtension?.setSegmentationBridge(bridge);
+  }
+
   public setSelectedRenderable(selection: PickedRenderable | undefined): void {
     if (this.#selectedRenderable === selection) {
       return;
@@ -985,7 +1108,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.emit("selectedRenderable", selection, this);
 
     if (!this.debugPicking) {
-      this.animationFrame();
+      this.queueAnimationFrame();
     }
   }
 
@@ -1025,6 +1148,21 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
 
     queueMessage(messageEvent, this.topicSubscriptions.get(messageEvent.topic));
     queueMessage(messageEvent, this.schemaSubscriptions.get(messageEvent.schemaName));
+  }
+
+  public async processMessageEvents(events: RendererMessageEvents): Promise<void> {
+    if (events.currentTime != undefined) {
+      const oldTime = this.currentTime;
+      this.setCurrentTime(toNanoSec(events.currentTime));
+      if (events.didSeek) {
+        this.handleSeek(oldTime);
+      }
+      this.handleAllFramesMessages(events.allFrames);
+    }
+    for (const event of events.currentFrame ?? []) {
+      this.addMessageEvent(event);
+    }
+    await this.#handleSubscriptionQueues({ didSeek: events.didSeek });
   }
 
   /** Match the behavior of `tf::Transformer` by stripping leading slashes from
@@ -1152,16 +1290,34 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   // Callback handlers
 
   public animationFrame = (): void => {
-    this.#animationFrame = undefined;
-    if (!this.#rendering) {
-      this.#frameHandler(this.currentTime);
-      this.#rendering = false;
+    if (this.#disposed) {
+      return;
+    }
+    if (this.#animationFrame != undefined) {
+      cancelAnimationFrame(this.#animationFrame);
+      this.#animationFrame = undefined;
+    }
+    if (this.#rendering) {
+      this.queueAnimationFrame();
+    } else {
+      this.#rendering = true;
+      try {
+        this.#frameHandler(this.currentTime);
+      } finally {
+        this.#rendering = false;
+      }
     }
   };
 
   public queueAnimationFrame(): void {
+    if (this.#disposed) {
+      return;
+    }
     if (this.#animationFrame == undefined) {
-      this.#animationFrame = requestAnimationFrame(this.animationFrame);
+      this.#animationFrame = requestAnimationFrame(() => {
+        this.#animationFrame = undefined;
+        this.animationFrame();
+      });
     }
   }
 
@@ -1180,9 +1336,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   }
 
   #frameHandler = (currentTime: bigint): void => {
-    this.#rendering = true;
-    this.currentTime = currentTime;
-    this.#handleSubscriptionQueues();
+    if (this.#contextLost) {
+      return;
+    }
     this.#updateFrameErrors();
     this.#updateFixedFrameId();
     this.#updateResolution();
@@ -1204,6 +1360,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
       sceneExtension.startFrame(currentTime, renderFrameId, fixedFrameId);
     }
 
+    this.emit("beforeRender");
     this.gl.render(this.#scene, camera);
 
     if (this.#selectedRenderable) {
@@ -1218,34 +1375,61 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.gl.info.reset();
   };
 
-  /** iterates through all subscription message queues, processes them, and calls their handler for each message in the frame */
-  #handleSubscriptionQueues(): void {
-    for (const subscriptions of this.topicSubscriptions.values()) {
-      for (const subscription of subscriptions) {
-        if (!subscription.queue) {
-          continue;
-        }
-        const { queue, filterQueue } = subscription;
-        const processedQueue = filterQueue ? filterQueue(queue) : queue;
-        subscription.queue = undefined;
-        for (const messageEvent of processedQueue) {
-          subscription.handler(messageEvent);
-        }
+  /** Deliver ordinary messages before batch handlers select their targets. */
+  async #handleSubscriptionQueues(context: RendererSubscriptionContext): Promise<void> {
+    const subscriptions = new Set<RendererSubscription>();
+    for (const entries of this.topicSubscriptions.values()) {
+      for (const subscription of entries) {
+        subscriptions.add(subscription);
       }
     }
-    for (const subscriptions of this.schemaSubscriptions.values()) {
-      for (const subscription of subscriptions) {
-        if (!subscription.queue) {
-          continue;
-        }
-        const { queue, filterQueue } = subscription;
-        const processedQueue = filterQueue ? filterQueue(queue) : queue;
-        subscription.queue = undefined;
-        for (const messageEvent of processedQueue) {
-          subscription.handler(messageEvent);
-        }
+    for (const entries of this.schemaSubscriptions.values()) {
+      for (const subscription of entries) {
+        subscriptions.add(subscription);
       }
     }
+
+    const drainedSubscriptions = Array.from(subscriptions, (subscription) => {
+      const queue = subscription.queue;
+      subscription.queue = undefined;
+      return { subscription, queue };
+    });
+
+    // Annotations and camera info must be ingested before video target selection.
+    const ordered = [
+      ...drainedSubscriptions.filter(({ subscription }) => subscription.processQueue == undefined),
+      ...drainedSubscriptions.filter(({ subscription }) => subscription.processQueue != undefined),
+    ];
+    const work: Promise<void>[] = [];
+    for (const { subscription, queue } of ordered) {
+      try {
+        const messages = subscription.filterQueue
+          ? subscription.filterQueue(queue ?? [])
+          : (queue ?? []);
+        if (subscription.processQueue != undefined) {
+          const result = subscription.processQueue(messages, context);
+          if (result != undefined) {
+            work.push(result);
+          }
+        } else {
+          for (const message of messages) {
+            const result = subscription.handler(message);
+            if (result != undefined) {
+              work.push(result);
+            }
+          }
+        }
+      } catch (error) {
+        log.error(error);
+      }
+    }
+    await Promise.allSettled(work).then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected") {
+          log.error(result.reason);
+        }
+      }
+    });
   }
 
   #updateFixedFrameId(): void {
@@ -1279,6 +1463,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   };
 
   #clickHandler = (cursorCoords: THREE.Vector2): void => {
+    if (this.#contextLost) {
+      return;
+    }
     if (!this.#pickingEnabled) {
       this.setSelectedRenderable(undefined);
       return;
@@ -1429,12 +1616,12 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   #pickSingleObject(cursorCoords: THREE.Vector2): PickedRenderable | undefined {
     // Render a single pixel using a fragment shader that writes object IDs as
     // colors, then read the value of that single pixel back
-    const objectId = this.#picker.pick(
-      cursorCoords.x,
-      cursorCoords.y,
-      this.cameraHandler.getActiveCamera(),
-      { debug: this.debugPicking, disableSetViewOffset: this.interfaceMode === "image" },
-    );
+    const camera = this.cameraHandler.getActiveCamera();
+    const options = {
+      debug: this.debugPicking,
+      disableSetViewOffset: this.interfaceMode === "image",
+    };
+    const objectId = this.#picker.pick(cursorCoords.x, cursorCoords.y, camera, options);
     if (objectId === -1) {
       log.debug("Picking did not return an object");
       return undefined;
@@ -1443,39 +1630,48 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     // Traverse the scene looking for this objectId
     const pickedObject = this.#scene.getObjectById(objectId);
 
-    // Find the highest ancestor of the picked object that is a Renderable
-    let renderable: Renderable | undefined;
-    let maybeRenderable = pickedObject as Partial<Renderable> | undefined;
-    while (maybeRenderable) {
-      if (maybeRenderable.pickable === true) {
-        renderable = maybeRenderable as Renderable;
-      }
-      maybeRenderable = (maybeRenderable.parent ?? undefined) as Partial<Renderable> | undefined;
-    }
-
-    if (!renderable) {
+    const selection = findPickedRenderable(pickedObject);
+    if (!selection) {
       log.warn(
         `No Renderable found for objectId ${objectId} (name="${pickedObject?.name}" uuid=${pickedObject?.uuid})`,
       );
       return undefined;
     }
 
+    const { renderable } = selection;
     log.debug(`Picking pass returned ${renderable.id} (${renderable.name})`, renderable);
 
-    let instanceIndex: number | undefined;
     if (renderable.pickableInstances) {
-      instanceIndex = this.#picker.pickInstance(
+      const instanceIndex = this.#picker.pickInstance(
         cursorCoords.x,
         cursorCoords.y,
-        this.cameraHandler.getActiveCamera(),
+        camera,
         renderable,
-        { debug: this.debugPicking, disableSetViewOffset: this.interfaceMode === "image" },
+        options,
       );
-      instanceIndex = instanceIndex === -1 ? undefined : instanceIndex;
+      selection.instanceIndex = instanceIndex === -1 ? undefined : instanceIndex;
       log.debug("Instance picking pass on", renderable, "returned", instanceIndex);
+    } else if (
+      this.interfaceMode === "3d" &&
+      renderable instanceof RenderablePrimitive &&
+      pickedObject instanceof THREE.InstancedMesh &&
+      pickedObject.parent === renderable
+    ) {
+      // Keep the SceneEntity as the inspected object, and locate the clicked primitive for its label.
+      const index =
+        pickedObject.count === 1
+          ? 0
+          : this.#picker.pickInstance(
+              cursorCoords.x,
+              cursorCoords.y,
+              camera,
+              pickedObject,
+              options,
+            );
+      selection.primitiveIndex = index >= 0 && index < pickedObject.count ? index : undefined;
     }
 
-    return { renderable, instanceIndex };
+    return selection;
   }
 
   #updateFrameErrors(): void {
@@ -1526,6 +1722,11 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
       if ((object as Partial<THREE.Mesh>).material) {
         const mesh = object as THREE.Mesh;
         const material = mesh.material as Partial<THREE.ShaderMaterial>;
+
+        // ViewportLabelPool updates display and picking uniforms from the physical WebGL viewport.
+        if (material instanceof LabelMaterial) {
+          return;
+        }
 
         // Update render resolution uniforms
         if (material.uniforms?.resolution) {

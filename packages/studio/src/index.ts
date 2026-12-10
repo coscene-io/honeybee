@@ -22,12 +22,7 @@ export type ParameterValue =
 
 // Valid types for global variables
 export type VariableValue =
-  | undefined
-  | boolean
-  | number
-  | string
-  | VariableValue[]
-  | { [key: string]: VariableValue };
+  undefined | boolean | number | string | VariableValue[] | { [key: string]: VariableValue };
 
 export type VariableStruct = { [key: string]: VariableValue };
 
@@ -495,6 +490,10 @@ export type ExtensionPanelRegistration = {
   /**
    * This function is invoked when your panel is initialized
    * @return: (optional) A function which is called when the panel is removed or replaced. Typically intended for cleanup logic to gracefully teardown your panel.
+   * The context becomes inactive immediately on removal or replacement. Cleanup runs in a
+   * microtask after the host's React commit, before its panel container is removed. Release
+   * resources owned by the panel here; do not rely on context writes such as publish or saveState
+   * during cleanup. React panels can return a function that calls root.unmount().
    */
   initPanel: (context: PanelExtensionContext) => void | (() => void);
 };
@@ -543,9 +542,20 @@ export type TopicAliasFunction = (
   }>,
 ) => TopicAlias[];
 
+/** A TypeScript module available to layout scripts as a relative import. */
+export type UserScriptUtility = { name: string; source: string };
+
 export interface ExtensionContext {
   /** The current _mode_ of the application. */
   readonly mode: "production" | "development" | "test";
+
+  /**
+   * Expose a TypeScript module to layout scripts, e.g. `import { scale } from "./team.ts"`.
+   * Names are unique across installed utilities (case-insensitive). Use letters, digits,
+   * underscores or hyphens followed by .ts. Built-in names and user-script- are reserved.
+   * @example context.registerUserScriptUtility({ name: "team.ts", source: "export const scale = 2;" });
+   */
+  registerUserScriptUtility(utility: UserScriptUtility): void;
 
   registerPanel(params: ExtensionPanelRegistration): void;
 
@@ -685,8 +695,12 @@ export type SettingsTreeFieldMessagePath = {
   input: "messagepath";
   value?: string;
   validTypes?: string[];
-  /** True if the input should allow math modifiers like @abs. */
+  /** True if the input should allow FoxQL functions like @abs. */
+  supportsMessagePathFunctions?: boolean;
+  /** Legacy alias of `supportsMessagePathFunctions` for existing settings-tree fields. */
   supportsMathModifiers?: boolean;
+  /** True if the input should allow time-series functions like @derivative. */
+  supportsTimeSeriesMessagePathFunctions?: boolean;
 };
 
 export type SettingsTreeFieldNumber = {

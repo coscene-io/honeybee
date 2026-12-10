@@ -6,7 +6,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 
 import type { Time } from "@foxglove/rostime";
@@ -15,13 +15,20 @@ import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurat
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import { usePlaybackInteractionState } from "@foxglove/studio-base/context/PlaybackInteractionStateContext";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
+import {
+  WorkspaceSlotsProvider,
+  createWorkspaceSlotsStore,
+  registerWorkspaceSlot,
+  type PlaybackStepOverride,
+} from "@foxglove/studio-base/context/WorkspaceSlots";
+import type { RealtimeHistoryState } from "@foxglove/studio-base/players/types";
 import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
 import PlaybackInteractionStateProvider from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
 import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockAppConfiguration";
 
-import PlaybackControls from ".";
+import PlaybackControls, { RealtimeVizPlaybackControls } from ".";
 
 jest.mock("./PlaybackTimeDisplay", () => ({
   __esModule: true,
@@ -40,16 +47,34 @@ jest.mock("./PlaybackTimeDisplay", () => ({
 }));
 jest.mock("./Scrubber", () => ({
   __esModule: true,
-  default: function MockScrubber({ onSeek }: { onSeek: (seekTo: Time) => void }) {
+  default: function MockScrubber({
+    onSeek,
+    playback,
+    playbackOptions,
+    seekStep,
+    speed,
+    time,
+    sourceInfo,
+  }: React.ComponentProps<typeof import("./Scrubber").default>) {
     return (
-      <button
-        data-testid="scrubber"
-        onClick={() => {
-          onSeek({ sec: 2, nsec: 0 });
-        }}
-      >
-        scrubber
-      </button>
+      <>
+        <div>
+          {playback}
+          {playbackOptions}
+          {seekStep}
+          {speed}
+          {time?.({ compact: false })}
+          {sourceInfo}
+        </div>
+        <button
+          data-testid="scrubber"
+          onClick={() => {
+            onSeek({ sec: 2, nsec: 0 });
+          }}
+        >
+          scrubber
+        </button>
+      </>
     );
   },
 }));
@@ -87,7 +112,16 @@ function KeyframeSearchLock({ active = true }: { active?: boolean }): ReactNull 
   return ReactNull;
 }
 
-function Wrapper({ children }: React.PropsWithChildren): React.JSX.Element {
+let slots = createWorkspaceSlotsStore();
+
+function Wrapper({
+  children,
+  realtimeHistory,
+  timelineHeight = 200,
+}: React.PropsWithChildren<{
+  realtimeHistory?: RealtimeHistoryState;
+  timelineHeight?: number;
+}>): React.JSX.Element {
   return (
     <ThemeProvider isDark>
       <AppConfigurationContext.Provider value={makeMockAppConfiguration()}>
@@ -103,15 +137,17 @@ function Wrapper({ children }: React.PropsWithChildren): React.JSX.Element {
           <CoreDataProvider>
             <WorkspaceContextProvider
               disablePersistence
-              initialState={{ playbackControls: { repeat: false, speed: 1 } }}
+              initialState={{ playbackControls: { repeat: false, speed: 1, timelineHeight } }}
             >
-              <PlaybackInteractionStateProvider>
-                <MockMessagePipelineProvider>
-                  {children}
-                  <SpeedObserver />
-                  <TimelineHeightObserver />
-                </MockMessagePipelineProvider>
-              </PlaybackInteractionStateProvider>
+              <WorkspaceSlotsProvider store={slots}>
+                <PlaybackInteractionStateProvider>
+                  <MockMessagePipelineProvider realtimeHistory={realtimeHistory}>
+                    {children}
+                    <SpeedObserver />
+                    <TimelineHeightObserver />
+                  </MockMessagePipelineProvider>
+                </PlaybackInteractionStateProvider>
+              </WorkspaceSlotsProvider>
             </WorkspaceContextProvider>
           </CoreDataProvider>
         </CoSceneConsoleApiContext.Provider>
@@ -121,6 +157,45 @@ function Wrapper({ children }: React.PropsWithChildren): React.JSX.Element {
 }
 
 describe("<PlaybackControls />", () => {
+  beforeEach(() => {
+    slots = createWorkspaceSlotsStore();
+  });
+
+  it("leaves Space to the focused group button while retaining the global playback shortcut", () => {
+    const play = jest.fn();
+    const toggle = jest.fn();
+    render(
+      <Wrapper>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+        <div data-moment-track-controls>
+          <button onClick={toggle}>Toggle group</button>
+        </div>
+      </Wrapper>,
+    );
+    const button = screen.getByRole("button", { name: "Toggle group" });
+    const key = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: " ",
+      code: "Space",
+    });
+    fireEvent(button, key);
+    expect(key.defaultPrevented).toBe(false);
+    expect(play).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(toggle).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(document, { key: " ", code: "Space" });
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("adjusts playback speed with keyboard shortcuts", () => {
     render(
       <Wrapper>
@@ -149,7 +224,7 @@ describe("<PlaybackControls />", () => {
       );
     });
 
-    expect(screen.getByTestId("playback-speed").textContent).toBe("2");
+    expect(screen.getByTestId("playback-speed").textContent).toBe("1.5");
 
     act(() => {
       document.dispatchEvent(
@@ -399,5 +474,357 @@ describe("<PlaybackControls />", () => {
 
     expect(screen.getByTestId("playback-controls").style.height).toBe("250px");
     expect(screen.getByTestId("timeline-height").textContent).toBe("250");
+  });
+  it.each([500, 1000])("caps pointer resizing at 80%% of a %ipx viewport", (viewportHeight) => {
+    jest.replaceProperty(window, "innerHeight", viewportHeight);
+    render(
+      <Wrapper>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={jest.fn()}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const root = screen.getByTestId("playback-controls");
+    const handle = screen.getByTestId("playback-controls-resize-handle");
+
+    expect(root.style.height).toBe("200px");
+
+    act(() => {
+      handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 200 }));
+      window.dispatchEvent(new MouseEvent("pointermove", { clientY: -1000 }));
+      window.dispatchEvent(new MouseEvent("pointerup", { clientY: -1000 }));
+    });
+    expect(root.style.height).toBe(`${viewportHeight * 0.8}px`);
+    expect(handle.getAttribute("aria-valuemax")).toBe(`${viewportHeight * 0.8}`);
+    expect(getComputedStyle(root).maxHeight).toBe("80vh");
+
+    act(() => {
+      handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 40 }));
+      window.dispatchEvent(new MouseEvent("pointermove", { clientY: 2000 }));
+      window.dispatchEvent(new MouseEvent("pointerup", { clientY: 2000 }));
+    });
+    expect(root.style.height).toBe("126px");
+  });
+
+  it("caps keyboard resizing at the viewport limit", () => {
+    jest.replaceProperty(window, "innerHeight", 1000);
+    render(
+      <Wrapper timelineHeight={795}>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={jest.fn()}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const root = screen.getByTestId("playback-controls");
+    const handle = screen.getByRole("separator", { name: "Timeline height" });
+    fireEvent.keyDown(handle, { key: "ArrowUp" });
+    fireEvent.keyDown(handle, { key: "ArrowUp" });
+    expect(root.style.height).toBe("800px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("800");
+    fireEvent.keyDown(handle, { key: "ArrowDown" });
+    expect(root.style.height).toBe("790px");
+  });
+
+  it("reclamps saved height and immediately follows the pointer after the viewport shrinks", async () => {
+    jest.replaceProperty(window, "innerHeight", 500);
+    render(
+      <Wrapper timelineHeight={780}>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={jest.fn()}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const root = screen.getByTestId("playback-controls");
+    const handle = screen.getByRole("separator", { name: "Timeline height" });
+    expect(root.style.height).toBe("400px");
+
+    jest.replaceProperty(window, "innerHeight", 1000);
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      expect(root.style.height).toBe("780px");
+    });
+
+    act(() => {
+      handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 200 }));
+    });
+    jest.replaceProperty(window, "innerHeight", 500);
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      expect(root.style.height).toBe("400px");
+      expect(handle.getAttribute("aria-valuemax")).toBe("400");
+      expect(handle.getAttribute("aria-valuenow")).toBe("400");
+    });
+    act(() => {
+      window.dispatchEvent(new MouseEvent("pointermove", { clientY: 210 }));
+    });
+    expect(root.style.height).toBe("390px");
+
+    act(() => {
+      window.dispatchEvent(new MouseEvent("pointermove", { clientY: 220 }));
+      window.dispatchEvent(new MouseEvent("pointermove", { clientY: 230 }));
+      window.dispatchEvent(new MouseEvent("pointerup", { clientY: 230 }));
+    });
+    expect(root.style.height).toBe("370px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("370");
+  });
+
+  it("follows the visible saved height when the viewport grows during a drag", async () => {
+    jest.replaceProperty(window, "innerHeight", 500);
+    render(
+      <Wrapper timelineHeight={780}>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={jest.fn()}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const root = screen.getByTestId("playback-controls");
+    const handle = screen.getByRole("separator", { name: "Timeline height" });
+    expect(root.style.height).toBe("400px");
+    act(() => {
+      handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 200 }));
+    });
+
+    jest.replaceProperty(window, "innerHeight", 1000);
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      expect(root.style.height).toBe("780px");
+      expect(handle.getAttribute("aria-valuemax")).toBe("800");
+    });
+    act(() => {
+      window.dispatchEvent(new MouseEvent("pointermove", { clientY: 210 }));
+      window.dispatchEvent(new MouseEvent("pointerup", { clientY: 210 }));
+    });
+    expect(root.style.height).toBe("770px");
+  });
+
+  it("keeps the viewport cap even when it is below the usual minimum height", () => {
+    jest.replaceProperty(window, "innerHeight", 150);
+    render(
+      <Wrapper>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={jest.fn()}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const root = screen.getByTestId("playback-controls");
+    const handle = screen.getByRole("separator", { name: "Timeline height" });
+    expect(root.style.height).toBe("120px");
+    expect(getComputedStyle(root).minHeight).toBe("min(126px, 80vh)");
+    expect(handle.getAttribute("aria-valuemin")).toBe("120");
+    expect(handle.getAttribute("aria-valuemax")).toBe("120");
+    fireEvent.keyDown(handle, { key: "ArrowDown" });
+    expect(root.style.height).toBe("120px");
+  });
+});
+
+describe("<RealtimeVizPlaybackControls />", () => {
+  it("shows the preparing prompt before the current player reports cache state", async () => {
+    render(
+      <Wrapper>
+        <RealtimeVizPlaybackControls />
+      </Wrapper>,
+    );
+
+    const button = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Switch to playback mode",
+    });
+    fireEvent.mouseOver(button.parentElement!);
+
+    expect(
+      await screen.findByText("Playback will be available after the first message is cached."),
+    ).toBeTruthy();
+  });
+
+  it("disables replay when the current player did not create a cache", () => {
+    render(
+      <Wrapper realtimeHistory={{ status: "disabled", retentionWindowMs: 0 }}>
+        <RealtimeVizPlaybackControls />
+      </Wrapper>,
+    );
+
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Switch to playback mode" }).disabled,
+    ).toBe(true);
+  });
+
+  it("enables replay only after the current player has cached data", () => {
+    render(
+      <Wrapper realtimeHistory={{ status: "ready", retentionWindowMs: 30_000 }}>
+        <RealtimeVizPlaybackControls />
+      </Wrapper>,
+    );
+
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Switch to playback mode" }).disabled,
+    ).toBe(false);
+  });
+
+  describe("back / forward steps", () => {
+    const at = { sec: 1, nsec: 0 };
+    function renderStepControls() {
+      const seek = jest.fn();
+      const playUntil = jest.fn();
+      render(
+        <Wrapper>
+          <PlaybackControls
+            isPlaying={false}
+            repeatEnabled={false}
+            getTimeInfo={() => ({
+              startTime: { sec: 0, nsec: 0 },
+              endTime: { sec: 10, nsec: 0 },
+              currentTime: at,
+            })}
+            play={jest.fn()}
+            pause={jest.fn()}
+            seek={seek}
+            playUntil={playUntil}
+            enableRepeatPlayback={jest.fn()}
+          />
+        </Wrapper>,
+      );
+      return { seek, playUntil };
+    }
+    const press = (key: "ArrowLeft" | "ArrowRight", modifiers: Partial<KeyboardEventInit> = {}) => {
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { bubbles: true, code: key, key, ...modifiers }),
+        );
+      });
+    };
+
+    it("plays forward up to the step and seeks backward, with Alt large and Shift small", () => {
+      const { seek, playUntil } = renderStepControls();
+      press("ArrowRight");
+      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
+      press("ArrowRight", { altKey: true });
+      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 500_000_000 });
+      press("ArrowRight", { shiftKey: true });
+      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 10_000_000 });
+      press("ArrowLeft");
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 900_000_000 });
+      expect(seek).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores a deferred frame-step seek after the user seeks elsewhere", () => {
+      const step = jest.fn<
+        ReturnType<PlaybackStepOverride["step"]>,
+        Parameters<PlaybackStepOverride["step"]>
+      >((_direction, modifiers) =>
+        modifiers?.altKey === true
+          ? { handled: false, modifiers: { altKey: false, shiftKey: false } }
+          : { handled: true },
+      );
+      const unregister = registerWorkspaceSlot(slots, "playbackStep", "test", {
+        backwardLabel: "Previous camera frame",
+        forwardLabel: "Next camera frame",
+        step,
+      });
+      try {
+        const { seek } = renderStepControls();
+        press("ArrowRight");
+        const [, , seekTo, , isCurrent] = step.mock.calls[0]!;
+        expect(isCurrent()).toBe(true);
+        press("ArrowLeft", { altKey: true });
+        expect(isCurrent()).toBe(false);
+        expect(seek).toHaveBeenCalledTimes(1);
+        seekTo(2_000_000_000n);
+        expect(seek).toHaveBeenCalledTimes(1);
+      } finally {
+        act(() => {
+          unregister();
+        });
+      }
+    });
+
+    it("hands steps to a registered override, which seeks to its exact target", () => {
+      const step = jest.fn<
+        ReturnType<PlaybackStepOverride["step"]>,
+        Parameters<PlaybackStepOverride["step"]>
+      >((_direction, modifiers, seekTo) => {
+        if (modifiers?.altKey === true) {
+          // Alt keeps the player's time step at its default length.
+          return { handled: false, modifiers: { altKey: false, shiftKey: modifiers.shiftKey } };
+        }
+        seekTo(2_000_000_000n);
+        return { handled: true };
+      });
+      let unregister = () => {};
+      act(() => {
+        unregister = registerWorkspaceSlot(slots, "playbackStep", "test", {
+          backwardLabel: "Previous camera frame",
+          forwardLabel: "Next camera frame",
+          step,
+        });
+      });
+      try {
+        const { seek, playUntil } = renderStepControls();
+        expect(screen.getByRole("button", { name: "Next camera frame" })).toBeTruthy();
+        expect(screen.getByRole("button", { name: "Previous camera frame" })).toBeTruthy();
+
+        press("ArrowRight", { shiftKey: true });
+        expect(step).toHaveBeenLastCalledWith(
+          1,
+          expect.objectContaining({ shiftKey: true }),
+          expect.any(Function),
+          1_000_000_000n,
+          expect.any(Function),
+        );
+        expect(seek).toHaveBeenLastCalledWith({ sec: 2, nsec: 0 });
+        expect(playUntil).not.toHaveBeenCalled();
+
+        press("ArrowRight", { altKey: true });
+        expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
+        press("ArrowRight", { altKey: true, shiftKey: true });
+        expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 10_000_000 });
+
+        fireEvent.click(screen.getByRole("button", { name: "Previous camera frame" }));
+        expect(step).toHaveBeenLastCalledWith(
+          -1,
+          undefined,
+          expect.any(Function),
+          1_000_000_000n,
+          expect.any(Function),
+        );
+      } finally {
+        act(() => {
+          unregister();
+        });
+      }
+    });
   });
 });

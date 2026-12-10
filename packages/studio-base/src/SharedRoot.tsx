@@ -7,7 +7,6 @@
 
 import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
 import { LocalizationProvider } from "@mui/x-date-pickers/LocalizationProvider";
-import * as Sentry from "@sentry/browser";
 import dayjs from "dayjs";
 import posthog from "posthog-js";
 import { PostHogProvider } from "posthog-js/react";
@@ -16,12 +15,12 @@ import { createPortal } from "react-dom";
 import { Toaster } from "react-hot-toast";
 import { useTranslation } from "react-i18next";
 
-import Logger from "@foxglove/log";
 import GlobalCss from "@foxglove/studio-base/components/GlobalCss";
 import {
   ISharedRootContext,
   SharedRootContext,
 } from "@foxglove/studio-base/context/SharedRootContext";
+import { initializeSentryErrorReporting } from "@foxglove/studio-base/services/initializeSentryErrorReporting";
 import { sanitizePrivacySafeCaptureResult } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { getAppConfig } from "@foxglove/studio-base/util/appConfig";
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
@@ -30,8 +29,7 @@ import { ColorSchemeThemeProvider } from "./components/ColorSchemeThemeProvider"
 import CssBaseline from "./components/CssBaseline";
 import ErrorBoundary from "./components/ErrorBoundary";
 import AppConfigurationContext from "./context/AppConfigurationContext";
-
-const log = Logger.getLogger(__filename);
+import { GrowthBookProvider } from "./providers/GrowthBookProvider";
 
 export function SharedRoot(
   props: ISharedRootContext & { children: React.JSX.Element },
@@ -62,6 +60,15 @@ export function SharedRoot(
   ) {
     posthog.init(appConfig.POSTHOG.token, {
       api_host: appConfig.POSTHOG.api_host,
+      // Keep the existing capture/storage behavior; do not opt into newer SDK defaults.
+      defaults: "unset",
+      autocapture: true,
+      capture_pageview: true,
+      capture_pageleave: "if_capture_pageview",
+      persistence: "localStorage+cookie",
+      disable_conversations: true,
+      disable_product_tours: true,
+      session_recording: { streamNetworkBody: false, captureJsonLd: false },
       person_profiles: "always",
       before_send: sanitizePrivacySafeCaptureResult,
     });
@@ -75,35 +82,7 @@ export function SharedRoot(
   // first value stored in PostHog persistence.
   posthog.register({ release: appConfig.RELEASE_TAG });
 
-  if (
-    appConfig.VITE_APP_PROJECT_ENV !== "local" &&
-    appConfig.VITE_APP_PROJECT_ENV !== "aws" &&
-    appConfig.VITE_APP_PROJECT_ENV !== "gcp" &&
-    appConfig.SENTRY_ENABLED === true
-  ) {
-    log.info("initializing Sentry");
-    Sentry.init({
-      dsn: appConfig.SENTRY_HONEYBEE_DSN,
-      release: appConfig.RELEASE_TAG,
-      autoSessionTracking: true,
-      // Remove the default breadbrumbs integration - it does not accurately track breadcrumbs and
-      // creates more noise than benefit.
-      integrations: (integrations) => {
-        return integrations
-          .filter((integration) => integration.name !== "Breadcrumbs")
-          .concat([
-            Sentry.browserTracingIntegration({
-              instrumentNavigation: false,
-            }),
-          ]);
-      },
-      environment: appConfig.VITE_APP_PROJECT_ENV,
-
-      // We recommend adjusting this value in production, or using tracesSampler
-      // for finer control
-      tracesSampleRate: 0.1,
-    });
-  }
+  initializeSentryErrorReporting(appConfig);
 
   const adapterLocale = i18n.language === "zh" ? "zh-cn" : i18n.language === "ja" ? "ja" : "en";
 
@@ -121,34 +100,36 @@ export function SharedRoot(
 
   return (
     <AppConfigurationContext.Provider value={appConfiguration}>
-      <PostHogProvider client={posthog}>
-        <ColorSchemeThemeProvider>
-          {enableGlobalCss && <GlobalCss />}
-          <CssBaseline>
-            <ErrorBoundary>
-              <LocalizationProvider dateAdapter={AdapterDayjs} adapterLocale={adapterLocale}>
-                <SharedRootContext.Provider
-                  value={{
-                    appBarLeftInset,
-                    AppBarComponent,
-                    appConfiguration,
-                    customWindowControlProps,
-                    dataSources,
-                    deepLinks,
-                    enableLaunchPreferenceScreen,
-                    extensionLoaders,
-                    extraProviders,
-                    onAppBarDoubleClick,
-                  }}
-                >
-                  {children}
-                </SharedRootContext.Provider>
-                {toasterPortal}
-              </LocalizationProvider>
-            </ErrorBoundary>
-          </CssBaseline>
-        </ColorSchemeThemeProvider>
-      </PostHogProvider>
+      <GrowthBookProvider>
+        <PostHogProvider client={posthog}>
+          <ColorSchemeThemeProvider>
+            {enableGlobalCss && <GlobalCss />}
+            <CssBaseline>
+              <ErrorBoundary>
+                <LocalizationProvider dateAdapter={AdapterDayjs} adapterLocale={adapterLocale}>
+                  <SharedRootContext.Provider
+                    value={{
+                      appBarLeftInset,
+                      AppBarComponent,
+                      appConfiguration,
+                      customWindowControlProps,
+                      dataSources,
+                      deepLinks,
+                      enableLaunchPreferenceScreen,
+                      extensionLoaders,
+                      extraProviders,
+                      onAppBarDoubleClick,
+                    }}
+                  >
+                    {children}
+                  </SharedRootContext.Provider>
+                  {toasterPortal}
+                </LocalizationProvider>
+              </ErrorBoundary>
+            </CssBaseline>
+          </ColorSchemeThemeProvider>
+        </PostHogProvider>
+      </GrowthBookProvider>
     </AppConfigurationContext.Provider>
   );
 }

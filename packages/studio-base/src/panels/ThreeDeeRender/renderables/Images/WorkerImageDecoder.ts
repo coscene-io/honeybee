@@ -14,22 +14,25 @@ import type { CompressedVideo } from "./ImageTypes";
 import { decodeRawImage, RawImageOptions } from "./decodeImage";
 import { Image as RosImage } from "../../ros";
 
+export type VideoFrameMetadata = {
+  type: "key" | "delta";
+  mayNeedRewrite: boolean;
+};
+
 export type DecodeVideoFrameInput = {
   frame: CompressedVideo;
   receiveTime: bigint;
-};
-
-export type DecodedVideoFrame = {
-  frame: VideoFrame;
-  originalTimestamp: bigint;
-  receiveTime: bigint;
+  frameInfo?: VideoFrameMetadata;
 };
 
 export type DecodeVideoFramesArgs = {
-  frames: DecodeVideoFrameInput[];
+  frames: readonly DecodeVideoFrameInput[];
   requestId: number;
-  targetFrameTimeoutMs?: number;
+  targetFrameTimeoutMs: number;
   anyFrameTimeoutMs?: number;
+  retainLateTarget?: boolean;
+  /** Optional A/B override for H.264 hardwareAcceleration ("prefer-hardware" default vs "no-preference"); HEVC always uses "prefer-hardware". */
+  h264HardwareAcceleration?: HardwareAcceleration;
 };
 
 export type DecodeVideoFramesResult =
@@ -39,6 +42,7 @@ export type DecodeVideoFramesResult =
       frame: VideoFrame;
       originalTimestamp: bigint;
       receiveTime: bigint;
+      batchIndex?: number;
     }
   | {
       type: "Timeout" | "Aborted" | "FrameOutOfOrder";
@@ -47,6 +51,7 @@ export type DecodeVideoFramesResult =
 
 export type AwaitTargetFrameArgs = {
   requestId: number;
+  timeoutMs: number;
 };
 
 export type AwaitTargetFrameResult =
@@ -56,8 +61,49 @@ export type AwaitTargetFrameResult =
       frame: VideoFrame;
       originalTimestamp: bigint;
       receiveTime: bigint;
+      batchIndex?: number;
     }
   | { type: "Aborted"; requestId: number };
+
+export type StreamVideoChunkInput = {
+  frame: CompressedVideo;
+  receiveTimeNs: bigint;
+  frameSeq: number;
+  retainOutput: boolean;
+  frameInfo?: VideoFrameMetadata;
+};
+
+export type SubmitStreamChunksArgs = {
+  epoch: number;
+  chunks: readonly StreamVideoChunkInput[];
+  /** Optional A/B override for H.264 hardwareAcceleration ("prefer-hardware" default vs "no-preference"); HEVC always uses "prefer-hardware". */
+  h264HardwareAcceleration?: HardwareAcceleration;
+};
+
+export type WorkerStreamOutMessage =
+  | {
+      type: "decoded-frame";
+      epoch: number;
+      frameSeq: number;
+      receiveTimeNs: bigint;
+      originalTimestampNs: bigint;
+      frame: VideoFrame;
+      submittedAtMs: number;
+      decodedAtMs: number;
+      decodeQueueSize: number;
+    }
+  | {
+      type: "progress";
+      epoch: number;
+      lastCompletedFrameSeq: number;
+      decodeQueueSize: number;
+    }
+  | {
+      type: "decoder-error" | "out-of-order" | "codec-reclaimed";
+      epoch: number;
+      frameSeq: number;
+      message: string;
+    };
 
 /**
  * Provides a worker that can process RawImages on a background thread.
@@ -75,10 +121,7 @@ export class WorkerImageDecoder {
 
   public constructor() {
     const { remote, dispose } = ComlinkWrap<WorkerService>(
-      new Worker(
-        // foxglove-depcheck-used: babel-plugin-transform-import-meta
-        new URL("./WorkerImageDecoder.worker", import.meta.url),
-      ),
+      new Worker(new URL("./WorkerImageDecoder.worker", import.meta.url)),
     );
     this.#remote = remote;
     this.#dispose = dispose;
@@ -97,13 +140,6 @@ export class WorkerImageDecoder {
     return result;
   }
 
-  public async decodeVideoFrame(
-    frame: CompressedVideo,
-    receiveTime: bigint,
-  ): Promise<DecodedVideoFrame | undefined> {
-    return await this.#remote.decodeVideoFrame({ frame, receiveTime });
-  }
-
   public async decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVideoFramesResult> {
     return await this.#remote.decodeVideoFrames(args);
   }
@@ -114,6 +150,26 @@ export class WorkerImageDecoder {
 
   public async resetVideoDecoder(): Promise<void> {
     await this.#remote.resetVideoDecoder();
+  }
+
+  public async cancelTargetFrame(requestId: number): Promise<void> {
+    await this.#remote.cancelTargetFrame(requestId);
+  }
+
+  public async initStreamPort(port: MessagePort): Promise<void> {
+    await this.#remote.initStreamPort(Comlink.transfer(port, [port]));
+  }
+
+  public async submitStreamChunks(args: SubmitStreamChunksArgs): Promise<void> {
+    await this.#remote.submitStreamChunks(args);
+  }
+
+  public async resetStream(epoch: number): Promise<void> {
+    await this.#remote.resetStream(epoch);
+  }
+
+  public async recreateDecoder(epoch: number): Promise<void> {
+    await this.#remote.recreateDecoder(epoch);
   }
 
   public terminate(): void {

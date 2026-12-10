@@ -1,17 +1,16 @@
 name: CD
 
 on:
+  workflow_call:
   workflow_dispatch:
-  push:
-    branches:
-      - main
   release:
     types:
       - released
       - prereleased
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A called workflow inherits github.workflow from CI; do not cancel its caller.
+  group: CD-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,6 +19,7 @@ jobs:
     with:
       project: honeybee
       lfs: false
+      runner: cos-m
     secrets: inherit
 
   upgrade-server:
@@ -28,4 +28,5 @@ jobs:
     uses: coscene-io/cicd-templates/.github/workflows/sub-chart-upgrade.yml@main
     with:
       deployment-name: coscene-honeybee
+      runner: cos-m
     secrets: inherit

@@ -6,14 +6,16 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Divider, Typography } from "@mui/material";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useUnmount } from "react-use";
+import { makeStyles } from "tss-react/mui";
 
 import { SettingsTree } from "@foxglove/studio";
 import { useConfigById } from "@foxglove/studio-base/PanelAPI";
 import EmptyState from "@foxglove/studio-base/components/EmptyState";
 import { ActionMenu } from "@foxglove/studio-base/components/PanelSettings/ActionMenu";
+import { ImageDiagnostics } from "@foxglove/studio-base/components/PlaybackDiagnostics/PerformanceSidebar";
 import SettingsTreeEditor from "@foxglove/studio-base/components/SettingsTreeEditor";
 import { ShareJsonModal } from "@foxglove/studio-base/components/ShareJsonModal";
 import Stack from "@foxglove/studio-base/components/Stack";
@@ -28,9 +30,16 @@ import {
   PanelStateStore,
   usePanelStateStore,
 } from "@foxglove/studio-base/context/PanelStateContext";
+import { PlaybackDiagnosticsContext } from "@foxglove/studio-base/services/playbackDiagnostics";
 import { PanelConfig } from "@foxglove/studio-base/types/panels";
 import { TAB_PANEL_TYPE } from "@foxglove/studio-base/util/globalConstants";
 import { getPanelTypeFromId } from "@foxglove/studio-base/util/layout";
+
+const useStyles = makeStyles()((theme) => ({
+  layout1: {
+    color: theme.palette.text.secondary,
+  },
+}));
 
 const singlePanelIdSelector = (state: LayoutState) =>
   typeof state.selectedLayout?.data?.layout === "string"
@@ -50,7 +59,9 @@ export default function PanelSettings({
   disableToolbar?: boolean;
   selectedPanelIdsForTests?: readonly string[];
 }>): React.JSX.Element {
-  const { t } = useTranslation("panelSettings");
+  const { classes } = useStyles();
+
+  const { t } = useTranslation(["panelSettings", "workspace"]);
   const singlePanelId = useCurrentLayoutSelector(singlePanelIdSelector);
   const {
     selectedPanelIds: originalSelectedPanelIds,
@@ -122,6 +133,7 @@ export default function PanelSettings({
   ]);
 
   const [config] = useConfigById(selectedPanelId);
+  const diagnostics = useContext(PlaybackDiagnosticsContext);
 
   const settingsTreeSelector = useCallback(
     (state: PanelStateStore) =>
@@ -182,10 +194,28 @@ export default function PanelSettings({
               variant="panel"
               key={selectedPanelId}
               settings={settingsTree ?? EMPTY_SETTINGS_TREE}
+              trailingSection={
+                panelType === "Image" && diagnostics
+                  ? {
+                      id: "playbackDiagnostics",
+                      label: t("workspace:diagnostics.image"),
+                      content: (
+                        <ImageDiagnostics
+                          session={diagnostics}
+                          panelId={selectedPanelId}
+                          topic={
+                            (config as { imageMode?: { imageTopic?: string } }).imageMode
+                              ?.imageTopic
+                          }
+                        />
+                      ),
+                    }
+                  : undefined
+              }
             />
           ) : (
             <Stack flex="auto" alignItems="center" justifyContent="center" paddingX={1}>
-              <Typography variant="body2" color="text.secondary" align="center">
+              <Typography variant="body2" align="center" className={classes.layout1}>
                 {t("panelDoesNotHaveSettings")}
               </Typography>
             </Stack>

@@ -18,8 +18,16 @@ export const DEFAULT_PLAYBACK_PERFORMANCE_SAMPLE_RATE = 0.1;
 
 const DEFAULT_SETTLE_DELAY_MS = 250;
 const DEFAULT_SEEK_TIMEOUT_MS = 15_000;
+const MIN_PLAYBACK_WINDOW_MS = 5_000;
+const PLAYBACK_SKEW_SAMPLE_LIMIT = 512;
 
-const SAFE_STATUS_VALUES = new Set(["settled", "timeout", "superseded", "closed"]);
+const SAFE_STATUS_VALUES = new Set([
+  "settled",
+  "timeout",
+  "superseded",
+  "closed",
+  "playback_window",
+]);
 const SAFE_STRING_KEYS = new Set(["status"]);
 // Metric semantics notes:
 // - `duration_ms` with status "settled" is a task-quiet proxy: time from the accepted seek until
@@ -46,9 +54,24 @@ const SAFE_NUMBER_KEYS = new Set([
   "gop_cache_miss_count",
   "long_task_count",
   "long_task_ms_total",
+  // Continuous playback window aggregate metrics (>=5s runs, numeric only, zero PII)
+  "sync_pipeline_enabled",
+  "target_speed_x100",
+  "effective_speed_x100",
+  "playback_wall_ms",
+  "video_panel_count",
+  "group_stall_250ms_count",
+  "group_stall_250ms_total_ms",
+  "max_group_stall_ms",
+  "camera_skew_p95_ms",
+  "camera_skew_max_ms",
+  "buffer_underrun_count",
+  "stale_source_count",
+  "decoder_error_count",
 ]);
 
-export type PlaybackPerformanceStatus = "settled" | "timeout" | "superseded" | "closed";
+export type PlaybackPerformanceStatus =
+  "settled" | "timeout" | "superseded" | "closed" | "playback_window";
 export type VideoLookbackOutcome = "success" | "failure" | "cancelled";
 export type VideoRangeReadOutcome = "success" | "failure" | "cancelled";
 export type PlaybackPerformanceMetricData = Readonly<Record<string, string | number>>;
@@ -79,10 +102,30 @@ type ActiveSeek = {
   deadlineTimer?: ReturnType<typeof setTimeout>;
 };
 
+type ActivePlaybackWindow = {
+  startedAt: number;
+  syncPipelineEnabled: boolean;
+  targetSpeed: number;
+  effectiveSpeedSum: number;
+  effectiveSpeedSamples: number;
+  videoPanelCount: number;
+  groupStall250msCount: number;
+  groupStall250msTotalMs: number;
+  maxGroupStallMs: number;
+  cameraSkewSamplesMs: number[];
+  cameraSkewMaxMs: number;
+  bufferUnderrunCount: number;
+  staleSourceCount: number;
+  decoderErrorCount: number;
+  longTaskCount: number;
+  longTaskMsTotal: number;
+};
+
 type PlaybackPerformanceMetricsOptions = {
   sampleRate?: number;
   settleDelayMs?: number;
   seekTimeoutMs?: number;
+  minPlaybackWindowMs?: number;
   now?: () => number;
   random?: () => number;
 };
@@ -105,11 +148,13 @@ export class PlaybackPerformanceMetrics {
   readonly #sampleRate: number;
   readonly #settleDelayMs: number;
   readonly #seekTimeoutMs: number;
+  readonly #minPlaybackWindowMs: number;
   readonly #now: () => number;
   #random: () => number;
 
   #sink: MetricSink | undefined;
   #activeSeek: ActiveSeek | undefined;
+  #activePlaybackWindow: ActivePlaybackWindow | undefined;
   #nextSeekId = 0;
   #longTaskObserver: PerformanceObserver | undefined;
 
@@ -126,6 +171,9 @@ export class PlaybackPerformanceMetrics {
     );
     this.#settleDelayMs = finiteNonNegative(options.settleDelayMs ?? DEFAULT_SETTLE_DELAY_MS);
     this.#seekTimeoutMs = finiteNonNegative(options.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS);
+    this.#minPlaybackWindowMs = finiteNonNegative(
+      options.minPlaybackWindowMs ?? MIN_PLAYBACK_WINDOW_MS,
+    );
     this.#now = options.now ?? (() => performance.now());
     this.#random = options.random ?? Math.random;
   }
@@ -138,6 +186,7 @@ export class PlaybackPerformanceMetrics {
         return;
       }
       this.finishCurrent("closed");
+      this.finishPlaybackWindow();
       this.#sink = undefined;
       this.#longTaskObserver?.disconnect();
       this.#longTaskObserver = undefined;
@@ -161,6 +210,159 @@ export class PlaybackPerformanceMetrics {
    */
   public handlePlayerChange(): void {
     this.finishCurrent("closed");
+    this.finishPlaybackWindow();
+  }
+
+  /** Begin sampling a continuous playback window (emitted on pause/end/switch if >= minPlaybackWindowMs). */
+  public beginPlaybackWindow(args: {
+    syncPipelineEnabled: boolean;
+    targetSpeed: number;
+    videoPanelCount: number;
+  }): void {
+    this.finishPlaybackWindow();
+    if (this.#sink == undefined || this.#random() >= this.#sampleRate) {
+      return;
+    }
+    this.#activePlaybackWindow = {
+      startedAt: this.#now(),
+      syncPipelineEnabled: args.syncPipelineEnabled,
+      targetSpeed: finiteNonNegative(args.targetSpeed),
+      effectiveSpeedSum: 0,
+      effectiveSpeedSamples: 0,
+      videoPanelCount: Math.max(0, Math.trunc(args.videoPanelCount)),
+      groupStall250msCount: 0,
+      groupStall250msTotalMs: 0,
+      maxGroupStallMs: 0,
+      cameraSkewSamplesMs: [],
+      cameraSkewMaxMs: 0,
+      bufferUnderrunCount: 0,
+      staleSourceCount: 0,
+      decoderErrorCount: 0,
+      longTaskCount: 0,
+      longTaskMsTotal: 0,
+    };
+    this.#installLongTaskObserver();
+  }
+
+  public recordPlaybackWindowCommit(args: {
+    targetSpeed?: number;
+    effectiveSpeed: number;
+    videoPanelCount: number;
+    skewMsValues?: readonly number[];
+    staleSourceCount?: number;
+  }): void {
+    const win = this.#activePlaybackWindow;
+    if (win == undefined) {
+      return;
+    }
+    if (args.targetSpeed != undefined) {
+      win.targetSpeed = finiteNonNegative(args.targetSpeed);
+    }
+    win.effectiveSpeedSum += finiteNonNegative(args.effectiveSpeed);
+    win.effectiveSpeedSamples++;
+    win.videoPanelCount = Math.max(
+      win.videoPanelCount,
+      Math.max(0, Math.trunc(args.videoPanelCount)),
+    );
+    if (args.staleSourceCount != undefined && args.staleSourceCount > 0) {
+      win.staleSourceCount += args.staleSourceCount;
+    }
+    for (const skewMs of args.skewMsValues ?? []) {
+      const safe = finiteNonNegative(skewMs);
+      win.cameraSkewSamplesMs.push(safe);
+      if (win.cameraSkewSamplesMs.length > PLAYBACK_SKEW_SAMPLE_LIMIT) {
+        win.cameraSkewSamplesMs.shift();
+      }
+      if (safe > win.cameraSkewMaxMs) {
+        win.cameraSkewMaxMs = safe;
+      }
+    }
+  }
+
+  public recordPlaybackWindowGroupStall(durationMs: number): void {
+    const win = this.#activePlaybackWindow;
+    if (win == undefined) {
+      return;
+    }
+    const safe = finiteNonNegative(durationMs);
+    if (safe > win.maxGroupStallMs) {
+      win.maxGroupStallMs = safe;
+    }
+    if (safe >= 250) {
+      win.groupStall250msCount++;
+      win.groupStall250msTotalMs += safe;
+    }
+  }
+
+  public recordPlaybackWindowUnderrun(): void {
+    if (this.#activePlaybackWindow != undefined) {
+      this.#activePlaybackWindow.bufferUnderrunCount++;
+    }
+  }
+
+  public recordPlaybackWindowDecoderError(): void {
+    if (this.#activePlaybackWindow != undefined) {
+      this.#activePlaybackWindow.decoderErrorCount++;
+    }
+  }
+
+  public finishPlaybackWindow(): void {
+    const win = this.#activePlaybackWindow;
+    if (win == undefined) {
+      return;
+    }
+    this.#activePlaybackWindow = undefined;
+    for (const entry of this.#longTaskObserver?.takeRecords() ?? []) {
+      if (entry.startTime >= win.startedAt) {
+        win.longTaskCount++;
+        win.longTaskMsTotal += finiteNonNegative(entry.duration);
+      }
+    }
+    if (this.#activeSeek == undefined) {
+      this.#longTaskObserver?.disconnect();
+      this.#longTaskObserver = undefined;
+    }
+
+    const wallMs = finiteNonNegative(this.#now() - win.startedAt);
+    if (wallMs < this.#minPlaybackWindowMs) {
+      return;
+    }
+
+    const sortedSkews = [...win.cameraSkewSamplesMs].sort((a, b) => a - b);
+    const skewP95Ms =
+      sortedSkews.length > 0
+        ? sortedSkews[Math.min(sortedSkews.length - 1, Math.ceil(sortedSkews.length * 0.95) - 1)]!
+        : 0;
+    const avgEffectiveSpeed =
+      win.effectiveSpeedSamples > 0
+        ? win.effectiveSpeedSum / win.effectiveSpeedSamples
+        : win.targetSpeed;
+
+    const metric: Record<string, string | number> = {
+      status: "playback_window",
+      sample_rate: this.#sampleRate,
+      sync_pipeline_enabled: win.syncPipelineEnabled ? 1 : 0,
+      target_speed_x100: rounded(win.targetSpeed * 100),
+      effective_speed_x100: rounded(avgEffectiveSpeed * 100),
+      playback_wall_ms: rounded(wallMs),
+      video_panel_count: win.videoPanelCount,
+      group_stall_250ms_count: win.groupStall250msCount,
+      group_stall_250ms_total_ms: rounded(win.groupStall250msTotalMs),
+      max_group_stall_ms: rounded(win.maxGroupStallMs),
+      camera_skew_p95_ms: rounded(skewP95Ms),
+      camera_skew_max_ms: rounded(win.cameraSkewMaxMs),
+      buffer_underrun_count: win.bufferUnderrunCount,
+      stale_source_count: win.staleSourceCount,
+      decoder_error_count: win.decoderErrorCount,
+      long_task_count: win.longTaskCount,
+      long_task_ms_total: rounded(win.longTaskMsTotal),
+    };
+
+    try {
+      this.#sink?.(metric);
+    } catch {
+      // Telemetry must never affect playback.
+    }
   }
 
   public beginSeek(): void {
@@ -299,6 +501,11 @@ export class PlaybackPerformanceMetrics {
       activeSeek.longTaskCount++;
       activeSeek.longTaskMsTotal += finiteNonNegative(durationMs);
     }
+    const win = this.#activePlaybackWindow;
+    if (win != undefined && (startTime == undefined || startTime >= win.startedAt)) {
+      win.longTaskCount++;
+      win.longTaskMsTotal += finiteNonNegative(durationMs);
+    }
   }
 
   public finishCurrent(status: PlaybackPerformanceStatus): void {
@@ -315,8 +522,10 @@ export class PlaybackPerformanceMetrics {
         activeSeek.longTaskMsTotal += finiteNonNegative(entry.duration);
       }
     }
-    this.#longTaskObserver?.disconnect();
-    this.#longTaskObserver = undefined;
+    if (this.#activePlaybackWindow == undefined) {
+      this.#longTaskObserver?.disconnect();
+      this.#longTaskObserver = undefined;
+    }
     if (activeSeek.settleTimer != undefined) {
       clearTimeout(activeSeek.settleTimer);
     }
@@ -447,7 +656,7 @@ export function logPlaybackPerformanceMetric(
 
 /** Final PostHog hook: SDK URL/referrer enrichment happens after capture() is called. */
 export const sanitizePlaybackPerformanceCaptureResult: BeforeSendFn = (result) => {
-  if (result?.event !== AppEvent.PLAYBACK_PERFORMANCE) {
+  if (result.event !== AppEvent.PLAYBACK_PERFORMANCE) {
     return result;
   }
 
@@ -464,5 +673,6 @@ export const sanitizePlaybackPerformanceCaptureResult: BeforeSendFn = (result) =
 
 /** Apply all privacy-safe event filters from one PostHog before_send hook. */
 export const sanitizePrivacySafeCaptureResult: BeforeSendFn = (result) => {
-  return sanitizePlaybackPerformanceCaptureResult(sanitizeAnalyticsCaptureResult(result));
+  const sanitized = sanitizeAnalyticsCaptureResult(result);
+  return sanitized == undefined ? sanitized : sanitizePlaybackPerformanceCaptureResult(sanitized);
 };

@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { create } from "@bufbuild/protobuf";
-import { FieldMaskSchema, timestampFromDate } from "@bufbuild/protobuf/wkt";
+import { FieldMaskSchema, TimestampSchema, type Timestamp } from "@bufbuild/protobuf/wkt";
 import {
   EventSchema,
   Event,
@@ -20,24 +20,56 @@ import {
   FormControlLabel,
   Link,
 } from "@mui/material";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import cloneDeep from "lodash-es/cloneDeep";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "react-hot-toast";
 import { useTranslation } from "react-i18next";
+import { makeStyles } from "tss-react/mui";
 import { v4 as uuidv4 } from "uuid";
 
+import { areEqual, Time } from "@foxglove/rostime";
 import { convertCustomFieldValuesMapToArray } from "@foxglove/studio-base/components/CustomFieldProperty/utils/convertCustomFieldForm";
 import { EventForm } from "@foxglove/studio-base/components/Events/CreateEventContainer/component/EventForm";
 import { TaskForm } from "@foxglove/studio-base/components/Events/CreateEventContainer/component/TaskForm";
 import { useDefaultEventForm } from "@foxglove/studio-base/components/Events/CreateEventContainer/hooks";
 import Stack from "@foxglove/studio-base/components/Stack";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
-import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
-import { EventsStore, useEvents } from "@foxglove/studio-base/context/EventsContext";
+import { CoSceneCurrentUserContext } from "@foxglove/studio-base/context/CoSceneCurrentUserContext";
+import {
+  CoreDataContext,
+  CoreDataStore,
+  useCoreData,
+} from "@foxglove/studio-base/context/CoreDataContext";
+import {
+  EventsContext,
+  EventsStore,
+  useEvents,
+  type MomentCreationScope,
+} from "@foxglove/studio-base/context/EventsContext";
 import { getDomainConfig } from "@foxglove/studio-base/util/appConfig";
 import { secondsToDuration } from "@foxglove/studio-base/util/time";
 
+import { buildMomentCustomizedFields } from "../momentDoubtful";
+import { isSameMomentCreationScope, restoreMomentCustomFieldValues } from "./customFieldDefaults";
 import { CreateEventForm, CreateTaskForm } from "./types";
+
+const useStyles = makeStyles()((theme) => ({
+  form: {
+    width: "min(500px, calc(100vw - 40px))",
+    maxHeight: "calc(100dvh - 100px)",
+  },
+  title: {
+    paddingInline: theme.spacing(3),
+    flexShrink: 0,
+  },
+  fields: {
+    paddingInline: theme.spacing(3),
+    minHeight: 0,
+    overflowY: "auto",
+    overscrollBehaviorY: "contain",
+  },
+}));
 
 const selectRefreshEvents = (store: EventsStore) => store.refreshEvents;
 const selectToModifyEvent = (store: EventsStore) => store.toModifyEvent;
@@ -47,6 +79,31 @@ const selectOrganization = (store: CoreDataStore) => store.organization;
 
 export function getEventDurationSeconds(duration: number, durationUnit: "sec" | "nsec"): number {
   return Math.max(0, durationUnit === "sec" ? duration : duration / 1e9);
+}
+
+export function timestampFromTime(time: Time): Timestamp {
+  return create(TimestampSchema, {
+    seconds: BigInt(time.sec),
+    nanos: time.nsec,
+  });
+}
+
+export function getEventUpdateMaskPaths(startTime: Time, originalStartTime?: Time): string[] {
+  const paths = [
+    "displayName",
+    "duration_nanos",
+    "description",
+    "duration",
+    "customizedFields",
+    "customFieldValues",
+    "files",
+  ];
+
+  if (originalStartTime == undefined || !areEqual(startTime, originalStartTime)) {
+    paths.unshift("triggerTime");
+  }
+
+  return paths;
 }
 
 function CreateTaskSuccessToast({ targetUrl }: { targetUrl: string }): React.ReactNode {
@@ -66,6 +123,15 @@ function CreateTaskSuccessToast({ targetUrl }: { targetUrl: string }): React.Rea
 }
 
 export function CreateEventContainer({ onClose }: { onClose: () => void }): React.ReactNode {
+  const projectName = useCoreData(
+    (store) =>
+      `warehouses/${store.externalInitConfig?.warehouseId}/projects/${store.externalInitConfig?.projectId}`,
+  );
+  return <CreateEventFormContainer key={projectName} onClose={onClose} />;
+}
+
+function CreateEventFormContainer({ onClose }: { onClose: () => void }): React.ReactNode {
+  const { classes } = useStyles();
   const [isComposition, setIsComposition] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [enabledCreateNewTask, setEnabledCreateNewTask] = useState(false);
@@ -73,6 +139,7 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
   const consoleApi = useConsoleApi();
   const domainConfig = getDomainConfig();
 
+  const openRecordName = useCoreData((store) => store.record.value?.name);
   const externalInitConfig = useCoreData(selectExternalInitConfig);
   const project = useCoreData(selectProject);
   const organization = useCoreData(selectOrganization);
@@ -85,17 +152,62 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
 
   const createMomentBtnRef = useRef<HTMLButtonElement>(ReactNull);
   const isSubmittingRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const refreshEvents = useEvents(selectRefreshEvents);
   const toModifyEvent = useEvents(selectToModifyEvent);
   const isEditing = toModifyEvent != undefined;
   const { t } = useTranslation("event");
 
-  const defaultEventForm = useDefaultEventForm();
-
-  const eventForm = useForm<CreateEventForm>({
-    defaultValues: defaultEventForm,
+  const coreDataStore = useContext(CoreDataContext)!;
+  const eventsStore = useContext(EventsContext)!;
+  const userStore = useContext(CoSceneCurrentUserContext);
+  const getCreationScope = (): MomentCreationScope => {
+    const { externalInitConfig: config, baseUrl } = coreDataStore.getState();
+    return {
+      projectName: `warehouses/${config?.warehouseId}/projects/${config?.projectId}`,
+      baseUrl,
+      userId: userStore?.getState().user?.userId,
+    };
+  };
+  const creationScope = getCreationScope();
+  // Defaults stay fixed for the lifetime of this dialog.
+  const [rememberedValues] = useState(() => {
+    const previous = eventsStore.getState().lastCreatedMomentDefaults;
+    return previous && isSameMomentCreationScope(previous, creationScope)
+      ? cloneDeep(previous.values)
+      : [];
   });
+  const schema = useEvents((store) => store.customFieldSchema);
+  const schemaProjectName = useEvents((store) => store.customFieldSchemaProjectName);
+  const properties = schemaProjectName === projectName ? schema?.properties : undefined;
+  const restoredValues = useMemo(
+    () => restoreMomentCustomFieldValues(properties ?? [], rememberedValues),
+    [properties, rememberedValues],
+  );
+  const defaultEventForm = useDefaultEventForm(restoredValues);
+  const eventForm = useForm<CreateEventForm>({ defaultValues: defaultEventForm });
+  const defaultsInitialized = useRef(properties != undefined);
+
+  useEffect(() => {
+    if (isEditing || defaultsInitialized.current || properties == undefined) {
+      return;
+    }
+    defaultsInitialized.current = true;
+    const current = eventForm.getValues("customFieldValues");
+    for (const [id, value] of Object.entries(restoredValues)) {
+      if (current?.[id] == undefined) {
+        eventForm.setValue(`customFieldValues.${id}`, value);
+      }
+    }
+  }, [eventForm, isEditing, properties, restoredValues]);
 
   const taskForm = useForm<CreateTaskForm>({
     defaultValues: {
@@ -117,20 +229,18 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
   );
 
   useEffect(() => {
-    document.addEventListener("compositionstart", () => {
+    const onCompositionStart = () => {
       setIsComposition(true);
-    });
-    document.addEventListener("compositionend", () => {
+    };
+    const onCompositionEnd = () => {
       setIsComposition(false);
-    });
+    };
+    document.addEventListener("compositionstart", onCompositionStart);
+    document.addEventListener("compositionend", onCompositionEnd);
 
     return () => {
-      document.removeEventListener("compositionstart", () => {
-        setIsComposition(true);
-      });
-      document.removeEventListener("compositionend", () => {
-        setIsComposition(false);
-      });
+      document.removeEventListener("compositionstart", onCompositionStart);
+      document.removeEventListener("compositionend", onCompositionEnd);
     };
   }, []);
 
@@ -171,6 +281,15 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
     let shouldResetSubmitting = true;
 
     try {
+      if (!isEditing && properties != undefined) {
+        eventForm.setValue(
+          "customFieldValues",
+          restoreMomentCustomFieldValues(
+            properties,
+            convertCustomFieldValuesMapToArray(eventForm.getValues("customFieldValues") ?? {}),
+          ),
+        );
+      }
       const isEventFormValid = await eventForm.trigger();
       let isTaskFormValid = true;
 
@@ -183,6 +302,11 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
       }
 
       const event = eventForm.getValues();
+      const customFieldValues = cloneDeep(
+        isEditing || properties != undefined
+          ? convertCustomFieldValuesMapToArray(event.customFieldValues ?? {})
+          : [],
+      );
 
       if (event.startTime == undefined || event.duration == undefined) {
         toast.error(t("startTimeAndDurationRequired"));
@@ -190,7 +314,8 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
       }
 
       const filteredMeta = event.metadataEntries.filter(
-        (entry) => entry.key.length > 0 && entry.value.length > 0,
+        (entry) =>
+          entry.key.length > 0 && entry.value.length > 0 && entry.key.trim() !== "_doubtful",
       );
 
       const keyedMetadata = Object.fromEntries(
@@ -224,25 +349,19 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
       const newEvent = create(EventSchema, {
         name: toModifyEvent?.name ?? "",
         displayName: event.eventName,
-        triggerTime: timestampFromDate(event.startTime),
+        triggerTime: timestampFromTime(event.startTime),
         duration: secondsToDuration(durationSeconds),
         description: event.description,
         files: imageFiles,
-        customFieldValues: convertCustomFieldValuesMapToArray(event.customFieldValues ?? {}),
-        customizedFields: keyedMetadata,
+        customFieldValues,
+        customizedFields: buildMomentCustomizedFields({
+          fields: keyedMetadata,
+          isDoubtful: event.isDoubtful === true,
+        }),
       });
 
       if (isEditing) {
-        const maskArray = [
-          "triggerTime",
-          "displayName",
-          "duration_nanos",
-          "description",
-          "duration",
-          "customizedFields",
-          "customFieldValues",
-          "files",
-        ];
+        const maskArray = getEventUpdateMaskPaths(event.startTime, toModifyEvent.startTime);
 
         await consoleApi.updateEvent({
           event: newEvent,
@@ -256,20 +375,37 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
           recordName,
         });
 
+        // Missing schema is not an intentional clear: no hidden fields are sent
+        // and the previous snapshot stays available for the next dialog.
+        if (
+          isMountedRef.current &&
+          properties != undefined &&
+          isSameMomentCreationScope(creationScope, getCreationScope())
+        ) {
+          eventsStore.getState().setLastCreatedMomentDefaults({
+            ...getCreationScope(),
+            values: customFieldValues,
+          });
+        }
+
         toast.success(t("createMomentSuccess"));
         if (enabledCreateNewTask) {
           await handleCreateTask(res);
         }
       }
 
-      refreshEvents();
       shouldResetSubmitting = false;
-      onClose();
+      if (isSameMomentCreationScope(creationScope, getCreationScope())) {
+        refreshEvents();
+      }
+      if (isMountedRef.current) {
+        onClose();
+      }
     } catch (error) {
       console.error(error);
       toast.error(t("createMomentFailed"));
     } finally {
-      if (shouldResetSubmitting) {
+      if (shouldResetSubmitting && isMountedRef.current) {
         isSubmittingRef.current = false;
         setIsLoading(false);
       }
@@ -277,13 +413,17 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
   };
 
   return (
-    <>
-      <Stack paddingX={3} paddingY={2} style={{ width: "500px" }}>
-        <Stack>
-          <Typography variant="h4">{isEditing ? t("editMoment") : t("createMoment")}</Typography>
-        </Stack>
+    <Stack className={classes.form} paddingY={2}>
+      <Typography id="event-form-title" component="h2" variant="h4" className={classes.title}>
+        {isEditing ? t("editMoment") : t("createMoment")}
+      </Typography>
 
-        <EventForm form={eventForm} onMetaDataKeyDown={onMetaDataKeyDown} />
+      <div className={classes.fields}>
+        <EventForm
+          form={eventForm}
+          recordName={isEditing ? toModifyEvent.record : openRecordName}
+          onMetaDataKeyDown={onMetaDataKeyDown}
+        />
 
         {!isEditing && consoleApi.createTask.permission() && (
           <Stack paddingTop={2}>
@@ -305,37 +445,44 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
         )}
 
         {enabledCreateNewTask && <TaskForm form={taskForm} />}
+      </div>
 
-        <Stack paddingTop={2} direction="row" justifyContent="space-between" gap={2}>
-          <Stack>
-            <Button
-              variant="text"
-              onClick={() => {
-                window.open(fieldConfigurationUrl, "_blank");
-              }}
-            >
-              {t("fieldConfiguration")}
-            </Button>
-          </Stack>
-          <Stack gap={2} direction="row">
-            <Button variant="outlined" onClick={onClose}>
-              {t("cancel")}
-            </Button>
-            <Button
-              variant="contained"
-              id="create-moment"
-              ref={createMomentBtnRef}
-              disabled={isLoading}
-              onClick={onSubmit}
-            >
-              {isLoading && (
-                <CircularProgress color="inherit" size="1rem" style={{ marginRight: "0.5rem" }} />
-              )}
-              {isEditing ? t("save") : t("createMoment")}
-            </Button>
-          </Stack>
+      <Stack
+        paddingX={3}
+        paddingTop={2}
+        flexShrink={0}
+        direction="row"
+        justifyContent="space-between"
+        gap={2}
+      >
+        <Stack>
+          <Button
+            variant="text"
+            onClick={() => {
+              window.open(fieldConfigurationUrl, "_blank");
+            }}
+          >
+            {t("fieldConfiguration")}
+          </Button>
+        </Stack>
+        <Stack gap={2} direction="row">
+          <Button variant="outlined" onClick={onClose}>
+            {t("cancel")}
+          </Button>
+          <Button
+            variant="contained"
+            id="create-moment"
+            ref={createMomentBtnRef}
+            disabled={isLoading}
+            onClick={onSubmit}
+          >
+            {isLoading && (
+              <CircularProgress color="inherit" size="1rem" style={{ marginRight: "0.5rem" }} />
+            )}
+            {isEditing ? t("save") : t("createMoment")}
+          </Button>
         </Stack>
       </Stack>
-    </>
+    </Stack>
   );
 }

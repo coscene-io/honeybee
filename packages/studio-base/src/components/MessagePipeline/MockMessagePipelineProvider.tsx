@@ -16,7 +16,7 @@
 
 import type { Immutable } from "immer";
 import * as _ from "lodash-es";
-import type { MutableRefObject } from "react";
+import type { RefObject } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import shallowequal from "shallowequal";
 import type { Writable } from "ts-essentials";
@@ -33,6 +33,7 @@ import type {
   AdvertiseOptions,
   MessageEvent,
   PlayerProblem,
+  RealtimeHistoryState,
   PlayerState,
   PlayerStateActiveData,
   PlayerURLState,
@@ -44,9 +45,11 @@ import type {
   TopicStats,
 } from "@foxglove/studio-base/players/types";
 import { PlayerCapabilities, PlayerPresence } from "@foxglove/studio-base/players/types";
+import { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
 import type { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 
 import { ContextInternal } from "./index";
+import { createPresentedTimeStore } from "./presentedTimeStore";
 import type { MessagePipelineInternalState, MessagePipelineStateAction } from "./store";
 import { reducer } from "./store";
 import { makeSubscriptionMemoizer } from "./subscriptions";
@@ -89,13 +92,13 @@ export type MockMessagePipelineProps = {
   urlState?: PlayerURLState;
   close?: () => void;
   reOpen?: () => void;
+  realtimeHistory?: RealtimeHistoryState;
 };
 type MockMessagePipelineState = MessagePipelineInternalState & {
   mockProps: MockMessagePipelineProps;
   dispatch: (
     action:
-      | MessagePipelineStateAction
-      | { type: "set-mock-props"; mockProps: MockMessagePipelineProps },
+      MessagePipelineStateAction | { type: "set-mock-props"; mockProps: MockMessagePipelineProps },
   ) => void;
 };
 
@@ -103,7 +106,7 @@ function getPublicState(
   prevState: MockMessagePipelineState | undefined,
   props: MockMessagePipelineProps,
   dispatch: MockMessagePipelineState["dispatch"],
-  promisesToWaitForRef: MutableRefObject<FramePromise[]>,
+  promisesToWaitForRef: RefObject<FramePromise[]>,
 ): Omit<MessagePipelineInternalState["public"], "messageEventsBySubscriberId"> {
   let startTime = prevState?.public.playerState.activeData?.startTime;
   let currentTime = props.currentTime;
@@ -129,6 +132,7 @@ function getPublicState(
       profile: props.profile,
       problems: props.problems,
       urlState: props.urlState,
+      realtimeHistory: props.realtimeHistory,
       activeData:
         props.noActiveData === true
           ? undefined
@@ -208,7 +212,7 @@ export default function MockMessagePipelineProvider(
   props: React.PropsWithChildren<MockMessagePipelineProps>,
 ): React.ReactElement {
   const promisesToWaitForRef = useRef<FramePromise[]>([]);
-  const startTime = useRef<Time | undefined>();
+  const startTime = useRef<Time | undefined>(undefined);
   let currentTime = props.currentTime;
   if (!currentTime) {
     for (const message of props.messages ?? []) {
@@ -313,6 +317,8 @@ export default function MockMessagePipelineProvider(
       return {
         mockProps,
         player: undefined,
+        diagnostics: new PlaybackDiagnostics(),
+        presentedTimeStore: createPresentedTimeStore(),
         dispatch,
         reset,
         subscriptionMemoizer: makeSubscriptionMemoizer(),

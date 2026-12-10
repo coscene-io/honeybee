@@ -12,6 +12,8 @@ export enum AppSetting {
   TIME_FORMAT = "time.format",
   UPDATES_ENABLED = "updates.enabled",
   LANGUAGE = "language",
+  SHOW_PLAYBACK_DIAGNOSTICS = "playback.showDiagnostics",
+  KEYFRAME_WARNING_SECONDS = "playback.keyframeWarningSeconds",
 
   // ROS
   ROS_PACKAGE_PATH = "ros.ros_package_path",
@@ -23,6 +25,13 @@ export enum AppSetting {
 
   // Experimental features
   SHOW_DEBUG_PANELS = "showDebugPanels",
+
+  // Segmentation: the creation tool a new drawing starts with ("polygon" | "quick").
+  SEGMENTATION_CREATION_TOOL = "segmentation.creationTool",
+  SEGMENTATION_DRAWING_HELP = "segmentation.drawingHelp",
+  // The brush/eraser radius the user last chose, in screen (CSS) pixels; each canvas converts it
+  // to source pixels at its zoom when it first shows the brush.
+  SEGMENTATION_BRUSH_SCREEN_RADIUS = "segmentation.brushScreenRadius",
 
   // Miscellaneous
   HIDE_SIGN_IN_PROMPT = "hideSignInPrompt",
@@ -49,6 +58,8 @@ export enum AppSetting {
   REQUEST_WINDOW = "requestWindow",
   READ_AHEAD_DURATION = "readAheadDuration",
   PLAYBACK_SPILL_CACHE_ENABLED = "playback.spillCacheEnabled",
+  SYNC_PLAYBACK_PIPELINE_ENABLED = "playback.syncVideoPipelineEnabled",
+  VIDEO_H264_HARDWARE_ACCELERATION = "playback.videoH264HardwareAcceleration",
   MANIFEST_STORAGE_SOURCE = "manifestStorageSource",
 
   // Remote Config

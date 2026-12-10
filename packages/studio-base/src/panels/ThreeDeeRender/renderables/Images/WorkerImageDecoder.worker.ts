@@ -7,17 +7,19 @@
 
 import * as Comlink from "@coscene-io/comlink";
 
-import { H264, H265, type QueuedVideoFrame, VideoPlayer } from "@foxglove/den/video";
+import {
+  H264,
+  H265,
+  type QueuedVideoFrame,
+  type StreamChunkCallbacks,
+  VideoPlayer,
+} from "@foxglove/den/video";
 import Logger from "@foxglove/log";
 import { isLessThan, Time, toMicroSec, toNanoSec } from "@foxglove/rostime";
 
 import type { CompressedVideo } from "./ImageTypes";
 
 const log = Logger.getLogger(__filename);
-const TARGET_FRAME_TIMEOUT_MS = 1000;
-const ANY_FRAME_TIMEOUT_MS = 2000;
-// Playback decoders can output reordered frames only after later packets arrive.
-const PLAYBACK_FRAME_TIMEOUT_MS = 5000;
 
 let videoPlayer: VideoPlayer | undefined;
 let initPromise: Promise<void> | undefined;
@@ -27,17 +29,32 @@ let activeBatchAbort: (() => void) | undefined;
 let streamBaseTimestampMicros: number | undefined;
 let lastQueuedTimestampMicros: number | undefined;
 let pendingTargetFrame: PendingTargetFrame | undefined;
+let streamPort: MessagePort | undefined;
+let streamEpoch = 0;
+let streamResetGeneration = 0;
+let lastStreamFrameSeq = -1;
+let streamErrorReportedInSubmit = false;
+let streamListenersAttachedPlayer: VideoPlayer | undefined;
+let streamSubmitChain: Promise<void> = Promise.resolve();
+
+export type VideoFrameMetadata = {
+  type: "key" | "delta";
+  mayNeedRewrite: boolean;
+};
 
 export type DecodeVideoFrameInput = {
   frame: CompressedVideo;
   receiveTime: bigint;
+  frameInfo?: VideoFrameMetadata;
 };
 
 export type DecodeVideoFramesArgs = {
-  frames: DecodeVideoFrameInput[];
+  frames: readonly DecodeVideoFrameInput[];
   requestId: number;
-  targetFrameTimeoutMs?: number;
+  targetFrameTimeoutMs: number;
   anyFrameTimeoutMs?: number;
+  retainLateTarget?: boolean;
+  h264HardwareAcceleration?: HardwareAcceleration;
 };
 
 export type DecodeVideoFramesResult =
@@ -47,6 +64,7 @@ export type DecodeVideoFramesResult =
       frame: VideoFrame;
       originalTimestamp: bigint;
       receiveTime: bigint;
+      batchIndex?: number;
     }
   | {
       type: "Timeout" | "Aborted" | "FrameOutOfOrder";
@@ -55,6 +73,7 @@ export type DecodeVideoFramesResult =
 
 export type AwaitTargetFrameArgs = {
   requestId: number;
+  timeoutMs: number;
 };
 
 export type AwaitTargetFrameResult =
@@ -64,13 +83,54 @@ export type AwaitTargetFrameResult =
       frame: VideoFrame;
       originalTimestamp: bigint;
       receiveTime: bigint;
+      batchIndex?: number;
     }
   | { type: "Aborted"; requestId: number };
+
+export type StreamVideoChunkInput = {
+  frame: CompressedVideo;
+  receiveTimeNs: bigint;
+  frameSeq: number;
+  retainOutput: boolean;
+  frameInfo?: VideoFrameMetadata;
+};
+
+export type SubmitStreamChunksArgs = {
+  epoch: number;
+  chunks: readonly StreamVideoChunkInput[];
+  h264HardwareAcceleration?: HardwareAcceleration;
+};
+
+export type WorkerStreamOutMessage =
+  | {
+      type: "decoded-frame";
+      epoch: number;
+      frameSeq: number;
+      receiveTimeNs: bigint;
+      originalTimestampNs: bigint;
+      frame: VideoFrame;
+      submittedAtMs: number;
+      decodedAtMs: number;
+      decodeQueueSize: number;
+    }
+  | {
+      type: "progress";
+      epoch: number;
+      lastCompletedFrameSeq: number;
+      decodeQueueSize: number;
+    }
+  | {
+      type: "decoder-error" | "out-of-order" | "codec-reclaimed";
+      epoch: number;
+      frameSeq: number;
+      message: string;
+    };
 
 type DecodedVideoFrameResult = {
   frame: VideoFrame;
   originalTimestamp: bigint;
   receiveTime: bigint;
+  batchIndex: number;
 };
 
 type PendingTargetFrame = {
@@ -79,6 +139,7 @@ type PendingTargetFrame = {
   receiveTime: bigint;
   retainedFrame?: DecodedVideoFrameResult;
   resolve?: (result: AwaitTargetFrameResult) => void;
+  cleanup?: () => void;
 };
 
 type DecodeBatchState = {
@@ -86,9 +147,164 @@ type DecodeBatchState = {
   finished: boolean;
 };
 
+type StreamChunkMeta = {
+  epoch: number;
+  resetGeneration: number;
+  frameSeq: number;
+  receiveTimeNs: bigint;
+  originalTimestampNs: bigint;
+  submittedAtMs: number;
+};
+
+function isCodecReclaimedError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error != undefined &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "QuotaExceededError"
+  );
+}
+
+function wasStreamErrorReportedInSubmit(): boolean {
+  return streamErrorReportedInSubmit;
+}
+
+const STREAM_CHUNK_CALLBACKS: StreamChunkCallbacks<StreamChunkMeta> = {
+  onOutput: ({ frame: decodedFrame, metadata, decodeQueueSize }) => {
+    if (
+      metadata.epoch !== streamEpoch ||
+      metadata.resetGeneration !== streamResetGeneration ||
+      streamPort == undefined
+    ) {
+      decodedFrame.close();
+      return;
+    }
+    postStreamMessage(
+      {
+        type: "decoded-frame",
+        epoch: metadata.epoch,
+        frameSeq: metadata.frameSeq,
+        receiveTimeNs: metadata.receiveTimeNs,
+        originalTimestampNs: metadata.originalTimestampNs,
+        frame: decodedFrame,
+        submittedAtMs: metadata.submittedAtMs,
+        decodedAtMs: performance.now(),
+        decodeQueueSize,
+      },
+      [decodedFrame],
+    );
+  },
+  onProgress: ({ metadata, decodeQueueSize }) => {
+    if (
+      metadata.epoch !== streamEpoch ||
+      metadata.resetGeneration !== streamResetGeneration ||
+      streamPort == undefined
+    ) {
+      return;
+    }
+    postStreamMessage({
+      type: "progress",
+      epoch: metadata.epoch,
+      lastCompletedFrameSeq: metadata.frameSeq,
+      decodeQueueSize,
+    });
+  },
+};
+
 function getVideoPlayer(): VideoPlayer {
   videoPlayer ??= new VideoPlayer();
   return videoPlayer;
+}
+
+function postStreamMessage(message: WorkerStreamOutMessage, transfer?: Transferable[]): void {
+  if (streamPort == undefined) {
+    if (message.type === "decoded-frame") {
+      message.frame.close();
+    }
+    return;
+  }
+  if (transfer != undefined && transfer.length > 0) {
+    streamPort.postMessage(message, transfer);
+  } else {
+    streamPort.postMessage(message);
+  }
+}
+
+function handleStreamDecoderError(error: Error): void {
+  // Legacy batch path (or retained late-target wait) attaches its own error listener while active.
+  if (activeBatchAbort != undefined || pendingTargetFrame != undefined || streamPort == undefined) {
+    return;
+  }
+  log.error(error);
+  streamErrorReportedInSubmit = true;
+  streamResetGeneration++;
+  const epoch = streamEpoch;
+  const frameSeq = lastStreamFrameSeq;
+  initPromise = undefined;
+  lastDecodeTime = { sec: 0, nsec: 0 };
+  streamBaseTimestampMicros = undefined;
+  videoPlayer?.resetStream();
+  postStreamMessage({
+    type: "decoder-error",
+    epoch,
+    frameSeq,
+    message: error.message,
+  });
+}
+
+function handleStreamCodecReclaimed(error: Error): void {
+  if (activeBatchAbort != undefined || pendingTargetFrame != undefined || streamPort == undefined) {
+    return;
+  }
+  log.warn(`Hardware video codec reclaimed: ${error.message}`);
+  streamErrorReportedInSubmit = true;
+  streamResetGeneration++;
+  const epoch = streamEpoch;
+  const frameSeq = lastStreamFrameSeq;
+  initPromise = undefined;
+  lastDecodeTime = { sec: 0, nsec: 0 };
+  streamBaseTimestampMicros = undefined;
+  videoPlayer?.recreateDecoder({ preserveConfig: true });
+  postStreamMessage({
+    type: "codec-reclaimed",
+    epoch,
+    frameSeq,
+    message: error.message,
+  });
+}
+
+function ensureStreamListeners(player: VideoPlayer): void {
+  if (streamListenersAttachedPlayer === player) {
+    return;
+  }
+  streamListenersAttachedPlayer?.off("error", handleStreamDecoderError);
+  streamListenersAttachedPlayer?.off("codecReclaimed", handleStreamCodecReclaimed);
+  player.on("error", handleStreamDecoderError);
+  player.on("codecReclaimed", handleStreamCodecReclaimed);
+  streamListenersAttachedPlayer = player;
+}
+
+function countSharedBuffers(
+  entries: readonly { frame: CompressedVideo }[],
+): Map<ArrayBufferLike, number> {
+  const counts = new Map<ArrayBufferLike, number>();
+  for (const entry of entries) {
+    const buffer = entry.frame.data.buffer;
+    counts.set(buffer, (counts.get(buffer) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function isSoleOwnedFullArrayBuffer(
+  data: Uint8Array,
+  bufferCounts: ReadonlyMap<ArrayBufferLike, number>,
+): boolean {
+  return (
+    data.buffer instanceof ArrayBuffer &&
+    data.byteOffset === 0 &&
+    data.byteLength === data.buffer.byteLength &&
+    bufferCounts.get(data.buffer) === 1
+  );
 }
 
 /**
@@ -102,7 +318,6 @@ function resetVideoPlayerForDisorder(): void {
   initPromise = undefined;
   lastDecodeTime = { sec: 0, nsec: 0 };
   streamBaseTimestampMicros = undefined;
-  lastQueuedTimestampMicros = undefined;
 }
 
 function closeDecodedVideoFrameResult(result: DecodedVideoFrameResult | undefined): void {
@@ -115,16 +330,29 @@ function abortPendingTargetFrame(): void {
     return;
   }
   pendingTargetFrame = undefined;
+  pending.cleanup?.();
   closeDecodedVideoFrameResult(pending.retainedFrame);
   pending.resolve?.({ type: "Aborted", requestId: pending.requestId });
+}
+
+function completePendingTargetFrame(requestId: number): void {
+  const pending = pendingTargetFrame;
+  if (pending?.requestId !== requestId) {
+    return;
+  }
+  pendingTargetFrame = undefined;
+  pending.cleanup?.();
+  closeDecodedVideoFrameResult(pending.retainedFrame);
 }
 
 function retainOrResolveTargetFrame(
   requestId: number,
   decodedFrame: DecodedVideoFrameResult,
+  options: { isTarget: boolean },
 ): boolean {
   const pending = pendingTargetFrame;
   if (
+    !options.isTarget ||
     pending?.requestId !== requestId ||
     pending.originalTimestamp !== decodedFrame.originalTimestamp ||
     pending.receiveTime !== decodedFrame.receiveTime
@@ -134,6 +362,7 @@ function retainOrResolveTargetFrame(
 
   if (pending.resolve != undefined) {
     pendingTargetFrame = undefined;
+    pending.cleanup?.();
     pending.resolve(
       Comlink.transfer({ type: "TargetFrame", requestId, ...decodedFrame }, [decodedFrame.frame]),
     );
@@ -148,6 +377,7 @@ async function ensureInitialized(
   player: VideoPlayer,
   frame: CompressedVideo,
   chunkType: "key" | "delta",
+  h264HardwareAcceleration?: HardwareAcceleration,
 ): Promise<boolean> {
   if (player.isInitialized()) {
     return true;
@@ -163,93 +393,43 @@ async function ensureInitialized(
     return false;
   }
 
-  initPromise = player.init(decoderConfig).finally(() => {
+  // Keep HEVC on "prefer-hardware"; allow optional A/B override for H.264.
+  const initOptions =
+    frame.format === "h264" && h264HardwareAcceleration != undefined
+      ? { hardwareAcceleration: h264HardwareAcceleration }
+      : undefined;
+
+  initPromise = (
+    initOptions != undefined ? player.init(decoderConfig, initOptions) : player.init(decoderConfig)
+  ).finally(() => {
     initPromise = undefined;
   });
   await initPromise;
   return player.isInitialized();
 }
 
-async function decodeVideoFrame(
-  entry: DecodeVideoFrameInput,
-): Promise<DecodedVideoFrameResult | undefined> {
-  abortPendingTargetFrame();
-
-  const frame = entry.frame;
-  if (isLessThan(frame.timestamp, lastDecodeTime)) {
-    resetVideoPlayerForDisorder();
-  }
-  lastDecodeTime = frame.timestamp;
-
-  const player = getVideoPlayer();
-  const frameInfo = getVideoFrameInfo(frame);
-  if (frameInfo == undefined) {
-    return undefined;
-  }
-
-  if (!(await ensureInitialized(player, frame, frameInfo.type))) {
-    return undefined;
-  }
-
-  streamBaseTimestampMicros ??= toMicroSec(frame.timestamp);
-  let timestampMicros = toMicroSec(frame.timestamp) - streamBaseTimestampMicros;
-  if (timestampMicros < 0) {
-    resetVideoPlayerForDisorder();
-    return undefined;
-  }
-
-  if (lastQueuedTimestampMicros != undefined && timestampMicros <= lastQueuedTimestampMicros) {
-    timestampMicros = lastQueuedTimestampMicros + 1;
-  }
-  lastQueuedTimestampMicros = timestampMicros;
-
-  const frameData =
-    frame.format === "h264" && frameInfo.mayNeedRewrite
-      ? (H264.RewriteForLowLatencyDecoding(frame.data) ?? frame.data)
-      : frame.data;
-
-  const decodedFrame = await player.decodeAndWaitForFrame(
-    frameData,
-    timestampMicros,
-    frameInfo.type,
-    PLAYBACK_FRAME_TIMEOUT_MS,
-  );
-  if (decodedFrame == undefined) {
-    return undefined;
-  }
-
-  const result = {
-    frame: decodedFrame,
-    originalTimestamp: toNanoSec(frame.timestamp),
-    receiveTime: entry.receiveTime,
-  };
-  return Comlink.transfer(result, [decodedFrame]);
-}
-
-function getLatestVideoFrame(): DecodedVideoFrameResult | undefined {
-  return undefined;
-}
-
 async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVideoFramesResult> {
-  abortPendingTargetFrame();
-
-  const {
-    frames,
-    requestId,
-    targetFrameTimeoutMs = TARGET_FRAME_TIMEOUT_MS,
-    anyFrameTimeoutMs = ANY_FRAME_TIMEOUT_MS,
-  } = args;
-  if (frames.length === 0) {
-    return { type: "Timeout", requestId };
+  const { frames, requestId, targetFrameTimeoutMs, anyFrameTimeoutMs, h264HardwareAcceleration } =
+    args;
+  if (activeBatchAbort != undefined) {
+    throw new Error("Cannot decode a new video batch while another batch is in progress");
   }
+  if (frames.length === 0) {
+    throw new Error("Cannot decode an empty video batch");
+  }
+  if (anyFrameTimeoutMs != undefined && anyFrameTimeoutMs < targetFrameTimeoutMs) {
+    throw new Error("anyFrameTimeoutMs must be greater than or equal to targetFrameTimeoutMs");
+  }
+  abortPendingTargetFrame();
 
   const batchState: DecodeBatchState = { aborted: false, finished: false };
+  const drainAbortController = new AbortController();
   let finishBatch: ((result: DecodeVideoFramesResult) => void) | undefined;
   const abortThisBatch = () => {
     batchState.aborted = true;
+    drainAbortController.abort();
     videoPlayer?.resetForSeek();
     streamBaseTimestampMicros = undefined;
-    lastQueuedTimestampMicros = undefined;
     abortPendingTargetFrame();
     finishBatch?.({ type: "Aborted", requestId });
   };
@@ -257,12 +437,20 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
 
   try {
     const player = getVideoPlayer();
+    player.discardQueuedFramesExcept();
+    const bufferCounts = countSharedBuffers(frames);
     const queuedFrames: Array<
-      QueuedVideoFrame<{ originalTimestamp: bigint; receiveTime: bigint }>
+      QueuedVideoFrame<{
+        originalTimestamp: bigint;
+        receiveTime: bigint;
+        batchIndex: number;
+        isTarget: boolean;
+      }>
     > = [];
     let previousBatchFrameTime: Time | undefined;
 
-    for (const entry of frames) {
+    for (let batchIndex = 0; batchIndex < frames.length; batchIndex++) {
+      const entry = frames[batchIndex]!;
       if (isBatchAborted(batchState)) {
         return { type: "Aborted", requestId };
       }
@@ -280,20 +468,33 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
       // Detect out-of-order frames (e.g., from seek backwards or GOP replay).
       if (isLessThan(frame.timestamp, lastDecodeTime)) {
         resetVideoPlayerForDisorder();
+        return { type: "FrameOutOfOrder", requestId };
       }
       lastDecodeTime = frame.timestamp;
 
-      const frameInfo = getVideoFrameInfo(frame);
+      const frameInfo = entry.frameInfo ?? getVideoFrameInfo(frame);
       if (frameInfo == undefined) {
         continue;
       }
 
-      if (!(await ensureInitialized(player, frame, frameInfo.type))) {
-        continue;
+      if (!player.isInitialized()) {
+        const initialized = await ensureInitialized(
+          player,
+          frame,
+          frameInfo.type,
+          h264HardwareAcceleration,
+        );
+        if (isBatchAborted(batchState)) {
+          return { type: "Aborted", requestId };
+        }
+        if (!initialized) {
+          continue;
+        }
       }
 
-      streamBaseTimestampMicros ??= toMicroSec(frame.timestamp);
-      let timestampMicros = toMicroSec(frame.timestamp) - streamBaseTimestampMicros;
+      const frameTimestampMicros = toMicroSec(frame.timestamp);
+      streamBaseTimestampMicros ??= frameTimestampMicros - (lastQueuedTimestampMicros ?? -1) - 1;
+      let timestampMicros = Math.trunc(frameTimestampMicros - streamBaseTimestampMicros);
       if (timestampMicros < 0) {
         resetVideoPlayerForDisorder();
         return { type: "FrameOutOfOrder", requestId };
@@ -304,26 +505,35 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
       }
       lastQueuedTimestampMicros = timestampMicros;
 
-      const frameData =
+      const rewritten =
         frame.format === "h264" && frameInfo.mayNeedRewrite
-          ? (H264.RewriteForLowLatencyDecoding(frame.data) ?? frame.data)
-          : frame.data;
+          ? H264.RewriteForLowLatencyDecoding(frame.data)
+          : undefined;
+      const frameData = rewritten ?? frame.data;
+      const transferable =
+        rewritten != undefined || isSoleOwnedFullArrayBuffer(frame.data, bufferCounts);
 
       queuedFrames.push({
         data: frameData,
         timestampMicros,
         type: frameInfo.type,
+        transferable,
         metadata: {
           originalTimestamp: toNanoSec(frame.timestamp),
           receiveTime: entry.receiveTime,
+          batchIndex,
+          isTarget: false,
         },
       });
     }
 
     if (queuedFrames.length === 0) {
-      return { type: "Timeout", requestId };
+      // No target was submitted, so there cannot be a late frame to await. Report a terminal
+      // abort instead of a timeout so callers may retry this target after decoder recovery.
+      return { type: "Aborted", requestId };
     }
 
+    queuedFrames[queuedFrames.length - 1]!.metadata.isTarget = true;
     const targetOriginalTimestamp =
       queuedFrames[queuedFrames.length - 1]!.metadata.originalTimestamp;
     const targetReceiveTime = queuedFrames[queuedFrames.length - 1]!.metadata.receiveTime;
@@ -337,8 +547,10 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
           frame: VideoFrame;
           originalTimestamp: bigint;
           receiveTime: bigint;
+          batchIndex: number;
         }
       | undefined;
+    let targetDecoded = false;
     let targetTimedOut = false;
     let targetTimer: ReturnType<typeof setTimeout> | undefined;
     let anyFrameTimer: ReturnType<typeof setTimeout> | undefined;
@@ -359,14 +571,16 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
       }
     };
 
-    const result = await new Promise<DecodeVideoFramesResult>((resolve) => {
-      const finish = (resultToResolve: DecodeVideoFramesResult) => {
+    let finish!: (result: DecodeVideoFramesResult) => void;
+    const resultPromise = new Promise<DecodeVideoFramesResult>((resolve) => {
+      finish = (resultToResolve) => {
         if (batchState.finished) {
           closeDecodeResultFrame(resultToResolve);
           return;
         }
         batchState.finished = true;
         clearTimers();
+        drainAbortController.abort();
         finishBatch = undefined;
         if (
           resultToResolve.type !== "TargetFrame" &&
@@ -378,79 +592,136 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
         }
         resolve(resultToResolve);
       };
+    });
+    finishBatch = (result) => {
+      finish(result);
+    };
 
-      finishBatch = finish;
-      const handleDecodedFrame = (decodedFrame: {
-        frame: VideoFrame;
-        metadata: { originalTimestamp: bigint; receiveTime: bigint };
-      }) => {
-        if (batchState.finished || batchState.aborted) {
-          if (
-            !retainOrResolveTargetFrame(requestId, {
+    const handleDecodedFrame = (decodedFrame: {
+      frame: VideoFrame;
+      metadata: {
+        originalTimestamp: bigint;
+        receiveTime: bigint;
+        batchIndex: number;
+        isTarget: boolean;
+      };
+    }) => {
+      if (batchState.finished || batchState.aborted) {
+        if (
+          args.retainLateTarget !== true ||
+          !retainOrResolveTargetFrame(
+            requestId,
+            {
               frame: decodedFrame.frame,
               ...decodedFrame.metadata,
-            })
-          ) {
-            decodedFrame.frame.close();
-          }
-          return;
-        }
-
-        closeLatestFrame();
-        latestFrame = { frame: decodedFrame.frame, ...decodedFrame.metadata };
-
-        if (
-          decodedFrame.metadata.originalTimestamp === targetOriginalTimestamp &&
-          decodedFrame.metadata.receiveTime === targetReceiveTime
+            },
+            { isTarget: decodedFrame.metadata.isTarget },
+          )
         ) {
-          pendingTargetFrame = undefined;
-          finish({ type: "TargetFrame", requestId, ...latestFrame });
-          return;
+          decodedFrame.frame.close();
         }
-
-        if (targetTimedOut) {
-          finish({
-            type: "IntermediateFrame",
-            requestId,
-            ...latestFrame,
-          });
-        }
-      };
-
-      try {
-        player.queueFrames(queuedFrames, handleDecodedFrame);
-      } catch (err: unknown) {
-        log.error(err);
-        finish({ type: "Timeout", requestId });
+        return;
       }
 
-      targetTimer = setTimeout(() => {
-        targetTimer = undefined;
-        targetTimedOut = true;
-        if (latestFrame != undefined) {
-          finish({
-            type: "IntermediateFrame",
-            requestId,
-            ...latestFrame,
-          });
-        } else if (anyFrameTimer == undefined) {
-          finish({ type: "Timeout", requestId });
-        }
-      }, targetFrameTimeoutMs);
+      const isTarget = decodedFrame.metadata.isTarget;
+      if (targetDecoded && !isTarget) {
+        decodedFrame.frame.close();
+        return;
+      }
 
+      closeLatestFrame();
+      latestFrame = { frame: decodedFrame.frame, ...decodedFrame.metadata };
+      targetDecoded = isTarget;
+
+      if (isTarget) {
+        // Complete immediately once the target frame arrives rather than waiting on queue drain.
+        completePendingTargetFrame(requestId);
+        finish({ type: "TargetFrame", requestId, ...latestFrame });
+      } else if (targetTimedOut) {
+        finish({ type: "IntermediateFrame", requestId, ...latestFrame });
+      }
+    };
+
+    const handleDecoderError = (error: Error): void => {
+      if (pendingTargetFrame?.requestId !== requestId) {
+        return;
+      }
+
+      log.error(error);
+      batchState.aborted = true;
+      drainAbortController.abort();
+      // queueFrames() can settle before WebCodecs reports its terminal error. Reset the local
+      // continuity state as well as aborting the one possible late-target waiter. This is also
+      // safe while queueFrames() is unwinding; VideoPlayer's reset is idempotent for the batch.
+      player.resetForSeek();
+      initPromise = undefined;
+      lastDecodeTime = { sec: 0, nsec: 0 };
+      streamBaseTimestampMicros = undefined;
+      abortPendingTargetFrame();
+      if (!batchState.finished) {
+        finish({ type: "Aborted", requestId });
+      }
+    };
+    player.on("error", handleDecoderError);
+    player.on("codecReclaimed", handleDecoderError);
+    pendingTargetFrame.cleanup = () => {
+      player.off("error", handleDecoderError);
+      player.off("codecReclaimed", handleDecoderError);
+    };
+
+    // Anchor submission deadlines BEFORE awaiting queueFrames() so a stalled decode queue
+    // cannot hang indefinitely before timers even start. Soft timeouts never reset the decoder.
+    const maxTimeoutMs = anyFrameTimeoutMs ?? targetFrameTimeoutMs;
+    const drainDeadlineMs = performance.now() + maxTimeoutMs;
+
+    targetTimer = setTimeout(() => {
+      targetTimer = undefined;
+      targetTimedOut = true;
+      if (latestFrame != undefined) {
+        finish({ type: "IntermediateFrame", requestId, ...latestFrame });
+      } else if (anyFrameTimer == undefined) {
+        finish({ type: "Timeout", requestId });
+      }
+    }, targetFrameTimeoutMs);
+
+    if (anyFrameTimeoutMs != undefined) {
       anyFrameTimer = setTimeout(() => {
         anyFrameTimer = undefined;
         if (latestFrame != undefined) {
-          finish({
-            type: "IntermediateFrame",
-            requestId,
-            ...latestFrame,
-          });
+          finish({ type: "IntermediateFrame", requestId, ...latestFrame });
         } else {
           finish({ type: "Timeout", requestId });
         }
       }, anyFrameTimeoutMs);
-    });
+    }
+
+    const queuePromise = player
+      .queueFrames(queuedFrames, handleDecodedFrame, {
+        deadlineMs: drainDeadlineMs,
+        signal: drainAbortController.signal,
+      })
+      .catch((err: unknown) => {
+        if (!batchState.aborted && !batchState.finished) {
+          log.error(err);
+          abortPendingTargetFrame();
+          // The target was not retained after a decoder failure. A Timeout would incorrectly
+          // advertise an awaitable late target and cause synchronized callers to consume it.
+          finish({ type: "Aborted", requestId });
+        }
+      });
+
+    const result = await resultPromise;
+    void queuePromise;
+
+    const retainLateTarget =
+      args.retainLateTarget === true &&
+      (result.type === "IntermediateFrame" || result.type === "Timeout");
+    if (!retainLateTarget) {
+      abortPendingTargetFrame();
+    }
+    player.discardQueuedFramesExcept(
+      retainLateTarget ? queuedFrames[queuedFrames.length - 1]!.timestampMicros : undefined,
+    );
 
     if (result.type === "TargetFrame" || result.type === "IntermediateFrame") {
       return Comlink.transfer(result, [result.frame]);
@@ -461,6 +732,189 @@ async function decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVid
       activeBatchAbort = undefined;
     }
   }
+}
+
+function initStreamPort(port: MessagePort): void {
+  if (streamPort != undefined && streamPort !== port) {
+    streamPort.close();
+  }
+  streamPort = port;
+  ensureStreamListeners(getVideoPlayer());
+}
+
+async function submitStreamChunks(args: SubmitStreamChunksArgs): Promise<void> {
+  if (args.chunks.length === 0 || args.epoch < streamEpoch) {
+    return;
+  }
+
+  const enqueuedResetGeneration = streamResetGeneration;
+  const run = streamSubmitChain.then(async () => {
+    await submitStreamChunksSerialized(args, enqueuedResetGeneration);
+  });
+  streamSubmitChain = run.catch((error: unknown) => {
+    log.error(error);
+  });
+  await run;
+}
+
+async function submitStreamChunksSerialized(
+  args: SubmitStreamChunksArgs,
+  enqueuedResetGeneration: number,
+): Promise<void> {
+  const { epoch, chunks, h264HardwareAcceleration } = args;
+  if (epoch < streamEpoch || enqueuedResetGeneration !== streamResetGeneration) {
+    return;
+  }
+  if (epoch > streamEpoch) {
+    streamEpoch = epoch;
+  }
+
+  const player = getVideoPlayer();
+  ensureStreamListeners(player);
+  const bufferCounts = countSharedBuffers(chunks);
+
+  for (const chunk of chunks) {
+    if (epoch !== streamEpoch || enqueuedResetGeneration !== streamResetGeneration) {
+      return;
+    }
+
+    const frame = chunk.frame;
+    if (isLessThan(frame.timestamp, lastDecodeTime)) {
+      resetStream(epoch);
+      postStreamMessage({
+        type: "out-of-order",
+        epoch,
+        frameSeq: chunk.frameSeq,
+        message: "Received out-of-order video frame timestamp",
+      });
+      return;
+    }
+    lastDecodeTime = frame.timestamp;
+
+    const frameInfo = chunk.frameInfo ?? getVideoFrameInfo(frame);
+    if (frameInfo == undefined) {
+      continue;
+    }
+
+    if (!player.isInitialized()) {
+      const initialized = await ensureInitialized(
+        player,
+        frame,
+        frameInfo.type,
+        h264HardwareAcceleration,
+      );
+      if (epoch !== streamEpoch || enqueuedResetGeneration !== streamResetGeneration) {
+        return;
+      }
+      if (!initialized) {
+        continue;
+      }
+    }
+
+    const frameTimestampMicros = toMicroSec(frame.timestamp);
+    streamBaseTimestampMicros ??= frameTimestampMicros - (lastQueuedTimestampMicros ?? -1) - 1;
+    let timestampMicros = Math.trunc(frameTimestampMicros - streamBaseTimestampMicros);
+    if (timestampMicros < 0) {
+      resetStream(epoch);
+      postStreamMessage({
+        type: "out-of-order",
+        epoch,
+        frameSeq: chunk.frameSeq,
+        message: "Video frame timestamp preceded stream base",
+      });
+      return;
+    }
+
+    if (lastQueuedTimestampMicros != undefined && timestampMicros <= lastQueuedTimestampMicros) {
+      timestampMicros = lastQueuedTimestampMicros + 1;
+    }
+    lastQueuedTimestampMicros = timestampMicros;
+
+    const rewritten =
+      frame.format === "h264" && frameInfo.mayNeedRewrite
+        ? H264.RewriteForLowLatencyDecoding(frame.data)
+        : undefined;
+    const frameData = rewritten ?? frame.data;
+    const transferable =
+      rewritten != undefined || isSoleOwnedFullArrayBuffer(frame.data, bufferCounts);
+
+    const submittedAtMs = performance.now();
+    lastStreamFrameSeq = chunk.frameSeq;
+
+    const chunkMeta: StreamChunkMeta = {
+      epoch,
+      resetGeneration: enqueuedResetGeneration,
+      frameSeq: chunk.frameSeq,
+      receiveTimeNs: chunk.receiveTimeNs,
+      originalTimestampNs: toNanoSec(frame.timestamp),
+      submittedAtMs,
+    };
+
+    streamErrorReportedInSubmit = false;
+    try {
+      player.submitStreamChunk(
+        {
+          data: frameData,
+          timestampMicros,
+          type: frameInfo.type,
+          retainOutput: chunk.retainOutput,
+          transferable,
+          metadata: chunkMeta,
+        },
+        STREAM_CHUNK_CALLBACKS,
+      );
+    } catch (error: unknown) {
+      if (
+        wasStreamErrorReportedInSubmit() ||
+        epoch !== streamEpoch ||
+        enqueuedResetGeneration !== streamResetGeneration
+      ) {
+        return;
+      }
+      streamResetGeneration++;
+      initPromise = undefined;
+      lastDecodeTime = { sec: 0, nsec: 0 };
+      streamBaseTimestampMicros = undefined;
+      const isReclaimed = isCodecReclaimedError(error);
+      if (isReclaimed) {
+        videoPlayer?.recreateDecoder({ preserveConfig: true });
+      } else {
+        videoPlayer?.resetStream();
+      }
+      postStreamMessage({
+        type: isReclaimed ? "codec-reclaimed" : "decoder-error",
+        epoch,
+        frameSeq: chunk.frameSeq,
+        message:
+          typeof error === "object" && error != undefined && "message" in error
+            ? String((error as { message?: unknown }).message)
+            : String(error),
+      });
+      return;
+    }
+  }
+}
+
+function resetStream(epoch: number): void {
+  if (epoch > streamEpoch) {
+    streamEpoch = epoch;
+  }
+  streamResetGeneration++;
+  videoPlayer?.resetStream();
+  initPromise = undefined;
+  lastDecodeTime = { sec: 0, nsec: 0 };
+  streamBaseTimestampMicros = undefined;
+}
+
+function recreateDecoder(epoch: number): void {
+  if (epoch > streamEpoch) {
+    streamEpoch = epoch;
+  }
+  streamResetGeneration++;
+  videoPlayer?.recreateDecoder();
+  initPromise = undefined;
+  lastDecodeTime = { sec: 0, nsec: 0 };
+  streamBaseTimestampMicros = undefined;
 }
 
 function isBatchAborted(batchState: { aborted: boolean }): boolean {
@@ -476,19 +930,26 @@ async function awaitTargetFrame(args: AwaitTargetFrameArgs): Promise<AwaitTarget
   const retainedFrame = pending.retainedFrame;
   if (retainedFrame != undefined) {
     pendingTargetFrame = undefined;
+    pending.cleanup?.();
     return Comlink.transfer({ type: "TargetFrame", requestId: args.requestId, ...retainedFrame }, [
       retainedFrame.frame,
     ]);
   }
 
   return await new Promise<AwaitTargetFrameResult>((resolve) => {
+    const previousCleanup = pending.cleanup;
+    const timeout = setTimeout(() => {
+      abortPendingTargetFrame();
+    }, args.timeoutMs);
+    pending.cleanup = () => {
+      clearTimeout(timeout);
+      previousCleanup?.();
+    };
     pending.resolve = resolve;
   });
 }
 
-function getVideoFrameInfo(
-  frame: CompressedVideo,
-): { type: "key" | "delta"; mayNeedRewrite: boolean } | undefined {
+function getVideoFrameInfo(frame: CompressedVideo): VideoFrameMetadata | undefined {
   switch (frame.format) {
     case "h264": {
       const info = H264.GetFrameInfo(frame.data);
@@ -497,8 +958,13 @@ function getVideoFrameInfo(
         mayNeedRewrite: info.mayNeedRewrite,
       };
     }
-    case "h265":
-      return { type: H265.IsKeyframe(frame.data) ? "key" : "delta", mayNeedRewrite: false };
+    case "h265": {
+      const info = H265.GetFrameInfo(frame.data);
+      return {
+        type: info.isKeyFrame ? "key" : "delta",
+        mayNeedRewrite: info.mayNeedRewrite,
+      };
+    }
     default:
       return undefined;
   }
@@ -516,14 +982,17 @@ function getDecoderConfig(frame: CompressedVideo): VideoDecoderConfig | undefine
 }
 
 function resetVideoDecoder(): void {
-  activeBatchAbort?.();
+  const abortActiveBatch = activeBatchAbort;
   activeBatchAbort = undefined;
-  abortPendingTargetFrame();
-  videoPlayer?.resetForSeek();
+  if (abortActiveBatch != undefined) {
+    abortActiveBatch();
+  } else {
+    abortPendingTargetFrame();
+    videoPlayer?.resetForSeek();
+  }
   initPromise = undefined;
   lastDecodeTime = { sec: 0, nsec: 0 };
   streamBaseTimestampMicros = undefined;
-  lastQueuedTimestampMicros = undefined;
 }
 
 function closeDecodeResultFrame(result: DecodeVideoFramesResult): void {
@@ -533,10 +1002,17 @@ function closeDecodeResultFrame(result: DecodeVideoFramesResult): void {
 }
 
 export const service = {
-  decodeVideoFrame,
-  getLatestVideoFrame,
   decodeVideoFrames,
   awaitTargetFrame,
+  cancelTargetFrame: (requestId: number): void => {
+    if (pendingTargetFrame?.requestId === requestId) {
+      abortPendingTargetFrame();
+    }
+  },
   resetVideoDecoder,
+  initStreamPort,
+  submitStreamChunks,
+  resetStream,
+  recreateDecoder,
 };
 Comlink.expose(service);

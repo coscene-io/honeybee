@@ -12,7 +12,7 @@ import {
   EnumValue,
 } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { Autocomplete, TextField, Chip } from "@mui/material";
-import _orderBy from "lodash/orderBy";
+import _orderBy from "lodash-es/orderBy";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -63,11 +63,16 @@ export function CustomFieldEnumEditor({
         disableClearable={allowClear === false}
         disableCloseOnSelect={true}
         onChange={(_, newValue) => {
-          customFieldValue.value = {
-            case: "enums",
-            value: create(EnumValueSchema, { ids: newValue.map((v) => v.value) }),
-          };
-          onChange(customFieldValue);
+          onChange({
+            ...customFieldValue,
+            value:
+              newValue.length > 0
+                ? {
+                    case: "enums",
+                    value: create(EnumValueSchema, { ids: newValue.map((v) => v.value) }),
+                  }
+                : { case: undefined },
+          });
         }}
         options={options}
         getOptionLabel={(option) => option.keyword}
@@ -95,8 +100,10 @@ export function CustomFieldEnumEditor({
             variant="filled"
             placeholder={value.length > 0 ? undefined : property.description || t("pleaseSelect")}
             slotProps={{
+              ...params.slotProps,
+
               htmlInput: {
-                ...params.inputProps,
+                ...params.slotProps.htmlInput,
                 "aria-label": property.description || t("pleaseSelect"),
               },
             }}
@@ -111,13 +118,12 @@ export function CustomFieldEnumEditor({
       size="small"
       disableClearable={allowClear === false}
       onChange={(_, newValue) => {
-        if (newValue) {
-          customFieldValue.value = {
-            case: "enums",
-            value: create(EnumValueSchema, { id: newValue.value }),
-          };
-          onChange(customFieldValue);
-        }
+        onChange({
+          ...customFieldValue,
+          value: newValue
+            ? { case: "enums", value: create(EnumValueSchema, { id: newValue.value }) }
+            : { case: undefined },
+        });
       }}
       options={options}
       getOptionLabel={(option) => option.keyword}
@@ -127,7 +133,7 @@ export function CustomFieldEnumEditor({
           (option) =>
             customFieldValue.value.case === "enums" &&
             option.value === customFieldValue.value.value.id,
-        ) ?? undefined
+        ) ?? ReactNull
       }
       disabled={disabled}
       noOptionsText={t("noMatchingItemsFound")}
@@ -138,8 +144,10 @@ export function CustomFieldEnumEditor({
           variant="filled"
           placeholder={property?.description ?? t("pleaseSelect")}
           slotProps={{
+            ...params.slotProps,
+
             htmlInput: {
-              ...params.inputProps,
+              ...params.slotProps.htmlInput,
               "aria-label": property?.description ?? t("pleaseSelect"),
             },
           }}

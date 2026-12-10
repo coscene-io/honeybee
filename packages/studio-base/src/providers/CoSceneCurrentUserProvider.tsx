@@ -15,21 +15,66 @@ import {
   OrganizationRoleWeight,
   ProjectRoleEnum,
   ProjectRoleWeight,
+  User,
   UserStore,
 } from "@foxglove/studio-base/context/CoSceneCurrentUserContext";
+import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
+import {
+  getDesktopSession,
+  subscribeDesktopSession,
+} from "@foxglove/studio-base/util/desktopSession";
+
+function getLoginStatus(): UserStore["loginStatus"] {
+  const desktop = getDesktopSession();
+  if (desktop != undefined) {
+    return desktop.credential ? "alreadyLogin" : "notLogin";
+  }
+  const session = getBrowserSession();
+  if (session != undefined) {
+    return session.credential && session.getStatus() === "current" ? "alreadyLogin" : "notLogin";
+  }
+  return localStorage.getItem("coScene_org_jwt") != undefined ? "alreadyLogin" : "notLogin";
+}
+
+type PersistedUserStore = Pick<UserStore, "role"> & {
+  user: (Omit<User, "avatarUrl"> & { avatarUrl?: string }) | undefined;
+};
+
+function mergePersistedUserStore(persistedState: unknown, currentState: UserStore): UserStore {
+  // Active sessions verify their identity before initializing protected data. Shared cached
+  // profile and permission data can belong to the account that a peer just replaced.
+  if (getBrowserSession() != undefined || getDesktopSession() != undefined) {
+    return currentState;
+  }
+  if (persistedState == undefined || typeof persistedState !== "object") {
+    return currentState;
+  }
+
+  const persistedUserStore = persistedState as Partial<PersistedUserStore>;
+  return {
+    ...currentState,
+    ...(persistedUserStore.user != undefined
+      ? {
+          user: {
+            ...persistedUserStore.user,
+            avatarUrl: persistedUserStore.user.avatarUrl ?? "",
+          },
+        }
+      : {}),
+    ...(persistedUserStore.role != undefined ? { role: persistedUserStore.role } : {}),
+  };
+}
 
 function createCurrentUserStore() {
-  const authToken = localStorage.getItem("coScene_org_jwt");
-
   return createStore<UserStore>()(
-    persist(
+    persist<UserStore, [], [], PersistedUserStore>(
       (set) => ({
         user: undefined,
         role: {
           organizationRole: OrganizationRoleWeight[OrganizationRoleEnum.ORGANIZATION_READER],
           projectRole: ProjectRoleWeight[ProjectRoleEnum.ANONYMOUS_USER],
         },
-        loginStatus: authToken != undefined ? "alreadyLogin" : "notLogin",
+        loginStatus: getLoginStatus(),
         setUser: (user) => {
           set({ user });
         },
@@ -53,10 +98,12 @@ function createCurrentUserStore() {
         storage: createJSONStorage(() => localStorage), // 使用 localStorage
         // 可选：只持久化特定字段
         partialize: (state) => ({
-          user: { ...state.user, avatarUrl: undefined },
+          user: state.user == undefined ? undefined : { ...state.user, avatarUrl: undefined },
           role: state.role,
-          loginStatus: state.loginStatus,
         }),
+        // loginStatus is derived from coScene_org_jwt. Ignore the legacy persisted value so a
+        // stale user-storage entry cannot override the token state during hydration.
+        merge: mergePersistedUserStore,
       },
     ),
   );
@@ -69,12 +116,20 @@ export default function CoSceneCurrentUserProvider({
   const [store] = useState(createCurrentUserStore);
 
   useEffect(() => {
-    const authToken = localStorage.getItem("coScene_org_jwt");
-    if (authToken != undefined) {
-      store.setState({ loginStatus: "alreadyLogin" });
-    } else {
-      store.setState({ loginStatus: "notLogin" });
+    const syncLoginStatus = () => {
+      store.setState({ loginStatus: getLoginStatus() });
+    };
+    syncLoginStatus();
+    if (getDesktopSession() != undefined) {
+      return subscribeDesktopSession(() => {
+        store.setState({
+          loginStatus: getLoginStatus(),
+          user: undefined,
+          role: { organizationRole: 0, projectRole: 0 },
+        });
+      });
     }
+    return getBrowserSession()?.subscribe(syncLoginStatus);
   }, [loginStatusKey, store]);
 
   return (

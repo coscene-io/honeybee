@@ -15,6 +15,8 @@ import { subtract, toSec, Time, fromNanoSec, compare } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
   useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import {
@@ -95,7 +97,7 @@ function positionBag({
   return {
     startTime: bagFileStartTime,
     endTime: bagFileEndTime,
-    secondsSinceStart: startTimeInSeconds - startSecs,
+    secondsSinceStart: toSec(subtract(bagFileStartTime, startTime)),
     fileType: ghostModeFileType,
     startPosition,
     endPosition,
@@ -114,7 +116,6 @@ const selectSetCurrentRecordBagFiles = (state: CoScenePlaylistStore) => state.se
 const selectUrlState = (ctx: MessagePipelineContext) => ctx.playerState.urlState;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
 const selectSeek = (ctx: MessagePipelineContext) => ctx.seekPlayback;
 
 const selectSetBagsAtHoverValue = (store: TimelineInteractionStateStore) =>
@@ -133,7 +134,8 @@ export function PlaylistSyncAdapter(): ReactNull {
   const consoleApi = useConsoleApi();
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
-  const currentTime = useMessagePipeline(selectCurrentTime);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const seek = useMessagePipeline(selectSeek);
 
   const [hoverComponentId] = useState<string>(() => uuidv4());
@@ -361,25 +363,60 @@ export function PlaylistSyncAdapter(): ReactNull {
     }
   }, [hoverValue, setBagsAtHoverValue, timeRange, bagFiles, hoveredBag]);
 
-  // Sync current bag
-  useEffect(() => {
-    if (currentTime && bagFiles.value && bagFiles.value.length > 0) {
-      const currentBagNames: BagFileInfo[] = [];
-      bagFiles.value.forEach((ele) => {
-        if (
-          ele.startTime &&
-          ele.endTime &&
-          compare(ele.startTime, currentTime) <= 0 &&
-          compare(ele.endTime, currentTime) >= 0
-        ) {
-          currentBagNames.push(ele);
+  // Sync current bag without re-rendering on every playback tick or replacing store state when
+  // the active bag list has not changed.
+  const lastCurrentBagNamesRef = useRef<string[] | undefined>(undefined);
+
+  const syncCurrentBagFiles = useCallback(
+    (currentTime: Time | undefined, bags: readonly BagFileInfo[] | undefined) => {
+      const nextBagFiles: BagFileInfo[] = [];
+      if (currentTime != undefined && bags != undefined && bags.length > 0) {
+        for (const ele of bags) {
+          if (
+            ele.startTime &&
+            ele.endTime &&
+            compare(ele.startTime, currentTime) <= 0 &&
+            compare(ele.endTime, currentTime) >= 0
+          ) {
+            nextBagFiles.push(ele);
+          }
         }
-      });
-      setCurrentRecordBagFiles(currentBagNames);
-    } else {
-      setCurrentRecordBagFiles([]);
+      }
+
+      const prevNames = lastCurrentBagNamesRef.current;
+      if (
+        prevNames?.length === nextBagFiles.length &&
+        nextBagFiles.every((bag, index) => bag.name === prevNames[index])
+      ) {
+        return;
+      }
+
+      lastCurrentBagNamesRef.current = nextBagFiles.map((bag) => bag.name);
+      setCurrentRecordBagFiles(nextBagFiles);
+    },
+    [setCurrentRecordBagFiles],
+  );
+
+  useEffect(() => {
+    const bags = bagFiles.value;
+    if (bags != undefined && bags.length > 0) {
+      lastCurrentBagNamesRef.current = undefined;
     }
-  }, [currentTime, bagFiles, setCurrentRecordBagFiles]);
+    let lastCurrentTime = getMessagePipeline().playerState.activeData?.currentTime;
+    syncCurrentBagFiles(lastCurrentTime, bags);
+    if (bags == undefined || bags.length === 0) {
+      return undefined;
+    }
+
+    return subscribeMessagePipeline((ctx) => {
+      const nextTime = ctx.playerState.activeData?.currentTime;
+      if (nextTime === lastCurrentTime) {
+        return;
+      }
+      lastCurrentTime = nextTime;
+      syncCurrentBagFiles(nextTime, bags);
+    });
+  }, [bagFiles.value, getMessagePipeline, subscribeMessagePipeline, syncCurrentBagFiles]);
 
   return ReactNull;
 }

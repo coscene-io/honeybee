@@ -24,15 +24,72 @@ import { Time, toDate, fromDate } from "@foxglove/rostime";
 import { TimeDisplayMethod } from "@foxglove/studio-base/types/panels";
 
 import parseFuzzyRosTime from "./parseFuzzyRosTime";
+import { parseRelativeTime } from "./relativeTime";
+import { formatTimeRaw, isAbsoluteTime } from "./time";
 
 // All time functions that require `moment` should live in this file.
 
-// @ts-expect-error suppress Argument of type 'typeof moment' is not assignable to parameter of type 'typeof import ...
-// There is some miss-match between the moment we import and the one the type declarations expect
 momentDurationFormatSetup(moment);
 
+type SecondFormatCacheEntry = {
+  date: string;
+  timePrefix: string;
+  timeSuffix: string;
+};
+
+const MAX_SECOND_FORMAT_CACHE_ENTRIES = 64;
+const MAX_ECMASCRIPT_TIME_MS = 8.64e15;
+const secondFormatCache = new Map<string, SecondFormatCacheEntry>();
+
+function getNormalizedMillis(stamp: Time): number | undefined {
+  const millis = Math.trunc(stamp.sec * 1000 + stamp.nsec / 1e6);
+  if (!Number.isFinite(millis) || Math.abs(millis) > MAX_ECMASCRIPT_TIME_MS) {
+    return undefined;
+  }
+  return millis;
+}
+
+function getCachedSecondFormat(wholeSec: number, timezone?: string): SecondFormatCacheEntry {
+  const resolvedTimezone = timezone ?? moment.tz.guess();
+  const key = `${wholeSec}|${resolvedTimezone}|${moment.locale()}`;
+  const cached = secondFormatCache.get(key);
+  if (cached != undefined) {
+    return cached;
+  }
+
+  const m = moment.tz(wholeSec * 1000, resolvedTimezone);
+  const entry: SecondFormatCacheEntry = {
+    date: m.format("YYYY-MM-DD"),
+    timePrefix: m.format("h:mm:ss."),
+    timeSuffix: m.format(" A z"),
+  };
+  if (secondFormatCache.size >= MAX_SECOND_FORMAT_CACHE_ENTRIES) {
+    const oldestKey = secondFormatCache.keys().next().value;
+    if (oldestKey != undefined) {
+      secondFormatCache.delete(oldestKey);
+    }
+  }
+  secondFormatCache.set(key, entry);
+  return entry;
+}
+
 export function format(stamp: Time, timezone?: string): string {
-  return `${formatDate(stamp, timezone)} ${formatTime(stamp, timezone)}`;
+  if (stamp.sec < 0 || stamp.nsec < 0) {
+    return `${formatDate(stamp, timezone)} ${formatTime(stamp, timezone)}`;
+  }
+  const totalMillis = getNormalizedMillis(stamp);
+  if (totalMillis == undefined) {
+    return `${formatDate(stamp, timezone)} ${formatTime(stamp, timezone)}`;
+  }
+  const wholeSec = Math.floor(totalMillis / 1000);
+  const ms = totalMillis - wholeSec * 1000;
+  const entry = getCachedSecondFormat(wholeSec, timezone);
+  return `${entry.date} ${entry.timePrefix}${String(ms).padStart(3, "0")}${entry.timeSuffix}`;
+}
+
+/** Preserve simulation/source-relative timestamps instead of inventing a calendar date. */
+export function formatSourceTime(stamp: Time, timezone?: string): string {
+  return isAbsoluteTime(stamp) ? format(stamp, timezone) : formatTimeRaw(stamp);
 }
 
 export function formatDate(stamp: Time, timezone?: string): string {
@@ -40,7 +97,11 @@ export function formatDate(stamp: Time, timezone?: string): string {
     console.error("Times are not allowed to be negative");
     return "(invalid negative time)";
   }
-  return moment.tz(toDate(stamp), timezone ?? moment.tz.guess()).format("YYYY-MM-DD");
+  const totalMillis = getNormalizedMillis(stamp);
+  if (totalMillis == undefined) {
+    return moment.tz(toDate(stamp), timezone ?? moment.tz.guess()).format("YYYY-MM-DD");
+  }
+  return getCachedSecondFormat(Math.floor(totalMillis / 1000), timezone).date;
 }
 
 export function formatTime(stamp: Time, timezone?: string): string {
@@ -48,13 +109,20 @@ export function formatTime(stamp: Time, timezone?: string): string {
     console.error("Times are not allowed to be negative");
     return "(invalid negative time)";
   }
-  return moment.tz(toDate(stamp), timezone ?? moment.tz.guess()).format("h:mm:ss.SSS A z");
+  const totalMillis = getNormalizedMillis(stamp);
+  if (totalMillis == undefined) {
+    return moment.tz(toDate(stamp), timezone ?? moment.tz.guess()).format("h:mm:ss.SSS A z");
+  }
+  const wholeSec = Math.floor(totalMillis / 1000);
+  const ms = totalMillis - wholeSec * 1000;
+  const entry = getCachedSecondFormat(wholeSec, timezone);
+  return `${entry.timePrefix}${String(ms).padStart(3, "0")}${entry.timeSuffix}`;
 }
 
 export function formatDuration(stamp: Time): string {
   return moment
     .duration(Math.round(stamp.sec * 1000 + stamp.nsec / 1e6))
-    .format("h:mm:ss.SSS", { trim: false });
+    .format("hh:mm:ss.SSS", { trim: false });
 }
 
 export function parseTimeStr(str: string, timezone?: string): Time | undefined {
@@ -75,12 +143,20 @@ const todDateTimeRegex = /^\d+-\d+-\d+\s+\d+:\d+:\d+.\d+\s[PpAa][Mm]\s[A-Za-z$]+
 export const getValidatedTimeAndMethodFromString = ({
   text,
   timezone,
+  timeFormat,
+  playbackOrigin,
 }: {
   text?: string;
   timezone?: string;
-}): { time?: Time; method: TimeDisplayMethod } | undefined => {
+  timeFormat?: TimeDisplayMethod;
+  playbackOrigin?: Time;
+}): { time?: Time | "unrepresentable"; method: TimeDisplayMethod } | undefined => {
   if (text == undefined || text === "") {
     return;
+  }
+  if (timeFormat === "REL") {
+    const time = parseRelativeTime(text, playbackOrigin);
+    return time == undefined ? undefined : { time, method: "REL" };
   }
   const isInvalidRawTime = isNaN(+text);
   const isInvalidTodTime = !(todDateTimeRegex.test(text) && parseTimeStr(text, timezone));

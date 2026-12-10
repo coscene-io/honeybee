@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import type { MessageInitShape } from "@bufbuild/protobuf";
+import type { DescService, MessageInitShape } from "@bufbuild/protobuf";
 import { create, fromBinary } from "@bufbuild/protobuf";
 import type { Empty, FieldMask } from "@bufbuild/protobuf/wkt";
 import type { Label } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha1/resources/label_pb";
@@ -121,7 +121,6 @@ import type { Task } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1
 import {
   CustomFieldService,
   GetRecordCustomFieldSchemaRequestSchema,
-  GetMomentCustomFieldSchemaRequestSchema,
   GetDeviceCustomFieldSchemaRequestSchema,
   GetTaskCustomFieldSchemaRequestSchema,
 } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/services/custom_field_pb";
@@ -177,12 +176,18 @@ import type {
 } from "@foxglove/studio-base/context/CoreDataContext";
 import PlayerProblemManager from "@foxglove/studio-base/players/PlayerProblemManager";
 import {
+  getBrowserAuthUrl,
+  getBrowserSession,
+  markBrowserCredentialInvalid,
+} from "@foxglove/studio-base/util/browserSession";
+import {
   getPromiseClient,
   CosQuery,
   SerializeOption,
   isAuthlessDataSource,
 } from "@foxglove/studio-base/util/coscene";
 import { generateFileName } from "@foxglove/studio-base/util/coscene/upload";
+import { getDesktopSession } from "@foxglove/studio-base/util/desktopSession";
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 import {
   Endpoint,
@@ -196,19 +201,24 @@ import { timestampToTime } from "@foxglove/studio-base/util/time";
 import type { Auth } from "@foxglove/studio-desktop/src/common/types";
 
 import { HttpError } from "./HttpError";
+import {
+  CustomFieldService as MomentCustomFieldService,
+  GetMomentCustomFieldSchemaRequestSchema,
+} from "./moment-custom-field/generated/services/custom_field_pb";
+import type { MomentCustomFieldSchema } from "./moment-custom-field/types";
+import { createProjectUserDirectory, type ProjectUserDirectory } from "./projectUserDirectory";
 
 const authBridge = (global as { authBridge?: Auth }).authBridge;
 
 // Volcano Engine (火山云) base URL — used by China-region clients.
 const VOLC_BASE_URL = "https://viz.volc.coscene.cn";
 
-// International host for getStreams when the client is outside China Standard Time zones.
+// International host for getStreams requests redirected from the Volcano Engine base URL.
 const VOLC_STREAM_INTL_HOST = "https://viz-volc.intl.coscene.cn";
 
-// All IANA timezone identifiers that map to UTC+8 China Standard Time.
-// Intl may return any of these depending on the OS/locale configuration.
-const CHINA_STANDARD_TIME_ZONES = new Set([
+const VOLC_DOMESTIC_STREAM_TIME_ZONES = new Set([
   "Asia/Shanghai",
+  "Etc/GMT-8", // Windows browsers can report Beijing time as a fixed UTC+8 offset.
   "Asia/Chongqing",
   "Asia/Harbin",
   "Asia/Urumqi",
@@ -396,6 +406,14 @@ export type ApiBaseInfo = {
   recordId?: string;
 };
 
+type PermissionList = {
+  userDirectory?: ProjectUserDirectory;
+  orgPermissionList: string[];
+  projectPermissionList: string[];
+  orgDenyList: string[];
+  projectDenyList: string[];
+};
+
 export type GetFileStatusResponse = { filename: string; status: MediaStatus }[];
 
 function headersToRecord(headers: HeadersInit | undefined): Record<string, string> {
@@ -446,43 +464,100 @@ class CoSceneConsoleApi {
   #baseUrl: string;
   #bffUrl: string;
   #authHeader?: string;
+  #desktopSession = getDesktopSession();
   #responseObserver: undefined | ((response: Response) => void);
   #problemManager = new PlayerProblemManager();
   #baseInfo: ApiBaseInfo = {};
   #type?: "realtime" | "playback" | "other";
-  #permissionList: {
-    orgPermissionList: string[];
-    projectPermissionList: string[];
-    orgDenyList: string[];
-    projectDenyList: string[];
-  } = {
+  #permissionList: PermissionList = {
     orgPermissionList: [],
     projectPermissionList: [],
     orgDenyList: [],
     projectDenyList: [],
   };
+  #inFlightUserRoles = new Map<string, Promise<ListUserRolesResponse>>();
+  #baseInfoRolesSnapshot = new Map<string, ListUserRolesResponse>();
+  #syncMediaPromises = new Map<string, { promise: Promise<void>; inFlight: boolean }>();
+  #apiBaseInfoGeneration = 0;
 
   public constructor(baseUrl: string, bffUrl: string, jwt: string) {
     this.#baseUrl = baseUrl;
     this.#bffUrl = bffUrl;
     this.#authHeader = jwt;
+    this.#desktopSession?.controller.signal.addEventListener(
+      "abort",
+      () => {
+        this.#authHeader = "";
+        this.#apiBaseInfoGeneration += 1;
+        this.#inFlightUserRoles.clear();
+        this.#baseInfoRolesSnapshot.clear();
+        this.#syncMediaPromises.clear();
+      },
+      { once: true },
+    );
+  }
+
+  #getPromiseClient<T extends DescService>(service: T) {
+    this.#desktopSession?.assertCurrent(this.#authHeader);
+    return getPromiseClient(service, this.#desktopSession);
+  }
+
+  /**
+   * A client for a service this class has no wrapper for (the segmentation editor's
+   * AnnotationService), bound to this API's desktop session like every other call here.
+   */
+  public rpcClient<T extends DescService>(service: T): ReturnType<typeof getPromiseClient<T>> {
+    return this.#getPromiseClient(service);
   }
 
   public async setApiBaseInfo(
     baseInfo: ApiBaseInfo,
     options?: {
       fetchPermissionList?: boolean;
+      isCurrent?: () => boolean;
+      commitAfter?: Promise<unknown>;
     },
-  ): Promise<void> {
-    this.#baseInfo = baseInfo;
-    if (options?.fetchPermissionList === false) {
-      return;
+  ): Promise<boolean> {
+    const isCurrent = options?.isCurrent;
+    if (isCurrent && !isCurrent()) {
+      return false;
     }
-    await this.#getPermissionList();
+    const generation = ++this.#apiBaseInfoGeneration;
+    const isStillCurrent = () =>
+      generation === this.#apiBaseInfoGeneration && (isCurrent == undefined || isCurrent());
+
+    if (options?.fetchPermissionList === false) {
+      if (
+        this.#baseInfo.warehouseId !== baseInfo.warehouseId ||
+        this.#baseInfo.projectId !== baseInfo.projectId
+      ) {
+        this.#baseInfoRolesSnapshot.clear();
+      }
+      this.#baseInfo = baseInfo;
+      return true;
+    }
+
+    // Prevent an unhandled rejection if commitAfter rejects while #getPermissionList is still pending.
+    options?.commitAfter?.catch(() => {});
+    const { permissionList, rolesSnapshot } = await this.#getPermissionList(baseInfo);
+    if (options?.commitAfter != undefined) {
+      await options.commitAfter;
+    }
+    if (!isStillCurrent()) {
+      return false;
+    }
+    this.#baseInfo = baseInfo;
+    this.#permissionList = permissionList;
+    this.#baseInfoRolesSnapshot = rolesSnapshot;
+    return true;
   }
 
   public getApiBaseInfo(): ApiBaseInfo {
     return this.#baseInfo;
+  }
+
+  public getApiBaseInfoGeneration(): number {
+    return this.#apiBaseInfoGeneration;
   }
 
   public setType(type?: "realtime" | "playback" | "other"): void {
@@ -502,7 +577,10 @@ class CoSceneConsoleApi {
   }
 
   public setBaseUrl(baseUrl: string): void {
-    this.#baseUrl = baseUrl;
+    if (this.#baseUrl !== baseUrl) {
+      this.#baseUrl = baseUrl;
+      this.#syncMediaPromises.clear();
+    }
   }
 
   public getBffUrl(): string {
@@ -510,7 +588,14 @@ class CoSceneConsoleApi {
   }
 
   public setAuthHeader(header: string): void {
-    this.#authHeader = header;
+    (getBrowserSession() ?? this.#desktopSession)?.assertCurrent(header);
+    if (this.#authHeader !== header) {
+      this.#authHeader = header;
+      this.#apiBaseInfoGeneration += 1;
+      this.#inFlightUserRoles.clear();
+      this.#baseInfoRolesSnapshot.clear();
+      this.#syncMediaPromises.clear();
+    }
   }
 
   public getAuthHeader(): string | undefined {
@@ -609,12 +694,12 @@ class CoSceneConsoleApi {
       parent,
       layout,
     });
-    return await getPromiseClient(LayoutService).createUserLayout(req);
+    return await this.#getPromiseClient(LayoutService).createUserLayout(req);
   }
 
   public async getUserLayout({ name }: { name: string }): Promise<Layout> {
     const req = create(GetUserLayoutRequestSchema, { name });
-    return await getPromiseClient(LayoutService).getUserLayout(req);
+    return await this.#getPromiseClient(LayoutService).getUserLayout(req);
   }
 
   public async listUserLayouts({
@@ -631,7 +716,7 @@ class CoSceneConsoleApi {
       filter,
       view,
     });
-    return await getPromiseClient(LayoutService).listUserLayouts(req);
+    return await this.#getPromiseClient(LayoutService).listUserLayouts(req);
   }
 
   public async updateUserLayout({
@@ -645,12 +730,12 @@ class CoSceneConsoleApi {
       userLayout: layout,
       updateMask,
     });
-    return await getPromiseClient(LayoutService).updateUserLayout(req);
+    return await this.#getPromiseClient(LayoutService).updateUserLayout(req);
   }
 
   public async deleteUserLayout({ name }: { name: string }): Promise<Empty> {
     const req = create(DeleteUserLayoutRequestSchema, { name });
-    return await getPromiseClient(LayoutService).deleteUserLayout(req);
+    return await this.#getPromiseClient(LayoutService).deleteUserLayout(req);
   }
 
   public createProjectLayout = Object.assign(
@@ -659,7 +744,7 @@ class CoSceneConsoleApi {
         parent,
         layout,
       });
-      return await getPromiseClient(LayoutService).createProjectLayout(req);
+      return await this.#getPromiseClient(LayoutService).createProjectLayout(req);
     },
     {
       permission: () => {
@@ -674,7 +759,7 @@ class CoSceneConsoleApi {
   public getProjectLayout = Object.assign(
     async ({ name }: { name: string }): Promise<Layout> => {
       const req = create(GetProjectLayoutRequestSchema, { name });
-      return await getPromiseClient(LayoutService).getProjectLayout(req);
+      return await this.#getPromiseClient(LayoutService).getProjectLayout(req);
     },
     {
       permission: () => {
@@ -701,7 +786,7 @@ class CoSceneConsoleApi {
         filter,
         view,
       });
-      return await getPromiseClient(LayoutService).listProjectLayouts(req);
+      return await this.#getPromiseClient(LayoutService).listProjectLayouts(req);
     },
     {
       permission: () => {
@@ -719,7 +804,7 @@ class CoSceneConsoleApi {
         projectLayout: layout,
         updateMask,
       });
-      return await getPromiseClient(LayoutService).updateProjectLayout(req);
+      return await this.#getPromiseClient(LayoutService).updateProjectLayout(req);
     },
     {
       permission: () => {
@@ -734,7 +819,7 @@ class CoSceneConsoleApi {
   public deleteProjectLayout = Object.assign(
     async ({ name }: { name: string }): Promise<Empty> => {
       const req = create(DeleteProjectLayoutRequestSchema, { name });
-      return await getPromiseClient(LayoutService).deleteProjectLayout(req);
+      return await this.#getPromiseClient(LayoutService).deleteProjectLayout(req);
     },
     {
       permission: () => {
@@ -746,16 +831,11 @@ class CoSceneConsoleApi {
     },
   );
 
-  /**
-   * Returns true when a stream endpoint should be redirected to the international host.
-   * Conditions: the endpoint is in the redirect list, the configured base URL is the Volcano
-   * Engine host, and the client's local timezone is NOT a China Standard Time zone.
-   */
   #needsIntlStreamRedirect(url: string): boolean {
     return (
       STREAM_ENDPOINTS_REQUIRING_INTL_REDIRECT.has(url) &&
       this.#baseUrl === VOLC_BASE_URL &&
-      !CHINA_STANDARD_TIME_ZONES.has(Intl.DateTimeFormat().resolvedOptions().timeZone)
+      !VOLC_DOMESTIC_STREAM_TIME_ZONES.has(Intl.DateTimeFormat().resolvedOptions().timeZone)
     );
   }
 
@@ -793,6 +873,21 @@ class CoSceneConsoleApi {
     return { fullUrl, fullConfig };
   }
 
+  async #sessionFetch(url: string, config: RequestInit): Promise<Response> {
+    const session = getBrowserSession() ?? this.#desktopSession;
+    session?.assertCurrent(this.#authHeader);
+    const response = await fetch(url, {
+      ...config,
+      signal:
+        session == undefined ? config.signal : session.requestSignal(config.signal ?? undefined),
+    });
+    session?.assertCurrent(this.#authHeader);
+    if (response.status === 401 && new Headers(config.headers).has("Authorization")) {
+      session?.rejectCredential(this.#authHeader ?? "");
+    }
+    return response;
+  }
+
   async #request<T>(
     url: string,
     config?: RequestInit,
@@ -811,18 +906,22 @@ class CoSceneConsoleApi {
 
     const { fullUrl, fullConfig } = this.getRequectConfig(url, config, customHost);
 
-    const res = await fetch(fullUrl, fullConfig);
+    const res = await this.#sessionFetch(fullUrl, fullConfig);
     this.#responseObserver?.(res);
     if (res.status !== 200 && !allowedStatuses.includes(res.status)) {
       if (res.status === 401) {
-        if (!isAuthlessDataSource()) {
-          if (!isDesktopApp()) {
-            window.location.href = `/login?redirectToPath=${encodeURIComponent(
-              window.location.pathname + window.location.search,
-            )}`;
-          } else {
-            authBridge?.logout();
+        if (!isDesktopApp()) {
+          const session = getBrowserSession() ?? this.#desktopSession;
+          if (session != undefined) {
+            session.rejectCredential(this.#authHeader ?? "");
+          } else if (localStorage.getItem("coScene_org_jwt") === this.#authHeader) {
+            markBrowserCredentialInvalid(this.#authHeader ?? "");
+            window.location.href = getBrowserAuthUrl("/auth/recover");
           }
+        } else if (this.#desktopSession != undefined) {
+          this.#desktopSession.rejectCredential(this.#authHeader ?? "");
+        } else if (!isAuthlessDataSource()) {
+          authBridge?.logout();
         }
       } else if (res.status === 403) {
         toast.error(t("unauthorized", { ns: "error" }));
@@ -836,6 +935,7 @@ class CoSceneConsoleApi {
           `Status ${res.status}: ${err instanceof Error ? err.message : String(err)}`,
         );
       })) as { message?: string; error?: string; errorCode?: number };
+      (getBrowserSession() ?? this.#desktopSession)?.assertCurrent(this.#authHeader);
       const message = json.message ?? json.error;
       if (json.errorCode != undefined) {
         const coSceneErrorMessageKey = CoSceneErrors[json.errorCode];
@@ -851,11 +951,14 @@ class CoSceneConsoleApi {
       throw new HttpError(res.status, message ?? `Status ${res.status}`, res);
     }
 
+    let json: T;
     try {
-      return { status: res.status, json: (await res.json()) as T };
+      json = (await res.json()) as T;
     } catch {
       throw new Error("Request Failed.");
     }
+    (getBrowserSession() ?? this.#desktopSession)?.assertCurrent(this.#authHeader);
+    return { status: res.status, json };
   }
 
   async #post<T>(
@@ -969,10 +1072,11 @@ class CoSceneConsoleApi {
       }),
     });
 
-    return await fetch(fullUrl, fullConfig);
+    return await this.#sessionFetch(fullUrl, fullConfig);
   }
 
   public async getPlaylist(key: string): Promise<getPlaylistResponse> {
+    await this.syncMedia({ key });
     return await this.#post<getPlaylistResponse>(
       "/v1/data/getPlaylist",
       {
@@ -999,7 +1103,7 @@ class CoSceneConsoleApi {
         record: recordName,
       });
 
-      const newEvent = await getPromiseClient(EventService).createEvent(createEventRequest);
+      const newEvent = await this.#getPromiseClient(EventService).createEvent(createEventRequest);
 
       return newEvent;
     },
@@ -1037,7 +1141,7 @@ class CoSceneConsoleApi {
         name: eventName,
       });
 
-      return await getPromiseClient(EventService).deleteEvent(deleteEventRequest);
+      return await this.#getPromiseClient(EventService).deleteEvent(deleteEventRequest);
     },
     {
       permission: () => {
@@ -1053,7 +1157,7 @@ class CoSceneConsoleApi {
         updateMask,
       });
 
-      await getPromiseClient(EventService).updateEvent(req);
+      await this.#getPromiseClient(EventService).updateEvent(req);
     },
     {
       permission: () => {
@@ -1067,7 +1171,7 @@ class CoSceneConsoleApi {
     const request = create(GetUserRequestSchema, {
       name: userName,
     });
-    const result = await getPromiseClient(UserService).getUser(request);
+    const result = await this.#getPromiseClient(UserService).getUser(request);
     return result;
   }
 
@@ -1076,12 +1180,12 @@ class CoSceneConsoleApi {
     const request = create(BatchGetUsersRequestSchema, {
       names: userNames,
     });
-    return await getPromiseClient(UserService).batchGetUsers(request);
+    return await this.#getPromiseClient(UserService).batchGetUsers(request);
   }
 
   public async getOrg(orgName: string): Promise<Organization> {
     const request = create(GetOrganizationRequestSchema, { name: orgName });
-    return await getPromiseClient(OrganizationService).getOrganization(request);
+    return await this.#getPromiseClient(OrganizationService).getOrganization(request);
   }
 
   public createTask = Object.assign(
@@ -1125,7 +1229,7 @@ class CoSceneConsoleApi {
         task: newTask,
       });
       // create task does not have remove dumplicates logic, so we use upsert task to create task
-      return await getPromiseClient(TaskService).upsertTask(request);
+      return await this.#getPromiseClient(TaskService).upsertTask(request);
     },
     {
       permission: () => {
@@ -1141,7 +1245,7 @@ class CoSceneConsoleApi {
         task,
       });
       // create task does not have remove dumplicates logic, so we use upsert task to create task
-      return await getPromiseClient(TaskService).createTask(request);
+      return await this.#getPromiseClient(TaskService).createTask(request);
     },
     {
       permission: () => {
@@ -1158,7 +1262,8 @@ class CoSceneConsoleApi {
     const request = create(GetTicketSystemMetadataRequestSchema, {
       name: parent,
     });
-    const result = await getPromiseClient(TicketSystemService).getTicketSystemMetadata(request);
+    const result =
+      await this.#getPromiseClient(TicketSystemService).getTicketSystemMetadata(request);
     return result;
   }
 
@@ -1167,7 +1272,7 @@ class CoSceneConsoleApi {
       name,
     });
 
-    await getPromiseClient(TaskService).syncTask(req);
+    await this.#getPromiseClient(TaskService).syncTask(req);
   }
 
   public async listOrganizationUsers(): Promise<CoUser[]> {
@@ -1175,8 +1280,13 @@ class CoSceneConsoleApi {
       parent: "organizations/current",
       pageSize: 100,
     });
-    const result = await getPromiseClient(UserService).listOrganizationUsers(request);
+    const result = await this.#getPromiseClient(UserService).listOrganizationUsers(request);
     return result.organizationUsers;
+  }
+
+  public getProjectUserDirectory(parent: string | undefined): ProjectUserDirectory | undefined {
+    const directory = this.#permissionList.userDirectory;
+    return directory?.parent === parent ? directory : undefined;
   }
 
   public async getRecord({ recordName }: { recordName: string }): Promise<CoSceneRecord> {
@@ -1184,14 +1294,14 @@ class CoSceneConsoleApi {
       name: recordName,
     });
 
-    return await getPromiseClient(RecordService).getRecord(req);
+    return await this.#getPromiseClient(RecordService).getRecord(req);
   }
 
   public async getProject({ projectName }: { projectName: string }): Promise<Project> {
     const req = create(GetProjectRequestSchema, {
       name: projectName,
     });
-    return await getPromiseClient(ProjectService).getProject(req);
+    return await this.#getPromiseClient(ProjectService).getProject(req);
   }
 
   public async listUserProjects({
@@ -1215,7 +1325,7 @@ class CoSceneConsoleApi {
       req.filter = filter;
     }
 
-    const projectClient = getPromiseClient(ProjectService);
+    const projectClient = this.#getPromiseClient(ProjectService);
 
     return await projectClient.listUserProjects(req);
   }
@@ -1238,7 +1348,7 @@ class CoSceneConsoleApi {
       skip: pageSize * currentPage,
     });
 
-    const recordClient = getPromiseClient(RecordService);
+    const recordClient = this.#getPromiseClient(RecordService);
 
     return await recordClient.listRecords(req);
   }
@@ -1261,7 +1371,7 @@ class CoSceneConsoleApi {
       skip: pageSize * currentPage,
     });
 
-    const fileClient = getPromiseClient(FileService);
+    const fileClient = this.#getPromiseClient(FileService);
 
     return await fileClient.listFiles(req);
   }
@@ -1270,7 +1380,7 @@ class CoSceneConsoleApi {
     payload: MessageInitShape<typeof GenerateFileUploadUrlsRequestSchema>,
   ): Promise<GenerateFileUploadUrlsResponse> {
     const req = create(GenerateFileUploadUrlsRequestSchema, payload);
-    return await getPromiseClient(FileService)
+    return await this.#getPromiseClient(FileService)
       .generateFileUploadUrls(req)
       .catch((err: unknown) => {
         console.error("generateFileUploadUrls", err);
@@ -1306,7 +1416,7 @@ class CoSceneConsoleApi {
 
     const url = uploadUrlsResult.preSignedUrls[name] ?? "";
 
-    const res = await fetch(url, {
+    const res = await this.#sessionFetch(url, {
       method: "PUT",
       body: file,
     });
@@ -1320,7 +1430,7 @@ class CoSceneConsoleApi {
     payload: MessageInitShape<typeof GenerateFileDownloadUrlRequestSchema>,
   ): Promise<GenerateFileDownloadUrlResponse> {
     const req = create(GenerateFileDownloadUrlRequestSchema, payload);
-    return await getPromiseClient(FileService)
+    return await this.#getPromiseClient(FileService)
       .generateFileDownloadUrl(req)
       .catch((err: unknown) => {
         console.error("error", err);
@@ -1329,7 +1439,7 @@ class CoSceneConsoleApi {
   }
 
   public async getJobRun(jobRunName: string): Promise<JobRun> {
-    const jobRunClient = getPromiseClient(JobRunService);
+    const jobRunClient = this.#getPromiseClient(JobRunService);
 
     const req = create(GetJobRunRequestSchema, {
       name: jobRunName,
@@ -1362,7 +1472,7 @@ class CoSceneConsoleApi {
     payload: MessageInitShape<typeof DeleteFileRequestSchema>,
   ): Promise<void> {
     const req = create(DeleteFileRequestSchema, payload);
-    await getPromiseClient(FileService)
+    await this.#getPromiseClient(FileService)
       .deleteFile(req)
       .catch((err: unknown) => {
         throw err;
@@ -1371,13 +1481,13 @@ class CoSceneConsoleApi {
 
   public async getFilesStatus(key: string): Promise<Response> {
     const { fullConfig, fullUrl } = this.getRequectConfig(`/v1/data/getFilesStatus/${key}`);
-    return await fetch(fullUrl, fullConfig);
+    return await this.#sessionFetch(fullUrl, fullConfig);
   }
 
   public createRecord = Object.assign(
     async (payload: MessageInitShape<typeof CreateRecordRequestSchema>): Promise<CoSceneRecord> => {
       const req = create(CreateRecordRequestSchema, payload);
-      return await getPromiseClient(RecordService).createRecord(req);
+      return await this.#getPromiseClient(RecordService).createRecord(req);
     },
     {
       permission: () => {
@@ -1396,29 +1506,106 @@ class CoSceneConsoleApi {
       name,
     });
 
-    return await getPromiseClient(DiagnosisService).getDiagnosisRule(req);
+    return await this.#getPromiseClient(DiagnosisService).getDiagnosisRule(req);
   }
 
-  public async syncMedia({ key }: { key: string }): Promise<void> {
-    await this.#patch("/v1/data/sync", { id: key });
+  public async syncMedia({ key, force = false }: { key: string; force?: boolean }): Promise<void> {
+    const cacheKey = `${this.#baseUrl}\0${this.#authHeader ?? ""}\0${key}`;
+    const existing = this.#syncMediaPromises.get(cacheKey);
+    // Always share an in-flight syncMedia for the same key, even when force is true,
+    // to prevent a second concurrent PATCH returning 409 and unblocking callers prematurely.
+    if (existing != undefined && (existing.inFlight || !force)) {
+      await existing.promise;
+      return;
+    }
+
+    const entry: { promise: Promise<void>; inFlight: boolean } = {
+      promise: Promise.resolve(),
+      inFlight: true,
+    };
+    const promise = this.#patch("/v1/data/sync", { id: key })
+      .then(() => {
+        entry.inFlight = false;
+      })
+      .catch((error: unknown) => {
+        entry.inFlight = false;
+        if (this.#syncMediaPromises.get(cacheKey) === entry) {
+          this.#syncMediaPromises.delete(cacheKey);
+        }
+        throw error;
+      });
+    entry.promise = promise;
+    this.#syncMediaPromises.set(cacheKey, entry);
+    await promise;
+  }
+
+  #userRolesCacheKey(parent: string | undefined): string {
+    return `${this.#authHeader ?? ""}\0${parent ?? ""}`;
+  }
+
+  async #fetchUserRoles({
+    isProjectRole,
+    baseInfo = this.#baseInfo,
+    bypassSnapshot = false,
+  }: {
+    isProjectRole: boolean;
+    baseInfo?: ApiBaseInfo;
+    bypassSnapshot?: boolean;
+  }): Promise<{ cacheKey: string; response: ListUserRolesResponse }> {
+    const parent = isProjectRole
+      ? `warehouses/${baseInfo.warehouseId}/projects/${baseInfo.projectId}`
+      : undefined;
+    const cacheKey = this.#userRolesCacheKey(parent);
+
+    // Single-flight deduplication for concurrent in-flight requests.
+    const inFlight = this.#inFlightUserRoles.get(cacheKey);
+    if (inFlight != undefined) {
+      return { cacheKey, response: await inFlight };
+    }
+
+    // Reuse the role snapshot fetched by the current setApiBaseInfo cycle so adapters
+    // (e.g. CoSceneCurrentUserSyncAdapter) do not duplicate ListUserRoles RPCs, while
+    // allowing new setApiBaseInfo calls (bypassSnapshot) to always refresh server roles.
+    if (!bypassSnapshot) {
+      const snapshot = this.#baseInfoRolesSnapshot.get(cacheKey);
+      if (snapshot != undefined) {
+        return { cacheKey, response: snapshot };
+      }
+    }
+
+    const req = create(ListUserRolesRequestSchema, { parent });
+    const promise = Promise.resolve(this.#getPromiseClient(RoleService).listUserRoles(req)).finally(
+      () => {
+        if (this.#inFlightUserRoles.get(cacheKey) === promise) {
+          this.#inFlightUserRoles.delete(cacheKey);
+        }
+      },
+    );
+    this.#inFlightUserRoles.set(cacheKey, promise);
+    return { cacheKey, response: await promise };
   }
 
   public async listUserRoles({
     isProjectRole,
+    baseInfo = this.#baseInfo,
   }: {
     isProjectRole: boolean;
+    baseInfo?: ApiBaseInfo;
   }): Promise<ListUserRolesResponse> {
-    const parent = isProjectRole
-      ? `warehouses/${this.#baseInfo.warehouseId}/projects/${this.#baseInfo.projectId}`
-      : undefined;
-
-    const req = create(ListUserRolesRequestSchema, { parent });
-    return await getPromiseClient(RoleService).listUserRoles(req);
+    const { response } = await this.#fetchUserRoles({ isProjectRole, baseInfo });
+    return response;
   }
 
-  async #getPermissionList(): Promise<void> {
-    const userOrgRole = await this.listUserRoles({ isProjectRole: false });
-    const userProjectRole = await this.listUserRoles({ isProjectRole: true });
+  async #getPermissionList(baseInfo: ApiBaseInfo): Promise<{
+    permissionList: PermissionList;
+    rolesSnapshot: Map<string, ListUserRolesResponse>;
+  }> {
+    const [orgResult, projectResult] = await Promise.all([
+      this.#fetchUserRoles({ isProjectRole: false, baseInfo, bypassSnapshot: true }),
+      this.#fetchUserRoles({ isProjectRole: true, baseInfo, bypassSnapshot: true }),
+    ]);
+    const userOrgRole = orgResult.response;
+    const userProjectRole = projectResult.response;
 
     const orgRole: Role | undefined = userOrgRole.userRoles[0];
     const projectRole: Role | undefined = userProjectRole.userRoles[0];
@@ -1435,12 +1622,29 @@ class CoSceneConsoleApi {
       projectDenyList = denyList;
     }
 
-    this.#permissionList = {
+    const permissions: PermissionList = {
       orgPermissionList,
       orgDenyList,
       projectPermissionList,
       projectDenyList,
     };
+    if (baseInfo.warehouseId && baseInfo.projectId) {
+      const parent = `warehouses/${baseInfo.warehouseId}/projects/${baseInfo.projectId}`;
+      permissions.userDirectory = createProjectUserDirectory({
+        parent,
+        getClient: () => this.#getPromiseClient(UserService),
+        canListMembers: checkUserPermission(Endpoint.ListProjectUsers, permissions),
+        canListExcluded:
+          !!orgRole?.code &&
+          orgRole.code !== "EXTERNAL_USER" &&
+          checkUserPermission(Endpoint.ListProjectExcludedUsers, permissions),
+      });
+    }
+    const rolesSnapshot = new Map<string, ListUserRolesResponse>([
+      [orgResult.cacheKey, userOrgRole],
+      [projectResult.cacheKey, userProjectRole],
+    ]);
+    return { permissionList: permissions, rolesSnapshot };
   }
 
   public listProjectDevices = Object.assign(
@@ -1469,7 +1673,7 @@ class CoSceneConsoleApi {
         skip: pageSize * currentPage,
       });
 
-      return await getPromiseClient(DeviceService).listProjectDevices(req);
+      return await this.#getPromiseClient(DeviceService).listProjectDevices(req);
     },
     {
       permission: () => {
@@ -1496,7 +1700,7 @@ class CoSceneConsoleApi {
         pageSize,
       });
 
-      return await getPromiseClient(LabelService).listLabels(req);
+      return await this.#getPromiseClient(LabelService).listLabels(req);
     },
     {
       permission: () => {
@@ -1508,7 +1712,7 @@ class CoSceneConsoleApi {
   public createLabel = Object.assign(
     async (payload: MessageInitShape<typeof CreateLabelRequestSchema>): Promise<Label> => {
       const req = create(CreateLabelRequestSchema, payload);
-      return await getPromiseClient(LabelService).createLabel(req);
+      return await this.#getPromiseClient(LabelService).createLabel(req);
     },
     {
       permission: () => {
@@ -1520,7 +1724,7 @@ class CoSceneConsoleApi {
   public deleteLabel = Object.assign(
     async (payload: MessageInitShape<typeof DeleteLabelRequestSchema>): Promise<void> => {
       const req = create(DeleteLabelRequestSchema, payload);
-      await getPromiseClient(LabelService).deleteLabel(req);
+      await this.#getPromiseClient(LabelService).deleteLabel(req);
     },
     {
       permission: () => {
@@ -1532,7 +1736,7 @@ class CoSceneConsoleApi {
   public updateLabel = Object.assign(
     async (payload: MessageInitShape<typeof UpdateLabelRequestSchema>): Promise<Label> => {
       const req = create(UpdateLabelRequestSchema, payload);
-      return await getPromiseClient(LabelService).updateLabel(req);
+      return await this.#getPromiseClient(LabelService).updateLabel(req);
     },
     {
       permission: () => {
@@ -1544,7 +1748,7 @@ class CoSceneConsoleApi {
   public updateRecord = Object.assign(
     async (payload: MessageInitShape<typeof UpdateRecordRequestSchema>): Promise<CoSceneRecord> => {
       const req = create(UpdateRecordRequestSchema, payload);
-      return await getPromiseClient(RecordService).updateRecord(req);
+      return await this.#getPromiseClient(RecordService).updateRecord(req);
     },
     {
       permission: () => {
@@ -1556,7 +1760,7 @@ class CoSceneConsoleApi {
   public getDevice = Object.assign(
     async ({ deviceName }: { deviceName: string }): Promise<Device> => {
       const req = create(GetDeviceRequestSchema, { name: deviceName });
-      return await getPromiseClient(DeviceService).getDevice(req);
+      return await this.#getPromiseClient(DeviceService).getDevice(req);
     },
     {
       permission: () => {
@@ -1568,7 +1772,7 @@ class CoSceneConsoleApi {
   public getTask = Object.assign(
     async ({ taskName }: { taskName: string }): Promise<Task> => {
       const req = create(GetTaskRequestSchema, { name: taskName });
-      return await getPromiseClient(TaskService).getTask(req);
+      return await this.#getPromiseClient(TaskService).getTask(req);
     },
     {
       permission: () => {
@@ -1582,7 +1786,7 @@ class CoSceneConsoleApi {
       payload: MessageInitShape<typeof ListOrganizationSubscriptionsRequestSchema>,
     ): Promise<ListOrganizationSubscriptionsResponse> => {
       const req = create(ListOrganizationSubscriptionsRequestSchema, payload);
-      return await getPromiseClient(SubscriptionService).listOrganizationSubscriptions(req);
+      return await this.#getPromiseClient(SubscriptionService).listOrganizationSubscriptions(req);
     },
     {
       permission: () => {
@@ -1597,7 +1801,7 @@ class CoSceneConsoleApi {
   public getRecordCustomFieldSchema = Object.assign(
     async (project: string): Promise<CustomFieldSchema> => {
       const req = create(GetRecordCustomFieldSchemaRequestSchema, { project });
-      return await getPromiseClient(CustomFieldService).getRecordCustomFieldSchema(req);
+      return await this.#getPromiseClient(CustomFieldService).getRecordCustomFieldSchema(req);
     },
     {
       permission: () => {
@@ -1609,10 +1813,17 @@ class CoSceneConsoleApi {
     },
   );
 
+  public canConfigureMomentCustomFieldRules(): boolean {
+    return checkUserPermission(
+      EndpointDataplatformV1alph3.SetMomentCustomFieldRules,
+      this.#permissionList,
+    );
+  }
+
   public getMomentCustomFieldSchema = Object.assign(
-    async (project: string): Promise<CustomFieldSchema> => {
+    async (project: string): Promise<MomentCustomFieldSchema> => {
       const req = create(GetMomentCustomFieldSchemaRequestSchema, { project });
-      return await getPromiseClient(CustomFieldService).getMomentCustomFieldSchema(req);
+      return await this.#getPromiseClient(MomentCustomFieldService).getMomentCustomFieldSchema(req);
     },
     {
       permission: () => {
@@ -1627,7 +1838,7 @@ class CoSceneConsoleApi {
   public getDeviceCustomFieldSchema = Object.assign(
     async (): Promise<CustomFieldSchema> => {
       const req = create(GetDeviceCustomFieldSchemaRequestSchema);
-      return await getPromiseClient(CustomFieldService).getDeviceCustomFieldSchema(req);
+      return await this.#getPromiseClient(CustomFieldService).getDeviceCustomFieldSchema(req);
     },
     {
       permission: () => {
@@ -1642,7 +1853,7 @@ class CoSceneConsoleApi {
   public getTaskCustomFieldSchema = Object.assign(
     async (project: string): Promise<CustomFieldSchema> => {
       const req = create(GetTaskCustomFieldSchemaRequestSchema, { project });
-      return await getPromiseClient(CustomFieldService).getTaskCustomFieldSchema(req);
+      return await this.#getPromiseClient(CustomFieldService).getTaskCustomFieldSchema(req);
     },
     {
       permission: () => {
@@ -1657,7 +1868,7 @@ class CoSceneConsoleApi {
   public getFile = Object.assign(
     async (payload: MessageInitShape<typeof GetFileRequestSchema>): Promise<File_es> => {
       const req = create(GetFileRequestSchema, payload);
-      return await getPromiseClient(FileService).getFile(req);
+      return await this.#getPromiseClient(FileService).getFile(req);
     },
     {
       permission: () => {
@@ -1671,7 +1882,7 @@ class CoSceneConsoleApi {
       payload: MessageInitShape<typeof GenerateSecurityTokenRequestSchema>,
     ): Promise<GenerateSecurityTokenResponse> => {
       const req = create(GenerateSecurityTokenRequestSchema, payload);
-      return await getPromiseClient(SecurityTokenService).generateSecurityToken(req);
+      return await this.#getPromiseClient(SecurityTokenService).generateSecurityToken(req);
     },
     {
       permission: () => {
@@ -1688,7 +1899,7 @@ class CoSceneConsoleApi {
       payload: MessageInitShape<typeof ListTasksRequestSchema>,
     ): Promise<ListTasksResponse> => {
       const req = create(ListTasksRequestSchema, payload);
-      return await getPromiseClient(TaskService).listTasks(req);
+      return await this.#getPromiseClient(TaskService).listTasks(req);
     },
     {
       permission: () => {
@@ -1700,7 +1911,7 @@ class CoSceneConsoleApi {
   public updateTask = Object.assign(
     async (payload: MessageInitShape<typeof UpdateTaskRequestSchema>): Promise<Task> => {
       const req = create(UpdateTaskRequestSchema, payload);
-      return await getPromiseClient(TaskService).updateTask(req);
+      return await this.#getPromiseClient(TaskService).updateTask(req);
     },
     {
       permission: () => {
@@ -1712,7 +1923,7 @@ class CoSceneConsoleApi {
   public linkTasks = Object.assign(
     async (payload: MessageInitShape<typeof LinkTaskRequestSchema>): Promise<Empty> => {
       const req = create(LinkTaskRequestSchema, payload);
-      return await getPromiseClient(TaskService).linkTask(req);
+      return await this.#getPromiseClient(TaskService).linkTask(req);
     },
     {
       permission: () => {
@@ -1724,7 +1935,7 @@ class CoSceneConsoleApi {
   public unlinkTasks = Object.assign(
     async (payload: MessageInitShape<typeof UnlinkTaskRequestSchema>): Promise<Empty> => {
       const req = create(UnlinkTaskRequestSchema, payload);
-      return await getPromiseClient(TaskService).unlinkTask(req);
+      return await this.#getPromiseClient(TaskService).unlinkTask(req);
     },
     {
       permission: () => {
@@ -1753,7 +1964,7 @@ class CoSceneConsoleApi {
   public upsertOrgConfigMap = Object.assign(
     async (payload: MessageInitShape<typeof UpsertConfigMapRequestSchema>): Promise<void> => {
       const req = create(UpsertConfigMapRequestSchema, payload);
-      await getPromiseClient(ConfigMapService).upsertConfigMap(req);
+      await this.#getPromiseClient(ConfigMapService).upsertConfigMap(req);
     },
     {
       permission: () => {
@@ -1765,7 +1976,7 @@ class CoSceneConsoleApi {
   public getOrgConfigMap = Object.assign(
     async (payload: MessageInitShape<typeof GetConfigMapRequestSchema>): Promise<ConfigMap> => {
       const req = create(GetConfigMapRequestSchema, payload);
-      return await getPromiseClient(ConfigMapService).getConfigMap(req);
+      return await this.#getPromiseClient(ConfigMapService).getConfigMap(req);
     },
     {
       permission: () => {
@@ -1779,7 +1990,7 @@ class CoSceneConsoleApi {
       payload: MessageInitShape<typeof GetStorageClusterRequestSchema>,
     ): Promise<StorageCluster> => {
       const req = create(GetStorageClusterRequestSchema, payload);
-      return await getPromiseClient(StorageClusterService).getStorageCluster(req);
+      return await this.#getPromiseClient(StorageClusterService).getStorageCluster(req);
     },
     {
       permission: () => {

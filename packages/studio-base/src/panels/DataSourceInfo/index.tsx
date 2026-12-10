@@ -6,6 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Divider, Typography } from "@mui/material";
+import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import CopyButton from "@foxglove/studio-base/components/CopyButton";
@@ -29,6 +30,7 @@ const useStyles = makeStyles<void, "copyIcon">()((theme, _params, classes) => ({
       backgroundColor: "transparent",
     },
   },
+
   table: {
     borderCollapse: "collapse",
     display: "block",
@@ -65,6 +67,10 @@ const useStyles = makeStyles<void, "copyIcon">()((theme, _params, classes) => ({
       },
     },
   },
+
+  layout1: {
+    fontSize: "0.5rem",
+  },
 }));
 
 function TopicRow({ topic }: { topic: Topic }): React.JSX.Element {
@@ -82,7 +88,7 @@ function TopicRow({ topic }: { topic: Topic }): React.JSX.Element {
           getText={() => topic.name}
         />
         {topic.aliasedFromName && (
-          <Typography variant="subtitle2" fontSize="0.5rem">
+          <Typography variant="subtitle2" className={classes.layout1}>
             from {topic.aliasedFromName}
           </Typography>
         )}
@@ -121,6 +127,7 @@ const MemoTopicRow = React.memo(TopicRow);
 
 function SourceInfo(): React.JSX.Element {
   const { classes } = useStyles();
+  const { t } = useTranslation("dataSourceInfo");
 
   const topics = useMessagePipeline(selectSortedTopics);
   const startTime = useMessagePipeline(selectStartTime);
@@ -130,7 +137,7 @@ function SourceInfo(): React.JSX.Element {
     return (
       <>
         <PanelToolbar />
-        <EmptyState>Waiting for data…</EmptyState>
+        <EmptyState>{t("waitingForData")}</EmptyState>
       </>
     );
   }
@@ -143,10 +150,10 @@ function SourceInfo(): React.JSX.Element {
         <table className={classes.table}>
           <thead>
             <tr>
-              <th>Topic Name</th>
-              <th>Datatype</th>
-              <th>Message count</th>
-              <th>Frequency</th>
+              <th>{t("topicName")}</th>
+              <th>{t("datatype")}</th>
+              <th>{t("messageCount")}</th>
+              <th>{t("frequency")}</th>
             </tr>
           </thead>
           <tbody>

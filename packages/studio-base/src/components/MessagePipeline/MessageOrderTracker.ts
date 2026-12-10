@@ -16,8 +16,9 @@
 
 import Logger from "@foxglove/log";
 import type { Time } from "@foxglove/rostime";
-import { isLessThan, subtract as subtractTimes, toSec } from "@foxglove/rostime";
+import { isLessThan, subtract as subtractTimes, toSec, toNanoSec } from "@foxglove/rostime";
 import type { PlayerState, MessageEvent, PlayerProblem } from "@foxglove/studio-base/players/types";
+import type { VideoDiagnostics } from "@foxglove/studio-base/services/videoDiagnostics";
 import { formatFrame } from "@foxglove/studio-base/util/time";
 
 const DRIFT_THRESHOLD_SEC = 1; // Maximum amount of drift allowed.
@@ -33,9 +34,9 @@ const log = Logger.getLogger(__filename);
 // or forcing an update of `player.lastSeekTime` are working properly.
 class MessageOrderTracker {
   #lastMessages: readonly MessageEvent[] = [];
-  #lastCurrentTime?: Time;
   #lastMessageTime?: Time;
   #lastMessageTopic?: string;
+  #lastMessageWasBackfill = false;
   #lastLastSeekTime?: number;
   #warningTimeout?: ReturnType<typeof setTimeout>;
 
@@ -48,30 +49,36 @@ class MessageOrderTracker {
 
   #incorrectMessages: MessageEvent[] = [];
 
+  public constructor(private readonly diagnostics: VideoDiagnostics) {}
+
+  public dispose(): void {
+    clearTimeout(this.#warningTimeout);
+    this.#warningTimeout = undefined;
+    this.#incorrectMessages = [];
+  }
+
   public update(playerState: PlayerState): PlayerProblem[] {
     if (!playerState.activeData) {
       return [];
     }
 
     const problems: PlayerProblem[] = [];
-
     const { messages, currentTime, lastSeekTime } = playerState.activeData;
     let didSeek = false;
 
     if (this.#lastLastSeekTime !== lastSeekTime) {
+      didSeek = this.#lastLastSeekTime != undefined || !playerState.activeData.isPlaying;
       this.#lastLastSeekTime = lastSeekTime;
       if (this.#warningTimeout) {
         clearTimeout(this.#warningTimeout);
         this.#warningTimeout = undefined;
         this.#incorrectMessages = [];
       }
-      this.#warningTimeout = this.#lastMessageTime = this.#lastCurrentTime = undefined;
+      this.#warningTimeout = this.#lastMessageTime = undefined;
       this.#lastMessages = [];
-      didSeek = true;
     }
-    if (this.#lastMessages !== messages || this.#lastCurrentTime !== currentTime) {
+    if (this.#lastMessages !== messages) {
       this.#lastMessages = messages;
-      this.#lastCurrentTime = currentTime;
       for (const message of messages) {
         const messageTime = message.receiveTime;
 
@@ -113,23 +120,37 @@ class MessageOrderTracker {
           this.#lastMessageTopic != undefined &&
           isLessThan(messageTime, this.#lastMessageTime)
         ) {
-          const formattedTime = formatFrame(messageTime);
-          const lastMessageTime = formatFrame(this.#lastMessageTime);
-          const errorMessage =
-            `Processed a message on ${message.topic} at ${formattedTime} which is earlier than ` +
-            `last processed message on ${this.#lastMessageTopic} at ${lastMessageTime}.`;
-
           problems.push({
             severity: "warn",
             message: "Data went back in time",
-            error: new Error(errorMessage),
+            error: new Error(
+              `Processed a message on ${message.topic} at ${formatFrame(messageTime)} which is earlier than ` +
+                `last processed message on ${this.#lastMessageTopic} at ${formatFrame(this.#lastMessageTime)}.`,
+            ),
           });
+          // Keep the player warning for unordered messages within a backfill. Only
+          // continuous delivery is evidence of a recording-order issue in diagnostics.
+          if (!didSeek && !this.#lastMessageWasBackfill) {
+            const start = toNanoSec(messageTime);
+            const previous = toNanoSec(this.#lastMessageTime);
+            this.diagnostics.record(
+              {
+                kind: "order",
+                topic: message.topic,
+                otherTopic: this.#lastMessageTopic,
+                start,
+                end: previous,
+                duration: Number(previous - start) / 1e9,
+              },
+              JSON.stringify([this.#lastMessageTopic, String(previous), String(start)]),
+            );
+          }
         }
         this.#lastMessageTopic = message.topic;
         this.#lastMessageTime = messageTime;
+        this.#lastMessageWasBackfill = didSeek;
       }
     }
-
     return problems;
   }
 }

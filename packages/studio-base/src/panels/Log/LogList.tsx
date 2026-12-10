@@ -20,11 +20,11 @@ import { Fab } from "@mui/material";
 import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useResizeDetector } from "react-resize-detector";
 import { useLatest } from "react-use";
-import { AutoSizer } from "react-virtualized";
 import { VariableSizeList as List } from "react-window";
 import { makeStyles } from "tss-react/mui";
 
-import { useAppTimeFormat } from "@foxglove/studio-base/hooks";
+import AutoSizer from "@foxglove/studio-base/components/AutoSizer";
+import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks";
 import { NormalizedLogMessage } from "@foxglove/studio-base/panels/Log/types";
 
 import LogMessage from "./LogMessage";
@@ -53,20 +53,25 @@ function Row(props: {
   index: number;
   style: CSSProperties;
 }): React.JSX.Element {
-  const { timeFormat, timeZone } = useAppTimeFormat();
+  const { timeFormat, timeZone, playbackOrigin } = usePlaybackTimeFormat();
   const ref = useRef<HTMLDivElement>(ReactNull);
 
   useEffect(() => {
     if (ref.current) {
       props.data.setRowHeight(props.index, ref.current.clientHeight);
     }
-  }, [props.data, props.index]);
+  }, [props.data, props.index, timeFormat, timeZone]);
 
   const item = props.data.items[props.index]!;
 
   return (
     <div style={{ ...props.style, height: "auto" }} ref={ref}>
-      <LogMessage value={item} timestampFormat={timeFormat} timeZone={timeZone} />
+      <LogMessage
+        value={item}
+        timestampFormat={timeFormat}
+        timeZone={timeZone}
+        playbackOrigin={playbackOrigin}
+      />
     </div>
   );
 }
@@ -164,8 +169,11 @@ function LogList({ items, reverseOrder }: Props): React.JSX.Element {
   );
 
   return (
-    <AutoSizer>
-      {({ width, height }) => {
+    <AutoSizer
+      renderProp={({ width, height }) => {
+        if (width == undefined || height == undefined || width === 0 || height === 0) {
+          return ReactNull;
+        }
         return (
           <div style={{ position: "relative", width, height }} ref={resizeRootRef}>
             <List
@@ -194,7 +202,7 @@ function LogList({ items, reverseOrder }: Props): React.JSX.Element {
           </div>
         );
       }}
-    </AutoSizer>
+    />
   );
 }
 

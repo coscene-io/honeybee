@@ -8,6 +8,7 @@
 import EventEmitter from "eventemitter3";
 import * as THREE from "three";
 
+import { Time } from "@foxglove/rostime";
 import {
   Immutable,
   MessageEvent,
@@ -28,7 +29,14 @@ import {
 } from "@foxglove/studio-base/panels/ThreeDeeRender/HUDItemManager";
 import { ICameraHandler } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/ICameraHandler";
 import { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
+import type {
+  SegmentationImage,
+  SegmentationImageMetadata,
+  SegmentationPanelBridge,
+} from "@foxglove/studio-base/segmentation/imageSource";
 import IAnalytics from "@foxglove/studio-base/services/IAnalytics";
+import type { PanelDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
+import type { SyncPresentationCoordinator } from "@foxglove/studio-base/services/videoSync";
 import { LabelPool } from "@foxglove/three-text";
 
 import { Input } from "./Input";
@@ -51,6 +59,8 @@ import { InterfaceMode } from "./types";
 
 export type RendererEvents = {
   startFrame: (currentTime: bigint, renderer: IRenderer) => void;
+  /** After all scene extensions have updated their poses and visibility, before the first draw. */
+  beforeRender: () => void;
   endFrame: (currentTime: bigint, renderer: IRenderer) => void;
   cameraMove: (renderer: IRenderer) => void;
   renderablesClicked: (
@@ -66,6 +76,7 @@ export type RendererEvents = {
   /** Fired when the structure of the transform tree changes ie: new frame added/removed or frame assigned new parent */
   transformTreeUpdated: (renderer: IRenderer) => void;
   settingsTreeChange: (renderer: IRenderer) => void;
+  configApplied: (renderer: IRenderer) => void;
   configChange: (renderer: IRenderer) => void;
   schemaSubscriptionsChanged: (renderer: IRenderer) => void;
   topicSubscriptionsChanged: (renderer: IRenderer) => void;
@@ -108,6 +119,9 @@ export type ImageModeConfig = Partial<ColorModeSettings> & {
   /** Maximum (white) value for single-channel images */
   maxValue?: number;
 };
+export const LAYER_DEFAULT = 0;
+export const LAYER_SELECTED = 1;
+
 export type RendererConfig = {
   /** Camera settings for the currently rendering scene */
   cameraState: CameraState;
@@ -122,6 +136,8 @@ export type RendererConfig = {
     backgroundColor?: string;
     /* Scale factor to apply to all labels */
     labelScaleFactor?: number;
+    /** Show an SDF label on the currently selected 3D object or point */
+    showSelectedObjectLabel?: boolean;
     /** Ignore the <up_axis> tag in COLLADA files (matching rviz behavior) */
     ignoreColladaUpAxis?: boolean;
     meshUpAxis?: MeshUpAxis;
@@ -130,8 +146,16 @@ export type RendererConfig = {
       editable?: boolean;
       /** Toggles visibility of frame axis labels */
       showLabel?: boolean;
-      /** Size of frame axis labels */
+      /** Keep frame axis labels at a constant screen-space pixel size */
+      scaleInvariantLabels?: boolean;
+      /** Size of frame axis labels (meters in world mode, pixels in screen-space mode) */
       labelSize?: number;
+      /** Hide frame axis labels farther than this distance from the camera (meters; 0 = unlimited) */
+      labelMaxDistance?: number;
+      /** Minimum screen-space spacing between frame axis labels (px; 0 = disabled) */
+      labelMinSpacing?: number;
+      /** Highlight frame axis labels matching this case-insensitive substring */
+      labelFilter?: string;
       /** Size of coordinate frame axes */
       axisScale?: number;
       /** Width of the connecting line between child and parent frames */
@@ -169,11 +193,18 @@ export type RendererConfig = {
   /** instanceId -> settings */
   layers: Record<string, Partial<CustomLayerSettings> | undefined>;
 
+  /** Retained for layout round-tripping only. */
+  synchronize?: boolean;
+  /** Retained for layout round-tripping only. */
+  syncedTopics?: Record<string, boolean | undefined>;
+
   /** Settings pertaining to Image mode */
   imageMode: ImageModeConfig;
 };
 
-export type RendererSubscription<T = unknown> = {
+export type RendererSubscriptionContext = { didSeek: boolean };
+
+type RendererSubscriptionCommon<T> = {
   /** Preload the full history of topic messages as a best effort */
   preload?: boolean;
   /**
@@ -184,16 +215,35 @@ export type RendererSubscription<T = unknown> = {
    * settings are changed.
    */
   shouldSubscribe?: (topic: string) => boolean;
-  /** Callback that will be fired for each matching incoming message */
-  handler: (messageEvent: MessageEvent<T>) => void;
   /** Queue of messages to be handled since last frame. Will be reassigned to new empty array each frame. */
   queue?: MessageEvent<T>[] | undefined;
   /** Optional callback to be called on `queue` to filter. Returns new queue. */
   filterQueue?: (queue: MessageEvent<T>[]) => MessageEvent<T>[];
 };
 
-export type ReleaseSeekKeyframeSearchPlaybackPause = () => void;
-export type AcquireSeekKeyframeSearchPlaybackPause = () => ReleaseSeekKeyframeSearchPlaybackPause;
+export type RendererSubscription<T = unknown> = RendererSubscriptionCommon<T> &
+  (
+    | {
+        /** Callback fired for each matching incoming message. */
+        handler: (messageEvent: MessageEvent<T>) => void | Promise<void>;
+        processQueue?: never;
+      }
+    | {
+        handler?: never;
+        /** Callback fired once for all matching messages in a player tick. */
+        processQueue: (
+          queue: readonly MessageEvent<T>[],
+          context: RendererSubscriptionContext,
+        ) => void | Promise<void>;
+      }
+  );
+
+export type RendererMessageEvents = {
+  currentTime: Time | undefined;
+  didSeek: boolean;
+  allFrames: readonly MessageEvent[] | undefined;
+  currentFrame: readonly MessageEvent[] | undefined;
+};
 
 export type AnyRendererSubscription = Immutable<
   | {
@@ -265,7 +315,19 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
   currentTime: bigint;
   startTime: bigint | undefined;
   subscribeMessageRange: SubscribeMessageRange | undefined;
-  acquireSeekKeyframeSearchPlaybackPause?: AcquireSeekKeyframeSearchPlaybackPause;
+  /** Live playback state; EOF is checked against endTime separately. */
+  getPlaybackIsPlaying?: () => boolean;
+  /** Hold global playback controls while a video seek is being recovered. */
+  diagnostics?: PanelDiagnostics;
+  /** Shared multi-camera lookahead presentation coordinator (internal, not on public RenderState). */
+  syncCoordinator?: SyncPresentationCoordinator;
+  /** Stable panel identifier used to participate in SyncPresentationCoordinator commit barriers. */
+  syncPanelId?: string;
+  /** Commit token currently being staged during processMessageEvents(). */
+  activePresentationCommitId?: number;
+  acquireKeyframeSearchLock?: () => () => void;
+  endTime?: bigint;
+  isPlaybackStopped(): boolean;
   /** Coordinate frame that transforms are applied through to the follow frame. Should be unchanging. */
   fixedFrameId: string | undefined;
   /**
@@ -327,6 +389,7 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
   handleAllFramesMessages(allFrames?: readonly MessageEvent[]): boolean;
 
   updateConfig(updateHandler: (draft: RendererConfig) => void): void;
+  setConfig(config: Immutable<RendererConfig>, options?: { emitChange?: boolean }): void;
 
   addCustomLayerAction(options: {
     layerId: string;
@@ -358,9 +421,22 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
   /** Reset any manual view modifications (image mode only). */
   resetView(): void;
 
+  /** The displayed image of an Image panel, for the segmentation editor. */
+  captureSegmentationImage(): SegmentationImage | undefined;
+  captureSegmentationImageMetadata(): SegmentationImageMetadata | undefined;
+  cachedSegmentationFrames(): MessageEvent[];
+  /** Multiplies the image zoom around a point in canvas pixels. */
+  zoomImageViewAt(ratio: number, canvasX: number, canvasY: number): void;
+  panImageViewBy(dx: number, dy: number): void;
+  /** Connects the Image panel to the segmentation editor; without a bridge none of it runs. */
+  setSegmentationBridge(bridge: SegmentationPanelBridge | undefined): void;
+
   setSelectedRenderable(selection: PickedRenderable | undefined): void;
 
   addMessageEvent(messageEvent: Readonly<MessageEvent>): void;
+
+  /** Ingest one player tick and await image decoding; the caller draws before acknowledging it. */
+  processMessageEvents(events: RendererMessageEvents): Promise<void>;
 
   /**  Set desired render/display frame, will render using fallback if id is undefined or frame does not exist */
   setFollowFrameId(frameId: string | undefined): void;

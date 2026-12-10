@@ -19,6 +19,7 @@ import type { Time } from "@foxglove/rostime";
 import type { MessageEvent, ParameterValue, Immutable, Metadata } from "@foxglove/studio";
 import type { Asset } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import type { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
+import type { PlaybackSyncBridge } from "@foxglove/studio-base/services/videoSync/types";
 import type { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import type { Range } from "@foxglove/studio-base/util/ranges";
 import type { NotificationSeverity } from "@foxglove/studio-base/util/sendNotification";
@@ -35,16 +36,47 @@ export type ParsedMessageDefinitionsByTopic = {
   [topic: string]: MessageDefinition[];
 };
 
-export type PlaybackSpeed = 0.01 | 0.02 | 0.05 | 0.1 | 0.2 | 0.5 | 0.8 | 1 | 2 | 3 | 5;
+export type PlaybackSpeed =
+  | 0.01
+  | 0.02
+  | 0.05
+  | 0.1
+  | 0.2
+  | 0.5
+  | 0.8
+  | 1
+  | 1.5
+  | 2
+  | 2.5
+  | 3
+  | 3.5
+  | 4
+  | 4.5
+  | 5
+  | 5.5
+  | 6
+  | 6.5
+  | 7
+  | 7.5
+  | 8
+  | 8.5
+  | 9
+  | 9.5
+  | 10;
 
 export type TopicSelection = Map<string, SubscribePayload>;
 
 export type SubscribeMessageRangeArgs = {
   topic: string;
-  timeRange: {
+  timeRange?: {
     start: Time;
     end: Time;
   };
+  payload?: Readonly<Pick<SubscribePayload, "fields">>;
+  /** Continue with newly arriving messages when the Player supports live range subscriptions. */
+  receiveLiveData?: boolean;
+  /** Skip ranges produced by UserScriptPlayer while still allowing source-topic ranges. */
+  skipUserScripts?: boolean;
   onNewRangeIterator: (iterator: AsyncIterable<readonly MessageEvent[]>) => void | Promise<void>;
 };
 
@@ -113,6 +145,11 @@ export interface Player {
   setPlaybackSpeed?(speedFraction: PlaybackSpeed): void;
   setGlobalVariables(globalVariables: GlobalVariables): void;
   getMetadata?: () => ReadonlyArray<Readonly<Metadata>>;
+  /**
+   * Optional hook for synchronized multi-camera lookahead playback coordination.
+   * Returns true iff an underlying playback player actually attached the bridge.
+   */
+  setPlaybackSyncBridge?(bridge?: PlaybackSyncBridge): boolean;
 }
 
 export enum PlayerPresence {
@@ -127,13 +164,24 @@ export enum PlayerPresence {
 export type PlayerProblem = {
   severity: NotificationSeverity;
   message: string;
+  // Serializable translation metadata is resolved by the UI, including for worker problems.
+  messageKey?: keyof typeof import("@foxglove/studio-base/i18n/en/error").error;
   error?: Error;
   tip?: React.ReactNode;
+  tipKey?: keyof typeof import("@foxglove/studio-base/i18n/en/error").error;
+  tipParams?: Record<string, string>;
 };
 
 export type PlayerURLState = Immutable<{
   sourceId: string;
   parameters?: Record<string, string>;
+}>;
+
+export type RealtimeHistoryStatus = "disabled" | "initializing" | "ready" | "unavailable";
+
+export type RealtimeHistoryState = Readonly<{
+  status: RealtimeHistoryStatus;
+  retentionWindowMs: number;
 }>;
 
 export type PlayerState = {
@@ -167,6 +215,10 @@ export type PlayerState = {
   // out any data when switching to a new player.
   // 此播放器的唯一 ID（通常是在构造时生成的 UUID）。用于在切换到新播放器时清除任何数据。
   playerId: string;
+
+  // The effective cache state for the current realtime player generation. This intentionally
+  // reflects the player that is already connected rather than the latest application setting.
+  realtimeHistory?: RealtimeHistoryState;
 
   // String name for the player
   // The player could set this value to represent the current connection, name, ports, etc.
@@ -248,6 +300,10 @@ export type PlayerStateActiveData = {
   // 上次跳转/消息不连续发生的时间。这将清除 `PanelAPI` 内的数据，
   // 这样我们就不会查看过时的数据。
   lastSeekTime: number;
+  /** Monotonic start of the last accepted user seek, including its backfill. */
+  acceptedSeek?: { sequence: number; started: number; target: Time; backfillPending?: true };
+  /** Internal synchronized presentation commit token consumed by MessagePipeline (never exposed on public RenderState). */
+  presentationCommitId?: number;
 
   // A list of topics that panels can subscribe to. This list may change across states,
   // but when a topic is removed from the list we should treat it as a seek (i.e. lastSeekTime
@@ -259,6 +315,12 @@ export type PlayerStateActiveData = {
   // 另外，不允许发出具有未在此列表中表示的 `topic` 字段的消息。
   // 最后，每个主题都必须有一个实际存在于 `datatypes` 字段中的 `datatype`（见下文）。
   topics: Topic[];
+
+  /**
+   * Whether the raw source metadata declares any compressed video topic, including channels
+   * omitted from `topics` due to missing or unparseable schemas.
+   */
+  hasCompressedVideoTopic?: boolean;
 
   // A map of topic names to topic statistics, such as message count. This should be treated as a
   // sparse list that may be missing some or all topics, depending on the active data source and its

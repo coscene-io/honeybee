@@ -43,6 +43,7 @@ import {
   LanguageSettings,
   TimeFormat,
   TimezoneSettings,
+  PlaybackAnalysisSetting,
   CompatibilityMode,
   RosPackagePath,
   InactivityTimeout,
@@ -123,11 +124,7 @@ const showLanguageOptions =
 type SectionKey = "contact" | "legal";
 
 export type AppSettingsTab =
-  | "general"
-  | "privacy"
-  | "extensions"
-  | "experimental-features"
-  | "about";
+  "general" | "privacy" | "extensions" | "experimental-features" | "about";
 
 const selectWorkspaceInitialActiveTab = (store: WorkspaceContextStore) =>
   store.dialogs.preferences.initialTab;
@@ -254,6 +251,7 @@ export function AppSettingsDialog(
             <Stack gap={2} paddingBottom={2}>
               <ColorSchemeSettings />
               <TimezoneSettings />
+              <PlaybackAnalysisSetting />
               <TimeFormat orientation={smUp ? "horizontal" : "vertical"} />
               <CompatibilityMode />
               <RetentionWindowMs />

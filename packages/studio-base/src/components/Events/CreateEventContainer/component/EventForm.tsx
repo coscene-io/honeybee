@@ -9,6 +9,9 @@ import DeleteForeverIcon from "@mui/icons-material/DeleteForever";
 import RemoveIcon from "@mui/icons-material/Remove";
 import {
   Button,
+  ButtonBase,
+  Checkbox,
+  FormControlLabel,
   TextField,
   Typography,
   FormLabel,
@@ -24,7 +27,7 @@ import { UseFormReturn, Controller, useFieldArray } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
-import { add, fromSec, fromDate } from "@foxglove/rostime";
+import { add, fromSec } from "@foxglove/rostime";
 import {
   CustomFieldValuesForm,
   FormWithCustomFieldValues,
@@ -36,7 +39,8 @@ import {
 import Stack from "@foxglove/studio-base/components/Stack";
 import { BagFileInfo } from "@foxglove/studio-base/context/CoScenePlaylistContext";
 import { useEvents, EventsStore } from "@foxglove/studio-base/context/EventsContext";
-import { useAppTimeFormat } from "@foxglove/studio-base/hooks";
+import { useWorkspaceSlotEntries } from "@foxglove/studio-base/context/WorkspaceSlots";
+import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks";
 
 import { CreateEventForm } from "../types";
 
@@ -49,32 +53,47 @@ const useStyles = makeStyles()((theme, _params) => ({
     overflow: "auto",
     alignContent: "flex-start",
   },
+
   row: {
     display: "contents",
   },
+
   requiredFlags: {
     color: "#ff4d4f",
     marginRight: "3px",
   },
-  addFileButton: {
-    display: "flex",
-    gap: theme.spacing(0.5),
-    whiteSpace: "nowrap",
+
+  imagePreview: {
+    maxWidth: "100%",
+    "&.Mui-focusVisible": { outline: `2px solid ${theme.palette.primary.main}` },
+    "& img": { maxWidth: "100%", maxHeight: 200, objectFit: "contain" },
+  },
+
+  layout1: {
+    paddingTop: theme.spacing(1),
+    paddingBottom: theme.spacing(1),
   },
 }));
 
 interface EventFormProps {
   form: UseFormReturn<CreateEventForm>;
+  /** Record that is actually open. A reference is not written for any other record. */
+  recordName?: string;
   onMetaDataKeyDown?: (keyboardEvent: React.KeyboardEvent) => void;
 }
 
 const selectCustomFieldSchema = (store: EventsStore) => store.customFieldSchema;
 const selectToModifyEvent = (store: EventsStore) => store.toModifyEvent;
 
-export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.ReactNode {
+export function EventForm({
+  form,
+  onMetaDataKeyDown,
+  recordName,
+}: EventFormProps): React.ReactNode {
   const { classes } = useStyles();
   const { t } = useTranslation("event");
-  const { formatTime } = useAppTimeFormat();
+  const { formatTime } = usePlaybackTimeFormat();
+  const valueAdornments = useWorkspaceSlotEntries("momentValueAdornments");
   const inputRef = useRef<HTMLInputElement>(ReactNull);
   const [isComposition, setIsComposition] = useState(false);
 
@@ -83,6 +102,7 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
   const { control, watch, setValue } = form;
   const watchedValues = watch();
   const [imageObjectUrl, setImageObjectUrl] = useState<string | undefined>(undefined);
+  const previewUrl = watchedValues.imageFile ? imageObjectUrl : watchedValues.imgUrl;
 
   const { startTime, duration } = useTimeRange();
 
@@ -211,10 +231,10 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
   );
 
   const formattedEventStartTime = watchedValues.startTime
-    ? formatTime(fromDate(watchedValues.startTime))
+    ? formatTime(watchedValues.startTime)
     : "-";
   const formattedEventEndTime = watchedValues.startTime
-    ? formatTime(add(fromDate(watchedValues.startTime), fromSec(watchedValues.duration ?? 0)))
+    ? formatTime(add(watchedValues.startTime, fromSec(watchedValues.duration ?? 0)))
     : "-";
 
   const invokeTabKey = () => {
@@ -268,7 +288,7 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
       <Stack paddingTop={2}>
         <FormControl>
           <FormLabel>{t("startAndEndTime")}</FormLabel>
-          <Typography paddingY={1}>
+          <Typography className={classes.layout1}>
             <Stack alignItems="center" direction="row" gap={1}>
               {t("startAndEndTimeDesc", {
                 startTime: formattedEventStartTime,
@@ -281,7 +301,7 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
         </FormControl>
       </Stack>
 
-      <Stack paddingTop={2}>
+      <Stack paddingTop={2} alignItems="flex-start" gap={0.5}>
         <Controller
           name="description"
           control={control}
@@ -291,6 +311,7 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
               size="small"
               variant="filled"
               id="description"
+              fullWidth
               label={t("description")}
               rows={2}
               error={!!fieldState.error}
@@ -299,56 +320,31 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
             />
           )}
         />
-      </Stack>
-
-      <Stack paddingTop={2} gap={1}>
-        <FormLabel>{t("photo")}</FormLabel>
-        {watchedValues.imageFile && imageObjectUrl ? (
-          <Stack>
-            <img
-              onClick={() => inputRef.current?.click()}
-              src={imageObjectUrl}
-              style={{
-                maxHeight: "200px",
-                objectFit: "contain",
-                cursor: "pointer",
-              }}
-              alt="Event"
-            />
-          </Stack>
-        ) : (
-          watchedValues.imgUrl && (
-            <Stack>
-              <img
-                onClick={() => inputRef.current?.click()}
-                src={watchedValues.imgUrl}
-                style={{
-                  maxHeight: "200px",
-                  objectFit: "contain",
-                  cursor: "pointer",
-                }}
-                alt="Event"
-              />
-            </Stack>
-          )
+        {previewUrl && (
+          <ButtonBase
+            className={classes.imagePreview}
+            aria-label={t("replaceImage")}
+            title={t("replaceImage")}
+            onClick={() => inputRef.current?.click()}
+          >
+            <img src={previewUrl} alt={t("photo")} />
+          </ButtonBase>
         )}
 
         {watchedValues.imgUrl || watchedValues.imageFile ? (
           <Button
-            className={classes.addFileButton}
+            startIcon={<DeleteForeverIcon />}
             onClick={() => {
               setImageObjectUrl(undefined);
               setValue("imgUrl", undefined);
               setValue("imageFile", undefined);
             }}
           >
-            <DeleteForeverIcon />
-            {t("delete", { ns: "general" })}
+            {t("removeImage")}
           </Button>
         ) : (
-          <Button className={classes.addFileButton} onClick={() => inputRef.current?.click()}>
-            <AddIcon />
-            {t("addPhoto")}
+          <Button startIcon={<AddIcon />} onClick={() => inputRef.current?.click()}>
+            {t("addImage")}
           </Button>
         )}
         <input
@@ -406,10 +402,36 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
                   render={({ field: valueField }) => (
                     <TextField
                       {...valueField}
+                      // Unchanged layout unless a feature adds an adornment.
+                      fullWidth={valueAdornments.length > 0}
                       size="small"
                       variant="filled"
                       placeholder={t("attributeValue")}
                       error={hasDuplicate}
+                      slotProps={{
+                        input: {
+                          // Features may offer a value picker here (WorkspaceSlots).
+                          endAdornment:
+                            valueAdornments.length > 0 ? (
+                              <>
+                                {valueAdornments.map(([adornmentId, Adornment]) => (
+                                  <Adornment
+                                    key={adornmentId}
+                                    recordName={recordName}
+                                    value={valueField.value}
+                                    onChange={(value) => {
+                                      valueField.onChange(value);
+                                      // Same deferral as typing into the field below.
+                                      setTimeout(() => {
+                                        handleAutoAppendRow(index);
+                                      }, 0);
+                                    }}
+                                  />
+                                ))}
+                              </>
+                            ) : undefined,
+                        },
+                      }}
                       onKeyDown={(keyboardEvent: React.KeyboardEvent) => {
                         if (
                           (keyboardEvent.nativeEvent.target as HTMLInputElement).value !== "" &&
@@ -465,20 +487,14 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
         </Stack>
       )}
 
-      {!isEditing && (
+      {!isEditing && recordItems.length > 1 && (
         <Stack paddingTop={2}>
           <FormLabel>{t("record")}</FormLabel>
           <Controller
             name="fileName"
             control={control}
             render={({ field, fieldState }) => (
-              <Select
-                {...field}
-                size="small"
-                variant="filled"
-                disabled={recordItems.length <= 1}
-                error={!!fieldState.error}
-              >
+              <Select {...field} size="small" variant="filled" error={!!fieldState.error}>
                 {recordItems.map((bag) => (
                   <MenuItem key={bag.name} value={bag.name}>
                     {bag.recordDisplayName}
@@ -498,6 +514,26 @@ export function EventForm({ form, onMetaDataKeyDown }: EventFormProps): React.Re
           />
         </Stack>
       )}
+
+      <Stack paddingTop={2}>
+        <Controller
+          name="isDoubtful"
+          control={control}
+          render={({ field }) => (
+            <FormControlLabel
+              label={t("doubtful")}
+              control={
+                <Checkbox
+                  checked={field.value === true}
+                  onChange={(_event, checked) => {
+                    field.onChange(checked);
+                  }}
+                />
+              }
+            />
+          )}
+        />
+      </Stack>
     </Stack>
   );
 }

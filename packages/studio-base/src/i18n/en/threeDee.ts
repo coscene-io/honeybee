@@ -36,11 +36,28 @@ export const threeDee = {
   fixed: "Fixed",
   followMode: "Follow mode",
   followModeHelp: "Change the camera behavior during playback to follow the display frame or not.",
+  synchronize: "Synchronize video topics",
+  synchronizeHelp: "Display selected video topics at matching message timestamps.",
+  synchronizeWarning: "Select at least two visible video topics to synchronize.",
+  syncByTimestamp: "Sync by timestamp",
+  waitingForSynchronizedVideo: "Waiting for synchronized video on {{topic}}…",
   frameNotFound: "Frame {{frameId}} not found",
   hideAll: "Hide all",
   historySize: "History size",
   labels: "Labels",
   labelSize: "Label size",
+  scaleInvariantLabels: "Scale invariant",
+  scaleInvariantLabelsHelp:
+    "Keep frame labels at a fixed screen-space pixel size instead of scaling with 3D distance",
+  labelMaxDistance: "Max label distance",
+  labelMaxDistanceHelp:
+    "Maximum distance in meters from the camera, or from the view center in the 2D plane. Set to 0 for unlimited distance.",
+  labelMinSpacing: "Label min spacing (px)",
+  labelMinSpacingHelp:
+    "Hide overlapping frame labels closer than this pixel spacing in dense scenes (0 disables culling)",
+  labelHighlightFilter: "Highlight filter",
+  labelHighlightFilterHelp:
+    "Highlight frame labels whose name contains this text and keep them visible",
   lineColor: "Line color",
   noCoordinateFramesFound: "No coordinate frames found",
   parent: "Parent",
@@ -62,6 +79,9 @@ export const threeDee = {
     "Match the behavior of rviz by ignoring the <up_axis> tag in COLLADA files",
   labelScale: "Label scale",
   labelScaleHelp: "Scale factor to apply to all labels",
+  showSelectedObjectLabel: "Selected object label",
+  showSelectedObjectLabelHelp:
+    "Display a 3D label on the currently selected object or point cloud point",
   meshUpAxis: "Mesh up axis",
   meshUpAxisHelp:
     'The direction to use as "up" when loading meshes without orientation info (STL and OBJ)',
@@ -103,6 +123,11 @@ export const threeDee = {
 
   // Images
   cameraInfo: "Camera info",
+  none: "None",
+  brightness: "Brightness",
+  contrast: "Contrast",
+  downloadImage: "Download image",
+  topicNotAvailable: "{{topic}} is not available",
 
   // Occupancy Grids
   colorModeCustom: "Custom",
@@ -173,7 +198,10 @@ export const threeDee = {
   waitingForCalibration: "Waiting for calibration messages…",
   waitingForImages: "Waiting for image messages…",
   waitingForSyncAnnotations: "Waiting for synchronized annotations…",
-  searchingForKeyframe: "Searching for keyframe......",
+  staleSourceFrame: "Stale frame (-{{lagMs}} ms)",
+  streamEndedFrame: "Stream ended (last frame -{{lagMs}} ms)",
+  decoderRecovering: "Decoder recovering — waiting for keyframe…",
+  decoderStalled: "Decoding lagged (-{{lagMs}} ms)",
 
   // URDF
   displayMode: "Display mode",

@@ -40,6 +40,10 @@ export type ExternalInitConfig = {
   organizationSlug?: string;
 };
 
+export type ExternalInitConfigUpdate = {
+  isCurrent: () => boolean;
+};
+
 export type DataSource = {
   id: string;
   type: "connection" | "persistent-cache" | "file" | "sample";
@@ -47,6 +51,8 @@ export type DataSource = {
   sessionId?: string;
   previousRecentId?: string;
   recentId?: string;
+  /** Connection-source form/URL params (e.g. remote-mp4 `url` and `topic`). */
+  params?: { [key: string]: string | undefined };
 };
 
 export type CoordinatorConfig = {
@@ -107,6 +113,7 @@ export type CoreDataStore = {
   setShowtUrlKey: (showtUrlKey: string) => void;
   // @deprecated don't use this function, use useSetExternalInitConfig in CoreDataSyncAdapter instead
   setExternalInitConfig: (externalInitConfig: ExternalInitConfig) => void;
+  beginExternalInitConfigUpdate: () => ExternalInitConfigUpdate;
 
   setIsReadyForSyncLayout: (options: { isReadyForSyncLayout: boolean }) => void;
   setDataSource: (dataSource: DataSource | undefined) => void;

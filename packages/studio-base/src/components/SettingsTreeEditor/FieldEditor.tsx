@@ -12,6 +12,7 @@ import {
   MenuItem,
   MenuList,
   Select,
+  Slider,
   TextField,
   ToggleButton,
   ToggleButtonGroup,
@@ -42,6 +43,7 @@ const useStyles = makeStyles<void, "error">()((theme, _params, classes) => ({
       paddingBlock: theme.spacing(0.3125),
     },
   },
+
   clearIndicator: {
     marginRight: theme.spacing(-0.25),
     opacity: theme.palette.action.disabledOpacity,
@@ -51,13 +53,16 @@ const useStyles = makeStyles<void, "error">()((theme, _params, classes) => ({
       opacity: 1,
     },
   },
+
   error: {},
+
   fieldLabel: {
     color: theme.palette.text.secondary,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
   },
+
   fieldWrapper: {
     minWidth: theme.spacing(14),
     marginRight: theme.spacing(0.5),
@@ -66,6 +71,7 @@ const useStyles = makeStyles<void, "error">()((theme, _params, classes) => ({
       outlineOffset: -1,
     },
   },
+
   multiLabelWrapper: {
     display: "grid",
     gridTemplateColumns: "1fr auto",
@@ -75,6 +81,7 @@ const useStyles = makeStyles<void, "error">()((theme, _params, classes) => ({
     alignItems: "center",
     textAlign: "end",
   },
+
   styledToggleButtonGroup: {
     backgroundColor: theme.palette.action.hover,
     gap: theme.spacing(0.25),
@@ -103,6 +110,26 @@ const useStyles = makeStyles<void, "error">()((theme, _params, classes) => ({
         borderRadius: theme.shape.borderRadius,
       },
     },
+  },
+
+  layout1: {
+    color: theme.palette.text.secondary,
+    flex: "auto",
+  },
+
+  layout2: {
+    color: theme.palette.text.secondary,
+    flex: "auto",
+  },
+
+  layout3: {
+    color: theme.palette.text.secondary,
+    flex: "auto",
+  },
+
+  layout4: {
+    color: theme.palette.text.secondary,
+    flex: "auto",
   },
 }));
 
@@ -180,6 +207,23 @@ function FieldInput({
           }}
         />
       );
+    case "slider":
+      return (
+        <Slider
+          aria-label={field.label}
+          value={field.value ?? field.min ?? 0}
+          min={field.min}
+          max={field.max}
+          step={field.step}
+          disabled={field.disabled === true || field.readonly === true}
+          size="small"
+          onChange={(_event, value) => {
+            if (typeof value === "number" && field.readonly !== true) {
+              actionHandler({ action: "update", payload: { path, input: "slider", value } });
+            }
+          }}
+        />
+      );
     case "toggle":
       return (
         <ToggleButtonGroup
@@ -244,7 +288,7 @@ function FieldInput({
           <ToggleButtonGroup
             className={classes.styledToggleButtonGroup}
             fullWidth
-            value={field.disabled === true ? UNDEFINED_SENTINEL_VALUE : field.value}
+            value={field.value ?? UNDEFINED_SENTINEL_VALUE}
             exclusive
             disabled={field.disabled}
             size="small"
@@ -257,12 +301,8 @@ function FieldInput({
               }
             }}
           >
-            <ToggleButton value={field.disabled === true ? UNDEFINED_SENTINEL_VALUE : false}>
-              {t("off")}
-            </ToggleButton>
-            <ToggleButton value={field.disabled === true ? UNDEFINED_SENTINEL_VALUE : true}>
-              {t("on")}
-            </ToggleButton>
+            <ToggleButton value={false}>{t("off")}</ToggleButton>
+            <ToggleButton value={true}>{t("on")}</ToggleButton>
           </ToggleButtonGroup>
         </Tooltip>
       );
@@ -306,7 +346,10 @@ function FieldInput({
           path={field.value ?? ""}
           disabled={field.disabled}
           readOnly={field.readonly}
-          supportsMathModifiers={field.supportsMathModifiers}
+          supportsMessagePathFunctions={
+            field.supportsMessagePathFunctions ?? field.supportsMathModifiers
+          }
+          supportsTimeSeriesMessagePathFunctions={field.supportsTimeSeriesMessagePathFunctions}
           onChange={(value) => {
             actionHandler({
               action: "update",
@@ -535,13 +578,7 @@ function FieldLabel({ field }: { field: Immutable<SettingsTreeField> }): React.J
     return (
       <>
         <div className={classes.multiLabelWrapper}>
-          <Typography
-            title={field.label}
-            variant="subtitle2"
-            color="text.secondary"
-            noWrap
-            flex="auto"
-          >
+          <Typography title={field.label} variant="subtitle2" noWrap className={classes.layout1}>
             {field.label}
           </Typography>
           {labels.map((label, index) => (
@@ -549,10 +586,9 @@ function FieldLabel({ field }: { field: Immutable<SettingsTreeField> }): React.J
               key={label}
               title={field.label}
               variant="subtitle2"
-              color="text.secondary"
               noWrap
               style={{ gridColumn: index === 0 ? "span 1" : "2 / span 1" }}
-              flex="auto"
+              className={classes.layout2}
             >
               {label}
             </Typography>
@@ -565,13 +601,7 @@ function FieldLabel({ field }: { field: Immutable<SettingsTreeField> }): React.J
     return (
       <>
         <div className={classes.multiLabelWrapper}>
-          <Typography
-            title={field.label}
-            variant="subtitle2"
-            color="text.secondary"
-            noWrap
-            flex="auto"
-          >
+          <Typography title={field.label} variant="subtitle2" noWrap className={classes.layout3}>
             {field.label}
           </Typography>
           {labels.map((label, index) => (
@@ -579,10 +609,9 @@ function FieldLabel({ field }: { field: Immutable<SettingsTreeField> }): React.J
               key={label}
               title={field.label}
               variant="subtitle2"
-              color="text.secondary"
               noWrap
               style={{ gridColumn: index === 0 ? "span 1" : "2 / span 1" }}
-              flex="auto"
+              className={classes.layout4}
             >
               {label}
             </Typography>

@@ -10,12 +10,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
-import { subtract as subtractTimes, toSec } from "@foxglove/rostime";
+import { Time } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
   useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
-import { layoutEventLanes } from "@foxglove/studio-base/components/PlaybackControls/eventLanes";
+import {
+  getCachedEventLaneLayout,
+  indexEventLanes,
+} from "@foxglove/studio-base/components/PlaybackControls/eventLanes";
+import { timelineDurationSeconds } from "@foxglove/studio-base/components/PlaybackControls/eventTimeContainment";
+import {
+  EMPTY_EVENTS,
+  getEventTimeIndex,
+} from "@foxglove/studio-base/components/PlaybackControls/eventTimeIndex";
 import { makeTimelineViewport } from "@foxglove/studio-base/components/PlaybackControls/timelineViewport";
 import {
   type EventsStore,
@@ -147,12 +157,13 @@ const useStyles = makeStyles<void, "controls" | "controlsVisible" | "dragging" |
   }),
 );
 
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
 const selectEvents = (store: EventsStore) => store.events;
 const selectMomentSubtitle = (store: WorkspaceContextStore) =>
   store.playbackControls.momentSubtitle;
+const selectMomentSubtitleEnabled = (store: WorkspaceContextStore) =>
+  store.playbackControls.momentSubtitle.enabled;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -196,38 +207,24 @@ function isDefaultPosition(position: undefined | MomentSubtitlePosition): boolea
   );
 }
 
-function isPlaybackSecondsInEvent({
-  playbackSeconds,
-  event,
-  timelineDurationSeconds,
-}: {
-  playbackSeconds: number;
-  event: TimelinePositionedEvent;
-  timelineDurationSeconds: number;
-}): boolean {
-  const eventStartSeconds = event.secondsSinceStart;
-  const eventEndSeconds =
-    event.secondsSinceStart + toSec(subtractTimes(event.endTime, event.startTime));
-
-  if (eventStartSeconds === eventEndSeconds) {
-    return playbackSeconds === eventStartSeconds;
+export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
+  const enabled = useWorkspaceStore(selectMomentSubtitleEnabled);
+  const events = useEvents(selectEvents);
+  if (!enabled || (events.value?.length ?? 0) === 0) {
+    return ReactNull;
   }
-
-  return (
-    playbackSeconds >= eventStartSeconds &&
-    (playbackSeconds < eventEndSeconds ||
-      (playbackSeconds === timelineDurationSeconds && eventEndSeconds === timelineDurationSeconds))
-  );
+  return <ActiveMomentSubtitleOverlay />;
 }
 
-export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
+function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
   const { classes, cx } = useStyles();
   const { t } = useTranslation("general");
   const subtitle = useWorkspaceStore(selectMomentSubtitle);
   const events = useEvents(selectEvents);
-  const currentTime = useMessagePipeline(selectCurrentTime);
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const {
     playbackControlActions: { setMomentSubtitleFontSize, setMomentSubtitlePosition },
   } = useWorkspaceActions();
@@ -238,41 +235,37 @@ export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
   const [focusedWithin, setFocusedWithin] = useState(false);
   const [dragging, setDragging] = useState(false);
 
-  const activeEvents = useMemo((): TimelinePositionedEvent[] => {
-    if (
-      !subtitle.enabled ||
-      currentTime == undefined ||
-      startTime == undefined ||
-      endTime == undefined
-    ) {
-      return [];
+  // Retain the subtitle's full-record layout independently of the two viewport
+  // slots used by the scrubber, so zooming cannot evict it between playback frames.
+  const subtitleTimeline = useMemo(() => {
+    if (!subtitle.enabled || startTime == undefined || endTime == undefined) {
+      return undefined;
     }
-
-    const timelineDurationSeconds = toSec(subtractTimes(endTime, startTime));
-    if (timelineDurationSeconds < 0) {
-      return [];
+    const durationSeconds = timelineDurationSeconds(startTime, endTime);
+    if (durationSeconds < 0) {
+      return undefined;
     }
+    const allEvents = events.value ?? EMPTY_EVENTS;
+    const viewport = makeTimelineViewport(0, durationSeconds);
+    const laneLayout = getCachedEventLaneLayout({ events: allEvents, viewport });
+    return {
+      durationSeconds,
+      laneByEventName: indexEventLanes(laneLayout).byName,
+      index: getEventTimeIndex(allEvents, startTime),
+    };
+  }, [endTime, events.value, startTime, subtitle.enabled]);
 
-    const playbackSeconds = toSec(subtractTimes(currentTime, startTime));
-    const allEvents = events.value ?? [];
-    const viewport = makeTimelineViewport(0, timelineDurationSeconds);
-    const laneLayout = layoutEventLanes({ events: allEvents, viewport });
-    const laneByEventName = new Map(
-      laneLayout.items.map((item) => [item.event.event.name, item.lane]),
-    );
-
-    return allEvents
-      .filter((event) =>
-        isPlaybackSecondsInEvent({
-          playbackSeconds,
-          event,
-          timelineDurationSeconds,
-        }),
-      )
-      .sort((left, right) => {
+  const computeActiveEvents = useCallback(
+    (currentTime: Time | undefined): TimelinePositionedEvent[] => {
+      if (currentTime == undefined || startTime == undefined || subtitleTimeline == undefined) {
+        return [];
+      }
+      const { durationSeconds, laneByEventName, index } = subtitleTimeline;
+      const playbackSeconds = timelineDurationSeconds(startTime, currentTime);
+      return index.atRelativeTime(playbackSeconds, durationSeconds).sort((left, right) => {
         const laneDelta =
-          (laneByEventName.get(left.event.name) ?? Number.MAX_SAFE_INTEGER) -
-          (laneByEventName.get(right.event.name) ?? Number.MAX_SAFE_INTEGER);
+          (laneByEventName.get(left.event.name)?.lane ?? Number.MAX_SAFE_INTEGER) -
+          (laneByEventName.get(right.event.name)?.lane ?? Number.MAX_SAFE_INTEGER);
         if (laneDelta !== 0) {
           return laneDelta;
         }
@@ -284,7 +277,48 @@ export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
 
         return left.event.name.localeCompare(right.event.name);
       });
-  }, [currentTime, endTime, events.value, startTime, subtitle.enabled]);
+    },
+    [startTime, subtitleTimeline],
+  );
+
+  // Subscribe imperatively to currentTime so React only commits when the active subtitle set
+  // actually enters/leaves an event (0 React commits/s during steady playback!).
+  const [activeEvents, setActiveEvents] = useState<TimelinePositionedEvent[]>(() =>
+    computeActiveEvents(getMessagePipeline().playerState.activeData?.currentTime),
+  );
+  const activeEventsRef = useRef(activeEvents);
+  activeEventsRef.current = activeEvents;
+
+  useEffect(() => {
+    const syncActiveEvents = (currentTime: Time | undefined) => {
+      const next = computeActiveEvents(currentTime);
+      const prev = activeEventsRef.current;
+      if (next.length === prev.length && next.every((event, index) => event === prev[index])) {
+        return;
+      }
+      activeEventsRef.current = next;
+      setActiveEvents(next);
+    };
+
+    syncActiveEvents(getMessagePipeline().playerState.activeData?.currentTime);
+    return subscribeMessagePipeline((ctx) => {
+      syncActiveEvents(ctx.playerState.activeData?.currentTime);
+    });
+  }, [computeActiveEvents, getMessagePipeline, subscribeMessagePipeline]);
+
+  const subtitleLines = useMemo(
+    () =>
+      activeEvents.map((event) => (
+        <span
+          className={classes.subtitleLine}
+          data-testid="moment-subtitle-line"
+          key={event.event.name}
+        >
+          {getEventDisplayName(event)}
+        </span>
+      )),
+    [activeEvents, classes.subtitleLine],
+  );
 
   const decreaseFontSize = useCallback((): void => {
     setMomentSubtitleFontSize((old) =>
@@ -346,6 +380,14 @@ export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
     setFocusedWithin(true);
   }, [clearHideControlsTimeout]);
 
+  const stopDrag = useRef<() => void>(() => {});
+  useEffect(
+    () => () => {
+      stopDrag.current();
+    },
+    [],
+  );
+
   const startDrag = useCallback(
     (event: React.PointerEvent<HTMLDivElement>): void => {
       if (event.button !== 0) {
@@ -355,6 +397,7 @@ export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
       event.preventDefault();
       event.stopPropagation();
 
+      stopDrag.current();
       const rect = subtitleRef.current?.getBoundingClientRect();
       const { width: windowWidth, height: windowHeight } = getWindowSize();
       const startPosition = getEffectivePosition(subtitle.position);
@@ -380,9 +423,15 @@ export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
 
       const onPointerUp = (): void => {
         setDragging(false);
-        window.removeEventListener("pointermove", onPointerMove);
+        stopDrag.current();
       };
-
+      stopDrag.current = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerUp);
+        stopDrag.current = () => {};
+      };
+      window.addEventListener("pointercancel", onPointerUp, { once: true });
       window.addEventListener("pointermove", onPointerMove);
       window.addEventListener("pointerup", onPointerUp, { once: true });
     },
@@ -478,15 +527,7 @@ export function MomentSubtitleOverlay(): React.JSX.Element | ReactNull {
         }}
         tabIndex={0}
       >
-        {activeEvents.map((event) => (
-          <span
-            className={classes.subtitleLine}
-            data-testid="moment-subtitle-line"
-            key={event.event.name}
-          >
-            {getEventDisplayName(event)}
-          </span>
-        ))}
+        {subtitleLines}
       </div>
     </div>
   );

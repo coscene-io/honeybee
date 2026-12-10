@@ -6,7 +6,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
+import type * as monacoApi from "monaco-editor/esm/vs/editor/editor.api.js";
 import { ModuleKind, ModuleResolutionKind } from "typescript-for-user-script";
 
 import Editor from "./Editor";
@@ -18,6 +19,11 @@ const mockAddExtraLibSpy = jest.fn((_content: string, _filePath?: string) => ({
   dispose: jest.fn(),
 }));
 const mockReactNull = ReactNull;
+const mockModels = new Map<string, ReturnType<typeof mockCreateModel>>();
+let mockMountEditor: ((editor: monacoApi.editor.IStandaloneCodeEditor) => void) | undefined;
+function mockGetModel(uri: ReturnType<typeof mockUriParse>) {
+  return mockModels.get(uri.path);
+}
 
 function mockSetCompilerOptions(...args: unknown[]): void {
   mockSetCompilerOptionsSpy(...args);
@@ -44,24 +50,32 @@ function mockUriParse(value: string) {
 }
 
 function mockCreateModel(value: string, _language: string, uri: ReturnType<typeof mockUriParse>) {
-  return {
-    getValue: () => value,
-    setValue: jest.fn(),
+  let currentValue = value;
+  const model = {
+    getValue: () => currentValue,
+    setValue: jest.fn((next: string) => {
+      currentValue = next;
+    }),
     updateOptions: jest.fn(),
+    dispose: () => mockModels.delete(uri.path),
     uri,
   };
+  mockModels.set(uri.path, model);
+  return model;
 }
 
-const mockMonaco = {
+const mockMonacoApi = {
   editor: {
     createModel: mockCreateModel,
     defineTheme: jest.fn(),
-    getModel: jest.fn(() => undefined),
+    getModel: mockGetModel,
   },
   languages: {
     registerDocumentFormattingEditProvider: jest.fn(),
   },
 };
+
+let mockMonaco = { ...mockMonacoApi };
 
 jest.mock("@mui/material", () => ({
   useTheme: () => ({ palette: { mode: "dark" } }),
@@ -69,16 +83,23 @@ jest.mock("@mui/material", () => ({
 
 jest.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
+  withTranslation: () => (component: unknown) => component,
+  Trans: ({ i18nKey }: { i18nKey?: string }) => i18nKey,
 }));
 
 jest.mock("react-resize-detector", () => ({
   useResizeDetector: () => ({ ref: jest.fn() }),
 }));
 
-jest.mock("react-monaco-editor", () => ({
+jest.mock("@monaco-editor/react", () => ({
   __esModule: true,
-  default: (props: { editorWillMount?: (monaco: typeof mockMonaco) => void }) => {
-    props.editorWillMount?.(mockMonaco);
+  loader: { config: jest.fn() },
+  default: (props: {
+    beforeMount?: (monaco: typeof mockMonaco) => void;
+    onMount?: typeof mockMountEditor;
+  }) => {
+    mockMountEditor = props.onMount;
+    props.beforeMount?.(mockMonaco);
     return mockReactNull;
   },
 }));
@@ -99,7 +120,7 @@ jest.mock("monaco-editor/esm/vs/editor/editor.api.js", () => ({
   editor: {
     createModel: mockCreateModel,
     defineTheme: jest.fn(),
-    getModel: jest.fn(() => undefined),
+    getModel: mockGetModel,
   },
   KeyCode: { KeyS: 49 },
   KeyMod: { CtrlCmd: 2048 },
@@ -124,10 +145,75 @@ jest.mock("monaco-editor/esm/vs/language/typescript/monaco.contribution.js", () 
 describe("UserScriptEditor Editor", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockMonaco = { ...mockMonacoApi };
+    mockModels.clear();
+    mockMountEditor = undefined;
     mockAddExtraLibSpy.mockClear();
     mockGetCompilerOptionsSpy.mockClear();
     mockSetCompilerOptionsSpy.mockClear();
     mockSetDiagnosticsOptionsSpy.mockClear();
+  });
+
+  it("synchronizes the latest script and selection after asynchronous editor initialization", () => {
+    const props = {
+      autoFormatOnSave: false,
+      rosLib: "",
+      typesLib: "",
+      save: jest.fn(),
+      setScriptCode: jest.fn(),
+      setScriptOverride: jest.fn(),
+    };
+    const { rerender } = render(
+      <Editor {...props} script={{ code: "old", filePath: "script.ts", readOnly: false }} />,
+    );
+    const initialMount = mockMountEditor!;
+    const selection = { startLineNumber: 2, startColumn: 1, endLineNumber: 2, endColumn: 3 };
+    rerender(
+      <Editor
+        {...props}
+        script={{ code: "latest", filePath: "script.ts", readOnly: false, selection }}
+      />,
+    );
+    const editor = {
+      setModel: jest.fn(),
+      addAction: jest.fn(),
+      setSelection: jest.fn(),
+      revealRangeInCenter: jest.fn(),
+    };
+    act(() => {
+      initialMount(editor as unknown as monacoApi.editor.IStandaloneCodeEditor);
+    });
+    expect(editor.setModel.mock.calls[0]![0].getValue()).toBe("latest");
+    expect(editor.setSelection).toHaveBeenCalledWith(selection);
+  });
+
+  it("replaces extension models on refresh and removes them on uninstall", () => {
+    const props = {
+      autoFormatOnSave: false,
+      rosLib: "",
+      typesLib: "",
+      save: jest.fn(),
+      setScriptCode: jest.fn(),
+      setScriptOverride: jest.fn(),
+      script: { code: "", filePath: "script.ts", readOnly: false },
+    };
+    const uri = mockUriParse("file:///studio_script/team.ts");
+    const { rerender } = render(
+      <Editor
+        {...props}
+        files={[{ fileName: "team.ts", sourceCode: "export const value = 1;" }]}
+      />,
+    );
+    expect(mockGetModel(uri)?.getValue()).toContain("= 1");
+    rerender(
+      <Editor
+        {...props}
+        files={[{ fileName: "team.ts", sourceCode: "export const value = 2;" }]}
+      />,
+    );
+    expect(mockGetModel(uri)?.getValue()).toContain("= 2");
+    rerender(<Editor {...props} files={[]} />);
+    expect(mockGetModel(uri)).toBeUndefined();
   });
 
   it("configures Monaco TypeScript resolution for virtual user script modules", () => {

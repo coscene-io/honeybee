@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import i18n, { t } from "i18next";
 import * as _ from "lodash-es";
 import * as THREE from "three";
 import { Writable } from "ts-essentials";
@@ -12,7 +13,7 @@ import { Writable } from "ts-essentials";
 import { filterMap } from "@foxglove/den/collection";
 import { PinholeCameraModel } from "@foxglove/den/image";
 import Logger from "@foxglove/log";
-import { toNanoSec } from "@foxglove/rostime";
+import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import {
   Immutable,
   MessageEvent,
@@ -47,7 +48,6 @@ import {
   MISSING_CAMERA_INFO,
   NO_IMAGE_TOPICS_HUD_ITEM,
   REMOVE_IMAGE_TIMEOUT_MS,
-  SEEK_KEYFRAME_SEARCH_HUD_ITEM,
   SUPPORTED_RAW_IMAGE_SCHEMAS,
   WAITING_FOR_IMAGES_EMPTY_HUD_ID,
   WAITING_FOR_IMAGES_NOTICE_ID,
@@ -62,7 +62,6 @@ import {
 import {
   CompressedVideoController,
   type CompressedVideoDisplayFrames,
-  type GetSeekReplayTarget,
   type SeekKeyframeSearchState,
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/CompressedVideoController";
 import {
@@ -84,12 +83,26 @@ import {
   normalizeCameraInfo,
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/projections";
 import { t3D } from "@foxglove/studio-base/panels/ThreeDeeRender/t3D";
-import { makePose } from "@foxglove/studio-base/panels/ThreeDeeRender/transforms";
+import { AnyFrameId, makePose } from "@foxglove/studio-base/panels/ThreeDeeRender/transforms";
 import {
+  isRemoteVideoFrameReference,
+  remoteVideoViewRotation,
   REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES,
   type RemoteVideoFrameReference,
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
+// Types only: what the editor runs in this panel comes through the bridge, from its own chunk.
+import type {
+  SegmentationImage,
+  SegmentationImageMetadata,
+  SegmentationMaskLayerHandle,
+  SegmentationPanelBridge,
+} from "@foxglove/studio-base/segmentation/imageSource";
 import { AppEvent } from "@foxglove/studio-base/services/IAnalytics";
+import {
+  closeVideoFrameSafe,
+  type DirectCommitMeta,
+  type TopicPresentationSlot,
+} from "@foxglove/studio-base/services/videoSync";
 import { downloadFiles } from "@foxglove/studio-base/util/download";
 
 import { ImageModeCamera } from "./ImageModeCamera";
@@ -101,7 +114,11 @@ import type {
   ImageModeConfig,
   RendererConfig,
 } from "../../IRenderer";
-import { PartialMessageEvent, SceneExtension } from "../../SceneExtension";
+import {
+  PartialMessageEvent,
+  type RemoveAllRenderablesOptions,
+  SceneExtension,
+} from "../../SceneExtension";
 import { SettingsTreeEntry } from "../../SettingsManager";
 import {
   IMAGE_DATATYPES as ROS_IMAGE_DATATYPES,
@@ -110,12 +127,14 @@ import {
 } from "../../ros";
 import { topicIsConvertibleToSchema } from "../../topicIsConvertibleToSchema";
 import { ICameraHandler } from "../ICameraHandler";
-import { normalizeCompressedVideo } from "../Images/imageNormalizers";
 import { getTopicMatchPrefix, sortPrefixMatchesToFront } from "../Images/topicPrefixMatching";
-import { recordKeyframesAndFilterCompressedVideoQueue } from "../Images/videoMessageQueue";
 import { colorModeSettingsFields } from "../colorMode";
 
 const log = Logger.getLogger(__filename);
+
+const SYNC_STALE_SOURCE_HUD_ID = "SYNC_STALE_SOURCE_NOTICE";
+const SYNC_RECOVERING_HUD_ID = "SYNC_RECOVERING_NOTICE";
+const SYNC_STALLED_HUD_ID = "SYNC_STALLED_NOTICE";
 
 export class ImageMode
   extends SceneExtension<ImageRenderable, ImageModeEventMap>
@@ -131,14 +150,36 @@ export class ImageMode
     | undefined;
 
   readonly #annotations: ImageAnnotations;
+  /** Built on the first frame a mask source is installed; Image panels without one never pay for it. */
+  #segmentationMasks: SegmentationMaskLayerHandle | undefined;
+  #segmentationBridge: SegmentationPanelBridge | undefined;
+  #unsubscribeMaskOverlay: (() => void) | undefined;
 
+  #imageWork: Promise<ImageSetImageResult> | undefined;
   protected imageRenderable: ImageRenderable | undefined;
   #removeImageTimeout: ReturnType<typeof setTimeout> | undefined;
-  #lastSetImageResult: Promise<ImageSetImageResult> | undefined;
 
   protected readonly messageHandler: IMessageHandler;
   #compressedVideoTopic: string | undefined;
+  #viewRotation: 0 | 90 | 180 | 270 | undefined;
+
+  #syncViewRotation(): void {
+    const image = this.imageRenderable?.userData.image;
+    const rotation = remoteVideoViewRotation(
+      this.renderer.config.imageMode.rotation ?? DEFAULT_IMAGE_CONFIG.rotation,
+      isRemoteVideoFrameReference(image) ? image.rotation : 0,
+    );
+    if (this.#viewRotation !== rotation) {
+      this.#viewRotation = rotation;
+      this.#camera.setRotation(rotation);
+    }
+  }
+
   #compressedVideoController: CompressedVideoController | undefined;
+  #syncRegisteredTopic: string | undefined;
+  #observedSeekEpoch: number | undefined;
+  #deferredDirectCommit: { commitId: number; epoch: number } | undefined;
+  #synchronize: boolean;
   #directlyDisplayedSeekImages = new WeakSet<AnyImage>();
 
   protected readonly supportedImageSchemas = ALL_SUPPORTED_IMAGE_SCHEMAS;
@@ -146,6 +187,11 @@ export class ImageMode
   #dragStartPanOffset = new THREE.Vector2();
   #dragStartMouseCoords = new THREE.Vector2();
   #hasModifiedView = false;
+  #lastFallbackCameraKey: { width: number; height: number; frameId: string } | undefined;
+
+  #handleLanguageChanged = () => {
+    this.updateSettingsTree();
+  };
 
   public constructor(renderer: IRenderer, name: string = ImageMode.extensionId) {
     super(name, renderer);
@@ -154,15 +200,17 @@ export class ImageMode
     const canvasSize = renderer.input.canvasSize;
 
     const config = this.getImageModeSettings();
+    this.#synchronize = config.synchronize;
 
     this.#camera.setCanvasSize(canvasSize.width, canvasSize.height);
-    this.#camera.setRotation(config.rotation);
+    this.#syncViewRotation();
     this.#camera.setFlipHorizontal(config.flipHorizontal);
     this.#camera.setFlipVertical(config.flipVertical);
 
     this.messageHandler = this.initMessageHandler(config);
     this.messageHandler.addListener(this.#updateFromMessageState);
 
+    i18n.on("languageChanged", this.#handleLanguageChanged);
     renderer.settings.errors.on("update", this.#handleErrorChange);
     renderer.settings.errors.on("clear", this.#handleErrorChange);
     renderer.settings.errors.on("remove", this.#handleErrorChange);
@@ -222,6 +270,7 @@ export class ImageMode
     });
 
     this.renderer.on("topicsChanged", this.#handleTopicsChanged);
+    this.renderer.on("configApplied", this.#handleConfigChange);
     this.#handleTopicsChanged();
   }
 
@@ -231,6 +280,25 @@ export class ImageMode
 
   public hasModifiedView(): boolean {
     return this.#hasModifiedView;
+  }
+
+  /** Zoom around a canvas-pixel point, as the wheel does (annotation view shortcuts). */
+  public zoomViewAt(ratio: number, canvasX: number, canvasY: number): void {
+    this.#camera.updateZoomFromWheel(ratio, new THREE.Vector2(canvasX, canvasY));
+    this.#updateAnnotationsScale();
+    this.#hasModifiedView = true;
+    this.dispatchEvent({ type: "hasModifiedViewChanged" });
+    this.renderer.queueAnimationFrame();
+  }
+
+  /** Pan by screen pixels, as a drag does. */
+  public panViewBy(dx: number, dy: number): void {
+    const offset = new THREE.Vector2();
+    this.#camera.getPanOffset(offset);
+    this.#camera.setPanOffset(offset.add(new THREE.Vector2(dx, dy)));
+    this.#hasModifiedView = true;
+    this.dispatchEvent({ type: "hasModifiedViewChanged" });
+    this.renderer.queueAnimationFrame();
   }
 
   public resetViewModifications(): void {
@@ -290,9 +358,9 @@ export class ImageMode
         type: "schema",
         schemaNames: COMPRESSED_VIDEO_DATATYPES,
         subscription: {
-          handler: this.#handleCompressedVideo,
+          processQueue: this.#processCompressedVideoQueue,
+          preload: false,
           shouldSubscribe: this.imageShouldSubscribe,
-          filterQueue: this.#filterCompressedVideoQueue,
         },
       },
       {
@@ -317,26 +385,102 @@ export class ImageMode
   }
 
   public override dispose(): void {
+    this.#segmentationCapture = undefined;
+    this.#segmentationBlockedImage = undefined;
+    i18n.off("languageChanged", this.#handleLanguageChanged);
     this.renderer.settings.errors.off("update", this.#handleErrorChange);
     this.renderer.settings.errors.off("clear", this.#handleErrorChange);
     this.renderer.settings.errors.off("remove", this.#handleErrorChange);
     this.renderer.off("topicsChanged", this.#handleTopicsChanged);
+    this.renderer.off("configApplied", this.#handleConfigChange);
+    this.#unregisterSyncTopic();
     this.#compressedVideoController?.dispose();
-    this.hud.removeHUDItem(SEEK_KEYFRAME_SEARCH_HUD_ITEM.id);
     this.#annotations.dispose();
+    this.#unsubscribeMaskOverlay?.();
+    this.#segmentationMasks?.dispose();
+    this.#segmentationMasks = undefined;
     this.imageRenderable?.dispose();
     super.dispose();
   }
 
+  public override startFrame(
+    currentTime: bigint,
+    renderFrameId: AnyFrameId,
+    fixedFrameId: AnyFrameId,
+  ): void {
+    super.startFrame(currentTime, renderFrameId, fixedFrameId);
+    // The image committed its candidate on the renderer's startFrame event, before this runs, so
+    // the overlay binds to the exact frame drawn by this gl.render.
+    const bridge = this.#segmentationBridge;
+    if (
+      bridge != undefined &&
+      this.#segmentationMasks == undefined &&
+      bridge.maskOverlay.get() != undefined
+    ) {
+      this.#segmentationMasks = bridge.createMaskLayer({
+        // Read lazily: test renderers have no GL context.
+        maxTextureSize: () => this.renderer.gl.capabilities.maxTextureSize,
+        onChange: () => {
+          this.renderer.queueAnimationFrame();
+        },
+        subscribeContextRestored: (listener) => {
+          const canvas = this.renderer.gl.domElement;
+          canvas.addEventListener("webglcontextrestored", listener);
+          return () => {
+            canvas.removeEventListener("webglcontextrestored", listener);
+          };
+        },
+      });
+    }
+    this.#segmentationMasks?.update(this.imageRenderable);
+  }
+
+  /**
+   * Connects this panel to the segmentation editor: masks it publishes are drawn over the
+   * image. Without a bridge (the default) no segmentation code runs.
+   */
+  public setSegmentationBridge(bridge: SegmentationPanelBridge | undefined): void {
+    if (bridge === this.#segmentationBridge) {
+      return;
+    }
+    this.#unsubscribeMaskOverlay?.();
+    this.#unsubscribeMaskOverlay = undefined;
+    this.#segmentationMasks?.dispose();
+    this.#segmentationMasks = undefined;
+    this.#segmentationBridge = bridge;
+    if (!bridge) {
+      // No editor is left to ask for a capture, so nothing may hold a decoded frame for one.
+      this.#segmentationCaptureRequested = false;
+      this.#segmentationBlockedImage = undefined;
+      this.#segmentationCapture = undefined;
+    }
+    // Only redraws so the next frame can build the layer; once built, the layer subscribes itself.
+    this.#unsubscribeMaskOverlay = bridge?.maskOverlay.subscribe(() => {
+      if (this.#segmentationMasks == undefined) {
+        this.renderer.queueAnimationFrame();
+      }
+    });
+    this.renderer.queueAnimationFrame();
+  }
+
   public override handleSeek(): void {
+    this.#blockSegmentationCaptureOfCurrentImage();
+    this.#segmentationCapture = undefined;
+    this.imageRenderable?.invalidateImage();
     const topic = this.#compressedVideoTopic;
+    if (topic != undefined && this.#isTopicManagedBySync(topic)) {
+      this.#observedSeekEpoch = this.renderer.syncCoordinator!.getEpoch();
+      return;
+    }
     if (topic == undefined) {
       return;
     }
     this.#compressedVideoControllerForTopic(topic).handleSeek();
   }
 
-  public override removeAllRenderables(): void {
+  public override removeAllRenderables(options: RemoveAllRenderablesOptions = {}): void {
+    this.#blockSegmentationCaptureOfCurrentImage();
+    this.#segmentationCapture = undefined;
     // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
     // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
     // so the old image will continue displaying until the new one has been decoded.
@@ -347,21 +491,28 @@ export class ImageMode
         this.renderer.queueAnimationFrame();
       }, REMOVE_IMAGE_TIMEOUT_MS);
     }
-    this.#compressedVideoController?.resetPlaybackState();
+    // A seek immediately replaces this recovery in handleSeek, which must acquire
+    // the new playback lock before releasing the previous one.
+    if (options.reason !== "seek") {
+      this.#compressedVideoController?.resetPlaybackState();
+    }
     // fallback camera model shouldn't ever be stale so we don't need to clear it
     if (!this.#fallbackCameraModelActive()) {
       this.#clearCameraModel();
     }
     this.#annotations.removeAllRenderables();
     this.messageHandler.clear();
-    super.removeAllRenderables();
+    super.removeAllRenderables(options);
   }
 
   #removeImageRenderable(): void {
+    this.#segmentationCapture = undefined;
+    this.#segmentationBlockedImage = undefined;
     const hadImage = this.imageRenderable != undefined;
     this.imageRenderable?.dispose();
     this.imageRenderable?.removeFromParent();
     this.imageRenderable = undefined;
+    this.#syncViewRotation();
     // The retained image just left the canvas; re-evaluate the "waiting for image" overlay so it
     // can switch from the non-blocking notice to the full-panel empty state.
     if (hadImage) {
@@ -378,6 +529,7 @@ export class ImageMode
     const configuredImageTopic = this.getImageModeSettings().imageTopic;
     if (configuredImageTopic != undefined) {
       this.#setCompressedVideoTopic(configuredImageTopic);
+      this.messageHandler.setConfig(this.getImageModeSettings());
       return;
     }
 
@@ -392,18 +544,274 @@ export class ImageMode
     } else {
       this.#setCompressedVideoTopic(undefined);
     }
+    this.messageHandler.setConfig(this.getImageModeSettings());
   };
+
+  #handleConfigChange = () => {
+    const config = this.getImageModeSettings();
+    if (
+      this.imageRenderable?.userData.topic !== config.imageTopic ||
+      this.#compressedVideoTopicFor(config.imageTopic) !== this.#compressedVideoTopic
+    ) {
+      this.#removeImageRenderable();
+    }
+    this.#setCompressedVideoTopic(config.imageTopic);
+    this.#applySynchronizationSetting(config);
+    this.messageHandler.setConfig(config);
+  };
+
+  #applySynchronizationSetting({ synchronize }: { synchronize: boolean }): void {
+    if (synchronize === this.#synchronize) {
+      return;
+    }
+    this.#synchronize = synchronize;
+    this.#compressedVideoController?.resetPlaybackState();
+    this.hud.removeGroup(IMAGE_MODE_HUD_GROUP_ID);
+    if (synchronize) {
+      this.#annotations.removeAllRenderables();
+    }
+  }
 
   #setCompressedVideoTopic(topic: string | undefined): void {
     const compressedVideoTopic = this.#compressedVideoTopicFor(topic);
 
     if (this.#compressedVideoTopic === compressedVideoTopic) {
+      this.#updateSyncTopicRegistration();
       return;
     }
 
+    this.#unregisterSyncTopic();
     this.#compressedVideoController?.dispose();
     this.#compressedVideoController = undefined;
     this.#compressedVideoTopic = compressedVideoTopic;
+    this.#updateSyncTopicRegistration();
+  }
+
+  #isTopicManagedBySync(topic: string): boolean {
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    if (coordinator == undefined || panelId == undefined) {
+      return false;
+    }
+    const topicObj =
+      this.renderer.topicsByName?.get(topic) ??
+      this.renderer.topics?.find((candidate) => candidate.name === topic);
+    // Converted topics (via MessageConverter) fall back to CompressedVideoController.
+    if (topicObj == undefined || !COMPRESSED_VIDEO_DATATYPES.has(topicObj.schemaName)) {
+      return false;
+    }
+    return coordinator.isTopicManaged(topic);
+  }
+
+  #updateSyncTopicRegistration(): void {
+    const topic = this.#compressedVideoTopic;
+    const desired = topic != undefined && this.#isTopicManagedBySync(topic) ? topic : undefined;
+    if (desired === this.#syncRegisteredTopic) {
+      return;
+    }
+    this.#unregisterSyncTopic();
+    if (desired != undefined) {
+      // Single ownership: dispose any legacy controller when TopicVideoTrack owns this topic.
+      this.#compressedVideoController?.dispose();
+      this.#compressedVideoController = undefined;
+      this.#syncRegisteredTopic = desired;
+      this.renderer.syncCoordinator!.registerParticipant(this.renderer.syncPanelId!, desired, {
+        onDirectCommit: this.#handleDirectSyncCommit,
+      });
+    }
+  }
+
+  #unregisterSyncTopic(): void {
+    if (this.#syncRegisteredTopic == undefined) {
+      return;
+    }
+    const registeredTopic = this.#syncRegisteredTopic;
+    this.#syncRegisteredTopic = undefined;
+    this.#observedSeekEpoch = undefined;
+    this.#deferredDirectCommit = undefined;
+    this.#clearSyncHudItems();
+    const panelId = this.renderer.syncPanelId;
+    if (panelId != undefined) {
+      this.renderer.syncCoordinator?.unregisterParticipant(panelId, registeredTopic);
+    }
+  }
+
+  #clearSyncHudItems(): void {
+    this.hud.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
+    this.hud.removeHUDItem(SYNC_RECOVERING_HUD_ID);
+    this.hud.removeHUDItem(SYNC_STALLED_HUD_ID);
+  }
+
+  #handleDirectSyncCommit = (meta: DirectCommitMeta): void => {
+    const coordinator = this.renderer.syncCoordinator;
+    const panelId = this.renderer.syncPanelId;
+    const topic = this.#compressedVideoTopic;
+    if (coordinator == undefined || panelId == undefined || topic == undefined) {
+      return;
+    }
+    const currentEpoch = coordinator.getEpoch();
+    // On a paused seek whose warm GOP decoded before React delivered didSeek + updated
+    // renderer.currentTime, defer staging until #processCompressedVideoQueue runs after didSeek!
+    if (meta.requiresDidSeek && this.#observedSeekEpoch !== currentEpoch) {
+      this.#deferredDirectCommit = { commitId: meta.commitId, epoch: currentEpoch };
+      return;
+    }
+    this.#deferredDirectCommit = undefined;
+    const slot = coordinator.claimCommitSlot(meta.commitId, panelId, topic);
+    if (slot != undefined) {
+      this.#applySyncPresentationSlot(topic, meta.commitId, slot);
+    }
+    void coordinator.awaitCommitRender(meta.commitId, panelId, () => {
+      this.renderer.animationFrame();
+    });
+  };
+
+  #applySyncPresentationSlot(topic: string, commitId: number, slot: TopicPresentationSlot): void {
+    const coordinator = this.renderer.syncCoordinator;
+    if (this.#removeImageTimeout != undefined) {
+      clearTimeout(this.#removeImageTimeout);
+      this.#removeImageTimeout = undefined;
+    }
+
+    switch (slot.status) {
+      case "ready": {
+        this.#clearSyncHudItems();
+        this.hud.removeHUDItem(WAITING_FOR_IMAGES_EMPTY_HUD_ID);
+        this.hud.removeHUDItem(WAITING_FOR_IMAGES_NOTICE_ID);
+        if (slot.frame != undefined) {
+          this.#stageSyncedVideoFrame(
+            topic,
+            commitId,
+            slot.frame,
+            slot.event,
+            slot.onFrameClosed,
+            coordinator,
+          );
+        }
+        break;
+      }
+      case "stale_source": {
+        this.hud.removeHUDItem(SYNC_RECOVERING_HUD_ID);
+        this.hud.removeHUDItem(SYNC_STALLED_HUD_ID);
+        this.hud.removeHUDItem(WAITING_FOR_IMAGES_EMPTY_HUD_ID);
+        this.hud.removeHUDItem(WAITING_FOR_IMAGES_NOTICE_ID);
+        const lagMs = Math.round(slot.skewMs);
+        this.hud.displayIfTrue(true, {
+          id: SYNC_STALE_SOURCE_HUD_ID,
+          displayType: "notice",
+          group: IMAGE_MODE_HUD_GROUP_ID,
+          getMessage: () =>
+            slot.streamEnded
+              ? t("threeDee:streamEndedFrame", { lagMs })
+              : t("threeDee:staleSourceFrame", { lagMs }),
+        });
+        if (slot.clearDisplay) {
+          if (slot.frame != undefined) {
+            closeVideoFrameSafe(slot.frame);
+            slot.onFrameClosed?.();
+          }
+          this.imageRenderable?.clearDisplayedVideoFrame();
+        } else if (slot.frame != undefined) {
+          this.#stageSyncedVideoFrame(
+            topic,
+            commitId,
+            slot.frame,
+            slot.event,
+            slot.onFrameClosed,
+            coordinator,
+          );
+        }
+        break;
+      }
+      case "no_frame_before_t": {
+        this.#clearSyncHudItems();
+        this.imageRenderable?.clearDisplayedVideoFrame();
+        break;
+      }
+      case "waiting_keyframe": {
+        this.#clearSyncHudItems();
+        const diag = this.renderer.diagnostics;
+        if (diag != undefined) {
+          diag.session.panel(diag.panelId, topic).status = "waiting";
+        }
+        break;
+      }
+      case "decoder_recovering": {
+        this.hud.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
+        this.hud.removeHUDItem(SYNC_STALLED_HUD_ID);
+        this.hud.displayIfTrue(true, {
+          id: SYNC_RECOVERING_HUD_ID,
+          displayType: "notice",
+          group: IMAGE_MODE_HUD_GROUP_ID,
+          getMessage: () => t("threeDee:decoderRecovering"),
+        });
+        break;
+      }
+      case "decoder_stalled": {
+        this.hud.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
+        this.hud.removeHUDItem(SYNC_RECOVERING_HUD_ID);
+        const lagMs = Math.round(slot.stallDurationMs);
+        this.hud.displayIfTrue(true, {
+          id: SYNC_STALLED_HUD_ID,
+          displayType: "notice",
+          group: IMAGE_MODE_HUD_GROUP_ID,
+          getMessage: () => t("threeDee:decoderStalled", { lagMs }),
+        });
+        break;
+      }
+      case "error": {
+        this.#clearSyncHudItems();
+        this.renderer.settings.errors.add(IMAGE_TOPIC_PATH, "SyncVideoDecodeError", slot.error);
+        break;
+      }
+    }
+  }
+
+  #stageSyncedVideoFrame(
+    topic: string,
+    commitId: number,
+    frame: VideoFrame,
+    event: CompressedVideoFrameEvent,
+    onFrameClosed: (() => void) | undefined,
+    coordinator: IRenderer["syncCoordinator"],
+  ): void {
+    const receiveTime = toNanoSec(event.receiveTime);
+    const renderable = this.#getImageRenderable(
+      topic,
+      receiveTime,
+      undefined,
+      event.message.frame_id,
+    );
+    if (this.#cameraModel) {
+      renderable.userData.cameraInfo = this.#cameraModel.info;
+      renderable.setCameraModel(this.#cameraModel.model);
+    }
+    renderable.stagePreDecodedVideoFrame({
+      frame,
+      event,
+      commitId,
+      canCommitNow: () => (coordinator != undefined ? !coordinator.isCommitActive(commitId) : true),
+      isRequestCurrent: () =>
+        coordinator != undefined ? !coordinator.isCommitCancelled(commitId) : true,
+      canDisplay: () => this.messageHandler.canDisplayImage(event),
+      onDecoded: () => {
+        this.#syncViewRotation();
+        if (this.#fallbackCameraModelActive()) {
+          if (this.#updateFallbackCameraModel(renderable)) {
+            this.#updateViewAndRenderables();
+          }
+        }
+      },
+      updateImageState: (committedEvent) => {
+        this.#directlyDisplayedSeekImages.add(committedEvent.message);
+        try {
+          this.messageHandler.updateImageState(committedEvent, committedEvent.message);
+        } finally {
+          this.#directlyDisplayedSeekImages.delete(committedEvent.message);
+        }
+      },
+      onFrameClosed,
+    });
   }
 
   #compressedVideoTopicFor(topicName: string | undefined): string | undefined {
@@ -495,7 +903,7 @@ export class ImageMode
     }
 
     // add unselected camera calibration option
-    calibrationTopics.unshift({ label: "None", value: undefined });
+    calibrationTopics.unshift({ label: t3D("none"), value: undefined });
 
     const imageTopicExists =
       !imageTopicName || imageTopics.some((topic) => topic.value === imageTopicName);
@@ -503,7 +911,7 @@ export class ImageMode
       imageTopicExists,
       IMAGE_TOPIC_PATH,
       IMAGE_TOPIC_UNAVAILABLE,
-      `${imageTopicName} is not available`,
+      t("threeDee:topicNotAvailable", { topic: imageTopicName }),
     );
 
     const calibrationTopicExists = !(
@@ -514,7 +922,7 @@ export class ImageMode
       calibrationTopicExists,
       CALIBRATION_TOPIC_PATH,
       CALIBRATION_TOPIC_UNAVAILABLE,
-      `${calibrationTopic} is not available`,
+      t("threeDee:topicNotAvailable", { topic: calibrationTopic }),
     );
 
     const bothTopicsDoNotExist = !imageTopicExists && !calibrationTopicExists;
@@ -552,7 +960,7 @@ export class ImageMode
       error: imageTopicError,
     };
     fields.calibrationTopic = {
-      label: "Calibration",
+      label: t3D("calibration"),
       input: "select",
       value: calibrationTopic,
       options: calibrationTopics,
@@ -560,22 +968,22 @@ export class ImageMode
     };
     fields.synchronize = {
       input: "boolean",
-      label: "Sync annotations",
+      label: t3D("syncByTimestamp"),
       value: synchronize,
     };
     fields.flipHorizontal = {
       input: "boolean",
-      label: "Flip horizontal",
+      label: t3D("flipHorizontal"),
       value: flipHorizontal,
     };
     fields.flipVertical = {
       input: "boolean",
-      label: "Flip vertical",
+      label: t3D("flipVertical"),
       value: flipVertical,
     };
     fields.rotation = {
       input: "toggle",
-      label: "Rotation",
+      label: t3D("rotation"),
       value: rotation,
       options: [
         { label: "0°", value: 0 },
@@ -586,7 +994,7 @@ export class ImageMode
     };
     fields.brightness = {
       input: "slider",
-      label: "Brightness",
+      label: t3D("brightness"),
       min: MIN_BRIGHTNESS,
       max: MAX_BRIGHTNESS,
       value: brightness,
@@ -594,7 +1002,7 @@ export class ImageMode
     };
     fields.contrast = {
       input: "slider",
-      label: "Contrast",
+      label: t3D("contrast"),
       min: MIN_CONTRAST,
       max: MAX_CONTRAST,
       value: contrast,
@@ -630,7 +1038,7 @@ export class ImageMode
       {
         path: ["imageMode"],
         node: {
-          label: "General",
+          label: t("settingsEditor:general"),
           defaultExpansionState: "expanded",
           handler,
           fields,
@@ -660,6 +1068,7 @@ export class ImageMode
     const calibrationTopicChanged =
       config.calibrationTopic !== prevImageModeConfig.calibrationTopic;
     if (calibrationTopicChanged) {
+      this.#lastFallbackCameraKey = undefined;
       const changingToUnselectedCalibration = config.calibrationTopic == undefined;
       if (changingToUnselectedCalibration) {
         this.renderer.enableImageOnlySubscriptionMode();
@@ -683,7 +1092,7 @@ export class ImageMode
     }
 
     if (config.rotation !== prevImageModeConfig.rotation) {
-      this.#camera.setRotation(config.rotation);
+      this.#syncViewRotation();
     }
     if (config.flipHorizontal !== prevImageModeConfig.flipHorizontal) {
       this.#camera.setFlipHorizontal(config.flipHorizontal);
@@ -703,13 +1112,7 @@ export class ImageMode
       brightness: config.brightness,
       contrast: config.contrast,
     });
-    if (config.synchronize !== prevImageModeConfig.synchronize) {
-      this.hud.removeGroup(IMAGE_MODE_HUD_GROUP_ID);
-      this.#removeImageRenderable();
-      if (config.synchronize) {
-        this.#annotations.removeAllRenderables();
-      }
-    }
+    this.#applySynchronizationSetting(config);
     this.messageHandler.setConfig(config);
 
     this.#updateViewAndRenderables();
@@ -755,29 +1158,66 @@ export class ImageMode
     return this.getImageModeSettings().imageTopic === topic;
   };
 
-  #handleCompressedVideo = (messageEvent: PartialMessageEvent<CompressedVideo>): void => {
-    const normalizedEvent = {
-      ...messageEvent,
-      message: normalizeCompressedVideo(messageEvent.message),
-    } as MessageEvent<CompressedVideo>;
-    this.#compressedVideoControllerForTopic(normalizedEvent.topic).processMessage(normalizedEvent);
+  #processCompressedVideoQueue = async (
+    queue: readonly PartialMessageEvent<CompressedVideo>[],
+  ): Promise<void> => {
+    const imageWork = this.#imageWork;
+    this.#imageWork = undefined;
+    const topic = this.#compressedVideoTopic;
+    if (topic == undefined) {
+      await imageWork;
+      return;
+    }
+    const frames = queue.filter((event) => event.topic === topic);
+    if (frames.length > 0) {
+      this.messageHandler.recordCompressedVideoFrames(frames);
+    }
+
+    // Managed compressed-video topics are decoded ahead by SyncPresentationCoordinator's TopicVideoTrack.
+    if (this.#isTopicManagedBySync(topic)) {
+      this.#updateSyncTopicRegistration();
+      const coordinator = this.renderer.syncCoordinator!;
+      const panelId = this.renderer.syncPanelId!;
+      const activeCommitId = this.renderer.activePresentationCommitId;
+      const deferred =
+        this.#deferredDirectCommit?.epoch === coordinator.getEpoch()
+          ? this.#deferredDirectCommit
+          : undefined;
+      this.#deferredDirectCommit = undefined;
+
+      const commitId = activeCommitId ?? deferred?.commitId;
+      if (commitId != undefined) {
+        const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
+        if (slot != undefined) {
+          this.#applySyncPresentationSlot(topic, commitId, slot);
+        }
+        // If ThreeDeeRender did not own this commitId via activePresentationCommitId (e.g., direct
+        // paused-seek delivery), join the coordinator's shared rAF barrier here after didSeek ran.
+        if (activeCommitId == undefined && deferred != undefined) {
+          await coordinator.awaitCommitRender(commitId, panelId, () => {
+            this.renderer.animationFrame();
+          });
+        }
+      }
+      await imageWork;
+      return;
+    }
+
+    this.#unregisterSyncTopic();
+    const controller = this.#compressedVideoControllerForTopic(topic);
+    controller.updatePlaybackState();
+    const atEnd =
+      this.renderer.endTime != undefined && this.renderer.currentTime >= this.renderer.endTime;
+    await Promise.all([
+      imageWork,
+      controller.enqueueVideoFrames(frames, {}, atEnd ? "end" : "normal"),
+    ]);
   };
 
   #handleRemoteVideoFrameReference = (
     messageEvent: PartialMessageEvent<RemoteVideoFrameReference>,
   ): void => {
     this.messageHandler.handleRemoteVideoFrameReference(messageEvent);
-  };
-
-  #filterCompressedVideoQueue = (
-    queue: Parameters<typeof recordKeyframesAndFilterCompressedVideoQueue>[0],
-  ): ReturnType<typeof recordKeyframesAndFilterCompressedVideoQueue> => {
-    return recordKeyframesAndFilterCompressedVideoQueue(queue, (topic, receiveTime) => {
-      this.#compressedVideoControllerForTopic(topic).recordKnownKeyframeReceiveTime(
-        topic,
-        receiveTime,
-      );
-    });
   };
 
   #displayCompressedVideoFrames: CompressedVideoDisplayFrames = async (
@@ -790,43 +1230,21 @@ export class ImageMode
       return { ok: false, reason: "failed" };
     }
 
-    if (mode === "direct") {
-      return await this.#setCompressedVideoFramesOnRenderable(frames, mode, options);
-    }
-
     if (mode === "seek") {
       return await this.#setCompressedVideoFramesOnRenderable(frames, mode, options);
     }
 
-    if (this.renderer.config.imageMode.synchronize === true) {
-      // Synchronized display: feed the target into the message handler so the image/annotation
-      // synchronization state decides what to display (via frame-accurate publish-time replay).
-      this.#lastSetImageResult = Promise.resolve({ ok: false, reason: "failed" });
-      this.messageHandler.handleCompressedVideo(targetFrame);
-      return await this.#lastSetImageResult;
-    }
-
-    // Normal playback: the batch may contain delta-prefix frames that the target depends on.
-    // They must all reach the decoder — only the target frame is displayed. Routing just the
+    // The batch may contain delta-prefix frames that the target depends on.
+    // They must all reach the decoder, even when an intermediate output is displayed. Routing just the
     // target through the message handler would drop the prefix and break the H.264/H.265
     // reference chain.
-    const result = this.#setCompressedVideoFramesOnRenderable(frames, mode, {
+    return await this.#setCompressedVideoFramesOnRenderable(frames, mode, {
       ...options,
       updateImageState: (event) => {
+        options?.updateImageState?.(event);
         this.messageHandler.updateImageState(event, event.message);
       },
     });
-    this.#lastSetImageResult = result;
-    return await result;
-  };
-
-  #getCompressedVideoSeekReplayTarget: GetSeekReplayTarget = (messageEvent) => {
-    if (this.renderer.config.imageMode.synchronize !== true) {
-      return undefined;
-    }
-    return messageEvent != undefined
-      ? { type: "publish", time: messageEvent.message.timestamp }
-      : "defer";
   };
 
   #compressedVideoControllerForTopic(topic: string): CompressedVideoController {
@@ -838,19 +1256,22 @@ export class ImageMode
         topic,
         renderer: this.renderer,
         displayFrames: this.#displayCompressedVideoFrames,
+        cancelLateTarget: () => this.imageRenderable?.cancelLateTargetFrame(),
         resetDecoder: () => {
           this.imageRenderable?.resetForSeek();
         },
-        getSeekReplayTarget: this.#getCompressedVideoSeekReplayTarget,
         onSeekKeyframeSearchChange: this.#handleSeekKeyframeSearchChange,
       });
+      if (this.renderer.getPlaybackIsPlaying?.() === false) {
+        this.#compressedVideoController.handleSeek();
+      }
     } else {
       this.#compressedVideoController.updateOptions({
         displayFrames: this.#displayCompressedVideoFrames,
+        cancelLateTarget: () => this.imageRenderable?.cancelLateTargetFrame(),
         resetDecoder: () => {
           this.imageRenderable?.resetForSeek();
         },
-        getSeekReplayTarget: this.#getCompressedVideoSeekReplayTarget,
         onSeekKeyframeSearchChange: this.#handleSeekKeyframeSearchChange,
       });
     }
@@ -858,7 +1279,6 @@ export class ImageMode
   }
 
   #handleSeekKeyframeSearchChange = ({ active }: SeekKeyframeSearchState): void => {
-    this.hud.displayIfTrue(active, SEEK_KEYFRAME_SEARCH_HUD_ITEM);
     if (!active) {
       return;
     }
@@ -898,22 +1318,22 @@ export class ImageMode
       renderable.setCameraModel(this.#cameraModel.model);
     }
 
-    return await renderable.setCompressedVideoFrames(frames, {
+    const result = await renderable.setCompressedVideoFrames(frames, {
       ...options,
-      // Playback keeps the option provided by the controller (conflated playback disallows
-      // intermediate frames itself); seek/direct always require the exact target frame.
-      allowIntermediateVideoFrame:
-        mode === "playback" ? options?.allowIntermediateVideoFrame : false,
+      canDisplayFrame: (event) => this.messageHandler.canDisplayImage(event),
       onDecoded: () => {
+        this.#syncViewRotation();
         options?.onDecoded?.();
         if (this.#fallbackCameraModelActive()) {
-          this.#updateFallbackCameraModel(renderable);
-          this.#updateViewAndRenderables();
+          if (this.#updateFallbackCameraModel(renderable)) {
+            this.#updateViewAndRenderables();
+          }
         }
       },
       updateImageState:
         mode === "seek"
           ? (event) => {
+              options?.updateImageState?.(event);
               this.#directlyDisplayedSeekImages.add(event.message);
               try {
                 this.messageHandler.updateImageState(event, event.message);
@@ -923,33 +1343,29 @@ export class ImageMode
             }
           : options?.updateImageState,
     });
+
+    return result;
   }
 
   #updateFromMessageState = (
     newState: MessageRenderState,
     oldState: MessageRenderState | undefined,
   ): void => {
-    if (newState.missingAnnotationTopics) {
+    if (newState.missingAnnotationTopics && this.#compressedVideoTopic == undefined) {
       this.#removeImageRenderable();
     }
     const displayedImage = this.imageRenderable?.userData.image;
+    if (newState.image?.message === displayedImage && displayedImage != undefined) {
+      this.#annotations.updateFromMessageState(newState);
+    }
     if (
       newState.image != undefined &&
       newState.image.message !== oldState?.image?.message &&
       newState.image.message !== displayedImage &&
       !this.#directlyDisplayedSeekImages.has(newState.image.message)
     ) {
-      if (this.#shouldReplaySynchronizedCompressedVideo(newState.image)) {
-        const image = normalizeCompressedVideo(newState.image.message);
-        const messageEvent = {
-          ...newState.image,
-          message: image,
-        } as MessageEvent<CompressedVideo>;
-        this.#lastSetImageResult = this.#compressedVideoControllerForTopic(
-          messageEvent.topic,
-        ).displayPublishTimeTarget(messageEvent);
-      } else {
-        this.#handleImageChange(newState.image, newState.image.message);
+      if (newState.image.topic !== this.#compressedVideoTopic) {
+        this.#handleImageChange(newState.image, newState.image.message, newState);
       }
     }
     if (newState.cameraInfo != undefined && newState.cameraInfo !== oldState?.cameraInfo) {
@@ -957,32 +1373,27 @@ export class ImageMode
     }
   };
 
-  #shouldReplaySynchronizedCompressedVideo(
-    messageEvent: PartialMessageEvent<AnyImage>,
-  ): messageEvent is PartialMessageEvent<CompressedVideo> {
-    return (
-      this.renderer.config.imageMode.synchronize === true &&
-      this.#compressedVideoTopicFor(messageEvent.topic) != undefined &&
-      "format" in messageEvent.message &&
-      "data" in messageEvent.message
-    );
-  }
-
   /** Processes camera info messages and updates state */
   #handleCameraInfoChange = (cameraInfo: CameraInfo): void => {
     // Store the last camera info on each topic, when processing an image message we'll look up
     // the camera info by the info topic configured for the image
+    this.#lastFallbackCameraKey = undefined;
     this.#updateCameraModel(cameraInfo);
     this.#updateViewAndRenderables();
   };
 
-  #handleImageChange = (messageEvent: PartialMessageEvent<AnyImage>, image: AnyImage): void => {
-    this.#lastSetImageResult = this.#setImageOnRenderable(messageEvent, image);
+  #handleImageChange = (
+    messageEvent: PartialMessageEvent<AnyImage>,
+    image: AnyImage,
+    state: MessageRenderState,
+  ): void => {
+    this.#imageWork = this.#setImageOnRenderable(messageEvent, image, state);
   };
 
   async #setImageOnRenderable(
     messageEvent: PartialMessageEvent<AnyImage>,
     image: AnyImage,
+    state: MessageRenderState,
   ): Promise<ImageSetImageResult> {
     const topic = messageEvent.topic;
     const receiveTime = toNanoSec(messageEvent.receiveTime);
@@ -993,43 +1404,62 @@ export class ImageMode
       this.#removeImageTimeout = undefined;
     }
 
-    const renderable = this.#getImageRenderable(topic, receiveTime, image, frameId);
+    const renderable = this.#getImageRenderable(topic, receiveTime, undefined, frameId);
 
     if (this.#cameraModel) {
       renderable.userData.cameraInfo = this.#cameraModel.info;
       renderable.setCameraModel(this.#cameraModel.model);
     }
 
-    renderable.userData.receiveTime = receiveTime;
-    const setImageResult = renderable.setImage(image, /*resizeWidth=*/ undefined, () => {
-      if (this.#fallbackCameraModelActive()) {
-        this.#updateFallbackCameraModel(renderable);
-        this.#updateViewAndRenderables();
-      }
-    });
+    const setImageResult = renderable.setImage(
+      image,
+      /*resizeWidth=*/ undefined,
+      () => {
+        this.#syncViewRotation();
+        this.#annotations.updateFromMessageState(state);
+        if (this.#fallbackCameraModelActive()) {
+          if (this.#updateFallbackCameraModel(renderable)) {
+            this.#updateViewAndRenderables();
+          }
+        }
+      },
+      messageEvent,
+    );
     return await setImageResult;
   }
 
   /** Creates a fallback camera model based off of the renderable with a decoded image and updates the camera.
-   * Will no-op if there is not a decodedImage on the renderable.
-   * Be sure to call `#updateViewAndRenderables` after calling this method to update the camera and renderable.
+   * Returns `true` when the camera model or renderable camera binding changed and requires `#updateViewAndRenderables()`.
    */
-  #updateFallbackCameraModel(renderable: ImageRenderable) {
+  #updateFallbackCameraModel(renderable: ImageRenderable): boolean {
     const decodedImage = renderable.getDecodedImage();
     const lastImageMessage = renderable.userData.image;
     // if we've already received an image, use it to create a fallback camera model
     // otherwise we would need to wait for the next image
-    if (decodedImage && lastImageMessage) {
-      const frameId = getFrameIdFromImage(lastImageMessage);
-      const { width, height } = getDecodedImageDimensions(decodedImage);
-      const cameraInfo = createFallbackCameraInfoForImage({
-        frameId,
-        height,
-        width,
-        focalLength: DEFAULT_FOCAL_LENGTH,
-      });
-      this.#updateCameraModel(cameraInfo);
+    if (!decodedImage || !lastImageMessage) {
+      return false;
     }
+    const frameId = getFrameIdFromImage(lastImageMessage);
+    const { width, height } = getDecodedImageDimensions(decodedImage);
+    if (
+      this.#cameraModel != undefined &&
+      this.#lastFallbackCameraKey != undefined &&
+      this.#lastFallbackCameraKey.width === width &&
+      this.#lastFallbackCameraKey.height === height &&
+      this.#lastFallbackCameraKey.frameId === frameId &&
+      renderable.userData.cameraModel === this.#cameraModel.model
+    ) {
+      return false;
+    }
+    const cameraInfo = createFallbackCameraInfoForImage({
+      frameId,
+      height,
+      width,
+      focalLength: DEFAULT_FOCAL_LENGTH,
+    });
+    this.#updateCameraModel(cameraInfo);
+    this.#lastFallbackCameraKey = { width, height, frameId };
+    return true;
   }
 
   #fallbackCameraModelActive = (): boolean => {
@@ -1039,6 +1469,7 @@ export class ImageMode
 
   #clearCameraModel = (): void => {
     this.#cameraModel = undefined;
+    this.#lastFallbackCameraKey = undefined;
     this.#camera.updateCamera(undefined);
     this.#camera.updateProjectionMatrix();
   };
@@ -1057,6 +1488,7 @@ export class ImageMode
 
     const userSettings: ImageRenderableSettings = {
       ...IMAGE_RENDERABLE_DEFAULT_SETTINGS,
+      visible: true,
       colorMode: config.colorMode,
       gradient: config.gradient as [string, string],
       colorMap: config.colorMap,
@@ -1242,6 +1674,100 @@ export class ImageMode
     this.updateSettingsTree();
   };
 
+  #segmentationCapture: { image: SegmentationImage; encode: () => string } | undefined;
+  #segmentationBlockedImage: object | undefined;
+  /** Set once something asks for a capture; panels nobody annotates never hold a frame for it. */
+  #segmentationCaptureRequested = false;
+
+  /**
+   * A capture right after a seek must not return the frame shown before it. Blocked while an editor
+   * is connected, even before its first capture, or after one was requested.
+   */
+  #blockSegmentationCaptureOfCurrentImage(): void {
+    if (this.#segmentationCaptureRequested || this.#segmentationBridge != undefined) {
+      this.#segmentationBlockedImage = this.imageRenderable?.getDecodedImage();
+    }
+  }
+
+  /**
+   * The compressed frames this panel still holds for its image topic, in receive order. Only what
+   * the decoder cache has kept, so the list grows as playback and seeks bring frames in.
+   */
+  public cachedSegmentationFrames(): MessageEvent[] {
+    const topic = this.getImageModeSettings().imageTopic;
+    if (topic == undefined || this.#compressedVideoTopic !== topic) {
+      return [];
+    }
+    if (this.#isTopicManagedBySync(topic)) {
+      return this.renderer.syncCoordinator?.cachedFrames(topic) ?? [];
+    }
+    return this.#compressedVideoController?.cachedFrames() ?? [];
+  }
+
+  public captureSegmentationImageMetadata(): SegmentationImageMetadata | undefined {
+    this.#segmentationCaptureRequested = true;
+    const renderable = this.imageRenderable;
+    const image = renderable?.getDecodedImage();
+    const displayed = renderable?.userData.displayedFrameState;
+    if (
+      !image ||
+      image === this.#segmentationBlockedImage ||
+      !displayed ||
+      renderable.userData.topic !== this.getImageModeSettings().imageTopic
+    ) {
+      return undefined;
+    }
+    const { width, height } = getDecodedImageDimensions(image);
+    const mesh = renderable.userData.mesh;
+    // Only a connected editor reads the projection; it supplies the code that computes it.
+    const view =
+      mesh && this.#segmentationBridge
+        ? this.#segmentationBridge.nativeImageView(
+            mesh,
+            this.#camera,
+            this.renderer.input.canvasSize.width,
+            this.renderer.input.canvasSize.height,
+            width,
+            height,
+          )
+        : undefined;
+    this.#segmentationBlockedImage = undefined;
+    const message = displayed.image;
+    return {
+      nativeView: view,
+      imageWidth: width,
+      imageHeight: height,
+      topic: renderable.userData.topic,
+      timestamp: "header" in message ? message.header.stamp : message.timestamp,
+      receiveTime: fromNanoSec(displayed.receiveTime),
+      decodedIdentity: image,
+    };
+  }
+
+  /**
+   * Capture pixels and their displayed message together; pending decodes never relabel old pixels.
+   * `encodeImageUrl()` makes a PNG of the decoded frame on its first call and keeps it for that
+   * frame: callers that need only identity, size or projection never pay for the encode.
+   */
+  public captureSegmentationImage(): SegmentationImage | undefined {
+    const metadata = this.captureSegmentationImageMetadata();
+    const image = this.imageRenderable?.getDecodedImage();
+    if (!metadata || !image) {
+      return undefined;
+    }
+    const previous = this.#segmentationCapture;
+    if (previous?.image.decodedIdentity === image) {
+      if (!nativeViewsEqual(previous.image.nativeView, metadata.nativeView)) {
+        previous.image = { ...metadata, encodeImageUrl: previous.encode };
+      }
+      return previous.image;
+    }
+    this.#segmentationBlockedImage = undefined;
+    const encode = memoizedEncode(image);
+    this.#segmentationCapture = { image: { ...metadata, encodeImageUrl: encode }, encode };
+    return this.#segmentationCapture.image;
+  }
+
   #getDownloadImageCallback = (): (() => Promise<void>) => {
     return async () => {
       if (!this.imageRenderable) {
@@ -1257,7 +1783,11 @@ export class ImageMode
         return;
       }
       const settings = this.getImageModeSettings();
-      const { rotation, flipHorizontal, flipVertical } = settings;
+      const { flipHorizontal, flipVertical } = settings;
+      const rotation = remoteVideoViewRotation(
+        settings.rotation,
+        isRemoteVideoFrameReference(imageMessage) ? imageMessage.rotation : 0,
+      );
       const stamp = "header" in imageMessage ? imageMessage.header.stamp : imageMessage.timestamp;
       try {
         const { width: imageWidth, height: imageHeight } = getDecodedImageDimensions(currentImage);
@@ -1317,7 +1847,7 @@ export class ImageMode
     return [
       {
         type: "item",
-        label: "Download image",
+        label: t3D("downloadImage"),
         onclick: this.#getDownloadImageCallback(),
         disabled: this.imageRenderable?.getDecodedImage() == undefined,
       },
@@ -1370,3 +1900,36 @@ const createFallbackCameraInfoForImage = (options: {
   });
   return cameraInfo;
 };
+
+function nativeViewsEqual(
+  left: SegmentationImageMetadata["nativeView"],
+  right: SegmentationImageMetadata["nativeView"],
+): boolean {
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
+/** PNG data URL of one decoded frame, encoded once on first call ("" when no 2D context). */
+function memoizedEncode(
+  image: NonNullable<ReturnType<ImageRenderable["getDecodedImage"]>>,
+): () => string {
+  let url: string | undefined;
+  return () => {
+    if (url != undefined) {
+      return url;
+    }
+    const { width, height } = getDecodedImageDimensions(image);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      return (url = "");
+    }
+    if (image instanceof ImageData) {
+      context.putImageData(image, 0, 0);
+    } else {
+      context.drawImage(image, 0, 0);
+    }
+    return (url = canvas.toDataURL("image/png"));
+  };
+}

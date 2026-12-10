@@ -18,14 +18,18 @@ import { Time } from "@foxglove/rostime";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import {
   MessagePipelineContext,
+  selectPresentedTime,
   useMessagePipeline,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
-import { useAppTimeFormat } from "@foxglove/studio-base/hooks";
+import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 
 import { UnconnectedPlaybackTimeDisplay } from "./UnconnectedPlaybackTimeDisplay";
 
 type Props = {
+  compact?: boolean;
   onSeek: (seekTo: Time) => void;
   onPause: () => void;
 };
@@ -33,7 +37,8 @@ type Props = {
 const selectIsPlaying = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.isPlaying;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectEndTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.endTime;
-const selectCurrentTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.currentTime;
+const selectHasCurrentTime = (ctx: MessagePipelineContext) => selectPresentedTime(ctx) != undefined;
+const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
 
 function PlaybackTimeDisplay(props: Props): React.JSX.Element {
   const [timezone] = useAppConfigurationValue<string>(AppSetting.TIMEZONE);
@@ -41,13 +46,20 @@ function PlaybackTimeDisplay(props: Props): React.JSX.Element {
   const isPlaying = useMessagePipeline(selectIsPlaying);
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
-  const currentTime = useMessagePipeline(selectCurrentTime);
-  const appTimeFormat = useAppTimeFormat();
+  const hasCurrentTime = useMessagePipeline(selectHasCurrentTime);
+  const playerId = useMessagePipeline(selectPlayerId);
+  const getCurrentTime = usePresentedTimeGetter();
+  const subscribeCurrentTime = usePresentedTimeSubscribe();
+  const appTimeFormat = usePlaybackTimeFormat();
 
   return (
     <UnconnectedPlaybackTimeDisplay
+      key={playerId}
+      compact={props.compact}
       appTimeFormat={appTimeFormat}
-      currentTime={currentTime}
+      hasCurrentTime={hasCurrentTime}
+      getCurrentTime={getCurrentTime}
+      subscribeCurrentTime={subscribeCurrentTime}
       startTime={startTime}
       endTime={endTime}
       onSeek={props.onSeek}

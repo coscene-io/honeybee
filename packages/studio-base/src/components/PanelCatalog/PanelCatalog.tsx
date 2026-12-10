@@ -107,7 +107,7 @@ export const PanelCatalog = forwardRef<HTMLDivElement, Props>(function PanelCata
 
   const namespacedPanels = useMemo(() => {
     // Remove namespace if panel title is unique.
-    const panels = panelCatalog.getPanels();
+    const panels = panelCatalog.getPanels().filter((panel) => panel.legacy !== true);
     const countByTitle = _.countBy(panels, (panel) => panel.title);
     return panels.map((panel) => {
       if ((countByTitle[panel.title] ?? 0) > 1) {
@@ -175,6 +175,8 @@ export const PanelCatalog = forwardRef<HTMLDivElement, Props>(function PanelCata
         ? fuzzySort
             .go(searchQuery, panels, {
               keys: ["title", "description"],
+              // The catalog has no pagination; fuzzysort 4 otherwise returns only ten matches.
+              limit: Infinity,
               // Weigh title matches more heavily than description matches.
               scoreFn: (a) => Math.max(a[0] ? a[0].score : -1000, a[1] ? a[1].score - 100 : -1000),
               threshold: -900,

@@ -20,6 +20,7 @@ import {
 } from "@foxglove/studio-base/context/CurrentLayoutContext";
 import { AppEvent } from "@foxglove/studio-base/services/IAnalytics";
 import { isLayoutEqual } from "@foxglove/studio-base/services/LayoutManager/compareLayouts";
+import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 
 type UpdatedLayout = NonNullable<LayoutState["selectedLayout"]>;
 
@@ -61,7 +62,7 @@ export function CurrentLayoutSyncAdapter(): ReactNull {
   const [unsavedLayouts, setUnsavedLayouts] = useState(EMPTY_UNSAVED_LAYOUTS);
   const unsavedLayoutsRef = useRef(unsavedLayouts);
   const previousSelectedLayoutIdRef = useRef(selectedLayout?.id);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const retryDelayMsRef = useRef(SAVE_INTERVAL_MS);
   const [retryToken, setRetryToken] = useState(0);
   useEffect(() => {
@@ -85,7 +86,11 @@ export function CurrentLayoutSyncAdapter(): ReactNull {
   const isMounted = useMountedState();
 
   useEffect(() => {
-    if (selectedLayout?.edited === true && selectedLayout.transient !== true) {
+    if (
+      selectedLayout?.edited === true &&
+      selectedLayout.transient !== true &&
+      selectedLayout.source !== "recommended"
+    ) {
       setUnsavedLayouts((old) => ({
         ...old,
         [selectedLayout.id]: selectedLayout,
@@ -126,6 +131,39 @@ export function CurrentLayoutSyncAdapter(): ReactNull {
     unsavedLayouts,
     SAVE_INTERVAL_MS,
   );
+
+  useEffect(() => {
+    const session = getBrowserSession();
+    return session?.subscribe(() => {
+      if (!session.preservesPlayback()) {
+        debouncedUnsavedLayoutActions.flush();
+      }
+    });
+  }, [debouncedUnsavedLayoutActions]);
+
+  useEffect(() => {
+    // Electron has no browser recovery flow; preventing unload there can block window close.
+    if (getBrowserSession() == undefined) {
+      return;
+    }
+    // Cached working copies survive navigation. Only warn while edits are still
+    // pending in memory, or when a transient layout has no durable working copy.
+    if (
+      unsavedLayouts === EMPTY_UNSAVED_LAYOUTS &&
+      !(selectedLayout?.transient === true && selectedLayout.edited === true)
+    ) {
+      return;
+    }
+    const confirmLeave = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Required by older supported browsers.
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", confirmLeave);
+    return () => {
+      window.removeEventListener("beforeunload", confirmLeave);
+    };
+  }, [unsavedLayouts, selectedLayout?.transient, selectedLayout?.edited]);
 
   // Do not leave an edit only in this component after the user switches layouts. Starting the
   // update now lets subsequent actions on the previous layout observe its edit revision.

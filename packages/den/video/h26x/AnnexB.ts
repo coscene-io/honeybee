@@ -5,11 +5,11 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-export function isAnnexB(data: Uint8Array): boolean {
+export function isAnnexB(data: ArrayLike<number>): boolean {
   return annexBBoxSize(data) != undefined;
 }
 
-export function annexBBoxSize(data: Uint8Array): number | undefined {
+export function annexBBoxSize(data: ArrayLike<number>): number | undefined {
   // Annex B is a byte stream format where each NALU is prefixed with a start code, typically
   // 0x000001 or 0x00000001.
   if (data.length < 4) {
@@ -55,8 +55,32 @@ export function getFirstNaluOfType(
  * Find the index of the next start code (0x000001 or 0x00000001) in the
  * given buffer, starting at the given offset.
  */
-export function findNextStartCode(data: Uint8Array, start: number): number {
-  let i = start;
+export function findNextStartCode(data: ArrayLike<number>, start: number): number {
+  const from = start < 0 ? 0 : start;
+  if (from >= data.length - 3) {
+    return data.length;
+  }
+
+  if (data instanceof Uint8Array) {
+    let idx = data.indexOf(1, from + 2);
+    while (idx !== -1) {
+      if (data[idx - 1] === 0 && data[idx - 2] === 0) {
+        if (idx - 3 >= from && data[idx - 3] === 0) {
+          return idx - 3;
+        }
+        // Preserve exact parity with `while (i < data.length - 3)` for a 3-byte start code.
+        if (idx < data.length - 1) {
+          return idx - 2;
+        }
+        return data.length;
+      }
+      // Since data[idx] === 1, the earliest next `0x00 0x00 0x01` has its `0x01` at idx + 3.
+      idx = data.indexOf(1, idx + 3);
+    }
+    return data.length;
+  }
+
+  let i = from;
   while (i < data.length - 3) {
     const isStartCode3Bytes = data[i + 0] === 0 && data[i + 1] === 0 && data[i + 2] === 1;
     if (isStartCode3Bytes) {
@@ -80,8 +104,30 @@ export function findNextStartCode(data: Uint8Array, start: number): number {
  * Find the index of the end of the next start code (0x000001 or 0x00000001) in the
  * given buffer, starting at the given offset.
  */
-export function findNextStartCodeEnd(data: Uint8Array, start: number): number {
-  let i = start;
+export function findNextStartCodeEnd(data: ArrayLike<number>, start: number): number {
+  const from = start < 0 ? 0 : start;
+  if (from >= data.length - 3) {
+    return data.length;
+  }
+
+  if (data instanceof Uint8Array) {
+    let idx = data.indexOf(1, from + 2);
+    while (idx !== -1) {
+      if (data[idx - 1] === 0 && data[idx - 2] === 0) {
+        if (idx - 3 >= from && data[idx - 3] === 0) {
+          return idx + 1;
+        }
+        if (idx < data.length - 1) {
+          return idx + 1;
+        }
+        return data.length;
+      }
+      idx = data.indexOf(1, idx + 3);
+    }
+    return data.length;
+  }
+
+  let i = from;
   while (i < data.length - 3) {
     const isStartCode3Bytes = data[i + 0] === 0 && data[i + 1] === 0 && data[i + 2] === 1;
     if (isStartCode3Bytes) {

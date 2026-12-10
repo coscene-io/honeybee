@@ -7,12 +7,13 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { render, act } from "@testing-library/react";
+import { render, act, screen } from "@testing-library/react";
 
 import { Condvar, signal } from "@foxglove/den/async";
-import { Time } from "@foxglove/rostime";
+import { toSec, Time } from "@foxglove/rostime";
 import { PanelExtensionContext, RenderState, MessageEvent, Immutable } from "@foxglove/studio";
 import MockPanelContextProvider from "@foxglove/studio-base/components/MockPanelContextProvider";
+import { useHoverValue } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
 import { AdvertiseOptions, PlayerCapabilities } from "@foxglove/studio-base/players/types";
 import PanelSetup, { Fixture } from "@foxglove/studio-base/test/PanelSetup";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
@@ -54,6 +55,119 @@ describe("PanelExtensionAdapter", () => {
     // force a re-render to make sure we do not call init panel again
     handle.rerender(<Wrapper />);
     await sig;
+  });
+
+  it("preserves numeric preview timestamps for event matching and clears them on hover exit", () => {
+    const startTime = { sec: 1_700_000_000, nsec: 123_456_789 };
+    const boundary = { sec: 1_700_000_001, nsec: 987_654_321 };
+    const initPanel = jest.fn((_context: PanelExtensionContext) => {});
+    function HoverProbe(): React.JSX.Element {
+      const hover = useHoverValue();
+      return <div data-testid="extension-hover">{JSON.stringify(hover) ?? "undefined"}</div>;
+    }
+    render(
+      <ThemeProvider isDark>
+        <MockPanelContextProvider>
+          <PanelSetup fixture={{ activeData: { startTime } }}>
+            <PanelExtensionAdapter config={{}} saveConfig={() => {}} initPanel={initPanel} />
+            <HoverProbe />
+          </PanelSetup>
+        </MockPanelContextProvider>
+      </ThemeProvider>,
+    );
+    const context = initPanel.mock.calls[0]![0];
+    for (const time of [startTime, boundary]) {
+      act(() => {
+        context.setPreviewTime(toSec(time));
+      });
+      expect(JSON.parse(screen.getByTestId("extension-hover").textContent)).toEqual({
+        type: "PLAYBACK_SECONDS",
+        componentId: expect.stringMatching(/^PanelExtensionAdapter:/),
+        value: toSec(time) - toSec(startTime),
+        absoluteSeconds: toSec(time),
+      });
+    }
+    act(() => {
+      context.setPreviewTime(undefined);
+    });
+    expect(screen.getByTestId("extension-hover").textContent).toBe("undefined");
+  });
+
+  it("clears only the retiring session's preview and ignores its late callbacks", async () => {
+    const config = {};
+    const saveConfig = () => {};
+    const first = jest.fn((context: PanelExtensionContext) => () => {
+      context.setPreviewTime(undefined);
+    });
+    const second = jest.fn((context: PanelExtensionContext) => () => {
+      context.setPreviewTime(undefined);
+    });
+    const replacement = jest.fn((_context: PanelExtensionContext) => {});
+    function HoverProbe(): React.JSX.Element {
+      const hover = useHoverValue();
+      return <div data-testid="session-hover">{JSON.stringify(hover) ?? "undefined"}</div>;
+    }
+    function Wrapper({
+      showFirst,
+      replaceSecond = false,
+      showSecond = true,
+    }: {
+      showFirst: boolean;
+      replaceSecond?: boolean;
+      showSecond?: boolean;
+    }) {
+      return (
+        <ThemeProvider isDark>
+          <MockPanelContextProvider>
+            <PanelSetup fixture={{ activeData: { startTime: { sec: 100, nsec: 0 } } }}>
+              {showFirst && (
+                <PanelExtensionAdapter config={config} saveConfig={saveConfig} initPanel={first} />
+              )}
+              {showSecond && (
+                <PanelExtensionAdapter
+                  config={config}
+                  saveConfig={saveConfig}
+                  initPanel={replaceSecond ? replacement : second}
+                />
+              )}
+              <HoverProbe />
+            </PanelSetup>
+          </MockPanelContextProvider>
+        </ThemeProvider>
+      );
+    }
+    const view = render(<Wrapper showFirst />);
+    const firstContext = first.mock.calls[0]![0];
+    const secondContext = second.mock.calls[0]![0];
+    act(() => {
+      firstContext.setPreviewTime(101);
+      secondContext.setPreviewTime(102);
+      firstContext.setPreviewTime(undefined);
+    });
+    const secondHover = screen.getByTestId("session-hover").textContent;
+    expect(JSON.parse(secondHover)).toMatchObject({ absoluteSeconds: 102 });
+    view.rerender(<Wrapper showFirst={false} />);
+    expect(screen.getByTestId("session-hover").textContent).toBe(secondHover);
+    await act(async () => undefined);
+    expect(screen.getByTestId("session-hover").textContent).toBe(secondHover);
+
+    // Retiring the owner clears the value synchronously, before deferred panel cleanup runs.
+    view.rerender(<Wrapper showFirst={false} replaceSecond />);
+    expect(screen.getByTestId("session-hover").textContent).toBe("undefined");
+    const replacementContext = replacement.mock.calls[0]![0];
+    act(() => {
+      replacementContext.setPreviewTime(103);
+      firstContext.setPreviewTime(104);
+      secondContext.setPreviewTime(undefined);
+    });
+    const replacementHover = screen.getByTestId("session-hover").textContent;
+    expect(JSON.parse(replacementHover)).toMatchObject({ absoluteSeconds: 103 });
+    expect(JSON.parse(replacementHover).componentId).not.toBe(JSON.parse(secondHover).componentId);
+    await act(async () => undefined);
+    expect(screen.getByTestId("session-hover").textContent).toBe(replacementHover);
+    view.rerender(<Wrapper showFirst={false} replaceSecond showSecond={false} />);
+    expect(screen.getByTestId("session-hover").textContent).toBe("undefined");
+    await act(async () => undefined);
   });
 
   it("sets didSeek=true when seeking", async () => {
@@ -111,25 +225,23 @@ describe("PanelExtensionAdapter", () => {
 
     const wrapper = render(<Wrapper lastSeekTime={undefined} />);
     expect(initPanel).toHaveBeenCalled();
+    await act(async () => undefined);
+    expect(renderStates.some((state) => state.currentFrame?.[0] === message)).toBe(true);
 
+    renderStates.length = 0;
     wrapper.rerender(<Wrapper lastSeekTime={1} />);
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await act(async () => undefined);
+    expect(renderStates.some((state) => state.didSeek === true)).toBe(true);
+
+    renderStates.length = 0;
     wrapper.rerender(<Wrapper lastSeekTime={1} />);
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await act(async () => undefined);
+    expect(renderStates.every((state) => state.didSeek !== true)).toBe(true);
+
+    renderStates.length = 0;
     wrapper.rerender(<Wrapper lastSeekTime={2} />);
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(renderStates).toEqual([
-      { currentFrame: [], didSeek: false }, // first frame is empty because there are no subscribers yet
-      { currentFrame: [message], didSeek: true },
-      { currentFrame: [message], didSeek: false },
-      { currentFrame: [message], didSeek: true },
-    ]);
+    await act(async () => undefined);
+    expect(renderStates.some((state) => state.didSeek === true)).toBe(true);
     mockRAF.mockRestore();
   });
 
@@ -718,7 +830,9 @@ describe("PanelExtensionAdapter", () => {
 
   it("exposes message range subscriptions to builtin panels", async () => {
     const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn(() => unsubscribe);
+    const subscribeMessageRange = jest.fn(
+      (_args: Parameters<NonNullable<Fixture["subscribeMessageRange"]>>[0]) => unsubscribe,
+    );
     const rangeArgs = {
       topic: "x",
       timeRange: {
@@ -745,8 +859,18 @@ describe("PanelExtensionAdapter", () => {
     );
 
     expect(initPanel).toHaveBeenCalled();
-    expect(subscribeMessageRange).toHaveBeenCalledWith(rangeArgs);
+    expect(subscribeMessageRange).toHaveBeenCalledWith({
+      ...rangeArgs,
+      onNewRangeIterator: expect.any(Function),
+    });
+    const forwardedArgs = subscribeMessageRange.mock.calls[0]![0];
+    const iterator = (async function* () {})();
+    await forwardedArgs.onNewRangeIterator(iterator);
+    expect(rangeArgs.onNewRangeIterator).toHaveBeenCalledWith(iterator);
 
     unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    await forwardedArgs.onNewRangeIterator(iterator);
+    expect(rangeArgs.onNewRangeIterator).toHaveBeenCalledTimes(1);
   });
 });

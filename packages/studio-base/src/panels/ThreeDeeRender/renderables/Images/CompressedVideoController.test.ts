@@ -8,120 +8,171 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { H264 } from "@foxglove/den/video";
-import { Time, toNanoSec } from "@foxglove/rostime";
+import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
-import { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
-import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
+import type { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
+import { createPlaybackInteractionStateStore } from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
+import {
+  PlaybackDiagnostics,
+  type PanelDiagnostics,
+} from "@foxglove/studio-base/services/playbackDiagnostics";
+import {
+  PlaybackPerformanceMetrics,
+  playbackPerformanceMetrics,
+} from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
+import { VideoRun } from "@foxglove/studio-base/services/videoDiagnostics";
 
 import {
   CompressedVideoController,
-  type CompressedVideoDisplayFrames,
-  type SeekKeyframeSearchChange,
-  type VideoDisplayMode,
+  CompressedVideoDisplayFrames,
 } from "./CompressedVideoController";
-import { type CompressedVideoFrameEvent, type ImageSetImageResult } from "./ImageRenderable";
+import { ImageSetImageResult } from "./ImageRenderable";
 import { CompressedVideo } from "./ImageTypes";
+import { VideoGopCache } from "./videoGopCache";
 
-function timeFromNanoseconds(timestamp: bigint): Time {
+function frame(time: number, kind: "key" | "delta" = "delta"): MessageEvent<CompressedVideo> {
   return {
-    sec: Number(timestamp / 1_000_000_000n),
-    nsec: Number(timestamp % 1_000_000_000n),
-  };
-}
-
-function makeVideoMessage(
-  timestamp: bigint,
-  type: "key" | "delta",
-  topic = "/camera",
-): MessageEvent<CompressedVideo> {
-  return makeVideoMessageWithTimes(timestamp, timestamp, type, topic);
-}
-
-function makeVideoMessageWithTimes(
-  receiveTimestamp: bigint,
-  publishTimestamp: bigint,
-  type: "key" | "delta",
-  topic = "/camera",
-): MessageEvent<CompressedVideo> {
-  return {
-    topic,
+    topic: "/camera",
     schemaName: "foxglove.CompressedVideo",
-    receiveTime: timeFromNanoseconds(receiveTimestamp),
+    receiveTime: fromNanoSec(BigInt(time)),
+    sizeInBytes: 1,
     message: {
-      timestamp: timeFromNanoseconds(publishTimestamp),
+      timestamp: fromNanoSec(BigInt(time)),
       frame_id: "camera",
       format: "h264",
-      data: new Uint8Array([type === "key" ? 0x65 : 0x41]),
+      data: new Uint8Array([kind === "key" ? 0x65 : 0x41]),
     },
-    sizeInBytes: 1,
   };
 }
-
-function makeRenderer(
-  options: {
-    currentTime?: bigint;
-    startTime?: bigint;
-    subscribeMessageRange?: SubscribeMessageRange;
-    acquireSeekKeyframeSearchPlaybackPause?: () => () => void;
-  } = {},
-) {
-  return {
-    currentTime: options.currentTime ?? 0n,
-    startTime: options.startTime ?? 0n,
-    subscribeMessageRange: options.subscribeMessageRange,
-    acquireSeekKeyframeSearchPlaybackPause: options.acquireSeekKeyframeSearchPlaybackPause,
-    queueAnimationFrame: jest.fn(),
-  };
+function hevc(time: number, hex: string): MessageEvent<CompressedVideo> {
+  const event = frame(time);
+  event.message.format = "h265";
+  event.message.data = Uint8Array.from(Buffer.from(hex, "hex"));
+  return event;
 }
 
-function makeController(args: {
-  renderer?: ReturnType<typeof makeRenderer>;
-  displayFrames?: CompressedVideoDisplayFrames;
-  resetDecoder?: () => void;
-  onSeekKeyframeSearchChange?: SeekKeyframeSearchChange;
-  getSeekReplayTarget?: ConstructorParameters<
-    typeof CompressedVideoController
-  >[0]["getSeekReplayTarget"];
-}) {
-  const controllerArgs = {
-    topic: "/camera",
-    renderer: args.renderer ?? makeRenderer(),
-    displayFrames: args.displayFrames ?? (async () => ({ ok: true })),
-    resetDecoder: args.resetDecoder,
-    onSeekKeyframeSearchChange: args.onSeekKeyframeSearchChange,
-    getSeekReplayTarget: args.getSeekReplayTarget,
+function setup(diagnostics?: PanelDiagnostics) {
+  const renderer = {
+    diagnostics,
+    currentTime: 1000n,
+    startTime: 0n,
+    stopped: false,
+    isPlaybackStopped: () => renderer.stopped,
+    subscribeMessageRange: undefined as SubscribeMessageRange | undefined,
+    acquireKeyframeSearchLock: undefined as (() => () => void) | undefined,
   };
-  return new CompressedVideoController(controllerArgs);
-}
-
-function makeSuccessfulDisplayFrames() {
-  return jest.fn<
-    Promise<ImageSetImageResult>,
-    [
-      readonly CompressedVideoFrameEvent[],
-      VideoDisplayMode,
-      Parameters<CompressedVideoDisplayFrames>[2],
-    ]
+  const display = jest.fn<
+    ReturnType<CompressedVideoDisplayFrames>,
+    Parameters<CompressedVideoDisplayFrames>
   >(async () => ({ ok: true }));
+  const reset = jest.fn();
+  const controller = new CompressedVideoController({
+    topic: "/camera",
+    renderer,
+    displayFrames: display,
+    resetDecoder: reset,
+  });
+  return { renderer, display, reset, controller };
+}
+async function flush() {
+  for (let i = 0; i < 12; i++) {
+    await Promise.resolve();
+  }
+}
+function deferred() {
+  let resolve!: (result: ImageSetImageResult) => void;
+  const promise = new Promise<ImageSetImageResult>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
-function frameReceiveTimes(frames: readonly CompressedVideoFrameEvent[]): bigint[] {
-  return frames.map((frame) => toNanoSec(frame.receiveTime));
+function mockMessageRange(frames: readonly MessageEvent<CompressedVideo>[]) {
+  return jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>((args) => {
+    void args.onNewRangeIterator(
+      (async function* () {
+        yield frames;
+      })(),
+    );
+    return jest.fn();
+  });
 }
 
-function nonResetCalls(displayFrames: jest.MockedFunction<CompressedVideoDisplayFrames>) {
-  return displayFrames.mock.calls.filter(([frames]) => frames.length > 0);
-}
+it("inspects shared video once per delivery, retains replay history, and hands off when a panel closes", async () => {
+  const session = new PlaybackDiagnostics();
+  const inspect = jest.spyOn(session, "inspect");
+  const left = setup({ session, panelId: "left" });
+  const right = setup({ session, panelId: "right" });
+  const event = frame(18_000_000_000);
+  event.message.data = Uint8Array.of(0, 0, 1, 0x41, 0xa0);
+  for (const panel of [left, right]) {
+    await panel.controller.enqueueVideoFrames([event]);
+  }
+  expect(inspect).toHaveBeenCalledTimes(1);
+  left.controller.dispose();
+  await right.controller.enqueueVideoFrames([event]);
+  expect(inspect).toHaveBeenCalledTimes(2);
+  const history = session.topic("/camera").slices!;
+  expect(history.size).toBe(1);
+  expect([...history][0]?.[1].start).toBe(18_000_000_000n);
+  right.controller.dispose();
+  expect(session.topic("/camera").slices?.size).toBe(1);
+});
 
-function resetCallCount(displayFrames: jest.MockedFunction<CompressedVideoDisplayFrames>): number {
-  return displayFrames.mock.calls.filter(([frames]) => frames.length === 0).length;
-}
+it("hands off HEVC playback to a panel that never inspected the earlier PPS", async () => {
+  const session = new PlaybackDiagnostics();
+  const left = setup({ session, panelId: "left" });
+  const right = setup({ session, panelId: "right" });
+  const key = hevc(10, "0000014401c172b422400000012801af26fa5585fffc939ffd6a121e216529f9e0");
+  await left.controller.enqueueVideoFrames([key]);
+  await right.controller.enqueueVideoFrames([key]);
+  left.controller.dispose();
+  await right.controller.enqueueVideoFrames([hevc(20, "0000010201e04497e199bea0")]);
+  expect(session.topic("/camera").slices).toMatchObject({ size: 1, unknownCount: 0 });
+  right.controller.dispose();
+});
 
-async function flushAsyncWork(): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
-}
+it("restores HEVC slice context across lookback windows and subsequent playback", async () => {
+  const session = new PlaybackDiagnostics();
+  const { renderer, controller } = setup({ session, panelId: "image" });
+  const other = setup({ session, panelId: "3d" });
+  const inspect = jest.spyOn(session, "inspect");
+  // PPS and an IDR in the earlier window, followed by a P and two B pictures.
+  const key = hevc(800000000, "0000014401c172b422400000012801af26fa5585fffc939ffd6a121e216529f9e0");
+  const p = hevc(2000000000, "0000010201d0195f843191f902");
+  const b = hevc(2300000000, "0000010201e04497e199bea0");
+  const next = hevc(2600000000, "0000010201e04497e199bea0");
+  renderer.currentTime = 2500000000n;
+  const badTime = hevc(900000000, "0000010201d0195f843191f902");
+  badTime.message.timestamp = { sec: NaN, nsec: 0 };
+  renderer.subscribeMessageRange = mockMessageRange([key, badTime, p, b]);
+  other.renderer.currentTime = renderer.currentTime;
+  other.renderer.subscribeMessageRange = renderer.subscribeMessageRange;
+  controller.handleSeek();
+  other.controller.handleSeek();
+  await Promise.all([controller.enqueueVideoFrames([b]), other.controller.enqueueVideoFrames([b])]);
+  // One backfill plus one complete chronological inspection shared by both panels.
+  expect(inspect).toHaveBeenCalledTimes(5);
+  const slices = session.topic("/camera").slices!;
+  expect(slices.unknownCount).toBe(0);
+  expect(slices.size).toBe(1);
+  renderer.currentTime = 2600000000n;
+  await controller.enqueueVideoFrames([next]);
+  expect(slices.size).toBe(2);
+  other.renderer.currentTime = renderer.currentTime;
+  await other.controller.enqueueVideoFrames([next]);
+  controller.dispose();
+  const afterHandoff = hevc(2700000000, "0000010201e04497e199bea0");
+  other.renderer.currentTime = 2700000000n;
+  await other.controller.enqueueVideoFrames([afterHandoff]);
+  expect(slices.size).toBe(3);
+  other.controller.dispose();
+  // A fresh, context-free observation must not downgrade the previously classified P frame.
+  session.inspect("/camera", p, new VideoRun());
+  expect(slices.unknownCount).toBe(0);
+});
 
-describe("CompressedVideoController", () => {
+describe("awaited video tick scheduling", () => {
   beforeEach(() => {
     jest.spyOn(H264, "IsAnnexB").mockReturnValue(true);
     jest.spyOn(H264, "IsKeyframe").mockImplementation((data) => data[0] === 0x65);
@@ -130,1604 +181,1094 @@ describe("CompressedVideoController", () => {
       mayNeedRewrite: false,
     }));
   });
-
-  afterEach(() => {
-    jest.useRealTimers();
-  });
-
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  it("submits normal playback frames one at a time without exact replay options", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const target = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(middle);
-    controller.processMessage(target);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n],
-      [10_000_000n],
-      [20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual([
-      "playback",
-      "playback",
-      "playback",
-    ]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([true, true, true]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2]?.decodeMode)).toEqual([
-      undefined,
-      undefined,
-      undefined,
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2]?.targetFrameTimeoutMs)).toEqual([
-      undefined,
-      undefined,
-      undefined,
-    ]);
-  });
-
-  it("does not wait for an in-flight playback display before submitting newer frames", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const target = makeVideoMessage(20_000_000n, "delta");
-    let resolveFirstDisplay!: (result: ImageSetImageResult) => void;
-    const firstDisplay = new Promise<ImageSetImageResult>((resolve) => {
-      resolveFirstDisplay = resolve;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async () => {
-      if (displayFrames.mock.calls.length === 1) {
-        return await firstDisplay;
-      }
-      return { ok: true };
-    });
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    await flushAsyncWork();
-    expect(nonResetCalls(displayFrames)).toHaveLength(1);
-
-    controller.processMessage(middle);
-    controller.processMessage(target);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n],
-      [10_000_000n],
-      [20_000_000n],
-    ]);
-
-    resolveFirstDisplay({ ok: true, decodedFrame: keyframe });
-    await flushAsyncWork();
-  });
-
-  it("marks in-flight playback work stale when playback generation changes", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    let resolveFirstDisplay!: (result: ImageSetImageResult) => void;
-    const firstDisplay = new Promise<ImageSetImageResult>((resolve) => {
-      resolveFirstDisplay = resolve;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames, mode) => {
-      if (mode === "playback" && frames.length > 0) {
-        return await firstDisplay;
-      }
-      return { ok: true };
-    });
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    await flushAsyncWork();
-    const playbackCall = nonResetCalls(displayFrames).find((call) => call[1] === "playback");
-    expect(playbackCall?.[2]?.isVideoFrameRequestCurrent?.()).toBe(true);
-
-    controller.resetPlaybackState();
-
-    expect(playbackCall?.[2]?.isVideoFrameRequestCurrent?.()).toBe(false);
-    resolveFirstDisplay({ ok: false, reason: "stale" });
-    await flushAsyncWork();
-  });
-
-  it("does not coalesce playback frames when a seek replay target provider is active (synchronized mode)", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const target = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const controller = makeController({
-      displayFrames,
-      getSeekReplayTarget: (messageEvent) =>
-        messageEvent == undefined
-          ? "defer"
-          : { type: "publish", time: messageEvent.message.timestamp },
-    });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(middle);
-    controller.processMessage(target);
-    await flushAsyncWork();
-
-    // Synchronized display needs every frame in the synchronization state; playback conflation
-    // must not drop intermediate frames there.
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n],
-      [10_000_000n],
-      [20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual([
-      "playback",
-      "playback",
-      "playback",
-    ]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false, false, false]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2])).toEqual([
-      expect.objectContaining({ decodeMode: "exact" }),
-      expect.objectContaining({ decodeMode: "exact" }),
-      expect.objectContaining({ decodeMode: "exact" }),
-    ]);
-  });
-
-  it("uses keyframe indexes recorded before playback filtering as seek range hints", async () => {
-    const skippedKeyframe = makeVideoMessage(10_000_000_000n, "key");
-    const skippedDelta = makeVideoMessage(12_000_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [skippedKeyframe, skippedDelta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({
-      currentTime: 12_000_000_000n,
-      subscribeMessageRange,
-    });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.recordKnownKeyframeReceiveTime(skippedKeyframe.topic, skippedKeyframe.receiveTime);
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 10, nsec: 0 },
-          end: { sec: 12, nsec: 0 },
-        },
-      }),
-    );
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [10_000_000_000n, 12_000_000_000n],
-    ]);
-  });
-
-  it("replays cached GOP frames on seek", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    renderer.currentTime = 10_000_000n;
-    controller.handleSeek();
-
-    expect(resetCallCount(displayFrames)).toBe(1);
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["seek"]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2]?.minDisplayIntervalMs)).toEqual([
-      undefined,
-    ]);
-  });
-
-  it("replays from the cached keyframe to a publish-time target", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const delta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(middle);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    await controller.displayPublishTimeTarget(delta);
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["direct"]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2]?.minDisplayIntervalMs)).toEqual([
-      undefined,
-    ]);
-    expect(renderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-  });
-
-  it("continues publish-time replay from the previously displayed frame", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const delta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(middle);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    await controller.displayPublishTimeTarget(middle);
-    await controller.displayPublishTimeTarget(delta);
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-      [20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["direct", "direct"]);
-  });
-
-  it("looks back from a publish-time target cache miss and replays from the keyframe", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const delta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, middle, delta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    await controller.displayPublishTimeTarget(delta);
-
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 0, nsec: 0 },
-          end: { sec: 0, nsec: 20_000_000 },
-        },
-      }),
-    );
-    expect(resetCallCount(displayFrames)).toBe(1);
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["seek"]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false]);
-    expect(renderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-    expect(unsubscribe).toHaveBeenCalledTimes(1);
-  });
-
-  it("clears previous publish-time replay progress after seek", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const delta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(middle);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    await controller.displayPublishTimeTarget(middle);
-    renderer.currentTime = 20_000_000n;
-    controller.handleSeek();
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    await controller.displayPublishTimeTarget(delta);
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-  });
-
-  it("clears previous publish-time replay progress when playback state is reset", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const delta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    await controller.displayPublishTimeTarget(middle);
-    controller.resetPlaybackState();
-    displayFrames.mockClear();
-
-    await controller.displayPublishTimeTarget(delta);
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-  });
-
-  it("resets the decoder before replaying cached GOP frames on seek", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const events: string[] = [];
-    const displayFrames = jest.fn((frames: readonly CompressedVideoFrameEvent[]) => {
-      events.push(
-        frames.length === 0
-          ? "reset"
-          : `display:${frames.map((frame) => toNanoSec(frame.receiveTime)).join(",")}`,
-      );
-      return { ok: true as const };
-    });
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-    events.length = 0;
-
-    renderer.currentTime = 10_000_000n;
-    controller.handleSeek();
-
-    expect(events).toEqual(["reset", "display:0,10000000"]);
-  });
-
-  it("replays cached GOP frames for the first delta after playback reset", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const firstDelta = makeVideoMessage(10_000_000n, "delta");
-    const nextDelta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(firstDelta);
-    await flushAsyncWork();
-
-    controller.resetPlaybackState();
-    displayFrames.mockClear();
-
-    controller.processMessage(nextDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["playback"]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2]?.decodeMode)).toEqual(["exact"]);
-  });
-
-  it("resumes buffered playback keyframes after cached playback replay fails", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const firstDelta = makeVideoMessage(10_000_000n, "delta");
-    const resetDelta = makeVideoMessage(20_000_000n, "delta");
-    const nextKeyframe = makeVideoMessage(30_000_000n, "key");
-    const nextDelta = makeVideoMessage(40_000_000n, "delta");
-    let resolveReplay!: (result: ImageSetImageResult) => void;
-    const failedReplay = new Promise<ImageSetImageResult>((resolve) => {
-      resolveReplay = resolve;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames) => {
-      return frameReceiveTimes(frames).join(",") === "0,10000000,20000000"
-        ? await failedReplay
-        : { ok: true };
-    });
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(firstDelta);
-    await flushAsyncWork();
-
-    controller.resetPlaybackState();
-    displayFrames.mockClear();
-
-    controller.processMessage(resetDelta);
-    await flushAsyncWork();
-    controller.processMessage(nextKeyframe);
-    controller.processMessage(nextDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-
-    resolveReplay({ ok: false, reason: "failed" });
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-      [30_000_000n],
-      [40_000_000n],
-    ]);
-  });
-
-  it("retries cached playback replay for later deltas after a failed reset replay", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const firstDelta = makeVideoMessage(10_000_000n, "delta");
-    const resetDelta = makeVideoMessage(20_000_000n, "delta");
-    const laterDelta = makeVideoMessage(30_000_000n, "delta");
-    let failedResetReplay = false;
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames) => {
-      if (!failedResetReplay && frameReceiveTimes(frames).join(",") === "0,10000000,20000000") {
-        failedResetReplay = true;
-        return { ok: false, reason: "failed" };
-      }
-      return { ok: true };
-    });
-    const controller = makeController({ displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(firstDelta);
-    await flushAsyncWork();
-
-    controller.resetPlaybackState();
-    displayFrames.mockClear();
-
-    controller.processMessage(resetDelta);
-    await flushAsyncWork();
-    controller.processMessage(laterDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-      [0n, 10_000_000n, 20_000_000n, 30_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[2]?.decodeMode)).toEqual([
-      "exact",
-      "exact",
-    ]);
-  });
-
-  it("keeps playback paused when a failed reset replay starts another cached replay", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const firstDelta = makeVideoMessage(10_000_000n, "delta");
-    const resetDelta = makeVideoMessage(20_000_000n, "delta");
-    const laterDelta = makeVideoMessage(30_000_000n, "delta");
-    let resolveFirstReplay!: (result: ImageSetImageResult) => void;
-    let resolveSecondReplay!: (result: ImageSetImageResult) => void;
-    const firstReplay = new Promise<ImageSetImageResult>((resolve) => {
-      resolveFirstReplay = resolve;
-    });
-    const secondReplay = new Promise<ImageSetImageResult>((resolve) => {
-      resolveSecondReplay = resolve;
-    });
-    const releases: jest.Mock[] = [];
-    const acquireSeekKeyframeSearchPlaybackPause = jest.fn(() => {
-      const release = jest.fn();
-      releases.push(release);
-      return release;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames) => {
-      const times = frameReceiveTimes(frames).join(",");
-      if (times === "0,10000000,20000000") {
-        return await firstReplay;
-      }
-      if (times === "0,10000000,20000000,30000000") {
-        return await secondReplay;
-      }
-      return { ok: true };
-    });
-    const controller = makeController({
-      renderer: makeRenderer({ acquireSeekKeyframeSearchPlaybackPause }),
-      displayFrames,
-    });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(firstDelta);
-    await flushAsyncWork();
-
-    controller.resetPlaybackState();
-    displayFrames.mockClear();
-
-    controller.processMessage(resetDelta);
-    await flushAsyncWork();
-    controller.processMessage(laterDelta);
-    await flushAsyncWork();
-
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-
-    resolveFirstReplay({ ok: false, reason: "failed" });
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-      [0n, 10_000_000n, 20_000_000n, 30_000_000n],
-    ]);
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(2);
-    expect(releases[0]).toHaveBeenCalledTimes(1);
-    expect(releases[1]).not.toHaveBeenCalled();
-
-    resolveSecondReplay({ ok: true });
-    await flushAsyncWork();
-
-    expect(releases[1]).toHaveBeenCalledTimes(1);
-  });
-
-  it("uses progressive lookback when seek receives a delta frame outside the cache", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const seekDelta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta, seekDelta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ currentTime: 20_000_000n, subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.handleSeek();
-    controller.processMessage(seekDelta);
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 0, nsec: 0 },
-          end: { sec: 0, nsec: 20_000_000 },
-        },
-      }),
-    );
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["seek"]);
-    expect(unsubscribe).toHaveBeenCalledTimes(1);
-  });
-
-  it("uses progressive lookback for an initial seek-backfill delta even when handleSeek was not called", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const seekDelta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta, seekDelta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ currentTime: 20_000_000n, subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(seekDelta);
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 0, nsec: 0 },
-          end: { sec: 0, nsec: 20_000_000 },
-        },
-      }),
-    );
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-    expect(unsubscribe).toHaveBeenCalledTimes(1);
-  });
-
-  it("starts lookback on seek even before any frame was received", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ currentTime: 10_000_000n, subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 0, nsec: 0 },
-          end: { sec: 0, nsec: 10_000_000 },
-        },
-      }),
-    );
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-    ]);
-  });
-
-  it("reads the first frame when seeking to the recording start", async () => {
-    // At the data start every lookback window clamps to [start, start]; we must still issue the
-    // read so the first frame (typically a keyframe) can be decoded and displayed.
-    const keyframe = makeVideoMessage(0n, "key");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe];
-        })(),
-      );
-      return jest.fn();
-    });
-    const renderer = makeRenderer({ currentTime: 0n, startTime: 0n, subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 0, nsec: 0 },
-          end: { sec: 0, nsec: 0 },
-        },
-      }),
-    );
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n],
-    ]);
-  });
-
-  it("notifies while a seek lookback is searching for a keyframe", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const onSeekKeyframeSearchChange = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta];
-        })(),
-      );
-      return jest.fn();
-    });
-    const renderer = makeRenderer({ currentTime: 10_000_000n, subscribeMessageRange });
-    const controller = makeController({
-      renderer,
-      displayFrames,
-      onSeekKeyframeSearchChange,
-    });
-
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    expect(onSeekKeyframeSearchChange.mock.calls).toEqual([
-      [{ active: true }],
-      [{ active: false }],
-    ]);
-  });
-
-  it("acquires a playback pause lock while a seek lookback is searching for a keyframe", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const releasePlaybackPause = jest.fn();
-    const acquireSeekKeyframeSearchPlaybackPause = jest.fn(() => releasePlaybackPause);
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta];
-        })(),
-      );
-      return jest.fn();
-    });
-    const renderer = makeRenderer({
-      currentTime: 10_000_000n,
-      subscribeMessageRange,
-      acquireSeekKeyframeSearchPlaybackPause,
-    });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.handleSeek();
-
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-    expect(releasePlaybackPause).not.toHaveBeenCalled();
-
-    await flushAsyncWork();
-
-    expect(releasePlaybackPause).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not notify keyframe search for cached GOP seek replay", () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const onSeekKeyframeSearchChange = jest.fn();
-    const renderer = makeRenderer({ currentTime: 10_000_000n });
-    const controller = makeController({ renderer, onSeekKeyframeSearchChange });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-
-    controller.handleSeek();
-
-    expect(onSeekKeyframeSearchChange).not.toHaveBeenCalled();
-  });
-
-  it("holds a playback pause lock while cached GOP seek replay is pending", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    let resolveSeekDisplay!: (result: ImageSetImageResult) => void;
-    const seekDisplayPromise = new Promise<ImageSetImageResult>((resolve) => {
-      resolveSeekDisplay = resolve;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (_frames, mode) => {
-      return mode === "seek" ? await seekDisplayPromise : { ok: true };
-    });
-    const releasePlaybackPause = jest.fn();
-    const acquireSeekKeyframeSearchPlaybackPause = jest.fn(() => releasePlaybackPause);
-    const renderer = makeRenderer({ acquireSeekKeyframeSearchPlaybackPause });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    renderer.currentTime = 10_000_000n;
-    controller.handleSeek();
-
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-    expect(releasePlaybackPause).not.toHaveBeenCalled();
-
-    resolveSeekDisplay({ ok: true });
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["seek"]);
-    expect(releasePlaybackPause).toHaveBeenCalledTimes(1);
-  });
-
-  it("submits suppressed playback frames in order after cached seek replay completes", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const firstPlaybackDelta = makeVideoMessage(20_000_000n, "delta");
-    const secondPlaybackDelta = makeVideoMessage(30_000_000n, "delta");
-    const resumedPlaybackDelta = makeVideoMessage(40_000_000n, "delta");
-    let resolveSeekDisplay!: (result: ImageSetImageResult) => void;
-    const seekDisplayPromise = new Promise<ImageSetImageResult>((resolve) => {
-      resolveSeekDisplay = resolve;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames, mode) => {
-      if (mode === "seek" && frameReceiveTimes(frames).at(-1) === 10_000_000n) {
-        return await seekDisplayPromise;
-      }
-      return { ok: true };
-    });
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    renderer.currentTime = 10_000_000n;
-    controller.handleSeek();
-
-    controller.processMessage(firstPlaybackDelta);
-    controller.processMessage(secondPlaybackDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual(["seek"]);
-
-    resolveSeekDisplay({ ok: true });
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-      [20_000_000n],
-      [30_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual([
-      "seek",
-      "playback",
-      "playback",
-    ]);
-    expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false, true, true]);
-
-    controller.processMessage(resumedPlaybackDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-      [20_000_000n],
-      [30_000_000n],
-      [40_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual([
-      "seek",
-      "playback",
-      "playback",
-      "playback",
-    ]);
-  });
-
-  it("submits suppressed playback frames in order after seek lookback completes", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const targetDelta = makeVideoMessage(10_000_000n, "delta");
-    const firstPlaybackDelta = makeVideoMessage(20_000_000n, "delta");
-    const secondPlaybackDelta = makeVideoMessage(30_000_000n, "delta");
-    let onNewRangeIterator: Parameters<SubscribeMessageRange>[0]["onNewRangeIterator"] | undefined;
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >((args) => {
-      onNewRangeIterator = args.onNewRangeIterator;
-      return jest.fn();
-    });
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const renderer = makeRenderer({ currentTime: 10_000_000n, subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    controller.processMessage(firstPlaybackDelta);
-    controller.processMessage(secondPlaybackDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames)).toHaveLength(0);
-
-    if (onNewRangeIterator == undefined) {
-      throw new Error("Expected lookback range iterator");
+  it("holds the playback controls until every panel finishes its seek decode", async () => {
+    const store = createPlaybackInteractionStateStore();
+    const first = setup();
+    const second = setup();
+    const firstDecode = deferred();
+    const secondDecode = deferred();
+    const acquireKeyframeSearchLock = () => store.getState().acquireKeyframeSearchLock();
+    for (const panel of [first, second]) {
+      panel.renderer.acquireKeyframeSearchLock = acquireKeyframeSearchLock;
+      panel.renderer.subscribeMessageRange = mockMessageRange([frame(0, "key"), frame(1000)]);
     }
-    await onNewRangeIterator(
-      (async function* () {
-        yield [keyframe, targetDelta];
-      })(),
-    );
-    await flushAsyncWork();
+    first.display.mockReturnValueOnce(firstDecode.promise);
+    second.display.mockReturnValueOnce(secondDecode.promise);
 
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-      [20_000_000n],
-      [30_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual([
-      "seek",
-      "playback",
-      "playback",
-    ]);
+    first.controller.handleSeek();
+    second.controller.handleSeek();
+
+    expect(store.getState().keyframeSearchLockCount).toBe(2);
+    await flush();
+    expect(first.display).toHaveBeenCalledTimes(1);
+    expect(second.display).toHaveBeenCalledTimes(1);
+
+    firstDecode.resolve({ ok: true });
+    await flush();
+    expect(store.getState().keyframeSearchLockCount).toBe(1);
+
+    secondDecode.resolve({ ok: true });
+    await flush();
+    expect(store.getState().keyframeSearchLockCount).toBe(0);
+    first.controller.dispose();
+    second.controller.dispose();
+  });
+
+  it("keeps controls blocked during cached GOP replay and a superseding seek", async () => {
+    const { controller, renderer, display } = setup();
+    const store = createPlaybackInteractionStateStore();
+    const observedCounts: number[] = [];
+    const unsubscribe = store.subscribe((state) => {
+      observedCounts.push(state.keyframeSearchLockCount);
+    });
+    renderer.acquireKeyframeSearchLock = () => store.getState().acquireKeyframeSearchLock();
+    await controller.enqueueVideoFrames([frame(0, "key"), frame(1000)]);
+    const oldDecode = deferred();
+    const newDecode = deferred();
+    display.mockReturnValueOnce(oldDecode.promise).mockReturnValueOnce(newDecode.promise);
+    controller.handleSeek();
+    await flush();
+    expect(store.getState().keyframeSearchLockCount).toBe(1);
+
+    renderer.currentTime = 500n;
+    controller.handleSeek();
+    expect(observedCounts).not.toContain(0);
+    oldDecode.resolve({ ok: true });
+    await flush();
+    expect(store.getState().keyframeSearchLockCount).toBe(1);
+
+    newDecode.resolve({ ok: true });
+    await flush();
+    expect(store.getState().keyframeSearchLockCount).toBe(0);
+    unsubscribe();
+    controller.dispose();
+  });
+
+  it.each(["clear", "handleTimestampRegression", "dispose"] as const)(
+    "releases only its own pending seek lock on %s",
+    async (reset) => {
+      const { controller, renderer } = setup();
+      const store = createPlaybackInteractionStateStore();
+      renderer.acquireKeyframeSearchLock = () => store.getState().acquireKeyframeSearchLock();
+      renderer.subscribeMessageRange = jest.fn(() => jest.fn());
+      const releaseOtherPanel = store.getState().acquireKeyframeSearchLock();
+      controller.handleSeek();
+      await flush();
+      expect(store.getState().keyframeSearchLockCount).toBe(2);
+
+      controller[reset]();
+      await flush();
+      expect(store.getState().keyframeSearchLockCount).toBe(1);
+      controller.dispose();
+      expect(store.getState().keyframeSearchLockCount).toBe(1);
+      releaseOtherPanel();
+      expect(store.getState().keyframeSearchLockCount).toBe(0);
+    },
+  );
+
+  it("releases the seek lock when no keyframe can be recovered", async () => {
+    const { controller, renderer } = setup();
+    const release = jest.fn();
+    renderer.acquireKeyframeSearchLock = jest.fn(() => release);
+    renderer.subscribeMessageRange = mockMessageRange([]);
+    controller.handleSeek();
+    await flush();
+    expect(renderer.acquireKeyframeSearchLock).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    controller.dispose();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not acquire a new seek lock after disposal", () => {
+    const { controller, renderer } = setup();
+    renderer.acquireKeyframeSearchLock = jest.fn(() => jest.fn());
+    controller.dispose();
+    controller.handleSeek();
+    expect(renderer.acquireKeyframeSearchLock).not.toHaveBeenCalled();
+  });
+
+  it("returns a decode promise and clips only the last keyframe suffix", async () => {
+    const { controller, display } = setup();
+    const tick = [frame(1), frame(2, "key"), frame(3), frame(4, "key"), frame(5), frame(6)];
+    const completion = controller.enqueueVideoFrames(tick);
+    expect(completion).toBeInstanceOf(Promise);
+    expect(display).not.toHaveBeenCalled();
+    await flush();
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual(tick.slice(3));
+    expect(display.mock.calls[0]![0][0]!.message.data).toBe(tick[3]!.message.data);
+    expect(display.mock.calls[0]![2]).toMatchObject({
+      retainLateTarget: true,
+      targetFrameTimeoutMs: 30,
+      anyFrameTimeoutMs: 100,
+    });
+  });
+
+  it("submits each consecutive tick independently without reading or replaying cache", async () => {
+    const receive = jest.spyOn(VideoGopCache.prototype, "framesForReceiveTime");
+    const publish = jest.spyOn(VideoGopCache.prototype, "framesForPublishTime");
+    const { controller, display } = setup();
+    const first = [frame(1, "key"), frame(2)];
+    const second = [frame(3), frame(4)];
+    void controller.enqueueVideoFrames(first);
+    await flush();
+    void controller.enqueueVideoFrames(second);
+    await flush();
+    expect(display.mock.calls.map(([frames]) => frames)).toEqual([first, second]);
+    expect(display.mock.calls[1]![2]).toMatchObject({
+      targetFrameTimeoutMs: 30,
+      anyFrameTimeoutMs: undefined,
+    });
+    expect(receive).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("keeps one active and one pending, and empty ticks do not replace or gap pending", async () => {
+    const { controller, display } = setup();
+    const active = deferred();
+    display.mockReturnValueOnce(active.promise);
+    void controller.enqueueVideoFrames([frame(1, "key")]);
+    await flush();
+    const next = [frame(2), frame(3)];
+    void controller.enqueueVideoFrames(next);
+    void controller.enqueueVideoFrames([]);
+    await flush();
+    expect(display).toHaveBeenCalledTimes(1);
+    active.resolve({ ok: true });
+    await flush();
     expect(
-      nonResetCalls(displayFrames).map((call) => call[2]?.allowIntermediateVideoFrame),
-    ).toEqual([false, true, true]);
+      display.mock.calls.map(([frames]) => frames.map((event) => toNanoSec(event.receiveTime))),
+    ).toEqual([[1n], [2n, 3n]]);
   });
 
-  it("resumes suppressed playback from the latest suppressed keyframe after seek replay", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const skippedDelta = makeVideoMessage(20_000_000n, "delta");
-    const restartKeyframe = makeVideoMessage(30_000_000n, "key");
-    const dependentDelta = makeVideoMessage(40_000_000n, "delta");
-    let resolveSeekDisplay!: (result: ImageSetImageResult) => void;
-    const seekDisplayPromise = new Promise<ImageSetImageResult>((resolve) => {
-      resolveSeekDisplay = resolve;
-    });
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames, mode) => {
-      if (mode === "seek" && frameReceiveTimes(frames).at(-1) === 10_000_000n) {
-        return await seekDisplayPromise;
-      }
-      return { ok: true };
-    });
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-    await flushAsyncWork();
-    displayFrames.mockClear();
-
-    renderer.currentTime = 10_000_000n;
-    controller.handleSeek();
-
-    controller.processMessage(skippedDelta);
-    controller.processMessage(restartKeyframe);
-    controller.processMessage(dependentDelta);
-    await flushAsyncWork();
-
-    resolveSeekDisplay({ ok: true });
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-      [30_000_000n],
-      [40_000_000n],
-    ]);
-    expect(nonResetCalls(displayFrames).map((call) => call[1])).toEqual([
-      "seek",
-      "playback",
-      "playback",
-    ]);
+  it("serializes every tick including a queued keyframe and its dependent deltas", async () => {
+    const { controller, display } = setup();
+    const active = deferred();
+    display.mockReturnValueOnce(active.promise);
+    const first = controller.enqueueVideoFrames([frame(1, "key")]);
+    await flush();
+    const key = controller.enqueueVideoFrames([frame(2, "key")]);
+    const p1 = controller.enqueueVideoFrames([frame(3)]);
+    const p2 = controller.enqueueVideoFrames([frame(4)]);
+    await flush();
+    expect(display).toHaveBeenCalledTimes(1);
+    active.resolve({ ok: true });
+    await Promise.all([first, key, p1, p2]);
+    expect(
+      display.mock.calls.map(([frames]) => frames.map((event) => toNanoSec(event.receiveTime))),
+    ).toEqual([[1n], [2n], [3n], [4n]]);
   });
 
-  it("does not let stale lookback completion clear a newer keyframe search", async () => {
-    const firstKeyframe = makeVideoMessage(0n, "key");
-    const firstDelta = makeVideoMessage(10_000_000n, "delta");
-    const secondKeyframe = makeVideoMessage(20_000_000n, "key");
-    const secondDelta = makeVideoMessage(30_000_000n, "delta");
-    const onSeekKeyframeSearchChange = jest.fn();
-    const iterators: Parameters<SubscribeMessageRange>[0]["onNewRangeIterator"][] = [];
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >((args) => {
-      iterators.push(args.onNewRangeIterator);
-      return jest.fn();
-    });
-    const renderer = makeRenderer({ currentTime: 10_000_000n, subscribeMessageRange });
-    const controller = makeController({ renderer, onSeekKeyframeSearchChange });
-
-    controller.handleSeek();
-    renderer.currentTime = 30_000_000n;
-    controller.handleSeek();
-    onSeekKeyframeSearchChange.mockClear();
-
-    await iterators[0]?.(
-      (async function* () {
-        yield [firstKeyframe, firstDelta];
-      })(),
+  it.each([12, 13, 120])("submits the full %i-frame suffix in one batch", async (count) => {
+    const { controller, display } = setup();
+    const frames = Array.from({ length: count }, (_, index) =>
+      frame(index, index === 0 ? "key" : "delta"),
     );
-    await flushAsyncWork();
+    await controller.enqueueVideoFrames(frames);
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual(frames);
+  });
 
-    expect(onSeekKeyframeSearchChange).not.toHaveBeenCalled();
+  it("does not resume deltas across an input discarded while stopped", async () => {
+    const { controller, renderer, display } = setup();
+    await controller.enqueueVideoFrames([frame(1, "key")]);
+    renderer.stopped = true;
+    await controller.enqueueVideoFrames([frame(2)]);
+    renderer.stopped = false;
+    await controller.enqueueVideoFrames([frame(3)]);
+    expect(display).toHaveBeenCalledTimes(1);
+    await controller.enqueueVideoFrames([frame(4, "key")]);
+    expect(display).toHaveBeenCalledTimes(2);
+  });
 
-    await iterators[1]?.(
-      (async function* () {
-        yield [secondKeyframe, secondDelta];
-      })(),
+  it("awaits the final EOF batch once and leaves empty stopped ticks idle", async () => {
+    const { controller, renderer, display } = setup();
+    renderer.stopped = true;
+    await controller.enqueueVideoFrames([frame(1, "key"), frame(2)], {}, "end");
+    await controller.enqueueVideoFrames([]);
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![2]!.isVideoFrameRequestCurrent!()).toBe(true);
+  });
+
+  it("keeps decoding consecutive ticks when presentation rejects a candidate", async () => {
+    const { controller, display } = setup();
+    const canDisplayFrame = jest.fn(() => false);
+    const first = [frame(1, "key"), frame(2), frame(3)];
+    void controller.enqueueVideoFrames(first, { canDisplayFrame });
+    await flush();
+    void controller.enqueueVideoFrames([frame(4)], { canDisplayFrame });
+    await flush();
+    expect(display.mock.calls.map(([frames]) => frames)).toEqual([first, [frame(4)]]);
+    expect(display.mock.calls[0]![2]!.canDisplayFrame).toBe(canDisplayFrame);
+    expect(canDisplayFrame).not.toHaveBeenCalled();
+  });
+
+  it("does not look back on playback cache misses or after a decoder reset", async () => {
+    const { controller, display, renderer } = setup();
+    renderer.subscribeMessageRange = jest.fn();
+    void controller.enqueueVideoFrames([frame(1)]);
+    await flush();
+    void controller.enqueueVideoFrames([frame(2, "key")]);
+    await flush();
+    controller.resetPlaybackState();
+    await flush();
+    void controller.enqueueVideoFrames([frame(3)]);
+    await flush();
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+  });
+
+  it("cache eviction alone does not break live decoder continuity", async () => {
+    const { controller, display, reset } = setup();
+    void controller.enqueueVideoFrames([frame(1, "key")]);
+    await flush();
+    // Evict cached references without touching the decoder.
+    jest.spyOn(VideoGopCache.prototype, "addFrames").mockImplementation(function (
+      this: VideoGopCache,
+    ) {
+      this.clearTopic("/camera");
+    });
+    void controller.enqueueVideoFrames([frame(2)]);
+    await flush();
+    expect(display).toHaveBeenCalledTimes(2);
+    expect(reset).not.toHaveBeenCalled();
+  });
+
+  it.each(["timeout", "failed"] as const)(
+    "handles worker %s without replaying a historical target",
+    async (reason) => {
+      const { controller, display } = setup();
+      display.mockResolvedValueOnce({ ok: false, reason });
+      void controller.enqueueVideoFrames([frame(1, "key")]);
+      await flush();
+      void controller.enqueueVideoFrames([frame(2)]);
+      await flush();
+      expect(display).toHaveBeenCalledTimes(reason === "timeout" ? 2 : 1);
+    },
+  );
+
+  it("invalidates active generations on backwards timestamps but not duplicate timestamps", async () => {
+    const { controller, display } = setup();
+    const active = deferred();
+    display.mockReturnValueOnce(active.promise);
+    void controller.enqueueVideoFrames([frame(10, "key")]);
+    await flush();
+    const guard = display.mock.calls[0]![2]!.isVideoFrameRequestCurrent!;
+    void controller.enqueueVideoFrames([frame(10)]);
+    expect(guard()).toBe(true);
+    void controller.enqueueVideoFrames([frame(1, "key")]);
+    expect(guard()).toBe(false);
+    active.resolve({ ok: true });
+    await flush();
+    expect(display.mock.calls.at(-1)![0]).toEqual([frame(1, "key")]);
+  });
+
+  it("drops stopped pending, allows only the latest active target, and never drains at EOF", async () => {
+    const { controller, display, renderer } = setup();
+    const active = deferred();
+    display.mockReturnValueOnce(active.promise);
+    void controller.enqueueVideoFrames([frame(1, "key")]);
+    await flush();
+    void controller.enqueueVideoFrames([frame(2)]);
+    renderer.stopped = true;
+    controller.updatePlaybackState();
+    void controller.enqueueVideoFrames([]);
+    expect(display.mock.calls[0]![2]!.isVideoFrameRequestCurrent!()).toBe(false);
+    active.resolve({ ok: true });
+    await flush();
+    void controller.enqueueVideoFrames([frame(3, "key")]);
+    await flush();
+    expect(display).toHaveBeenCalledTimes(1);
+  });
+
+  it("an explicit stopped seek awaits a full cached GOP", async () => {
+    const { controller, display, renderer } = setup();
+    const frames = Array.from({ length: 20 }, (_, index) =>
+      frame(index, index === 0 ? "key" : "delta"),
     );
-    await flushAsyncWork();
-
-    expect(onSeekKeyframeSearchChange.mock.calls).toEqual([[{ active: false }]]);
+    void controller.enqueueVideoFrames(frames);
+    await flush();
+    renderer.currentTime = 19n;
+    renderer.stopped = true;
+    display.mockClear();
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([]);
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual(frames);
+    expect(display.mock.calls[0]![1]).toBe("seek");
+    expect(display.mock.calls[0]![2]).toMatchObject({
+      retainLateTarget: true,
+      targetFrameTimeoutMs: 200,
+      anyFrameTimeoutMs: 2000,
+    });
   });
 
-  it("retries seek lookback when the range subscription is not ready yet", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      if (subscribeMessageRange.mock.calls.length === 1) {
-        return undefined;
+  it.each([
+    [250, 150, 50],
+    [150, 150, 149, 120, 101],
+  ])("reuses warm GOPs for between-frame backward seeks at %j ms", async (...seekTimes) => {
+    const { controller, renderer, display } = setup();
+    const frames = [0, 100, 200, 300].map((ms) =>
+      frame(ms * 1_000_000, ms === 0 ? "key" : "delta"),
+    );
+    const request = mockMessageRange(frames);
+    const search = jest.fn();
+    renderer.subscribeMessageRange = request;
+    controller.updateOptions({ onSeekKeyframeSearchChange: search });
+    await controller.enqueueVideoFrames(frames);
+    renderer.stopped = true;
+
+    for (const seekMs of seekTimes) {
+      const targetIndex = Math.floor(seekMs / 100);
+      renderer.currentTime = BigInt(seekMs) * 1_000_000n;
+      display.mockClear();
+      controller.handleSeek();
+      // Match Renderer: ingest the backfill before the queued recovery starts.
+      await controller.enqueueVideoFrames([
+        frame(targetIndex * 100_000_000, targetIndex === 0 ? "key" : "delta"),
+      ]);
+
+      expect(request).not.toHaveBeenCalled();
+      expect(display).toHaveBeenCalledTimes(1);
+      expect(display.mock.calls[0]![0]).toEqual(frames.slice(0, targetIndex + 1));
+      expect(display.mock.calls[0]![1]).toBe("seek");
+      expect(search).not.toHaveBeenCalledWith({ active: true });
+    }
+    controller.dispose();
+  });
+
+  it("selects the nearest cached keyframe when stepping backwards across GOPs", async () => {
+    const { controller, renderer, display } = setup();
+    const frames = [0, 100, 200, 300, 400, 500].map((ms) =>
+      frame(ms * 1_000_000, ms % 200 === 0 ? "key" : "delta"),
+    );
+    renderer.subscribeMessageRange = mockMessageRange(frames);
+    await controller.enqueueVideoFrames(frames);
+    renderer.stopped = true;
+    for (const [seekMs, firstIndex, lastIndex] of [
+      [450, 4, 4],
+      [350, 2, 3],
+      [150, 0, 1],
+    ] as const) {
+      renderer.currentTime = BigInt(seekMs) * 1_000_000n;
+      controller.handleSeek();
+      await controller.enqueueVideoFrames([frames[lastIndex]!]);
+      expect(display.mock.calls.at(-1)![0]).toEqual(frames.slice(firstIndex, lastIndex + 1));
+    }
+    expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
+  it("locates the backfilled GOP by receive time when the publish clock differs", async () => {
+    const { controller, renderer, display } = setup();
+    const frames = [0, 100, 200].map((ms) => ({
+      ...frame((ms + 10_000) * 1_000_000, ms === 0 ? "key" : "delta"),
+      receiveTime: fromNanoSec(BigInt(ms) * 1_000_000n),
+    }));
+    await controller.enqueueVideoFrames(frames);
+    renderer.subscribeMessageRange = mockMessageRange(frames);
+    renderer.stopped = true;
+    renderer.currentTime = 150_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([frames[1]!]);
+
+    expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+    expect(display.mock.calls.at(-1)![0]).toEqual(frames.slice(0, 2));
+    controller.dispose();
+  });
+
+  it.each(["future", "invalid"])(
+    "ignores a %s backfill as the cache lookup target",
+    async (kind) => {
+      const { controller, renderer, display } = setup();
+      const frames = [frame(0, "key"), frame(100_000_000), frame(200_000_000)];
+      await controller.enqueueVideoFrames(frames);
+      renderer.subscribeMessageRange = mockMessageRange(frames);
+      renderer.stopped = true;
+      renderer.currentTime = 150_000_000n;
+      const backfill = frame(kind === "future" ? 200_000_000 : 100_000_000);
+      if (kind === "invalid") {
+        backfill.message.data = new Uint8Array();
       }
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ currentTime: 10_000_000n, subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
+      controller.handleSeek();
+      await controller.enqueueVideoFrames([backfill]);
 
+      expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+      expect(display.mock.calls.at(-1)![0]).toEqual(frames.slice(0, 2));
+      controller.dispose();
+    },
+  );
+
+  it("rejects a cached target with matching timestamps but different content", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const target = frame(100_000_000);
+    const wrongTarget = frame(100_000_000);
+    wrongTarget.message.data = new Uint8Array([0x41, 1]);
+    jest
+      .spyOn(VideoGopCache.prototype, "seekAndReturnFramesForReceiveTime")
+      .mockReturnValueOnce([key, wrongTarget]);
+    renderer.subscribeMessageRange = mockMessageRange([key, target]);
+    renderer.stopped = true;
+    renderer.currentTime = 100_000_000n;
     controller.handleSeek();
-    await new Promise<void>((resolve) => setTimeout(resolve, 75));
+    await controller.enqueueVideoFrames([target]);
 
-    expect(subscribeMessageRange).toHaveBeenCalledTimes(2);
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-    ]);
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual([key, target]);
+    controller.dispose();
   });
 
-  it("cancels pending lookback when a newer seek starts", () => {
-    const seekDelta = makeVideoMessage(20_000_000n, "delta");
-    const cancel = jest.fn();
-    const firstReleasePlaybackPause = jest.fn();
-    const secondReleasePlaybackPause = jest.fn();
-    const acquireSeekKeyframeSearchPlaybackPause = jest
-      .fn()
-      .mockReturnValueOnce(firstReleasePlaybackPause)
-      .mockReturnValueOnce(secondReleasePlaybackPause);
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(() => cancel);
-    const renderer = makeRenderer({
-      currentTime: 20_000_000n,
-      subscribeMessageRange,
-      acquireSeekKeyframeSearchPlaybackPause,
-    });
-    const controller = makeController({ renderer });
+  it("replaces stale overlapping GOP frames before a later warm seek", async () => {
+    const { controller, renderer, display } = setup();
+    const oldKey = frame(0, "key");
+    const oldDelta = frame(100_000_000);
+    const newKey = frame(0, "key");
+    newKey.message.data = new Uint8Array([0x65, 1]);
+    const newDelta = frame(100_000_000);
+    newDelta.message.data = new Uint8Array([0x41, 1]);
+    await controller.enqueueVideoFrames([oldKey, oldDelta]);
+    renderer.stopped = true;
 
+    renderer.currentTime = 150_000_000n;
     controller.handleSeek();
-    controller.processMessage(seekDelta);
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-    expect(cancel).not.toHaveBeenCalled();
+    await controller.enqueueVideoFrames([newKey, newDelta]);
+    expect(display.mock.calls.at(-1)![0]).toEqual([newKey, newDelta]);
 
-    renderer.currentTime = 30_000_000n;
+    display.mockClear();
+    renderer.currentTime = 175_000_000n;
     controller.handleSeek();
-
-    expect(cancel).toHaveBeenCalledTimes(1);
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(2);
-    expect(firstReleasePlaybackPause).toHaveBeenCalledTimes(1);
-    expect(secondReleasePlaybackPause).not.toHaveBeenCalled();
+    await controller.enqueueVideoFrames([newDelta]);
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual([newKey, newDelta]);
+    controller.dispose();
   });
 
-  it("does not display or cache a seek delta when no range API is available", () => {
-    const seekDelta = makeVideoMessage(20_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const renderer = makeRenderer({ currentTime: 20_000_000n });
-    const controller = makeController({ renderer, displayFrames });
-
+  it("does not decode copied overlap frames again on a warm seek after lookback", async () => {
+    const { controller, renderer, display } = setup();
+    const frames = [0, 100, 200, 300].map((ms) =>
+      frame(ms * 1_000_000, ms === 0 ? "key" : "delta"),
+    );
+    await controller.enqueueVideoFrames(frames.slice(0, 3));
+    renderer.subscribeMessageRange = mockMessageRange(
+      [0, 100, 200, 300].map((ms) => frame(ms * 1_000_000, ms === 0 ? "key" : "delta")),
+    );
+    renderer.stopped = true;
+    renderer.currentTime = 350_000_000n;
     controller.handleSeek();
-    controller.processMessage(seekDelta);
-    controller.handleSeek();
+    await controller.enqueueVideoFrames([frame(300_000_000)]);
+    expect(display.mock.calls.at(-1)![0]).toEqual(frames);
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
 
-    expect(nonResetCalls(displayFrames)).toHaveLength(0);
+    for (const seekTime of [250_000_000n, 275_000_000n]) {
+      renderer.currentTime = seekTime;
+      controller.handleSeek();
+      await controller.enqueueVideoFrames([frame(200_000_000)]);
+      expect(display.mock.calls.at(-1)![0]).toEqual(frames.slice(0, 3));
+    }
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+    controller.dispose();
   });
 
-  it("releases the playback pause lock when a lookback range read fails", async () => {
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const releasePlaybackPause = jest.fn();
-    const acquireSeekKeyframeSearchPlaybackPause = jest.fn(() => releasePlaybackPause);
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator({
-        [Symbol.asyncIterator]() {
-          return {
-            async next(): Promise<IteratorResult<readonly MessageEvent[]>> {
-              throw new Error("range read failed");
-            },
-          };
-        },
-      });
-      return jest.fn();
-    });
-    const renderer = makeRenderer({
-      currentTime: 20_000_000n,
-      subscribeMessageRange,
-      acquireSeekKeyframeSearchPlaybackPause,
-    });
-    const controller = makeController({ renderer, displayFrames });
-
+  it("looks back when cached physical order cannot reach the backfilled target", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const futureReceived = { ...frame(100_000_000), receiveTime: fromNanoSec(400_000_000n) };
+    const target = { ...frame(200_000_000), receiveTime: fromNanoSec(100_000_000n) };
+    await controller.enqueueVideoFrames([key, futureReceived, target]);
+    const request = mockMessageRange([key, target]);
+    renderer.subscribeMessageRange = request;
+    renderer.currentTime = 150_000_000n;
+    renderer.stopped = true;
+    display.mockClear();
     controller.handleSeek();
-    await flushAsyncWork();
+    await controller.enqueueVideoFrames([target]);
 
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-    expect(releasePlaybackPause).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0].timeRange?.end).toEqual(fromNanoSec(150_000_000n));
+    expect(display.mock.calls[0]![0]).toEqual([key, target]);
+    controller.dispose();
   });
 
-  it("releases the playback pause lock when a lookback range read never resolves", async () => {
-    jest.useFakeTimers();
+  it("does not treat a newly appended backfill as proof of a complete cached GOP", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const deltas = [100, 200, 300].map((ms) => ({
+      ...frame(100_000_000),
+      receiveTime: fromNanoSec(BigInt(ms) * 1_000_000n),
+    }));
+    await controller.enqueueVideoFrames([key, deltas[0]!]);
+    renderer.subscribeMessageRange = mockMessageRange([key, ...deltas]);
+    renderer.stopped = true;
+    renderer.currentTime = 350_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([deltas[2]!]);
 
-    const releasePlaybackPause = jest.fn();
-    const acquireSeekKeyframeSearchPlaybackPause = jest.fn(() => releasePlaybackPause);
-    const onSeekKeyframeSearchChange = jest.fn();
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls.at(-1)![0]).toEqual([key, ...deltas]);
+    controller.dispose();
+  });
+
+  it("does not poison later seeks when an uncached delta cannot be recovered", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const deltas = [100, 200, 300].map((ms) => ({
+      ...frame(100_000_000),
+      receiveTime: fromNanoSec(BigInt(ms) * 1_000_000n),
+    }));
+    await controller.enqueueVideoFrames([key, deltas[0]!]);
+    display.mockClear();
+    renderer.stopped = true;
+    renderer.currentTime = 350_000_000n;
+    for (let index = 0; index < 2; index++) {
+      controller.handleSeek();
+      await controller.enqueueVideoFrames([deltas[2]!]);
+      expect(display).not.toHaveBeenCalled();
+    }
+
+    renderer.subscribeMessageRange = mockMessageRange([key, ...deltas]);
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([deltas[2]!]);
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls.at(-1)![0]).toEqual([key, ...deltas]);
+    controller.dispose();
+  });
+
+  it("recovers a self-contained keyframe backfill batch without a range service", async () => {
+    const { controller, renderer, display } = setup();
+    const frames = [frame(0, "key"), frame(100_000_000)];
+    renderer.stopped = true;
+    renderer.currentTime = 150_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames(frames);
+    expect(display.mock.calls.at(-1)![0]).toEqual(frames);
+
+    renderer.stopped = false;
+    renderer.currentTime = 200_000_000n;
+    const next = frame(200_000_000);
+    await controller.enqueueVideoFrames([next]);
+    expect(display.mock.calls.at(-1)![0]).toEqual([next]);
+    renderer.stopped = true;
+    renderer.currentTime = 250_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([next]);
+    expect(display.mock.calls.at(-1)![0]).toEqual([...frames, next]);
+    controller.dispose();
+  });
+
+  it("truncates same-publish-time futures before resuming a warm seek", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const deltas = [100, 200, 300, 400].map((ms) => ({
+      ...frame(100_000_000),
+      receiveTime: fromNanoSec(BigInt(ms) * 1_000_000n),
+    }));
+    await controller.enqueueVideoFrames([key, ...deltas.slice(0, 3)]);
+    renderer.stopped = true;
+    renderer.currentTime = 150_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([deltas[0]!]);
+    expect(display.mock.calls.at(-1)![0]).toEqual([key, deltas[0]]);
+
+    renderer.stopped = false;
+    renderer.currentTime = 400_000_000n;
+    await controller.enqueueVideoFrames(deltas.slice(1));
+    renderer.stopped = true;
+    renderer.currentTime = 450_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([deltas[3]!]);
+    expect(display.mock.calls.at(-1)![0]).toEqual([key, ...deltas]);
+    controller.dispose();
+  });
+
+  it("does not bridge an unrecovered seek gap when playback resumes", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const deltas = [100, 200, 300, 400].map((ms) => ({
+      ...frame(100_000_000),
+      receiveTime: fromNanoSec(BigInt(ms) * 1_000_000n),
+    }));
+    await controller.enqueueVideoFrames([key, deltas[0]!]);
+    renderer.stopped = true;
+    renderer.currentTime = 350_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([deltas[2]!]);
+    renderer.stopped = false;
+    renderer.currentTime = 400_000_000n;
+    await controller.enqueueVideoFrames([deltas[3]!]);
+
+    renderer.subscribeMessageRange = mockMessageRange([key, ...deltas]);
+    renderer.stopped = true;
+    renderer.currentTime = 450_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([deltas[3]!]);
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls.at(-1)![0]).toEqual([key, ...deltas]);
+    controller.dispose();
+  });
+
+  it("resumes caching at a new keyframe after seek recovery is unavailable", async () => {
+    const { controller, renderer, display } = setup();
+    await controller.enqueueVideoFrames([frame(0, "key"), frame(100_000_000)]);
+    renderer.stopped = true;
+    renderer.currentTime = 350_000_000n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([frame(300_000_000)]);
+
+    renderer.stopped = false;
+    renderer.currentTime = 600_000_000n;
+    const key = frame(500_000_000, "key");
+    const delta = frame(600_000_000);
+    await controller.enqueueVideoFrames([frame(400_000_000), key, delta]);
+    renderer.stopped = true;
+    renderer.currentTime = 650_000_000n;
+    display.mockClear();
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([delta]);
+    expect(display.mock.calls[0]![0]).toEqual([key, delta]);
+    controller.dispose();
+  });
+
+  it("looks back for a backfilled delta without a cached keyframe", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(0, "key");
+    const target = frame(100_000_000);
+    const request = mockMessageRange([key, target]);
+    renderer.subscribeMessageRange = request;
+    renderer.currentTime = 150_000_000n;
+    renderer.stopped = true;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([target]);
+
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual([key, target]);
+    controller.dispose();
+  });
+
+  it("discards a superseded seek and its backfilled target", async () => {
+    const { controller, renderer, display } = setup();
+    const frames = [frame(0, "key"), frame(100_000_000), frame(200_000_000)];
+    await controller.enqueueVideoFrames(frames);
+    renderer.subscribeMessageRange = mockMessageRange(frames);
+    renderer.stopped = true;
+    display.mockClear();
+    renderer.currentTime = 150_000_000n;
+    controller.handleSeek();
+    const first = controller.enqueueVideoFrames([frame(100_000_000)]);
+    renderer.currentTime = 50_000_000n;
+    controller.handleSeek();
+    const second = controller.enqueueVideoFrames([frame(0, "key")]);
+    await Promise.all([first, second]);
+
+    expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual([frames[0]]);
+    controller.dispose();
+  });
+
+  it.each(["clear", "handleTimestampRegression", "dispose"] as const)(
+    "invalidates a pending seek target on %s",
+    async (reset) => {
+      const { controller, renderer, display } = setup();
+      const frames = [frame(0, "key"), frame(100_000_000), frame(200_000_000)];
+      await controller.enqueueVideoFrames(frames);
+      renderer.subscribeMessageRange = mockMessageRange(frames);
+      renderer.stopped = true;
+      renderer.currentTime = 150_000_000n;
+      display.mockClear();
+      controller.handleSeek();
+      const work = controller.enqueueVideoFrames([frame(100_000_000)]);
+      controller[reset]();
+      await work;
+
+      expect(display).not.toHaveBeenCalled();
+      expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+      if (reset !== "dispose") {
+        renderer.currentTime = 250_000_000n;
+        controller.handleSeek();
+        await controller.enqueueVideoFrames([]);
+        expect(display.mock.calls[0]![0]).toEqual(frames);
+        expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+        controller.dispose();
+      }
+    },
+  );
+
+  it("extends the cached GOP after seeking and resumes without a range subscription", async () => {
+    const { controller, renderer, display } = setup();
+    const key = frame(1, "key");
+    const first = frame(2);
+    const next = frame(3);
+    await controller.enqueueVideoFrames([key, first]);
+    renderer.currentTime = 2n;
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([]);
+    renderer.currentTime = 3n;
+    await controller.enqueueVideoFrames([next]);
+    display.mockClear();
+    controller.handleSeek();
+    await controller.enqueueVideoFrames([]);
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual([key, first, next]);
+    expect(display.mock.calls[0]![1]).toBe("seek");
+  });
+
+  it("does not reset the decoder merely because a stopped active result is stale", async () => {
+    const { controller, renderer, display, reset } = setup();
+    const active = deferred();
+    display.mockReturnValueOnce(active.promise);
+    void controller.enqueueVideoFrames([frame(1, "key")]);
+    await flush();
+    void controller.enqueueVideoFrames([frame(2)]);
+    renderer.stopped = true;
+    controller.updatePlaybackState();
+    active.resolve({ ok: false, reason: "stale" });
+    await flush();
+    expect(reset).not.toHaveBeenCalled();
+    renderer.stopped = false;
+    void controller.enqueueVideoFrames([frame(3)]);
+    await flush();
+    expect(display).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a late target after new input, but not on an empty tick or before done", async () => {
+    const { controller } = setup();
+    const cancelLateTarget = jest.fn();
+    controller.updateOptions({ cancelLateTarget });
+    void controller.enqueueVideoFrames([frame(1, "key")]);
+    expect(cancelLateTarget).not.toHaveBeenCalled();
+    await flush();
+    expect(cancelLateTarget).toHaveBeenCalledTimes(1);
+    void controller.enqueueVideoFrames([]);
+    await flush();
+    expect(cancelLateTarget).toHaveBeenCalledTimes(1);
+    void controller.enqueueVideoFrames([frame(2)]);
+    expect(cancelLateTarget).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(cancelLateTarget).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts explicit range lookback only after the synchronous stack and cancels it when the head moves", async () => {
+    const { controller, renderer, display } = setup();
     const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(() => unsubscribe);
-    const renderer = makeRenderer({
-      currentTime: 20_000_000n,
-      subscribeMessageRange,
-      acquireSeekKeyframeSearchPlaybackPause,
-    });
-    const controller = makeController({
-      renderer,
-      onSeekKeyframeSearchChange,
-    });
-
+    renderer.subscribeMessageRange = jest.fn(() => unsubscribe);
     controller.handleSeek();
-
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-    expect(onSeekKeyframeSearchChange).toHaveBeenCalledWith({ active: true });
-    expect(releasePlaybackPause).not.toHaveBeenCalled();
-
-    await jest.advanceTimersByTimeAsync(30_000);
-
-    expect(unsubscribe).toHaveBeenCalled();
-    expect(releasePlaybackPause).toHaveBeenCalledTimes(1);
-    expect(onSeekKeyframeSearchChange.mock.calls).toEqual([
-      [{ active: true }],
-      [{ active: false }],
-    ]);
-  });
-
-  it("releases the playback pause lock once when disposed during keyframe search", () => {
-    const releasePlaybackPause = jest.fn();
-    const acquireSeekKeyframeSearchPlaybackPause = jest.fn(() => releasePlaybackPause);
-    const cancel = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(() => cancel);
-    const renderer = makeRenderer({
-      currentTime: 20_000_000n,
-      subscribeMessageRange,
-      acquireSeekKeyframeSearchPlaybackPause,
-    });
-    const controller = makeController({ renderer });
-
-    controller.handleSeek();
+    expect(renderer.subscribeMessageRange).not.toHaveBeenCalled();
+    await flush();
+    expect(renderer.subscribeMessageRange).toHaveBeenCalledTimes(1);
+    renderer.currentTime++;
+    controller.updatePlaybackState();
+    await flush();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(display).not.toHaveBeenCalled();
     controller.dispose();
-    controller.dispose();
-
-    expect(acquireSeekKeyframeSearchPlaybackPause).toHaveBeenCalledTimes(1);
-    expect(cancel).toHaveBeenCalledTimes(1);
-    expect(releasePlaybackPause).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to lookback when cached replay fails to decode", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const delta = makeVideoMessage(10_000_000n, "delta");
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async () => ({ ok: false, reason: "failed" }));
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, delta];
-        })(),
-      );
-      return jest.fn();
-    });
-    const renderer = makeRenderer({ subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(delta);
-    displayFrames.mockClear();
-
-    renderer.currentTime = 10_000_000n;
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalled();
-  });
-
-  it("expands through non-overlapping lookback windows when replayed frames fail to decode", async () => {
-    for (const mode of ["publish-target", "seek-backfill"] as const) {
-      // Keyframe at the start, target 30s later: the keyframe only falls into the widest window, so
-      // the lookback must expand backwards before it can replay.
-      const keyframe = makeVideoMessage(0n, "key");
-      const delta = makeVideoMessage(30_000_000_000n, "delta");
-      const displayFrames = jest.fn<
-        Promise<ImageSetImageResult>,
-        Parameters<CompressedVideoDisplayFrames>
-      >(async () => ({ ok: false, reason: "failed" }));
-      const unsubscribes: jest.Mock[] = [];
-      const subscribeMessageRange = jest.fn<
-        ReturnType<SubscribeMessageRange>,
-        Parameters<SubscribeMessageRange>
-      >(({ onNewRangeIterator }) => {
-        const unsubscribe = jest.fn();
-        unsubscribes.push(unsubscribe);
-        void onNewRangeIterator(
+  it("uses the preserved keyframe index for an evicted GOP more than 60 seconds before seek", async () => {
+    const { controller, renderer, display } = setup();
+    renderer.stopped = true;
+    const keyframe = frame(1_000_000_000, "key");
+    void controller.enqueueVideoFrames([keyframe]);
+    await flush();
+    // Simulate payload eviction while retaining the real cache's independently stored keyframe index.
+    jest.spyOn(VideoGopCache.prototype, "framesForReceiveTime").mockReturnValue(undefined);
+    renderer.currentTime = 120_000_000_000n;
+    const target = frame(Number(renderer.currentTime));
+    const request = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
+      (args) => {
+        void args.onNewRangeIterator(
           (async function* () {
-            yield [keyframe, delta];
+            yield [keyframe, target];
           })(),
         );
-        return unsubscribe;
-      });
-      const renderer = makeRenderer({ currentTime: 30_000_000_000n, subscribeMessageRange });
-      const controller = makeController({ renderer, displayFrames });
-
-      if (mode === "publish-target") {
-        await controller.displayPublishTimeTarget(delta);
-      } else {
-        controller.handleSeek();
-        controller.processMessage(delta);
-        await flushAsyncWork();
-      }
-
-      const ranges = subscribeMessageRange.mock.calls.map((call) => call[0].timeRange);
-      expect(ranges.length).toBeGreaterThan(1);
-      // The first window ends at the target, and each subsequent window reads only the newly-exposed
-      // older slice — they are contiguous and never re-read an already-read range.
-      expect(ranges[0]!.end).toEqual({ sec: 30, nsec: 0 });
-      for (let i = 1; i < ranges.length; i++) {
-        expect(ranges[i]!.end).toEqual(ranges[i - 1]!.start);
-      }
-      expect(unsubscribes).toHaveLength(subscribeMessageRange.mock.calls.length);
-      for (const unsubscribe of unsubscribes) {
-        expect(unsubscribe).toHaveBeenCalledTimes(1);
-      }
-    }
-  });
-
-  it("reads a single [keyframe, target] range on seek using the persisted keyframe index", async () => {
-    // Keyframe observed during playback, then a seek 30s ahead to a delta in the same GOP. A cold
-    // lookback would walk the 5s/10s/20s windows; the index lets us read the exact GOP in one request.
-    const keyframe = makeVideoMessage(0n, "key");
-    const seekDelta = makeVideoMessage(30_000_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribe = jest.fn();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, seekDelta];
-        })(),
-      );
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    displayFrames.mockClear();
-
-    renderer.currentTime = 30_000_000_000n;
-    controller.handleSeek();
-    await flushAsyncWork();
-
-    expect(subscribeMessageRange).toHaveBeenCalledTimes(1);
-    expect(subscribeMessageRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topic: "/camera",
-        timeRange: {
-          start: { sec: 0, nsec: 0 },
-          end: { sec: 30, nsec: 0 },
-        },
-      }),
-    );
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 30_000_000_000n],
-    ]);
-  });
-
-  it("uses publish-time GOPs when the replay target is a synchronized video timestamp", async () => {
-    const publishKeyframe = makeVideoMessageWithTimes(1_000_000n, 100_000_000_000n, "key");
-    const publishDelta = makeVideoMessageWithTimes(2_000_000n, 101_000_000_000n, "delta");
-    const laterKeyframe = makeVideoMessageWithTimes(3_000_000n, 200_000_000_000n, "key");
-    const laterDelta = makeVideoMessageWithTimes(4_000_000n, 201_000_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const renderer = makeRenderer({ currentTime: 4_000_000n });
-    const controller = makeController({
-      renderer,
-      displayFrames,
-      getSeekReplayTarget: (messageEvent) =>
-        messageEvent == undefined
-          ? "defer"
-          : { type: "publish", time: messageEvent.message.timestamp },
-    });
-
-    controller.processMessage(publishKeyframe);
-    controller.processMessage(publishDelta);
-    controller.processMessage(laterKeyframe);
-    controller.processMessage(laterDelta);
-    displayFrames.mockClear();
-
-    controller.handleSeek();
-    controller.processMessage(publishDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [1_000_000n, 2_000_000n],
-    ]);
-  });
-
-  it("truncates lookback GOPs at the publish-time replay target", async () => {
-    const keyframe = makeVideoMessageWithTimes(1_000_000n, 100_000_000_000n, "key");
-    const targetDelta = makeVideoMessageWithTimes(2_000_000n, 101_000_000_000n, "delta");
-    const laterDelta = makeVideoMessageWithTimes(3_000_000n, 102_000_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, targetDelta, laterDelta];
-        })(),
-      );
-      return jest.fn();
-    });
-    const renderer = makeRenderer({ currentTime: 3_000_000n, subscribeMessageRange });
-    const controller = makeController({
-      renderer,
-      displayFrames,
-      getSeekReplayTarget: (messageEvent) =>
-        messageEvent == undefined
-          ? "defer"
-          : { type: "publish", time: messageEvent.message.timestamp },
-    });
-
-    controller.handleSeek();
-    controller.processMessage(targetDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [1_000_000n, 2_000_000n],
-    ]);
-  });
-
-  it("does not stitch publish-time lookback deltas across a keyframe after the target", async () => {
-    const keyframe = makeVideoMessageWithTimes(1_000_000n, 100_000_000_000n, "key");
-    const targetDelta = makeVideoMessageWithTimes(2_000_000n, 101_000_000_000n, "delta");
-    const laterKeyframe = makeVideoMessageWithTimes(3_000_000n, 200_000_000_000n, "key");
-    const laterDelta = makeVideoMessageWithTimes(4_000_000n, 201_000_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      void onNewRangeIterator(
-        (async function* () {
-          yield [keyframe, targetDelta, laterKeyframe, laterDelta];
-        })(),
-      );
-      return jest.fn();
-    });
-    const renderer = makeRenderer({ currentTime: 4_000_000n, subscribeMessageRange });
-    const controller = makeController({
-      renderer,
-      displayFrames,
-      getSeekReplayTarget: (messageEvent) =>
-        messageEvent == undefined
-          ? "defer"
-          : { type: "publish", time: messageEvent.message.timestamp },
-    });
-
-    controller.handleSeek();
-    controller.processMessage(targetDelta);
-    await flushAsyncWork();
-
-    expect(nonResetCalls(displayFrames)).toHaveLength(0);
-    // The receive-time GOP is rooted at a keyframe published after the target, so nothing is
-    // displayed. Every window clamps back to the start time, so the range is read exactly once.
-    expect(subscribeMessageRange).toHaveBeenCalledTimes(1);
-  });
-
-  it("ignores stale publish-time replay completion after a newer target supersedes it", async () => {
-    const keyframe = makeVideoMessage(0n, "key");
-    const middle = makeVideoMessage(10_000_000n, "delta");
-    const delta = makeVideoMessage(20_000_000n, "delta");
-    const pendingDisplays: ((result: ImageSetImageResult) => void)[] = [];
-    const displayFrames = jest.fn<
-      Promise<ImageSetImageResult>,
-      Parameters<CompressedVideoDisplayFrames>
-    >(async (frames, mode) => {
-      if (frames.length === 0 || mode === "playback") {
-        return { ok: false, reason: "failed" };
-      }
-      return await new Promise<ImageSetImageResult>((resolve) => {
-        pendingDisplays.push(resolve);
-      });
-    });
-    const renderer = makeRenderer();
-    const controller = makeController({ renderer, displayFrames });
-
-    controller.processMessage(keyframe);
-    controller.processMessage(middle);
-    controller.processMessage(delta);
-    displayFrames.mockClear();
-
-    const firstResult = controller.displayPublishTimeTarget(middle);
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-    ]);
-
-    const secondResult = controller.displayPublishTimeTarget(delta);
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [0n, 10_000_000n],
-      [0n, 10_000_000n, 20_000_000n],
-    ]);
-
-    pendingDisplays[1]?.({ ok: true });
-    await expect(secondResult).resolves.toEqual({ ok: true });
-
-    pendingDisplays[0]?.({ ok: false, reason: "failed" });
-    await expect(firstResult).resolves.toEqual({ ok: false, reason: "failed" });
-
-    expect(resetCallCount(displayFrames)).toBe(0);
-    expect(renderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-  });
-
-  it("ignores a cancelled lookback iterator that returns after a newer target starts", async () => {
-    const firstKeyframe = makeVideoMessage(0n, "key");
-    const firstDelta = makeVideoMessage(10_000_000n, "delta");
-    const secondKeyframe = makeVideoMessage(20_000_000n, "key");
-    const secondDelta = makeVideoMessage(30_000_000n, "delta");
-    const displayFrames = makeSuccessfulDisplayFrames();
-    const unsubscribes: jest.Mock[] = [];
-    const iterators: Parameters<SubscribeMessageRange>[0]["onNewRangeIterator"][] = [];
-    const subscribeMessageRange = jest.fn<
-      ReturnType<SubscribeMessageRange>,
-      Parameters<SubscribeMessageRange>
-    >(({ onNewRangeIterator }) => {
-      iterators.push(onNewRangeIterator);
-      const unsubscribe = jest.fn();
-      unsubscribes.push(unsubscribe);
-      return unsubscribe;
-    });
-    const renderer = makeRenderer({ subscribeMessageRange });
-    const controller = makeController({ renderer, displayFrames });
-
-    const firstResult = controller.displayPublishTimeTarget(firstDelta);
-    expect(subscribeMessageRange).toHaveBeenCalledTimes(1);
-
-    const secondResult = controller.displayPublishTimeTarget(secondDelta);
-    expect(unsubscribes[0]).toHaveBeenCalledTimes(1);
-    expect(subscribeMessageRange).toHaveBeenCalledTimes(2);
-
-    await iterators[0]?.(
-      (async function* () {
-        yield [firstKeyframe, firstDelta];
-      })(),
-    );
-    await flushAsyncWork();
-    expect(nonResetCalls(displayFrames)).toHaveLength(0);
-
-    await iterators[1]?.(
-      (async function* () {
-        yield [secondKeyframe, secondDelta];
-      })(),
-    );
-    await flushAsyncWork();
-
-    await expect(firstResult).resolves.toEqual({ ok: false, reason: "failed" });
-    await expect(secondResult).resolves.toEqual({ ok: true });
-    expect(nonResetCalls(displayFrames).map(([frames]) => frameReceiveTimes(frames))).toEqual([
-      [20_000_000n, 30_000_000n],
-    ]);
-    expect(renderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-  });
-
-  it("classifies cancelled and failed lookback range reads distinctly in playback telemetry", async () => {
-    // Force sampling on the process-wide metrics singleton the controller reports to.
-    playbackPerformanceMetrics.overrideRandomForTests(() => 0);
-    const emitted: Array<Record<string, string | number>> = [];
-    const uninstall = playbackPerformanceMetrics.installSink((data) => emitted.push({ ...data }));
-    try {
-      playbackPerformanceMetrics.beginSeek();
-
-      const subscribeMessageRange = jest.fn<
-        ReturnType<SubscribeMessageRange>,
-        Parameters<SubscribeMessageRange>
-      >(({ onNewRangeIterator }) => {
-        if (subscribeMessageRange.mock.calls.length > 1) {
-          // Second seek's read: the range iterator throws mid-collection.
-          void onNewRangeIterator(
-            // eslint-disable-next-line require-yield
-            (async function* (): AsyncGenerator<MessageEvent<CompressedVideo>[]> {
-              throw new Error("iterator failed");
-            })(),
-          );
-        }
-        // First seek's read stays pending until the newer seek cancels it.
         return jest.fn();
-      });
-      const renderer = makeRenderer({ currentTime: 20_000_000n, subscribeMessageRange });
-      const controller = makeController({ renderer });
+      },
+    );
+    renderer.subscribeMessageRange = request;
+    controller.handleSeek();
+    await flush();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0].timeRange).toEqual({
+      start: keyframe.receiveTime,
+      end: target.receiveTime,
+    });
+    expect(display.mock.calls[0]![0]).toEqual([keyframe, target]);
+    controller.dispose();
+  });
 
-      controller.handleSeek();
-      renderer.currentTime = 30_000_000n;
-      controller.handleSeek();
-      await flushAsyncWork();
+  it("falls back to older windows without reversing ranges when a known keyframe read is empty", async () => {
+    const { controller, renderer, display } = setup();
+    renderer.currentTime = 10_000_000_000n;
+    jest
+      .spyOn(VideoGopCache.prototype, "nearestKeyframeReceiveTimeAtOrBefore")
+      .mockReturnValue(fromNanoSec(8_000_000_000n));
+    const keyframe = frame(5_000_000_000, "key");
+    const target = frame(10_000_000_000);
+    const request = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
+      (args) => {
+        const frames = request.mock.calls.length === 1 ? [] : [keyframe, target];
+        void args.onNewRangeIterator(
+          (async function* () {
+            yield frames;
+          })(),
+        );
+        return jest.fn();
+      },
+    );
+    renderer.subscribeMessageRange = request;
+    controller.handleSeek();
+    await flush();
+    await flush();
+    expect(request.mock.calls.map(([args]) => args.timeRange)).toEqual([
+      { start: fromNanoSec(8_000_000_000n), end: target.receiveTime },
+      { start: keyframe.receiveTime, end: fromNanoSec(8_000_000_000n) },
+    ]);
+    expect(display.mock.calls[0]![0]).toEqual([keyframe]);
+    controller.dispose();
+  });
 
-      playbackPerformanceMetrics.finishCurrent("closed");
-      expect(emitted).toHaveLength(1);
-      // Neither the cancelled read nor the exception may be counted as a successful range read.
-      expect(emitted[0]).toEqual(
+  it.each(["timeout", "exception"])(
+    "falls back to a short window after a sparse-index wide range %s exhausts retries",
+    async (failure) => {
+      jest.useFakeTimers({ doNotFake: ["queueMicrotask"] });
+      const { controller, renderer, display } = setup();
+      try {
+        renderer.stopped = true;
+        void controller.enqueueVideoFrames([frame(1_000_000_000, "key")]);
+        await flush();
+        renderer.currentTime = 600_000_000_000n;
+        const frames = [frame(599_000_000_000, "key"), frame(600_000_000_000)];
+        const request = jest.fn<
+          ReturnType<SubscribeMessageRange>,
+          Parameters<SubscribeMessageRange>
+        >((args) => {
+          const wide = toNanoSec(args.timeRange!.start) === 1_000_000_000n;
+          if (!wide || failure === "exception") {
+            void args.onNewRangeIterator(
+              (async function* () {
+                if (wide) {
+                  throw new Error("Range unavailable");
+                }
+                yield frames;
+              })(),
+            );
+          }
+          return jest.fn();
+        });
+        renderer.subscribeMessageRange = request;
+        controller.handleSeek();
+        await flush();
+        await jest.advanceTimersByTimeAsync(21_301);
+        expect(request.mock.calls.map(([args]) => args.timeRange)).toEqual([
+          ...Array.from({ length: 4 }, () => ({
+            start: fromNanoSec(1_000_000_000n),
+            end: fromNanoSec(renderer.currentTime),
+          })),
+          { start: frames[0]!.receiveTime, end: frames[1]!.receiveTime },
+        ]);
+        expect(display).toHaveBeenCalledTimes(1);
+        expect(display.mock.calls[0]![0]).toEqual(frames);
+      } finally {
+        controller.dispose();
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["success", "failure", "cancelled"] as const)(
+    "records one complete lookback %s under the captured seek and releases its telemetry task",
+    async (outcome) => {
+      const { controller, renderer } = setup();
+      const capture = jest
+        .spyOn(playbackPerformanceMetrics, "captureActiveSeek")
+        .mockReturnValue(7);
+      const finish = jest.fn();
+      const begin = jest
+        .spyOn(playbackPerformanceMetrics, "beginVisualTask")
+        .mockReturnValue(finish);
+      const record = jest.spyOn(playbackPerformanceMetrics, "recordVideoLookback");
+      const range = jest.spyOn(playbackPerformanceMetrics, "recordVideoRangeRead");
+      let request: Parameters<SubscribeMessageRange>[0] | undefined;
+      renderer.subscribeMessageRange = (args) => {
+        request = args;
+        return jest.fn();
+      };
+      controller.handleSeek();
+      expect(begin).not.toHaveBeenCalled();
+      await flush();
+      expect(begin).toHaveBeenCalledTimes(1);
+      expect(finish).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      // Any newer sampled seek must not receive this recovery's measurements.
+      capture.mockReturnValue(8);
+      if (outcome === "cancelled") {
+        renderer.currentTime++;
+        controller.updatePlaybackState();
+      } else {
+        await request!.onNewRangeIterator(
+          (async function* () {
+            yield outcome === "success" ? [frame(900, "key"), frame(1000)] : [];
+          })(),
+        );
+      }
+      await flush();
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledWith(7, outcome);
+      expect(range).toHaveBeenCalledWith(7, outcome === "cancelled" ? "cancelled" : "success");
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(record.mock.invocationCallOrder[0]).toBeLessThan(finish.mock.invocationCallOrder[0]!);
+      controller.dispose();
+    },
+  );
+
+  it("keeps seek telemetry open until a slow range lookback finishes", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask"] });
+    const metrics = new PlaybackPerformanceMetrics({ sampleRate: 1, random: () => 0 });
+    const sink = jest.fn();
+    const uninstall = metrics.installSink(sink);
+    const { controller, renderer } = setup();
+    try {
+      jest
+        .spyOn(playbackPerformanceMetrics, "captureActiveSeek")
+        .mockImplementation(() => metrics.captureActiveSeek());
+      jest
+        .spyOn(playbackPerformanceMetrics, "beginVisualTask")
+        .mockImplementation(() => metrics.beginVisualTask());
+      jest
+        .spyOn(playbackPerformanceMetrics, "recordVideoLookback")
+        .mockImplementation((id, outcome) => {
+          metrics.recordVideoLookback(id, outcome);
+        });
+      jest
+        .spyOn(playbackPerformanceMetrics, "recordVideoRangeRead")
+        .mockImplementation((id, outcome) => {
+          metrics.recordVideoRangeRead(id, outcome);
+        });
+      let request: Parameters<SubscribeMessageRange>[0] | undefined;
+      renderer.subscribeMessageRange = (args) => {
+        request = args;
+        return jest.fn();
+      };
+      metrics.beginSeek();
+      controller.handleSeek();
+      metrics.markPlayerReady(0);
+      await flush();
+      await jest.advanceTimersByTimeAsync(300);
+      expect(sink).not.toHaveBeenCalled();
+      await request!.onNewRangeIterator(
+        (async function* () {
+          yield [frame(900, "key")];
+        })(),
+      );
+      await flush();
+      await jest.advanceTimersByTimeAsync(250);
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(sink).toHaveBeenCalledWith(
         expect.objectContaining({
-          status: "closed",
-          range_read_count: 2,
-          range_read_cancel_count: 1,
-          range_read_failure_count: 1,
-          lookback_count: 2,
-          lookback_cancel_count: 1,
-          lookback_failure_count: 1,
+          status: "settled",
+          lookback_count: 1,
+          range_read_count: 1,
         }),
       );
     } finally {
+      controller.dispose();
       uninstall();
-      playbackPerformanceMetrics.overrideRandomForTests(undefined);
+      jest.useRealTimers();
     }
+  });
+  it("retains legacy array payloads during ingest and converts them only after done", async () => {
+    const { controller, display } = setup();
+    const bytes = [0x65];
+    const legacy = { ...frame(1, "key"), message: { ...frame(1, "key").message, data: bytes } };
+    const add = jest.spyOn(VideoGopCache.prototype, "addFrames");
+    void controller.enqueueVideoFrames([legacy as unknown as MessageEvent<CompressedVideo>]);
+    expect(add.mock.calls[0]![0][0]!.message).toMatchObject({ data: bytes });
+    expect((add.mock.calls[0]![0][0]!.message as { data: unknown }).data).toBe(bytes);
+    expect(display).not.toHaveBeenCalled();
+    await flush();
+    expect(display.mock.calls[0]![0][0]!.message.data).toEqual(new Uint8Array(bytes));
+    expect(legacy.message.data).toBe(bytes);
+  });
+
+  it("decodes legacy ticks serially without superseding their input", async () => {
+    const { controller, display } = setup();
+    const legacy = { ...frame(1, "key"), message: { ...frame(1, "key").message, data: [0x65] } };
+    void controller.enqueueVideoFrames([legacy as unknown as MessageEvent<CompressedVideo>]);
+    void controller.enqueueVideoFrames([frame(2)]);
+    await flush();
+    expect(display.mock.calls.map(([frames]) => frames)).toEqual([[frame(1, "key")], [frame(2)]]);
+    void controller.enqueueVideoFrames([frame(3, "key")]);
+    await flush();
+    expect(display.mock.calls[2]![0]).toEqual([frame(3, "key")]);
+  });
+
+  it.each(["h264", "h265"])(
+    "recognizes legacy %s keyframes with the real parser before deferred payload conversion",
+    async (format) => {
+      jest.restoreAllMocks();
+      const { controller, display } = setup();
+      const tick = ["delta", "key", "delta", "key", "delta"].map((kind, index) => ({
+        ...frame(index),
+        message: {
+          ...frame(index).message,
+          format,
+          data:
+            format === "h264"
+              ? [0, 0, 0, 1, kind === "key" ? 0x65 : 0x41]
+              : [0, 0, 0, 1, kind === "key" ? 0x26 : 0x02, 1],
+        },
+      }));
+      const add = jest.spyOn(VideoGopCache.prototype, "addFrames");
+      void controller.enqueueVideoFrames(tick as unknown as MessageEvent<CompressedVideo>[]);
+      expect(display).not.toHaveBeenCalled();
+      for (let i = 0; i < tick.length; i++) {
+        expect((add.mock.calls[0]![0][i]!.message as { data: unknown }).data).toBe(
+          tick[i]!.message.data,
+        );
+      }
+      await flush();
+      expect(display).toHaveBeenCalledTimes(1);
+      expect(display.mock.calls[0]![0]).toEqual(
+        tick.slice(3).map((event) => ({
+          ...event,
+          message: { ...event.message, data: new Uint8Array(event.message.data) },
+        })),
+      );
+      expect(tick.every((event) => Array.isArray(event.message.data))).toBe(true);
+    },
+  );
+
+  it("reuses diagnostics.inspect() NAL metadata on hot path without redundant H264.IsKeyframe rescans", async () => {
+    jest.restoreAllMocks();
+    const session = new PlaybackDiagnostics();
+    const isKeyframeSpy = jest.spyOn(H264, "IsKeyframe");
+    const { controller, display } = setup({ session, panelId: "p0" });
+
+    const key = frame(1_000_000_000, "key");
+    key.message.data = Uint8Array.of(0, 0, 0, 1, 0x65, 0xb0);
+    const delta = frame(1_033_000_000, "delta");
+    delta.message.data = Uint8Array.of(0, 0, 0, 1, 0x41, 0xa0);
+
+    await controller.enqueueVideoFrames([key, delta]);
+
+    // diagnostics.inspect() parsed each packet once; CompressedVideoController reused the result
+    // without calling H264.IsKeyframe() again AND forwarded pre-parsed metadata via getFrameInfo!
+    expect(isKeyframeSpy).toHaveBeenCalledTimes(0);
+    expect(display).toHaveBeenCalledTimes(1);
+    const [displayedFrames, , displayOptions] = display.mock.calls[0]!;
+    expect(displayOptions?.getFrameInfo?.(displayedFrames[0]!)).toEqual({
+      type: "key",
+      mayNeedRewrite: true,
+    });
+    expect(displayOptions?.getFrameInfo?.(displayedFrames[1]!)).toEqual({
+      type: "delta",
+      mayNeedRewrite: false,
+    });
+    controller.dispose();
   });
 });

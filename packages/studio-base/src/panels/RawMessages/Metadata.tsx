@@ -21,6 +21,7 @@ import { makeStyles } from "tss-react/mui";
 
 import CopyButton from "@foxglove/studio-base/components/CopyButton";
 import Stack from "@foxglove/studio-base/components/Stack";
+import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks/usePlaybackTimeFormat";
 import { MessageEvent } from "@foxglove/studio-base/players/types";
 import { formatTimeRaw } from "@foxglove/studio-base/util/time";
 
@@ -40,6 +41,16 @@ const useStyles = makeStyles()((theme) => ({
     "&:hover": {
       backgroundColor: "transparent",
     },
+  },
+
+  layout1: {
+    lineHeight: 1.2,
+    color: theme.palette.text.secondary,
+  },
+
+  layout2: {
+    lineHeight: 1.2,
+    color: theme.palette.text.secondary,
   },
 }));
 
@@ -61,6 +72,7 @@ export default function Metadata({
   diffMessage,
 }: Props): React.JSX.Element {
   const { classes } = useStyles();
+  const { formatTime, timeFormat } = usePlaybackTimeFormat();
 
   // Access these by ref so that our callbacks aren't invalidated and CopyButton
   // memoization is stable.
@@ -81,7 +93,7 @@ export default function Metadata({
   return (
     <Stack alignItems="flex-start" paddingInline={0.25} paddingBlockStart={0.75}>
       <Stack direction="row" alignItems="center" gap={0.5}>
-        <Typography variant="caption" lineHeight={1.2} color="text.secondary">
+        <Typography variant="caption" className={classes.layout1}>
           {diffMessage ? (
             "base"
           ) : docsLink ? (
@@ -98,7 +110,11 @@ export default function Metadata({
           ) : (
             datatype
           )}
-          {` @ ${formatTimeRaw(message.receiveTime)} sec`}
+          <span title={formatTimeRaw(message.receiveTime)}>
+            {timeFormat === "REL"
+              ? ` @ ${formatTime(message.receiveTime)}`
+              : ` @ ${formatTimeRaw(message.receiveTime)} sec`}
+          </span>
         </Typography>
         <CopyButton size="small" iconSize="small" className={classes.button} getText={copyData} />
       </Stack>
@@ -108,9 +124,13 @@ export default function Metadata({
           <Stack direction="row" alignItems="center" gap={0.5}>
             <Typography
               variant="caption"
-              lineHeight={1.2}
-              color="text.secondary"
-            >{`diff @ ${formatTimeRaw(diffMessage.receiveTime)} sec `}</Typography>
+              title={formatTimeRaw(diffMessage.receiveTime)}
+              className={classes.layout2}
+            >
+              {timeFormat === "REL"
+                ? `diff @ ${formatTime(diffMessage.receiveTime)}`
+                : `diff @ ${formatTimeRaw(diffMessage.receiveTime)} sec `}
+            </Typography>
             <CopyButton
               size="small"
               iconSize="small"

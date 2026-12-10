@@ -108,6 +108,16 @@ export class AliasingStateProcessor implements IStateProcessor {
     },
   );
 
+  /** Expand source messages 1-to-many into all configured topic aliases (preserving original message). */
+  public aliasMessages(messages: Im<MessageEvent[]>): Im<MessageEvent[]> {
+    return this.#aliasMessages(messages);
+  }
+
+  /** Map an aliased (or unaliased) topic name back to its underlying source topic name(s). */
+  public getSourceTopicsForAlias(topic: string): readonly string[] {
+    return this.#inverseMapping.get(topic) ?? [topic];
+  }
+
   #addProblems = memoizeWeak(
     (existing: PlayerProblem[] | undefined): PlayerProblem[] | undefined => {
       return (existing ?? []).concat(this.#problems);

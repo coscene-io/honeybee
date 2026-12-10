@@ -9,27 +9,35 @@ import { create } from "@bufbuild/protobuf";
 import { EventSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha2/resources/event_pb";
 import { alpha, Menu, MenuItem, type PopoverPosition, Tooltip } from "@mui/material";
 import Fade from "@mui/material/Fade";
-import Popper from "@mui/material/Popper";
+import Popper, { type PopperProps } from "@mui/material/Popper";
 import * as _ from "lodash-es";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useTranslation } from "react-i18next";
 import { useResizeDetector } from "react-resize-detector";
 import { makeStyles } from "tss-react/mui";
 
-import { add, areEqual, fromSec, subtract, toDate, toSec } from "@foxglove/rostime";
+import { useGuaranteedContext } from "@foxglove/hooks";
+import { add, areEqual, fromSec, subtract, toSec, type Time } from "@foxglove/rostime";
 import { CreateEventContainer } from "@foxglove/studio-base/components/Events/CreateEventContainer/index";
+import { EventDetails } from "@foxglove/studio-base/components/Events/EventDetails";
+import { deleteEventWithFile } from "@foxglove/studio-base/components/Events/deleteEventWithFile";
+import {
+  DOUBTFUL_MOMENT_COLOR,
+  isMomentDoubtful,
+} from "@foxglove/studio-base/components/Events/momentDoubtful";
+import { useVisibleEvents } from "@foxglove/studio-base/components/Events/useVisibleEvents";
 import {
   MessagePipelineContext,
   useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { type EventContextMenuRequest } from "@foxglove/studio-base/components/PlaybackControls/Scrubber";
-import {
-  getSnappedEventMark,
-  EVENT_SNAP_THRESHOLD,
-} from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
+import { getSnappedEventMark } from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import {
+  EventsContext,
   type EventsStore,
   type TimelinePositionedEvent,
   type TimelinePositionedEventMark,
@@ -40,12 +48,17 @@ import {
   useHoverValue,
   useTimelineInteractionState,
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
+import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
+import { mergeRefs } from "@foxglove/studio-base/util/mergeRefs";
 import { durationToSeconds } from "@foxglove/studio-base/util/time";
 
 import { EVENT_LANE_HEIGHT_PX } from "./constants";
+import { LaneSnapCache, snapRangeToLaneBoundaries } from "./eventLaneSnap";
 import {
   getEventLaneRenderStyle,
-  layoutEventLanes,
+  indexEventLanes,
+  reuseEventLaneItems,
+  getCachedEventLaneLayout,
   EVENT_BAR_HEIGHT_PX,
   type EventLaneLayout,
   type EventLaneLayoutItem,
@@ -58,6 +71,7 @@ import {
   type RollingEditPair,
 } from "./eventRollingEdit";
 import {
+  alignEventBoundaryToCursor,
   buildEventTimeUpdate,
   calculateBodyDragRange,
   calculateResizeRange,
@@ -66,7 +80,15 @@ import {
   type EventResizeEdge,
   type EventTimeRange,
 } from "./eventTimeEdit";
+import { getEventTimeIndex } from "./eventTimeIndex";
+import { frameInput } from "./frameInput";
 import { SHORTCUTS } from "./keyboardShortcuts";
+import {
+  layoutMomentTracks,
+  type MomentTrackLayout,
+  type MomentTrack,
+  type MomentTrackView,
+} from "./momentTracks";
 import {
   clientXToFraction,
   clientXToTime,
@@ -74,6 +96,7 @@ import {
   timelinePointToPercent,
   type TimelineViewport,
 } from "./timelineViewport";
+import { useVisibleEventLanes } from "./useVisibleEventLanes";
 import EventCreateInactiveIcon from "../../assets/event-create-inactive.svg";
 import EventMarkIcon from "../../assets/event-mark.svg";
 
@@ -81,7 +104,7 @@ const HOTSPOT_WIDTH_PER_CENT = 0.01;
 const EVENT_CLICK_DRAG_THRESHOLD_PX = 4;
 const EVENT_MARK_TOOLTIP_AUTO_HIDE_MS = 3_000;
 
-const useStyles = makeStyles()(({ transitions, palette }) => ({
+const useStyles = makeStyles()(({ transitions, palette, zIndex }) => ({
   root: {
     inset: 0,
     pointerEvents: "none",
@@ -89,6 +112,12 @@ const useStyles = makeStyles()(({ transitions, palette }) => ({
     overflow: "hidden",
   },
   laneContent: {
+    // Keep the app's border-box sizing explicit for bars and rolling-edit handles.
+    // Inheritance makes Blink repeat costly descendant style work during movement.
+    boxSizing: "border-box",
+    "& *, &::before, &::after, & *::before, & *::after": {
+      boxSizing: "border-box",
+    },
     left: 0,
     position: "absolute",
     right: 0,
@@ -127,13 +156,6 @@ const useStyles = makeStyles()(({ transitions, palette }) => ({
   },
   tickDragging: {
     cursor: "grabbing",
-  },
-  laneRow: {
-    backgroundColor: "rgba(0, 0, 0, 0.02)",
-    height: EVENT_LANE_HEIGHT_PX,
-    left: 0,
-    position: "absolute",
-    right: 0,
   },
   emptyEventHint: {
     alignItems: "center",
@@ -262,14 +284,33 @@ const useStyles = makeStyles()(({ transitions, palette }) => ({
     top: 0,
     zIndex: 1,
   },
+  createEventPopper: {
+    zIndex: zIndex.modal,
+  },
   createEventContainer: {
     backgroundColor: palette.background.paper,
     marginBottom: 35,
     boxShadow: "0px 8px 20px 0px rgba(0, 0, 0, 0.25)",
-    maxHeight: "calc(100vh - 100px)",
-    overflowY: "auto",
   },
 }));
+
+const createEventPopperModifiers: PopperProps["modifiers"] = [
+  // The mark is a zero-width anchor. Untether so the whole form fits within the window.
+  { name: "preventOverflow", options: { altAxis: true, tether: false, padding: 20 } },
+  {
+    name: "observeFormSize",
+    enabled: true,
+    phase: "write",
+    effect: ({ state, instance }) => {
+      // Adding fields can outgrow the space above the mark without a window resize.
+      const observer = new ResizeObserver(() => void instance.update());
+      observer.observe(state.elements.popper);
+      return () => {
+        observer.disconnect();
+      };
+    },
+  },
+];
 
 const selectEvents = (store: EventsStore) => store.events;
 const selectEventMarks = (store: EventsStore) => store.eventMarks;
@@ -277,52 +318,26 @@ const selectEvent = (store: EventsStore) => store.selectEvent;
 const selectSetEvents = (store: EventsStore) => store.setEvents;
 const selectSetEventMarks = (store: EventsStore) => store.setEventMarks;
 const selectRefreshEvents = (store: EventsStore) => store.refreshEvents;
-const selectSelectedEventId = (store: EventsStore) => store.selectedEventId;
 const selectToModifyEvent = (store: EventsStore) => store.toModifyEvent;
 const selectSetToModifyEvent = (store: EventsStore) => store.setToModifyEvent;
-const selectHoveredEvent = (store: TimelineInteractionStateStore) => store.hoveredEvent;
-const selectEventsAtHoverValue = (store: TimelineInteractionStateStore) => store.eventsAtHoverValue;
 const selectLoopedEvent = (store: TimelineInteractionStateStore) => store.loopedEvent;
 const selectSetLoopedEvent = (store: TimelineInteractionStateStore) => store.setLoopedEvent;
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 const selectSeek = (ctx: MessagePipelineContext) => ctx.seekPlayback;
 
-function isPlaybackSecondsInEvent({
-  playbackSeconds,
-  event,
-  timelineDurationSeconds,
-}: {
-  playbackSeconds: number;
-  event: TimelinePositionedEvent;
-  timelineDurationSeconds: number;
-}): boolean {
-  const eventStartSec = event.secondsSinceStart;
-  const eventEndSec = event.secondsSinceStart + toSec(subtract(event.endTime, event.startTime));
-
-  if (eventStartSec === eventEndSec) {
-    return playbackSeconds === eventStartSec;
-  }
-
-  return (
-    playbackSeconds >= eventStartSec &&
-    (playbackSeconds < eventEndSec ||
-      (playbackSeconds === timelineDurationSeconds && eventEndSec === timelineDurationSeconds))
-  );
-}
-
-function mergeRefs<T>(...refs: (React.Ref<T> | undefined)[]): React.RefCallback<T> {
-  return (value) => {
-    for (const ref of refs) {
-      if (typeof ref === "function") {
-        ref(value);
-      } else if (ref != undefined) {
-        (ref as React.MutableRefObject<T | ReactNull>).current = value;
-      }
-    }
-  };
-}
+type EventTickClasses = {
+  states: string[];
+  label: string;
+  startHandle: string;
+  endHandle: string;
+  startLine: string;
+  endLine: string;
+  startLineVisible: string;
+  endLineVisible: string;
+};
 
 function EventTick({
+  tickClasses,
   forceHovered = false,
   isDragging,
   isPreview = false,
@@ -330,6 +345,7 @@ function EventTick({
   onBodyPointerDown,
   onEdgePointerDown,
 }: {
+  tickClasses: EventTickClasses;
   forceHovered?: boolean;
   isDragging: boolean;
   isPreview?: boolean;
@@ -341,64 +357,70 @@ function EventTick({
     item: EventLaneLayoutItem,
   ) => void;
 }): React.JSX.Element {
-  const eventsAtHoverValue = useTimelineInteractionState(selectEventsAtHoverValue);
-  const hoveredEvent = useTimelineInteractionState(selectHoveredEvent);
-  const selectedEventId = useEvents(selectSelectedEventId);
-  const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
-  const { classes, cx } = useStyles();
   const eventName = item.event.event.name;
-
-  const isHovered =
-    forceHovered ||
-    eventName === hoveredEvent?.event.name ||
-    eventsAtHoverValue[eventName] != undefined ||
-    loopedEvent?.event.name === eventName;
-  const showEdges = isHovered || selectedEventId === eventName || isDragging;
+  const isHovered = useTimelineInteractionState(
+    useCallback(
+      (store: TimelineInteractionStateStore) =>
+        forceHovered ||
+        store.hoveredEvent?.event.name === eventName ||
+        store.eventsAtHoverValue[eventName] != undefined ||
+        store.loopedEvent?.event.name === eventName,
+      [eventName, forceHovered],
+    ),
+  );
+  const isSelected = useEvents(
+    useCallback((store: EventsStore) => store.selectedEventId === eventName, [eventName]),
+  );
+  const showEdges = isHovered || isSelected || isDragging;
 
   return (
     <div
-      className={cx(classes.tick, {
-        [classes.tickHovered]: isHovered,
-        [classes.tickSelected]: selectedEventId === eventName,
-        [classes.tickDragging]: isDragging,
-        [classes.rollingEditPreview]: isPreview,
-      })}
-      style={getEventLaneRenderStyle(item)}
+      className={
+        tickClasses.states[
+          (isHovered ? 1 : 0) | (isSelected ? 2 : 0) | (isDragging ? 4 : 0) | (isPreview ? 8 : 0)
+        ]
+      }
+      style={{
+        ...getEventLaneRenderStyle(item),
+        ...(item.fieldColor != undefined
+          ? { backgroundColor: item.fieldColor, color: "#000" }
+          : {}),
+        ...(isMomentDoubtful(item.event.event.customizedFields)
+          ? item.fieldPropertyId != undefined
+            ? { boxShadow: `inset 0 0 0 2px ${DOUBTFUL_MOMENT_COLOR}` }
+            : { backgroundColor: DOUBTFUL_MOMENT_COLOR, color: "#000" }
+          : {}),
+      }}
       data-testid="timeline-event"
+      data-event-name={eventName}
+      data-render-id={item.renderId ?? eventName}
+      data-track-id={item.trackId}
+      data-field-property-id={item.fieldPropertyId}
+      title={item.label ?? (item.event.event.displayName || eventName)}
       onPointerDown={(event) => {
         onBodyPointerDown(event, item);
       }}
     >
-      <span className={classes.tickLabel}>{item.event.event.displayName || eventName}</span>
+      <span className={tickClasses.label}>
+        {item.label ?? (item.event.event.displayName || eventName)}
+      </span>
       <div
-        className={cx(classes.edgeHandle, classes.edgeHandleStart)}
+        className={tickClasses.startHandle}
         data-testid="timeline-event-start-handle"
         onPointerDown={(event) => {
           onEdgePointerDown(event, "start", item);
         }}
       >
-        <div
-          className={cx(
-            classes.edgeHandleLine,
-            classes.edgeHandleLineStart,
-            showEdges && classes.edgeHandleLineVisible,
-          )}
-        />
+        <div className={showEdges ? tickClasses.startLineVisible : tickClasses.startLine} />
       </div>
       <div
-        className={cx(classes.edgeHandle, classes.edgeHandleEnd)}
+        className={tickClasses.endHandle}
         data-testid="timeline-event-end-handle"
         onPointerDown={(event) => {
           onEdgePointerDown(event, "end", item);
         }}
       >
-        <div
-          className={cx(
-            classes.edgeHandleLine,
-            classes.edgeHandleLineEnd,
-            showEdges && classes.edgeHandleLineVisible,
-          )}
-        />
+        <div className={showEdges ? tickClasses.endLineVisible : tickClasses.endLine} />
       </div>
     </div>
   );
@@ -566,14 +588,11 @@ function EventMark({
         anchorEl={anchorEl}
         transition
         id="event-mark-popper"
+        className={classes.createEventPopper}
         style={{ opacity: isHiddenCreateEventPopper ? 0 : 1 }}
-        modifiers={[
-          // Keep at least 20px of breathing room from the window edges so the popper doesn't
-          // snap flush to the left when the mark sits near the start of the timeline.
-          // tether:false is required — the mark anchor is a ~1px line, and the default tethered
-          // behavior would pin the popper to it and refuse to shift away to clear the padding.
-          { name: "preventOverflow", options: { altAxis: true, tether: false, padding: 20 } },
-        ]}
+        role="dialog"
+        aria-labelledby="event-form-title"
+        modifiers={createEventPopperModifiers}
       >
         {({ TransitionProps }) => (
           <Fade {...TransitionProps}>
@@ -610,6 +629,16 @@ function EventSelectionMenu({
 }): React.JSX.Element {
   return (
     <Menu
+      onPointerDown={(event) => {
+        event.stopPropagation();
+      }}
+      onPointerMove={(event) => {
+        event.stopPropagation();
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       open
       onClose={onClose}
       anchorReference="anchorPosition"
@@ -633,42 +662,159 @@ function EventSelectionMenu({
 function EventContextMenu({
   anchorPosition,
   canWriteEvents,
-  isLoopDisabled,
+  canDeleteEvents,
   event,
+  viewport,
   onEdit,
+  onView,
+  onFocus,
+  onAlign,
+  onDelete,
   onLoop,
   onClose,
 }: {
   anchorPosition: PopoverPosition;
   canWriteEvents: boolean;
-  isLoopDisabled: boolean;
+  canDeleteEvents: boolean;
   event: TimelinePositionedEvent;
+  viewport: TimelineViewport;
   onEdit: (event: TimelinePositionedEvent) => void;
+  onView: () => void;
+  onFocus?: (event: TimelinePositionedEvent) => void;
+  onAlign: (edge: EventResizeEdge) => Promise<void>;
+  onDelete: (name: string) => Promise<void>;
   onLoop: (event: TimelinePositionedEvent) => void;
   onClose: () => void;
 }): React.JSX.Element {
   const { t } = useTranslation("event");
-
-  const handleLoop = useCallback((): void => {
-    onClose();
-    onLoop(event);
-  }, [event, onClose, onLoop]);
-
-  const handleEdit = useCallback((): void => {
-    onClose();
-    onEdit(event);
-  }, [event, onClose, onEdit]);
-
+  const confirm = useConfirm();
+  const getPipeline = useMessagePipelineGetter();
+  const subscribePipeline = useMessagePipelineSubscribe();
+  const startTime = useMessagePipeline(selectStartTime);
+  const computeCanAlign = useCallback(
+    (currentTime: Time | undefined) => {
+      const cursorSec =
+        currentTime != undefined && startTime != undefined
+          ? toSec(subtract(currentTime, startTime))
+          : undefined;
+      const range = {
+        startSec: event.secondsSinceStart,
+        endSec: event.secondsSinceStart + toSec(subtract(event.endTime, event.startTime)),
+      };
+      return {
+        canAlignStart:
+          alignEventBoundaryToCursor({ cursorSec, edge: "start", range, viewport }) != undefined,
+        canAlignEnd:
+          alignEventBoundaryToCursor({ cursorSec, edge: "end", range, viewport }) != undefined,
+      };
+    },
+    [event.endTime, event.secondsSinceStart, event.startTime, startTime, viewport],
+  );
+  const [{ canAlignStart, canAlignEnd }, setAlignState] = useState(() =>
+    computeCanAlign(getPipeline().playerState.activeData?.currentTime),
+  );
+  useEffect(() => {
+    const sync = (currentTime: Time | undefined) => {
+      const next = computeCanAlign(currentTime);
+      setAlignState((prev) =>
+        prev.canAlignStart === next.canAlignStart && prev.canAlignEnd === next.canAlignEnd
+          ? prev
+          : next,
+      );
+    };
+    sync(getPipeline().playerState.activeData?.currentTime);
+    return subscribePipeline((ctx) => {
+      sync(ctx.playerState.activeData?.currentTime);
+    });
+  }, [computeCanAlign, getPipeline, subscribePipeline]);
   return (
     <Menu
+      onPointerDown={(event) => {
+        event.stopPropagation();
+      }}
+      onPointerMove={(event) => {
+        event.stopPropagation();
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       open
       onClose={onClose}
       anchorReference="anchorPosition"
       anchorPosition={anchorPosition}
       slotProps={{ list: { dense: true } }}
     >
-      {canWriteEvents && <MenuItem onClick={handleEdit}>{t("editMoment")}</MenuItem>}
-      <MenuItem onClick={handleLoop} disabled={isLoopDisabled}>
+      <MenuItem
+        onClick={() => {
+          onClose();
+          if (canWriteEvents) {
+            onEdit(event);
+          } else {
+            onView();
+          }
+        }}
+      >
+        {t(canWriteEvents ? "editMoment" : "viewMoment")}
+      </MenuItem>
+      <MenuItem
+        disabled={onFocus == undefined}
+        onClick={() => {
+          onClose();
+          onFocus?.(event);
+        }}
+      >
+        {t("focusMoment")}
+      </MenuItem>
+      {canWriteEvents && (
+        <MenuItem
+          disabled={!canAlignStart}
+          onClick={() => {
+            onClose();
+            void onAlign("start");
+          }}
+        >
+          {t("alignStartToCursor")}
+        </MenuItem>
+      )}
+      {canWriteEvents && (
+        <MenuItem
+          disabled={!canAlignEnd}
+          onClick={() => {
+            onClose();
+            void onAlign("end");
+          }}
+        >
+          {t("alignEndToCursor")}
+        </MenuItem>
+      )}
+      {canDeleteEvents && (
+        <MenuItem
+          onClick={() => {
+            onClose();
+            void confirm({
+              title: t("deleteConfirmTitle"),
+              prompt: t("deleteConfirmPrompt"),
+              ok: t("delete"),
+              cancel: t("cancel"),
+              variant: "danger",
+            }).then(async (response) => {
+              if (response === "ok") {
+                await onDelete(event.event.name);
+              }
+            });
+          }}
+        >
+          {t("delete")}
+        </MenuItem>
+      )}
+      <MenuItem
+        disabled={areEqual(event.startTime, event.endTime)}
+        onClick={() => {
+          onClose();
+          onLoop(event);
+        }}
+      >
         {t("loopPlay")}
       </MenuItem>
     </Menu>
@@ -678,9 +824,14 @@ function EventContextMenu({
 type Props = {
   componentId: string;
   canWriteEvents: boolean;
+  canDeleteEvents?: boolean;
+  onFocusEvent?: (event: TimelinePositionedEvent) => void;
   isDragging: boolean;
   eventContextMenuRequest: EventContextMenuRequest | undefined;
   onEventContextMenuHandled: () => void;
+  trackLayout?: MomentTrackLayout;
+  trackOptions?: { tracks: MomentTrack[]; view: MomentTrackView };
+  onTrackLayoutChange?: (layout: MomentTrackLayout | undefined) => void;
   onPreviewLaneCountChange?: (laneCount: number | undefined) => void;
   onSeek?: (playbackSeconds: number) => void;
   rollingEditEnabled?: boolean;
@@ -689,6 +840,7 @@ type Props = {
 };
 
 type EventDragState = {
+  renderId?: string;
   anchor?: BodyDragAnchor;
   edge?: EventResizeEdge;
   initialClientX: number;
@@ -699,6 +851,11 @@ type EventDragState = {
   range: EventTimeRange;
   sourceEndSec: number;
   sourceStartSec: number;
+};
+
+type ProjectedRollingEditPair = RollingEditPair & {
+  previousRenderId?: string;
+  nextRenderId?: string;
 };
 
 function getEventLayoutWithRange(
@@ -848,12 +1005,11 @@ function getEventsWithDragRange({
     return events;
   }
 
-  return getEventsWithEventRange({
-    eventName: drag.event.event.name,
-    events,
-    range: drag.range,
-    viewport,
-  });
+  return events.map((event) =>
+    event.event.name === drag.event.event.name
+      ? getEventWithRange(event, drag.range, viewport)
+      : event,
+  );
 }
 
 function getPointerClientX(
@@ -898,82 +1054,32 @@ function areEventMarksEqual(
   );
 }
 
-function snapRangeToLaneBoundaries({
-  activeEventName,
-  edge,
-  lane,
-  layoutItems,
-  range,
-  viewport,
-}: {
-  activeEventName: string;
-  edge?: EventResizeEdge;
-  lane: number;
-  layoutItems: EventLaneLayoutItem[];
-  range: EventTimeRange;
-  viewport: TimelineViewport;
-}): EventTimeRange {
-  const candidates = layoutItems
-    .filter((item) => item.lane === lane && item.event.event.name !== activeEventName)
-    .flatMap((item) => [item.startSec, item.endSec]);
-  let snappedRange = range;
-  let smallestGap = EVENT_SNAP_THRESHOLD;
-
-  for (const candidateSec of candidates) {
-    const candidatePosition = timeToFraction(candidateSec, viewport);
-    const edgesToCheck =
-      edge == undefined
-        ? (["start", "end"] as const)
-        : edge === "start"
-          ? (["start"] as const)
-          : (["end"] as const);
-
-    for (const edgeToCheck of edgesToCheck) {
-      const edgeSec = edgeToCheck === "start" ? range.startSec : range.endSec;
-      const gap = Math.abs(timeToFraction(edgeSec, viewport) - candidatePosition);
-      if (gap > smallestGap) {
-        continue;
-      }
-
-      smallestGap = gap;
-      const deltaSec = candidateSec - edgeSec;
-      if (edge == undefined) {
-        snappedRange = {
-          endSec: range.endSec + deltaSec,
-          startSec: range.startSec + deltaSec,
-        };
-      } else if (edge === "start") {
-        snappedRange = {
-          ...range,
-          startSec: Math.min(candidateSec, range.endSec),
-        };
-      } else {
-        snappedRange = {
-          ...range,
-          endSec: Math.max(candidateSec, range.startSec),
-        };
-      }
-    }
-  }
-
-  return snappedRange;
-}
-
 function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
   const {
     componentId,
     canWriteEvents,
+    canDeleteEvents = false,
+    onFocusEvent,
     isDragging,
     eventContextMenuRequest,
     onEventContextMenuHandled,
     onPreviewLaneCountChange,
+    trackLayout,
+    trackOptions,
+    onTrackLayoutChange,
     onSeek,
     rollingEditEnabled = true,
     setCursor,
     viewport,
   } = props;
   const consoleApi = useConsoleApi();
+  const eventsStore = useGuaranteedContext(EventsContext);
+  const getPipeline = useMessagePipelineGetter();
+  const permissions = useRef({ canWriteEvents, canDeleteEvents });
+  permissions.current = { canWriteEvents, canDeleteEvents };
+  const pendingTimeEdits = useRef(new Set<string>());
   const events = useEvents(selectEvents);
+  const visibleEvents = useVisibleEvents();
   const eventMarks = useEvents(selectEventMarks);
   const selectEventByName = useEvents(selectEvent);
   const setEvents = useEvents(selectSetEvents);
@@ -982,12 +1088,43 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
   const toModifyEvent = useEvents(selectToModifyEvent);
   const setToModifyEvent = useEvents(selectSetToModifyEvent);
   const toModifyEventName = toModifyEvent?.name;
+  const toModifyRenderId = toModifyEvent?.timelineRenderId;
   const startTime = useMessagePipeline(selectStartTime);
   const seek = useMessagePipeline(selectSeek);
   const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
   const setLoopedEvent = useTimelineInteractionState(selectSetLoopedEvent);
   const hoverValue = useHoverValue({ componentId, isPlaybackSeconds: true });
-  const { classes } = useStyles();
+  const { classes, cx } = useStyles();
+  // Share Emotion's serialized class combinations across every tick. Re-running the
+  // complete style hook for thousands of items otherwise dominates viewport updates.
+  const tickClasses = useMemo<EventTickClasses>(
+    () => ({
+      states: Array.from({ length: 16 }, (_, state) =>
+        cx(classes.tick, {
+          [classes.tickHovered]: (state & 1) !== 0,
+          [classes.tickSelected]: (state & 2) !== 0,
+          [classes.tickDragging]: (state & 4) !== 0,
+          [classes.rollingEditPreview]: (state & 8) !== 0,
+        }),
+      ),
+      label: classes.tickLabel,
+      startHandle: cx(classes.edgeHandle, classes.edgeHandleStart),
+      endHandle: cx(classes.edgeHandle, classes.edgeHandleEnd),
+      startLine: cx(classes.edgeHandleLine, classes.edgeHandleLineStart),
+      endLine: cx(classes.edgeHandleLine, classes.edgeHandleLineEnd),
+      startLineVisible: cx(
+        classes.edgeHandleLine,
+        classes.edgeHandleLineStart,
+        classes.edgeHandleLineVisible,
+      ),
+      endLineVisible: cx(
+        classes.edgeHandleLine,
+        classes.edgeHandleLineEnd,
+        classes.edgeHandleLineVisible,
+      ),
+    }),
+    [classes, cx],
+  );
   const { t } = useTranslation("event");
   const rootRef = useRef<HTMLDivElement | ReactNull>(ReactNull);
   const { width, ref: resizeRef } = useResizeDetector<HTMLDivElement>({
@@ -1004,21 +1141,28 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
   const [rollingEdit, setRollingEdit] = useState<
     | {
         boundarySec: number;
-        pair: RollingEditPair;
+        initialClientX: number;
+        pair: ProjectedRollingEditPair;
       }
     | undefined
   >(undefined);
+  const rollingEditRef = useRef(rollingEdit);
+  rollingEditRef.current = rollingEdit;
+  const rollingEditPair = rollingEdit?.pair;
   const [contextMenu, setContextMenu] = useState<
     | {
         anchorPosition: PopoverPosition;
         event: TimelinePositionedEvent;
+        renderId?: string;
       }
     | undefined
   >(undefined);
+  const [viewedEvent, setViewedEvent] = useState<typeof contextMenu>();
   const [selectionMenu, setSelectionMenu] = useState<
     | {
         anchorPosition: PopoverPosition;
         events: TimelinePositionedEvent[];
+        renderIds?: Map<string, string | undefined>;
       }
     | undefined
   >(undefined);
@@ -1039,34 +1183,52 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         return;
       }
 
-      setContextMenu({ anchorPosition, event });
+      setContextMenu({
+        anchorPosition,
+        event,
+        renderId: selectionMenu?.renderIds?.get(event.event.name),
+      });
     },
-    [selectionMenu?.anchorPosition],
+    [selectionMenu],
   );
 
   const hoverTimePosition =
     hoverValue != undefined ? timeToFraction(hoverValue.value, viewport) : undefined;
 
-  const positionedEvents = useMemo(() => events.value ?? [], [events.value]);
+  const positionedEvents = visibleEvents;
 
   const baseLaneLayout = useMemo(() => {
-    return layoutEventLanes({ events: positionedEvents, viewport });
-  }, [positionedEvents, viewport]);
+    return trackLayout ?? getCachedEventLaneLayout({ events: positionedEvents, viewport });
+  }, [positionedEvents, trackLayout, viewport]);
 
-  const renderLaneLayout = useMemo(() => {
-    if (eventDrag == undefined) {
-      return baseLaneLayout;
+  const previousPreviewLayout = useRef(baseLaneLayout);
+  const renderLaneLayout = useMemo<EventLaneLayout & { rows?: MomentTrackLayout["rows"] }>(() => {
+    const previewEvents =
+      rollingEdit != undefined
+        ? getEventsWithRollingEditRange({ ...rollingEdit, events: positionedEvents, viewport })
+        : getEventsWithDragRange({ drag: eventDrag, events: positionedEvents, viewport });
+    const overrides = new Map<string, TimelinePositionedEvent>();
+    if (previewEvents !== positionedEvents) {
+      previewEvents.forEach((entry, index) => {
+        if (entry !== positionedEvents[index]) {
+          overrides.set(entry.event.name, entry);
+        }
+      });
     }
+    const previewLayout =
+      previewEvents === positionedEvents
+        ? baseLaneLayout
+        : trackOptions != undefined
+          ? layoutMomentTracks({ ...trackOptions, viewport, overrides })
+          : getCachedEventLaneLayout({ events: previewEvents, viewport });
+    const layout =
+      previewEvents === positionedEvents
+        ? baseLaneLayout
+        : reuseEventLaneItems(previewLayout, previousPreviewLayout.current);
 
-    return layoutEventLanes({
-      events: getEventsWithDragRange({
-        drag: eventDrag,
-        events: positionedEvents,
-        viewport,
-      }),
-      viewport,
-    });
-  }, [baseLaneLayout, eventDrag, positionedEvents, viewport]);
+    previousPreviewLayout.current = layout;
+    return layout;
+  }, [baseLaneLayout, eventDrag, rollingEdit, positionedEvents, viewport, trackOptions]);
 
   const renderLaneLayoutRef = useRef<EventLaneLayout>(renderLaneLayout);
   const loopedEventRef = useRef(loopedEvent);
@@ -1079,26 +1241,51 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
     loopedEventRef.current = loopedEvent;
   }, [loopedEvent]);
 
+  const visibleLanes = useVisibleEventLanes(
+    rootRef,
+    renderLaneLayout.laneCount,
+    trackOptions != undefined ? "top" : "center",
+  );
+  useEffect(() => {
+    onTrackLayoutChange?.(
+      eventDrag == undefined && rollingEdit == undefined
+        ? undefined
+        : renderLaneLayout.rows != undefined
+          ? { ...renderLaneLayout, rows: renderLaneLayout.rows }
+          : undefined,
+    );
+  }, [eventDrag, rollingEdit, onTrackLayoutChange, renderLaneLayout]);
+  const [focusedRenderId, setFocusedRenderId] = useState<string | undefined>();
+
   const renderedLaneCount = Math.max(renderLaneLayout.laneCount, 1);
   const laneContentHeight = renderedLaneCount * EVENT_LANE_HEIGHT_PX;
   const showEmptyEventHint =
     canWriteEvents &&
     !events.loading &&
     events.error == undefined &&
-    events.value != undefined &&
-    // Only when there are no moments at all — not when moments exist but are scrolled or
-    // zoomed out of the current viewport (positionedEvents holds every moment;
-    // renderLaneLayout.items is filtered to the visible range).
-    positionedEvents.length === 0 &&
+    // Use the complete collection: a filtered or collapsed view is not an empty recording.
+    events.value?.length === 0 &&
     eventMarks.length === 0;
 
   useEffect(() => {
-    onPreviewLaneCountChange?.(eventDrag == undefined ? undefined : renderLaneLayout.laneCount);
-  }, [eventDrag, onPreviewLaneCountChange, renderLaneLayout.laneCount]);
+    onPreviewLaneCountChange?.(
+      eventDrag == undefined && rollingEdit == undefined ? undefined : renderLaneLayout.laneCount,
+    );
+  }, [eventDrag, rollingEdit, onPreviewLaneCountChange, renderLaneLayout.laneCount]);
 
   const laneByEventName = useMemo(() => {
-    return new Map(renderLaneLayout.items.map((item) => [item.event.event.name, item.lane]));
-  }, [renderLaneLayout.items]);
+    return new Map(
+      [...indexEventLanes(renderLaneLayout).byName].map(([name, item]) => [name, item.lane]),
+    );
+  }, [renderLaneLayout]);
+  const toModifyLaneItem = useMemo(() => {
+    const index = indexEventLanes(renderLaneLayout);
+    return toModifyRenderId != undefined
+      ? index.byRenderId.get(toModifyRenderId)
+      : toModifyEventName != undefined
+        ? index.byName.get(toModifyEventName)
+        : undefined;
+  }, [renderLaneLayout, toModifyEventName, toModifyRenderId]);
 
   const [leftMark, rightMark] = eventMarks;
   const timelineStartSec = startTime != undefined ? toSec(startTime) : undefined;
@@ -1110,18 +1297,75 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
     rightMark != undefined && timelineStartSec != undefined
       ? timeToFraction(toSec(rightMark.time) - timelineStartSec, viewport)
       : undefined;
+  const contextMenuEvent =
+    contextMenu != undefined
+      ? positionedEvents.find((entry) => entry.event.name === contextMenu.event.event.name)
+      : undefined;
+  const detailsEvent =
+    viewedEvent != undefined
+      ? positionedEvents.find((entry) => entry.event.name === viewedEvent.event.event.name)
+      : undefined;
+
+  const selectionMenuEvents = useMemo(() => {
+    if (selectionMenu == undefined) {
+      return [];
+    }
+    const current = new Map(positionedEvents.map((entry) => [entry.event.name, entry]));
+    return selectionMenu.events.flatMap((entry) => {
+      const latest = current.get(entry.event.name);
+      return latest != undefined && laneByEventName.has(latest.event.name) ? [latest] : [];
+    });
+  }, [selectionMenu, positionedEvents, laneByEventName]);
+  useEffect(() => {
+    if (
+      contextMenu != undefined &&
+      (contextMenuEvent == undefined || !laneByEventName.has(contextMenuEvent.event.name))
+    ) {
+      setContextMenu(undefined);
+    }
+    if (viewedEvent != undefined && detailsEvent == undefined) {
+      setViewedEvent(undefined);
+    }
+    if (selectionMenu != undefined && selectionMenuEvents.length === 0) {
+      setSelectionMenu(undefined);
+    }
+  }, [
+    contextMenu,
+    contextMenuEvent,
+    detailsEvent,
+    laneByEventName,
+    selectionMenu,
+    selectionMenuEvents.length,
+    viewedEvent,
+  ]);
+
   const rollingEditPairs = useMemo(() => {
     if (!rollingEditEnabled || startTime == undefined) {
       return [];
     }
 
-    return findRollingEditPairs({
-      laneByEventName,
-      events: events.value ?? [],
-      viewport,
-      width: width ?? 0,
+    const original = new Map(events.value?.map((entry) => [entry.event.name, entry]));
+    return indexEventLanes(renderLaneLayout).byLane.flatMap((items, lane) => {
+      const names = new Map(items.map((item) => [item.event.event.name, lane]));
+      const renderIds = new Map(items.map((item) => [item.event.event.name, item.renderId]));
+      const pairs = findRollingEditPairs({
+        laneByEventName: names,
+        events: [...names.keys()].flatMap((name) => {
+          const entry = original.get(name);
+          return entry == undefined ? [] : [entry];
+        }),
+        viewport,
+        width: width ?? 0,
+      });
+      return pairs.map((pair) => ({
+        ...pair,
+        key: JSON.stringify([items[0]?.trackId ?? lane, pair.key])!,
+        previousRenderId: renderIds.get(pair.previous.event.name),
+        nextRenderId: renderIds.get(pair.next.event.name),
+        lane,
+      }));
     });
-  }, [laneByEventName, events.value, rollingEditEnabled, startTime, viewport, width]);
+  }, [renderLaneLayout, events.value, rollingEditEnabled, startTime, viewport, width]);
 
   const timeRange = useMemo(() => {
     if (viewport.totalEndSec <= viewport.totalStartSec) {
@@ -1144,13 +1388,26 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
       return;
     }
 
-    const matchingEvents = (events.value ?? []).filter((event) =>
-      isPlaybackSecondsInEvent({
-        playbackSeconds: eventContextMenuRequest.playbackSeconds,
-        event,
-        timelineDurationSeconds: timeRange,
-      }),
-    );
+    const root = rootRef.current;
+    const lane =
+      root != undefined
+        ? Math.floor(
+            (eventContextMenuRequest.clientY - root.getBoundingClientRect().top) /
+              EVENT_LANE_HEIGHT_PX,
+          )
+        : -1;
+    const rowItems =
+      trackLayout != undefined && lane >= 0 && lane < renderLaneLayout.laneCount
+        ? indexEventLanes(renderLaneLayout).byLane[lane]
+        : undefined;
+    const candidateNames =
+      rowItems != undefined ? new Set(rowItems.map((item) => item.event.event.name)) : undefined;
+    // The viewport and event bounds share the recording's relative playback-time axis.
+    const matchingEvents = getEventTimeIndex(positionedEvents, startTime)
+      .atRelativeTime(eventContextMenuRequest.playbackSeconds, timeRange)
+      .filter(
+        (entry) => candidateNames?.has(entry.event.name) ?? laneByEventName.has(entry.event.name),
+      );
 
     const anchorPosition = {
       top: eventContextMenuRequest.clientY,
@@ -1165,32 +1422,63 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
 
     if (matchingEvents.length === 1) {
       setSelectionMenu(undefined);
-      setContextMenu({ anchorPosition, event: matchingEvents[0]! });
+      setContextMenu({
+        anchorPosition,
+        event: matchingEvents[0]!,
+        renderId: rowItems?.find((item) => item.event.event.name === matchingEvents[0]!.event.name)
+          ?.renderId,
+      });
       return;
     }
 
     setContextMenu(undefined);
-    setSelectionMenu({ anchorPosition, events: matchingEvents });
-  }, [eventContextMenuRequest, events.value, onEventContextMenuHandled, startTime, timeRange]);
+    setSelectionMenu({
+      anchorPosition,
+      events: matchingEvents,
+      renderIds:
+        rowItems != undefined
+          ? new Map(rowItems.map((item) => [item.event.event.name, item.renderId]))
+          : undefined,
+    });
+  }, [
+    eventContextMenuRequest,
+    renderLaneLayout,
+    trackLayout,
+    positionedEvents,
+    laneByEventName,
+    onEventContextMenuHandled,
+    startTime,
+    timeRange,
+  ]);
 
   const commitRollingEdit = useCallback(
     async (pair: RollingEditPair, boundarySec: number): Promise<void> => {
+      const names = [pair.previous.event.name, pair.next.event.name];
+      if (
+        !permissions.current.canWriteEvents ||
+        names.some((name) => pendingTimeEdits.current.has(name))
+      ) {
+        return;
+      }
+      names.forEach((name) => pendingTimeEdits.current.add(name));
       const updates = buildRollingEditUpdates(pair, boundarySec);
-      const previousEvents = events;
-      if (previousEvents.value != undefined) {
-        const optimisticEvents = getEventsWithRollingEditRange({
-          boundarySec,
-          events: previousEvents.value,
-          pair,
-          viewport,
-        });
+      const previousEvents = eventsStore.getState().events;
+      const optimisticEvents =
+        previousEvents.value != undefined
+          ? getEventsWithRollingEditRange({
+              boundarySec,
+              events: previousEvents.value,
+              pair,
+              viewport,
+            })
+          : undefined;
+      if (optimisticEvents != undefined) {
         setEvents(
           previousEvents.loading
             ? { loading: true, value: optimisticEvents }
             : { loading: false, value: optimisticEvents },
         );
       }
-
       try {
         const results = await Promise.allSettled(
           updates.map(async (update) => {
@@ -1205,18 +1493,27 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         }
       } catch (error) {
         console.error(error);
-        setEvents(previousEvents);
+        if (eventsStore.getState().events.value === optimisticEvents) {
+          setEvents(previousEvents);
+        }
         toast.error("Failed to update events");
       } finally {
+        names.forEach((name) => pendingTimeEdits.current.delete(name));
         refreshEvents();
       }
     },
-    [consoleApi, events, refreshEvents, setEvents, viewport],
+    [consoleApi, eventsStore, refreshEvents, setEvents, viewport],
   );
 
   const commitEventTimeEdit = useCallback(
-    async (drag: EventDragState): Promise<void> => {
+    async (
+      drag: Pick<EventDragState, "event" | "range" | "sourceStartSec" | "sourceEndSec">,
+    ): Promise<void> => {
+      if (!permissions.current.canWriteEvents) {
+        return;
+      }
       if (
+        pendingTimeEdits.current.has(drag.event.event.name) ||
         areEventTimeRangesEqual(drag.range, {
           endSec: drag.sourceEndSec,
           startSec: drag.sourceStartSec,
@@ -1225,19 +1522,40 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         return;
       }
 
-      const previousEvents = events;
-      if (previousEvents.value != undefined) {
-        const optimisticEvents = getEventsWithEventRange({
-          eventName: drag.event.event.name,
-          events: previousEvents.value,
-          range: drag.range,
-          viewport,
-        });
+      pendingTimeEdits.current.add(drag.event.event.name);
+      const previousEvents = eventsStore.getState().events;
+      const optimisticEvents =
+        previousEvents.value != undefined
+          ? getEventsWithEventRange({
+              eventName: drag.event.event.name,
+              events: previousEvents.value,
+              range: drag.range,
+              viewport,
+            })
+          : undefined;
+      if (optimisticEvents != undefined) {
         setEvents(
           previousEvents.loading
             ? { loading: true, value: optimisticEvents }
             : { loading: false, value: optimisticEvents },
         );
+      }
+      const previousMarks = eventsStore.getState().eventMarks;
+      const updatedMarks =
+        eventsStore.getState().toModifyEvent?.name === drag.event.event.name &&
+        previousMarks.length === 2
+          ? previousMarks.map((mark, index) => {
+              const sec = index === 0 ? drag.range.startSec : drag.range.endSec;
+              return {
+                ...mark,
+                time: add(drag.event.startTime, fromSec(sec - drag.sourceStartSec)),
+                position:
+                  (sec - viewport.totalStartSec) / (viewport.totalEndSec - viewport.totalStartSec),
+              };
+            })
+          : undefined;
+      if (updatedMarks != undefined) {
+        setEventMarks(updatedMarks);
       }
 
       try {
@@ -1249,20 +1567,94 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
             durationSec: Math.max(drag.range.endSec - drag.range.startSec, 0),
           }),
         );
+        refreshEvents();
       } catch (error) {
         console.error(error);
-        setEvents(previousEvents);
+        if (eventsStore.getState().events.value === optimisticEvents) {
+          setEvents(previousEvents);
+        }
+        refreshEvents();
+        if (updatedMarks != undefined && eventsStore.getState().eventMarks === updatedMarks) {
+          setEventMarks(previousMarks);
+        }
         toast.error("Failed to update event");
       } finally {
-        refreshEvents();
+        pendingTimeEdits.current.delete(drag.event.event.name);
       }
     },
-    [consoleApi, events, refreshEvents, setEvents, viewport],
+    [consoleApi, eventsStore, refreshEvents, setEventMarks, setEvents, viewport],
   );
+
+  const alignEvent = useCallback(
+    async (name: string, edge: EventResizeEdge): Promise<void> => {
+      const target = eventsStore
+        .getState()
+        .events.value?.find((entry) => entry.event.name === name);
+      const active = getPipeline().playerState.activeData;
+      if (!permissions.current.canWriteEvents || target == undefined || active == undefined) {
+        return;
+      }
+      const sourceRange = {
+        startSec: target.secondsSinceStart,
+        endSec: target.secondsSinceStart + toSec(subtract(target.endTime, target.startTime)),
+      };
+      const range = alignEventBoundaryToCursor({
+        cursorSec: toSec(subtract(active.currentTime, active.startTime)),
+        edge,
+        range: sourceRange,
+        viewport,
+      });
+      if (range != undefined) {
+        await commitEventTimeEdit({
+          event: target,
+          range,
+          sourceStartSec: sourceRange.startSec,
+          sourceEndSec: sourceRange.endSec,
+        });
+      }
+    },
+    [commitEventTimeEdit, eventsStore, getPipeline, viewport],
+  );
+
+  const deleteEvent = useCallback(
+    async (name: string): Promise<void> => {
+      const target = eventsStore
+        .getState()
+        .events.value?.find((entry) => entry.event.name === name);
+      if (!permissions.current.canDeleteEvents || target == undefined) {
+        return;
+      }
+      try {
+        await deleteEventWithFile({ consoleApi, event: target });
+        toast.success(t("momentDeleted"));
+        refreshEvents();
+      } catch {
+        toast.error(t("errorDeletingEvent"));
+      }
+    },
+    [consoleApi, eventsStore, refreshEvents, t],
+  );
+
+  const [laneSnapCache] = useState(() => new LaneSnapCache());
+  const cleanupEventDrag = useRef<() => void>(() => {});
+  useEffect(
+    () => () => {
+      cleanupEventDrag.current();
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    cleanupEventDrag.current();
+    eventDragRef.current = undefined;
+    setEventDrag(undefined);
+    rollingEditRef.current = undefined;
+    setRollingEdit(undefined);
+  }, [positionedEvents, canWriteEvents, startTime?.sec, startTime?.nsec]);
 
   const beginEventDrag = useCallback(
     (nextDrag: EventDragState): void => {
-      const onPointerMove = (event: PointerEvent): void => {
+      cleanupEventDrag.current();
+      const applyPointerMove = (event: PointerEvent): void => {
         const currentDrag = eventDragRef.current;
         if (currentDrag == undefined || rootRef.current == undefined) {
           return;
@@ -1296,17 +1688,20 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
               });
         const currentLaneLayout = renderLaneLayoutRef.current;
         const activeLane =
-          currentLaneLayout.items.find(
-            (item) => item.event.event.name === currentDrag.event.event.name,
+          indexEventLanes(currentLaneLayout).byRenderId.get(
+            currentDrag.renderId ?? currentDrag.event.event.name,
           )?.lane ?? currentDrag.lane;
-        const snappedRange = snapRangeToLaneBoundaries({
-          activeEventName: currentDrag.event.event.name,
-          edge: currentDrag.kind === "edge" ? currentDrag.edge : undefined,
-          lane: activeLane,
-          layoutItems: currentLaneLayout.items,
-          range: nextRange,
-          viewport,
-        });
+        const snappedRange = rollingEditEnabled
+          ? snapRangeToLaneBoundaries({
+              activeEventName: currentDrag.event.event.name,
+              edge: currentDrag.kind === "edge" ? currentDrag.edge : undefined,
+              lane: activeLane,
+              layoutItems: indexEventLanes(currentLaneLayout).byLane[activeLane] ?? [],
+              cache: laneSnapCache,
+              range: nextRange,
+              viewport,
+            })
+          : nextRange;
         const updatedDrag = {
           ...currentDrag,
           lane: activeLane,
@@ -1326,8 +1721,29 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         setEventDrag(updatedDrag);
       };
 
+      const input = frameInput(applyPointerMove);
+      const onPointerMove = (event: PointerEvent) => {
+        const current = eventDragRef.current;
+        if (
+          current != undefined &&
+          !current.movedBeyondClickThreshold &&
+          Math.abs(getPointerClientX(event) - current.initialClientX) >
+            EVENT_CLICK_DRAG_THRESHOLD_PX
+        ) {
+          eventDragRef.current = { ...current, movedBeyondClickThreshold: true };
+          if (loopedEventRef.current != undefined) {
+            loopedEventRef.current = undefined;
+            setLoopedEvent(undefined);
+          }
+        }
+        input.schedule(event);
+      };
+      const onPointerCancel = () => {
+        cleanupEventDrag.current();
+        eventDragRef.current = undefined;
+        setEventDrag(undefined);
+      };
       const onPointerUp = (event: PointerEvent): void => {
-        window.removeEventListener("pointermove", onPointerMove);
         const dragBeforePointerUp = eventDragRef.current;
         if (dragBeforePointerUp == undefined) {
           return;
@@ -1339,8 +1755,9 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
           Math.abs(clientX - dragBeforePointerUp.initialClientX) > EVENT_CLICK_DRAG_THRESHOLD_PX;
 
         if (movedBeyondClickThreshold) {
-          onPointerMove(event);
+          input.flush(event);
         }
+        cleanupEventDrag.current();
 
         const currentDrag = eventDragRef.current;
         eventDragRef.current = undefined;
@@ -1363,15 +1780,24 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
 
       window.addEventListener("pointermove", onPointerMove);
       window.addEventListener("pointerup", onPointerUp, { once: true });
+      window.addEventListener("pointercancel", onPointerCancel, { once: true });
+      cleanupEventDrag.current = () => {
+        input.cancel();
+        laneSnapCache.clear();
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        cleanupEventDrag.current = () => {};
+      };
       eventDragRef.current = nextDrag;
       setEventDrag(nextDrag);
     },
-    [commitEventTimeEdit, onSeek, setLoopedEvent, viewport],
+    [commitEventTimeEdit, laneSnapCache, onSeek, rollingEditEnabled, setLoopedEvent, viewport],
   );
 
   const startEventBodyDrag = useCallback(
     (event: React.PointerEvent<HTMLDivElement>, item: EventLaneLayoutItem): void => {
-      if (rootRef.current == undefined) {
+      if (event.button !== 0 || rootRef.current == undefined) {
         return;
       }
 
@@ -1389,6 +1815,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
 
       const pointerFraction = clientXToFraction(clientX, rootRef.current.getBoundingClientRect());
       const nextDrag: EventDragState = {
+        renderId: item.renderId,
         anchor: createBodyDragAnchor({
           endSec: item.endSec,
           pointerFraction,
@@ -1415,7 +1842,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
       edge: EventResizeEdge,
       item: EventLaneLayoutItem,
     ): void => {
-      if (rootRef.current == undefined) {
+      if (event.button !== 0 || rootRef.current == undefined) {
         return;
       }
 
@@ -1432,6 +1859,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
       setEventMarks([]);
 
       const nextDrag: EventDragState = {
+        renderId: item.renderId,
         edge,
         initialClientX: clientX,
         kind: "edge",
@@ -1461,7 +1889,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
     ) {
       setCursor("ew-resize");
     } else {
-      setCursor("pointer");
+      setCursor("default");
     }
   }, [
     canWriteEvents,
@@ -1548,22 +1976,26 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
           time: add(startTime, fromSec(hoverValue.value)),
           position: hoverTimePosition,
         };
-        const toModifyEventLane =
-          toModifyEventName != undefined ? laneByEventName.get(toModifyEventName) : undefined;
         const eligibleEventNames =
-          toModifyEventLane != undefined
+          toModifyLaneItem != undefined
             ? new Set(
-                renderLaneLayout.items
-                  .filter((item) => item.lane === toModifyEventLane)
-                  .map((item) => item.event.event.name),
+                indexEventLanes(renderLaneLayout).byLane[toModifyLaneItem.lane]!.map(
+                  (item) => item.event.event.name,
+                ),
               )
-            : undefined;
-        const nextMark = getSnappedEventMark({
-          excludedEventName: toModifyEventName,
-          eligibleEventNames,
-          mark: hoveredMark,
-          events: events.value ?? [],
-        });
+            : toModifyRenderId != undefined
+              ? new Set<string>()
+              : trackOptions != undefined
+                ? new Set(renderLaneLayout.items.map((item) => item.event.event.name))
+                : undefined;
+        const nextMark = rollingEditEnabled
+          ? getSnappedEventMark({
+              excludedEventName: toModifyEventName,
+              eligibleEventNames,
+              mark: hoveredMark,
+              events: positionedEvents,
+            })
+          : hoveredMark;
         const markOrder = new Map(eventMarks.map((mark, index) => [mark.key, index]));
 
         const nextEventMarks = eventMarks
@@ -1587,53 +2019,82 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
     dragPointKey,
     hoverTimePosition,
     hoverValue,
-    laneByEventName,
     eventMarks,
-    events.value,
-    renderLaneLayout.items,
+    positionedEvents,
+    trackOptions,
+    renderLaneLayout,
+    rollingEditEnabled,
     setEventMarks,
     startTime,
     toModifyEventName,
+    toModifyLaneItem,
+    toModifyRenderId,
   ]);
 
   useEffect(() => {
     if (!rollingEditEnabled) {
+      rollingEditRef.current = undefined;
       setRollingEdit(undefined);
       return;
     }
-
-    if (rollingEdit == undefined) {
+    if (rollingEditPair == undefined) {
       return;
     }
-
-    const onPointerMove = (event: PointerEvent): void => {
-      if (!rootRef.current) {
+    let receivedPointerMove = false;
+    const input = frameInput((event: PointerEvent) => {
+      const current = rollingEditRef.current;
+      if (rootRef.current == undefined || current?.pair !== rollingEditPair) {
         return;
       }
       const boundarySec = clampRollingEditBoundary(
-        rollingEdit.pair,
+        rollingEditPair,
         clientXToTime(getPointerClientX(event), rootRef.current.getBoundingClientRect(), viewport),
       );
       onSeek?.(boundarySec);
-      setRollingEdit({ pair: rollingEdit.pair, boundarySec });
+      rollingEditRef.current = { ...current, boundarySec };
+      setRollingEdit(rollingEditRef.current);
+    });
+    const onPointerMove = (event: PointerEvent) => {
+      receivedPointerMove = true;
+      input.schedule(event);
     };
-
-    const onPointerUp = (): void => {
-      const currentRollingEdit = rollingEdit;
-      void commitRollingEdit(currentRollingEdit.pair, currentRollingEdit.boundarySec);
+    const onPointerUp = (event: PointerEvent) => {
+      if (
+        receivedPointerMove ||
+        getPointerClientX(event) !== rollingEditRef.current?.initialClientX
+      ) {
+        input.flush(event);
+      }
+      const current = rollingEditRef.current;
+      rollingEditRef.current = undefined;
+      if (current != undefined) {
+        void commitRollingEdit(current.pair, current.boundarySec);
+      }
       setRollingEdit(undefined);
     };
-
+    const cancel = () => {
+      input.cancel();
+      rollingEditRef.current = undefined;
+      setRollingEdit(undefined);
+    };
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp, { once: true });
+    window.addEventListener("pointercancel", cancel, { once: true });
+    window.addEventListener("blur", cancel, { once: true });
     return () => {
+      input.cancel();
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
     };
-  }, [commitRollingEdit, onSeek, rollingEdit, rollingEditEnabled, viewport]);
+  }, [commitRollingEdit, onSeek, rollingEditPair, rollingEditEnabled, viewport]);
 
   const editEvent = useCallback(
-    (targetEvent: TimelinePositionedEvent): void => {
+    (targetEvent: TimelinePositionedEvent, renderId?: string): void => {
+      if (!permissions.current.canWriteEvents) {
+        return;
+      }
       const eventDurationSec = durationToSeconds(targetEvent.event.duration);
       const eventEndSec =
         targetEvent.secondsSinceStart + toSec(subtract(targetEvent.endTime, targetEvent.startTime));
@@ -1652,8 +2113,9 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
       ]);
       setToModifyEvent({
         name: targetEvent.event.name,
+        timelineRenderId: renderId,
         eventName: targetEvent.event.displayName,
-        startTime: toDate(targetEvent.startTime),
+        startTime: targetEvent.startTime,
         duration: eventDurationSec,
         durationUnit: "sec",
         description: targetEvent.event.description,
@@ -1691,20 +2153,72 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
     [loopedEvent?.event.name, seek, setLoopedEvent],
   );
 
-  return (
-    <div className={classes.root} data-testid="events-overlay" ref={mergedRootRef}>
+  const selectionNames = useMemo(
+    () => new Set(selectionMenuEvents.map((event) => event.event.name)),
+    [selectionMenuEvents],
+  );
+  const visibleItems = useMemo(() => {
+    const index = indexEventLanes(renderLaneLayout);
+    const items = index.byLane.slice(visibleLanes.first, visibleLanes.last + 1).flat();
+    const mounted = new Set(items.map((item) => item.renderId ?? item.event.event.name));
+    const retained = [
+      eventDrag != undefined
+        ? index.byRenderId.get(eventDrag.renderId ?? eventDrag.event.event.name)
+        : undefined,
+      rollingEdit != undefined
+        ? (index.byRenderId.get(
+            rollingEdit.pair.previousRenderId ?? rollingEdit.pair.previous.event.name,
+          ) ?? index.byName.get(rollingEdit.pair.previous.event.name))
+        : undefined,
+      rollingEdit != undefined
+        ? (index.byRenderId.get(
+            rollingEdit.pair.nextRenderId ?? rollingEdit.pair.next.event.name,
+          ) ?? index.byName.get(rollingEdit.pair.next.event.name))
+        : undefined,
+      contextMenu != undefined
+        ? (index.byRenderId.get(contextMenu.renderId ?? contextMenu.event.event.name) ??
+          index.byName.get(contextMenu.event.event.name))
+        : undefined,
+      focusedRenderId != undefined ? index.byRenderId.get(focusedRenderId) : undefined,
+      toModifyLaneItem,
+    ];
+    for (const item of retained) {
+      if (item != undefined && !mounted.has(item.renderId ?? item.event.event.name)) {
+        items.push(item);
+        mounted.add(item.renderId ?? item.event.event.name);
+      }
+    }
+    // Keep the original chronological DOM order even when lane assignments change.
+    // Grouping nodes by lane causes thousands of DOM moves during zoom/repacking.
+    return items.sort((a, b) => {
+      if (a.startPosition !== b.startPosition) {
+        return a.startPosition - b.startPosition;
+      }
+      if (a.endPosition !== b.endPosition) {
+        return a.endPosition - b.endPosition;
+      }
+      return (a.renderId ?? a.event.event.name).localeCompare(b.renderId ?? b.event.event.name);
+    });
+  }, [
+    renderLaneLayout,
+    visibleLanes,
+    eventDrag,
+    rollingEdit,
+    contextMenu,
+    focusedRenderId,
+    toModifyLaneItem,
+  ]);
+  const laneContent = useMemo(
+    () => (
       <div
         className={classes.laneContent}
         data-testid="timeline-event-lane-content"
-        style={{ height: laneContentHeight, top: "50%", transform: "translateY(-50%)" }}
+        style={{
+          height: laneContentHeight,
+          top: trackOptions != undefined ? 0 : "50%",
+          transform: trackOptions != undefined ? undefined : "translateY(-50%)",
+        }}
       >
-        {Array.from({ length: renderedLaneCount }, (_value, lane) => (
-          <div
-            className={classes.laneRow}
-            key={lane}
-            style={{ top: lane * EVENT_LANE_HEIGHT_PX }}
-          />
-        ))}
         {showEmptyEventHint && (
           <div className={classes.emptyEventHint} data-testid="timeline-empty-event-hint">
             <span
@@ -1719,7 +2233,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
             </span>
           </div>
         )}
-        {renderLaneLayout.items.map((item) => {
+        {visibleItems.map((item) => {
           const eventName = item.event.event.name;
           const isPreviousPreview = rollingEdit?.pair.previous.event.name === eventName;
           const isNextPreview = rollingEdit?.pair.next.event.name === eventName;
@@ -1738,17 +2252,15 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
               : item;
           return (
             <MemoEventTick
-              key={eventName}
+              key={item.renderId ?? eventName}
+              tickClasses={tickClasses}
               item={renderItem}
               isDragging={draggedRange != undefined}
               isPreview={previewRange != undefined && draggedRange == undefined}
               onBodyPointerDown={startEventBodyDrag}
               onEdgePointerDown={startEventEdgeDrag}
               forceHovered={
-                contextMenu?.event.event.name === eventName ||
-                selectionMenu?.events.some(
-                  (selectionEvent) => selectionEvent.event.name === eventName,
-                ) === true
+                contextMenu?.event.event.name === eventName || selectionNames.has(eventName)
               }
             />
           );
@@ -1756,19 +2268,34 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         {canWriteEvents &&
           rollingEditEnabled &&
           rollingEditPairs.map((pair) => {
+            const lane = pair.lane;
+            if (
+              (lane < visibleLanes.first || lane > visibleLanes.last) &&
+              rollingEdit?.pair.key !== pair.key
+            ) {
+              return undefined;
+            }
             const left = timelinePointToPercent(pair.boundarySec, viewport);
-            const top =
-              (laneByEventName.get(pair.previous.event.name) ?? 0) * EVENT_LANE_HEIGHT_PX + 2;
+            const top = lane * EVENT_LANE_HEIGHT_PX + 2;
             return left == undefined ? undefined : (
               <div
                 className={classes.rollingEditHandle}
                 data-testid="timeline-rolling-edit-handle"
+                data-event-name={pair.next.event.name}
+                data-render-id={pair.nextRenderId ?? pair.next.event.name}
                 key={pair.key}
                 style={{ left, top }}
                 onPointerDown={(event) => {
+                  if (event.button !== 0) {
+                    return;
+                  }
                   event.preventDefault();
                   event.stopPropagation();
-                  setRollingEdit({ pair, boundarySec: pair.boundarySec });
+                  setRollingEdit({
+                    pair,
+                    boundarySec: pair.boundarySec,
+                    initialClientX: getPointerClientX(event),
+                  });
                 }}
               >
                 <div className={classes.rollingEditHandleLine} />
@@ -1776,6 +2303,65 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
             );
           })}
       </div>
+    ),
+    [
+      canWriteEvents,
+      classes,
+      tickClasses,
+      contextMenu?.event.event.name,
+      eventDrag,
+      laneContentHeight,
+      trackOptions,
+      rollingEdit,
+      rollingEditEnabled,
+      rollingEditPairs,
+      selectionNames,
+      showEmptyEventHint,
+      startEventBodyDrag,
+      startEventEdgeDrag,
+      t,
+      viewport,
+      visibleItems,
+      visibleLanes,
+    ],
+  );
+
+  return (
+    <div
+      className={classes.root}
+      data-testid="events-overlay"
+      ref={mergedRootRef}
+      onContextMenu={(event) => {
+        const target = (event.target as HTMLElement).closest<HTMLElement>("[data-event-name]");
+        const identity = target?.dataset.renderId ?? target?.dataset.eventName;
+        const item =
+          identity != undefined
+            ? (indexEventLanes(renderLaneLayout).byRenderId.get(identity) ??
+              indexEventLanes(renderLaneLayout).byName.get(target?.dataset.eventName ?? ""))
+            : undefined;
+        if (item == undefined) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        setSelectionMenu(undefined);
+        setContextMenu({
+          anchorPosition: { top: event.clientY, left: event.clientX },
+          event: item.event,
+          renderId: item.renderId,
+        });
+      }}
+      onFocusCapture={(event) => {
+        const target = (event.target as HTMLElement).closest<HTMLElement>("[data-event-name]");
+        setFocusedRenderId(target?.dataset.renderId ?? target?.dataset.eventName);
+      }}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setFocusedRenderId(undefined);
+        }
+      }}
+    >
+      {laneContent}
       {canWriteEvents && (
         <MemoEventMark
           marks={eventMarks}
@@ -1784,23 +2370,43 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
           viewport={viewport}
         />
       )}
-      {selectionMenu && (
+      {selectionMenu && selectionMenuEvents.length > 0 && (
         <EventSelectionMenu
           anchorPosition={selectionMenu.anchorPosition}
-          events={selectionMenu.events}
+          events={selectionMenuEvents}
           onClose={closeSelectionMenu}
           onSelect={selectContextMenuEvent}
         />
       )}
-      {contextMenu && (
+      {contextMenu && contextMenuEvent && (
         <EventContextMenu
           anchorPosition={contextMenu.anchorPosition}
           canWriteEvents={canWriteEvents}
-          isLoopDisabled={areEqual(contextMenu.event.startTime, contextMenu.event.endTime)}
-          event={contextMenu.event}
-          onEdit={editEvent}
+          canDeleteEvents={canDeleteEvents}
+          event={contextMenuEvent}
+          viewport={viewport}
+          onEdit={(event) => {
+            editEvent(event, contextMenu.renderId);
+          }}
+          onView={() => {
+            setViewedEvent({ ...contextMenu, event: contextMenuEvent });
+          }}
+          onFocus={onFocusEvent}
+          onAlign={async (edge) => {
+            await alignEvent(contextMenuEvent.event.name, edge);
+          }}
+          onDelete={deleteEvent}
           onLoop={toggleLoopEvent}
           onClose={closeContextMenu}
+        />
+      )}
+      {viewedEvent && detailsEvent && (
+        <EventDetails
+          event={detailsEvent}
+          anchorPosition={viewedEvent.anchorPosition}
+          onClose={() => {
+            setViewedEvent(undefined);
+          }}
         />
       )}
     </div>

@@ -33,11 +33,25 @@ export const threeDee: Partial<TypeOptions["resources"]["threeDee"]> = {
   followMode: "フォローモード",
   followModeHelp:
     "再生中のカメラの動作を変更し、表示フレームをフォローするかどうかを選択できます。",
+  synchronize: "ビデオトピックを同期",
+  synchronizeHelp: "選択したビデオトピックを一致するメッセージ時刻で表示します。",
+  synchronizeWarning: "同期する表示中のビデオトピックを2つ以上選択してください。",
+  syncByTimestamp: "タイムスタンプで同期",
+  waitingForSynchronizedVideo: "{{topic}} の同期ビデオフレームを待機中…",
   frameNotFound: "フレーム {{frameId}} が見つかりません",
   hideAll: "すべて非表示",
   historySize: "履歴サイズ",
   labels: "ラベル",
   labelSize: "ラベルのサイズ",
+  scaleInvariantLabels: "画面サイズ固定",
+  scaleInvariantLabelsHelp: "3D距離に関係なく、ラベルを一定のスクリーンピクセルサイズで表示します",
+  labelMaxDistance: "ラベル最大距離",
+  labelMaxDistanceHelp:
+    "カメラからの距離が指定値（メートル）を超えるラベルを非表示にします。2D ビューでは表示中心からの平面距離を使用します。0 で無制限になります。",
+  labelMinSpacing: "ラベル最小間隔 (px)",
+  labelMinSpacingHelp: "密集シーンで指定ピクセル間隔未満の重なるラベルを非表示にします（0で無効）",
+  labelHighlightFilter: "ハイライト検索",
+  labelHighlightFilterHelp: "指定文字列を含むフレームラベルをハイライトし常に表示します",
   lineColor: "ラインの色",
   noCoordinateFramesFound: "座標フレームが見つかりません",
   parent: "親",
@@ -57,6 +71,8 @@ export const threeDee: Partial<TypeOptions["resources"]["threeDee"]> = {
     "COLLADA ファイル内の <up_axis> タグを無視することで、rviz の動作に合わせます。",
   labelScale: "ラベルのスケール",
   labelScaleHelp: "すべてのラベルに適用するスケールファクター",
+  showSelectedObjectLabel: "選択オブジェクトラベル",
+  showSelectedObjectLabelHelp: "選択中の3Dオブジェクトまたは点群ポイント上に3Dラベルを表示します",
   meshUpAxis: "メッシュの上軸",
   meshUpAxisHelp:
     "方向を使用してメッシュを読み込むときに '上' として使用する方向（STL および OBJ）",
@@ -155,7 +171,6 @@ export const threeDee: Partial<TypeOptions["resources"]["threeDee"]> = {
   xDeviationHelp: "ポーズ推定で公開するXの標準偏差",
   yDeviation: "Y偏差",
   yDeviationHelp: "ポーズ推定で公開するYの標準偏差",
-  searchingForKeyframe: "キーフレームを検索中......",
 
   // URDF
   displayMode: "表示モード",
@@ -193,4 +208,8 @@ export const threeDee: Partial<TypeOptions["resources"]["threeDee"]> = {
   softLimit: "ソフト制限",
   kPosition: "位置定数",
   kVelocity: "速度定数",
+  staleSourceFrame: "古いフレーム (-{{lagMs}} ms)",
+  streamEndedFrame: "ストリーム終了（最終フレーム -{{lagMs}} ms）",
+  decoderRecovering: "デコーダー復旧中 — キーフレーム待機中…",
+  decoderStalled: "デコード遅延 (-{{lagMs}} ms)",
 };

@@ -15,7 +15,7 @@
 
 import { toJson } from "@bufbuild/protobuf";
 import { ValueSchema } from "@bufbuild/protobuf/wkt";
-import { useEffect, useCallback, useLayoutEffect, useMemo, useRef } from "react";
+import { lazy, Suspense, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { toast } from "react-hot-toast";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -45,6 +45,8 @@ import PanelSettings from "@foxglove/studio-base/components/PanelSettings";
 import PlaybackControls, {
   RealtimeVizPlaybackControls,
 } from "@foxglove/studio-base/components/PlaybackControls";
+import { KeyboardShortcutsDialog } from "@foxglove/studio-base/components/PlaybackControls/KeyboardShortcutsDialog";
+import { PerformanceSidebar } from "@foxglove/studio-base/components/PlaybackDiagnostics/PerformanceSidebar";
 import { Playlist } from "@foxglove/studio-base/components/Playlist";
 import { ProblemsList } from "@foxglove/studio-base/components/ProblemsList";
 import RecordInfo from "@foxglove/studio-base/components/RecordInfo";
@@ -75,6 +77,10 @@ import {
   WorkspaceContextStore,
   useWorkspaceStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
+import {
+  WorkspaceSlotsProvider,
+  useWorkspaceSlotValues,
+} from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks";
 import { useDefaultWebLaunchPreference } from "@foxglove/studio-base/hooks/useDefaultWebLaunchPreference";
 import useElectronFilesToOpen from "@foxglove/studio-base/hooks/useElectronFilesToOpen";
@@ -87,6 +93,9 @@ import {
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { PanelStateContextProvider } from "@foxglove/studio-base/providers/PanelStateContextProvider";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
+// The composition root: the one place that mounts the segmentation feature. It plugs into the
+// shared chrome through WorkspaceSlots.
+import { SegmentationWorkspaceExtension } from "@foxglove/studio-base/segmentation/components/SegmentationWorkspaceExtension";
 import { logMessageCacheMetric } from "@foxglove/studio-base/services/messageCacheTelemetry";
 import {
   logPlaybackPerformanceMetric,
@@ -96,7 +105,21 @@ import { isAuthlessDataSource } from "@foxglove/studio-base/util/coscene";
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 
 import { useWorkspaceActions } from "./context/Workspace/useWorkspaceActions";
+import { useCloseLayoutDrawerOnSessionChange } from "./hooks/useCloseLayoutDrawerOnSessionChange";
 import useNativeAppMenuEvent from "./hooks/useNativeAppMenuEvent";
+
+const UserScriptSidebar = lazy(
+  async () => await import("./panels/UserScriptEditor/UserScriptSidebar"),
+);
+
+function UserScriptsTab(): React.JSX.Element {
+  const { t } = useTranslation("userScriptEditor");
+  return (
+    <Suspense fallback={<span>{t("loadingEditor")}</span>}>
+      <UserScriptSidebar />
+    </Suspense>
+  );
+}
 
 const PERSONAL_INFO_CONFIG_ID = "personalInfo";
 
@@ -153,6 +176,7 @@ const selectDataSource = (state: CoreDataStore) => state.dataSource;
 const selectPaid = (store: SubscriptionEntitlementStore) => store.paid;
 
 function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
+  useCloseLayoutDrawerOnSessionChange();
   const { PerformanceSidebarComponent } = useAppContext();
   const analytics = useAnalytics();
   const { classes } = useStyles();
@@ -228,6 +252,9 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
 
   useDefaultWebLaunchPreference();
 
+  const [showDiagnostics = false] = useAppConfigurationValue<boolean>(
+    AppSetting.SHOW_PLAYBACK_DIAGNOSTICS,
+  );
   const [enableDebugMode = false] = useAppConfigurationValue<boolean>(AppSetting.SHOW_DEBUG_PANELS);
 
   const { workspaceExtensions = [] } = useAppContext();
@@ -265,6 +292,7 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
     }
   }, [filesToOpen, handleFilesRef]);
 
+  const slotLeftSidebarItems = useWorkspaceSlotValues("leftSidebarItems");
   const leftSidebarItems = useMemo(() => {
     const items: [LeftSidebarItemKey, SidebarItem][] = [
       [
@@ -285,6 +313,10 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
           hidden: enableList.event === "DISABLE",
         },
       ],
+      ...slotLeftSidebarItems.map(({ key, item }): [LeftSidebarItemKey, SidebarItem] => [
+        key,
+        item,
+      ]),
       [
         "tasks",
         {
@@ -313,7 +345,15 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
       items.filter(([, item]) => item.hidden == undefined || !item.hidden),
     );
     return cleanItems;
-  }, [enableList.event, enableList.playlist, enableList.task, playerProblems, t, paid]);
+  }, [
+    enableList.event,
+    enableList.playlist,
+    enableList.task,
+    playerProblems,
+    t,
+    paid,
+    slotLeftSidebarItems,
+  ]);
 
   const rightSidebarItems = useMemo(() => {
     const items = new Map<RightSidebarItemKey, SidebarItem>([
@@ -326,16 +366,16 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
         },
       ],
       ["variables", { title: t("variables"), component: VariablesList }],
+      ["user-scripts", { title: t("userScripts", { ns: "panels" }), component: UserScriptsTab }],
       ["extensions", { title: t("extensions"), component: ExtensionsSidebar }],
     ]);
 
+    if (showDiagnostics) {
+      items.set("performance", { title: t("diagnostics.title"), component: PerformanceSidebar });
+    } else if (enableDebugMode && PerformanceSidebarComponent) {
+      items.set("performance", { title: t("performance"), component: PerformanceSidebarComponent });
+    }
     if (enableDebugMode) {
-      if (PerformanceSidebarComponent) {
-        items.set("performance", {
-          title: t("performance"),
-          component: PerformanceSidebarComponent,
-        });
-      }
       items.set("studio-logs-settings", { title: t("studioLogs"), component: StudioLogsSettings });
     }
 
@@ -348,7 +388,7 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
     }
 
     return filteredItems;
-  }, [t, dataSource, enableDebugMode, PerformanceSidebarComponent]);
+  }, [t, dataSource, enableDebugMode, showDiagnostics, PerformanceSidebarComponent]);
 
   const keyboardEventHasModifier = (event: KeyboardEvent) =>
     navigator.userAgent.includes("Mac") ? event.metaKey : event.ctrlKey;
@@ -446,6 +486,7 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
       {dataSourceDialog.open && <DataSourceDialog />}
       <DocumentDropListener onDrop={dropHandler} allowedExtensions={allowedDropExtensions} />
       <SyncAdapters />
+      <KeyboardShortcutsDialog />
       <DeepLinksSyncAdapter deepLinks={props.deepLinks} />
       <KeyListener global keyDownHandlers={keyDownHandlers} />
       <div className={classes.container} ref={containerRef} tabIndex={0}>
@@ -563,6 +604,9 @@ export default function Workspace(props: WorkspaceProps): React.JSX.Element {
         initialTab: undefined,
         open: false,
       },
+      keyboardShortcuts: {
+        open: false,
+      },
     },
   };
 
@@ -572,7 +616,11 @@ export default function Workspace(props: WorkspaceProps): React.JSX.Element {
       workspaceStoreCreator={workspaceStoreCreator}
       disablePersistence={props.disablePersistence}
     >
-      <WorkspaceContent {...props} />
+      <WorkspaceSlotsProvider>
+        <SegmentationWorkspaceExtension>
+          <WorkspaceContent {...props} />
+        </SegmentationWorkspaceExtension>
+      </WorkspaceSlotsProvider>
     </WorkspaceContextProvider>
   );
 }

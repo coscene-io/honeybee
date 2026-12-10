@@ -7,6 +7,8 @@
 
 // Generic global translation
 export const general = {
+  projectInternalMembers: "Project members",
+  projectExcludedMembers: "People outside the project (may not be able to work in this project)",
   foxglove: "CoScene",
   learnMore: "Learn more",
   on: "On",
@@ -43,10 +45,13 @@ export const general = {
   pause: "Pause",
   play: "Play",
   seekForward: "Seek forward",
+  seekStep: "Step size",
+  seekStepHelp: "Step interval when paused",
   seekStepDescription: "Step size: Controls the forward/backward playback interval when paused",
   loopPlayback: "Loop playback",
   invalidSeekStep: "Seek step must be >= 1e-6s and <= 1 hour. Reset to 0.1 s.",
   playbackSpeed: "Playback speed",
+  resetToDefault: "Reset to default",
   enableMomentSubtitles: "Enable moment subtitles",
   disableMomentSubtitles: "Disable moment subtitles",
   decreaseMomentSubtitleFontSize: "Decrease subtitle font size",
@@ -72,4 +77,22 @@ export const general = {
   shortcutZoomFit: "Zoom to fit",
   shortcutZoomCursor: "Zoom at cursor",
   mouseWheel: "scroll",
+  dropFileHere: "Drop a file here",
+  dismiss: "Dismiss",
+  unknownPanelType: "Unknown panel type: {{type}}.",
+  timelineHeight: "Timeline height",
+  timelineControls: "Timeline controls",
+  timelineMoreTools: "More timeline tools",
+  playbackTime: "Current playback time",
+  playbackTimeInvalidRelativeFormat:
+    "Invalid time format. Enter a duration like 00:01:23.500 or seconds like 83.5.",
+  playbackTimeInvalidAbsoluteFormat:
+    "Invalid time format. Enter a date and time like 2023-11-14 10:13:20.000 PM UTC or a Unix timestamp in seconds like 1700000000.123456789.",
+  playbackTimeOutOfRange:
+    "Outside the current file’s time range. Enter a value from {{start}} to {{end}} ({{format}}).",
+  timeDisplayFormat: "Time display format",
+  dataSourceInfo: "Data source info",
+  totalDuration: "Total duration",
+  elapsedTime: "Elapsed time",
+  relativeTimeSeconds: "Relative time (seconds)",
 };

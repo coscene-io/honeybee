@@ -39,7 +39,7 @@ const ACTIVITY_EVENTS = [
 
 const selectClose = (ctx: MessagePipelineContext) => ctx.close;
 const selectReOpen = (ctx: MessagePipelineContext) => ctx.reOpen;
-const selectPlayer = (ctx: MessagePipelineContext) => ctx.playerState;
+const selectPlayerPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 
 export function useAutoDisconnection({
   confirm,
@@ -57,12 +57,12 @@ export function useAutoDisconnection({
   const [lastActivityTime, setLastActivityTime] = useState<number>(Date.now());
 
   // 使用 useRef 替代 useState 来管理 timeoutId
-  const timeoutRef = useRef<NodeJS.Timeout>();
+  const timeoutRef = useRef<NodeJS.Timeout>(undefined);
 
   const { t } = useTranslation("websocket");
   const close = useMessagePipeline(selectClose);
   const reOpen = useMessagePipeline(selectReOpen);
-  const playerState = useMessagePipeline(selectPlayer);
+  const playerPresence = useMessagePipeline(selectPlayerPresence);
 
   const resetTimer = useCallback(() => {
     // 清除旧的 timeout
@@ -81,7 +81,7 @@ export function useAutoDisconnection({
         log.debug("close connection start");
 
         // check is player presence is not present, if not present, skip close call
-        if (playerState.presence === PlayerPresence.NOT_PRESENT) {
+        if (playerPresence === PlayerPresence.NOT_PRESENT) {
           log.debug("Player already disconnected, skipping close call");
           return;
         }
@@ -122,7 +122,7 @@ export function useAutoDisconnection({
     confirm,
     t,
     reOpen,
-    playerState.presence,
+    playerPresence,
     foregroundTimeout,
     backgroundTimeout,
   ]);
@@ -181,12 +181,12 @@ export function useAutoDisconnection({
 
   // 当 player 状态改变时，如果变为 NOT_PRESENT，清除当前的 timeout
   useEffect(() => {
-    if (playerState.presence === PlayerPresence.NOT_PRESENT && timeoutRef.current) {
+    if (playerPresence === PlayerPresence.NOT_PRESENT && timeoutRef.current) {
       log.debug("Player disconnected, clearing auto-disconnect timeout");
       clearTimeout(timeoutRef.current);
       timeoutRef.current = undefined;
     }
-  }, [playerState.presence]);
+  }, [playerPresence]);
 
   return remainingTime;
 }

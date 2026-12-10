@@ -6,7 +6,8 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Project } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha1/resources/project_pb";
-import { useEffect } from "react";
+import axios from "axios";
+import { useEffect, useRef } from "react";
 import { useAsync, useAsyncFn } from "react-use";
 import { AsyncState } from "react-use/lib/useAsync";
 
@@ -19,6 +20,7 @@ import {
   CoreDataContext,
   CoreDataStore,
   ExternalInitConfig,
+  ExternalInitConfigUpdate,
   useCoreData,
   CoordinatorConfig,
 } from "@foxglove/studio-base/context/CoreDataContext";
@@ -30,12 +32,16 @@ import { TaskStore, useTasks } from "@foxglove/studio-base/context/TasksContext"
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks";
 import { Configuration, DevicesApiFactory } from "@foxglove/studio-base/services/api/CoLink";
 import { getAppConfig } from "@foxglove/studio-base/util/appConfig";
+import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
+import { getDesktopSession } from "@foxglove/studio-base/util/desktopSession";
 
 const selectExternalInitConfig = (state: CoreDataStore) => state.externalInitConfig;
 const selectOrganization = (state: CoreDataStore) => state.organization;
 const selectCoordinatorConfig = (state: CoreDataStore) => state.coordinatorConfig;
 const selectProject = (state: CoreDataStore) => state.project;
 const selectSetExternalInitConfig = (state: CoreDataStore) => state.setExternalInitConfig;
+const selectBeginExternalInitConfigUpdate = (state: CoreDataStore) =>
+  state.beginExternalInitConfigUpdate;
 const selectSetIsReadyForSyncLayout = (state: CoreDataStore) => state.setIsReadyForSyncLayout;
 const selectSetShowtUrlKey = (state: CoreDataStore) => state.setShowtUrlKey;
 const selectSetRecord = (state: CoreDataStore) => state.setRecord;
@@ -65,18 +71,62 @@ const selectPaid = (store: SubscriptionEntitlementStore) => store.paid;
 
 const log = Logger.getLogger(__filename);
 
+type ProjectAndBaseUrlResult = {
+  project: Project;
+  honeybeeAddress?: string;
+};
+
+async function fetchProjectAndBaseUrl({
+  consoleApi,
+  project,
+  externalInitConfig,
+  isCurrent = () => true,
+}: {
+  consoleApi: ReturnType<typeof useConsoleApi>;
+  project: AsyncState<Project>;
+  externalInitConfig: ExternalInitConfig;
+  isCurrent?: () => boolean;
+}): Promise<ProjectAndBaseUrlResult | undefined> {
+  const projectName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`;
+
+  const baseReady = project.value?.name === projectName && !!consoleApi.getBaseUrl();
+  if (baseReady) {
+    return undefined;
+  }
+
+  if (!isCurrent()) {
+    return undefined;
+  }
+
+  const targetProject = await consoleApi.getProject({ projectName });
+  if (!isCurrent()) {
+    return undefined;
+  }
+
+  const storageClusterId = targetProject.storageCluster;
+  const storageCluster = await consoleApi.getStorageCluster({ name: storageClusterId });
+  if (!isCurrent()) {
+    return undefined;
+  }
+  const honeybeeAddress = storageCluster.endpoints[0]?.honeybeeAddress;
+
+  return { project: targetProject, honeybeeAddress };
+}
+
 async function ensureProjectAndBaseUrl({
   consoleApi,
   project,
   externalInitConfig,
   setProject,
   setBaseUrl,
+  isCurrent = () => true,
 }: {
   consoleApi: ReturnType<typeof useConsoleApi>;
   project: AsyncState<Project>;
   externalInitConfig: ExternalInitConfig;
   setProject: CoreDataStore["setProject"];
   setBaseUrl: CoreDataStore["setBaseUrl"];
+  isCurrent?: () => boolean;
 }): Promise<void> {
   const projectName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}`;
 
@@ -85,28 +135,50 @@ async function ensureProjectAndBaseUrl({
     return;
   }
 
+  if (!isCurrent()) {
+    return;
+  }
+  const initialApiBaseInfoGeneration = consoleApi.getApiBaseInfoGeneration();
   setProject({ loading: false, value: undefined });
 
-  const targetProject = await consoleApi.getProject({ projectName });
+  const result = await fetchProjectAndBaseUrl({
+    consoleApi,
+    project,
+    externalInitConfig,
+    isCurrent,
+  });
+  if (!result || !isCurrent()) {
+    return;
+  }
 
-  setProject({ loading: false, value: targetProject });
+  const currentBaseInfo = consoleApi.getApiBaseInfo();
+  if (
+    consoleApi.getApiBaseInfoGeneration() !== initialApiBaseInfoGeneration ||
+    currentBaseInfo.warehouseId !== externalInitConfig.warehouseId ||
+    currentBaseInfo.projectId !== externalInitConfig.projectId
+  ) {
+    return;
+  }
 
-  const storageClusterId = targetProject.storageCluster;
-  const storageCluster = await consoleApi.getStorageCluster({ name: storageClusterId });
-  const honeybeeAddress = storageCluster.endpoints[0]?.honeybeeAddress;
-
-  if (honeybeeAddress) {
-    setBaseUrl(honeybeeAddress);
-    consoleApi.setBaseUrl(honeybeeAddress);
+  setProject({ loading: false, value: result.project });
+  if (result.honeybeeAddress) {
+    setBaseUrl(result.honeybeeAddress);
+    consoleApi.setBaseUrl(result.honeybeeAddress);
   }
 }
 
 export function useSetExternalInitConfig(): (
   externalInitConfig: ExternalInitConfig,
-) => Promise<void> {
+  options?: {
+    isCurrent?: () => boolean;
+    update?: ExternalInitConfigUpdate;
+    onApiBaseInfoCommitted?: (generation: number) => void;
+  },
+) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const project = useCoreData(selectProject);
   const setExternalInitConfig = useCoreData(selectSetExternalInitConfig);
+  const beginExternalInitConfigUpdate = useCoreData(selectBeginExternalInitConfigUpdate);
   const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
   const setProject = useCoreData(selectSetProject);
   const setBaseUrl = useCoreData(selectSetBaseUrl);
@@ -114,26 +186,70 @@ export function useSetExternalInitConfig(): (
   const [, setLastExternalInitConfig] = useAppConfigurationValue<string>(
     AppSetting.LAST_EXTERNAL_INIT_CONFIG,
   );
+  return async (
+    externalInitConfig: ExternalInitConfig,
+    options?: {
+      isCurrent?: () => boolean;
+      update?: ExternalInitConfigUpdate;
+      onApiBaseInfoCommitted?: (generation: number) => void;
+    },
+  ): Promise<boolean> => {
+    const update = options?.update ?? beginExternalInitConfigUpdate();
+    const requestIsCurrent = options?.isCurrent ?? (() => true);
+    const isCurrent = () => update.isCurrent() && requestIsCurrent();
+    if (!isCurrent()) {
+      return false;
+    }
 
-  return async (externalInitConfig: ExternalInitConfig) => {
-    void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
+    // Start permission loading and project/storage cluster resolution in parallel,
+    // committing apiBaseInfo/externalInitConfig/project/baseUrl/isReadyForSyncLayout atomically
+    // only after both succeed and both CoreData and apiBaseInfo generations still match.
+    let failed = false;
+    const isActive = () => !failed && isCurrent();
 
-    // set base info and init user permission List
-    await consoleApi.setApiBaseInfo({
-      projectId: externalInitConfig.projectId,
-      warehouseId: externalInitConfig.warehouseId,
-      recordId: externalInitConfig.recordId,
-    });
-
-    setExternalInitConfig(externalInitConfig);
-
-    await ensureProjectAndBaseUrl({
+    const projectPromise = fetchProjectAndBaseUrl({
       consoleApi,
       project,
       externalInitConfig,
-      setProject,
-      setBaseUrl,
+      isCurrent: isActive,
+    }).catch((error: unknown) => {
+      failed = true;
+      throw error;
     });
+
+    const baseInfoPromise = consoleApi
+      .setApiBaseInfo(
+        {
+          projectId: externalInitConfig.projectId,
+          warehouseId: externalInitConfig.warehouseId,
+          recordId: externalInitConfig.recordId,
+        },
+        { isCurrent: isActive, commitAfter: projectPromise },
+      )
+      .catch((error: unknown) => {
+        failed = true;
+        throw error;
+      });
+    // setApiBaseInfo increments #apiBaseInfoGeneration synchronously before its first await.
+    const committedApiBaseInfoGeneration = consoleApi.getApiBaseInfoGeneration();
+    const isApiBaseInfoCurrent = () =>
+      consoleApi.getApiBaseInfoGeneration() === committedApiBaseInfoGeneration;
+
+    const [baseInfoCommitted, projectResult] = await Promise.all([baseInfoPromise, projectPromise]);
+    if (!baseInfoCommitted || !isActive() || !isApiBaseInfoCurrent()) {
+      return false;
+    }
+
+    options?.onApiBaseInfoCommitted?.(committedApiBaseInfoGeneration);
+    void setLastExternalInitConfig(JSON.stringify(externalInitConfig));
+    setExternalInitConfig(externalInitConfig);
+    if (projectResult) {
+      setProject({ loading: false, value: projectResult.project });
+      if (projectResult.honeybeeAddress) {
+        setBaseUrl(projectResult.honeybeeAddress);
+        consoleApi.setBaseUrl(projectResult.honeybeeAddress);
+      }
+    }
 
     // 设置 isReadyForSyncLayout 标志，表示项目/用户上下文已可用于 layout manager
     setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
@@ -144,23 +260,72 @@ export function useSetExternalInitConfig(): (
         : undefined;
 
     if (taskName) {
-      const task = await consoleApi.getTask({ taskName });
-      setFocusedTask(task);
+      // Fetch optional task focus in the background so a slow, stuck, or failing GetTask RPC
+      // never blocks layout readiness or player initialization.
+      void consoleApi
+        .getTask({ taskName })
+        .then((task) => {
+          if (!isCurrent() || !isApiBaseInfoCurrent()) {
+            return;
+          }
+          setFocusedTask(task);
+        })
+        .catch((error: unknown) => {
+          log.warn("Failed to load focused task during initialization:", error);
+        });
     }
+
+    return true;
   };
 }
 
-export function useSetShowtUrlKey(): (showtUrlKey: string) => Promise<void> {
+export function useSetShowtUrlKey(): (
+  showtUrlKey: string,
+  options?: {
+    isCurrent?: () => boolean;
+    onApiBaseInfoCommitted?: (generation: number) => void;
+  },
+) => Promise<boolean> {
   const consoleApi = useConsoleApi();
   const setShowtUrlKey = useCoreData(selectSetShowtUrlKey);
+  const beginExternalInitConfigUpdate = useCoreData(selectBeginExternalInitConfigUpdate);
   const setExternalInitConfig = useSetExternalInitConfig();
 
-  return async (showtUrlKey: string) => {
+  return async (
+    showtUrlKey: string,
+    options?: {
+      isCurrent?: () => boolean;
+      onApiBaseInfoCommitted?: (generation: number) => void;
+    },
+  ): Promise<boolean> => {
+    const update = beginExternalInitConfigUpdate();
+    const requestIsCurrent = options?.isCurrent ?? (() => true);
+    const isCurrent = () => update.isCurrent() && requestIsCurrent();
     const externalInitConfig = await consoleApi.getExternalInitConfig(showtUrlKey);
+    if (!isCurrent()) {
+      return false;
+    }
 
-    await setExternalInitConfig(externalInitConfig);
+    let committedApiBaseInfoGeneration: number | undefined;
+    const committed = await setExternalInitConfig(externalInitConfig, {
+      isCurrent: requestIsCurrent,
+      update,
+      onApiBaseInfoCommitted: (generation) => {
+        committedApiBaseInfoGeneration = generation;
+        options?.onApiBaseInfoCommitted?.(generation);
+      },
+    });
+    if (
+      !committed ||
+      !isCurrent() ||
+      (committedApiBaseInfoGeneration != undefined &&
+        consoleApi.getApiBaseInfoGeneration() !== committedApiBaseInfoGeneration)
+    ) {
+      return false;
+    }
 
     setShowtUrlKey(showtUrlKey);
+    return true;
   };
 }
 
@@ -243,17 +408,48 @@ export function CoreDataSyncAdapter(): ReactNull {
   }, [reloadProjectTrigger]);
 
   // Record
+  const recordRequestGenerationRef = useRef(0);
   const [, syncRecord] = useAsyncFn(async () => {
     if (
       externalInitConfig?.warehouseId &&
       externalInitConfig.projectId &&
       externalInitConfig.recordId
     ) {
-      setRecord({ loading: true, value: coreDataStore.getState().record.value });
-      const recordName = `warehouses/${externalInitConfig.warehouseId}/projects/${externalInitConfig.projectId}/records/${externalInitConfig.recordId}`;
-      const targetRecord = await consoleApi.getRecord({ recordName });
+      const { warehouseId, projectId, recordId } = externalInitConfig;
+      const requestGeneration = ++recordRequestGenerationRef.current;
+      const previousRecord = coreDataStore.getState().record.value;
+      const recordName = `warehouses/${warehouseId}/projects/${projectId}/records/${recordId}`;
+      const isCurrentRequest = () => {
+        const currentConfig = coreDataStore.getState().externalInitConfig;
+        return (
+          requestGeneration === recordRequestGenerationRef.current &&
+          currentConfig?.warehouseId === warehouseId &&
+          currentConfig.projectId === projectId &&
+          currentConfig.recordId === recordId
+        );
+      };
 
-      setRecord({ loading: false, value: targetRecord });
+      setRecord({ loading: true, value: previousRecord });
+      try {
+        const targetRecord = await consoleApi.getRecord({ recordName });
+        if (!isCurrentRequest()) {
+          return;
+        }
+        setRecord({ loading: false, value: targetRecord });
+      } catch (error) {
+        if (!isCurrentRequest()) {
+          return;
+        }
+        setRecord(
+          previousRecord?.name === recordName
+            ? { loading: false, value: previousRecord }
+            : {
+                loading: false,
+                error: error instanceof Error ? error : new Error(String(error)),
+              },
+        );
+        log.error(error);
+      }
     }
   }, [coreDataStore, externalInitConfig, setRecord, consoleApi]);
 
@@ -263,10 +459,12 @@ export function CoreDataSyncAdapter(): ReactNull {
       externalInitConfig.projectId &&
       externalInitConfig.recordId
     ) {
-      syncRecord().catch((error: unknown) => {
-        log.error(error);
-      });
+      void syncRecord();
     }
+
+    return () => {
+      recordRequestGenerationRef.current += 1;
+    };
   }, [
     syncRecord,
     reloadRecordTrigger,
@@ -422,7 +620,8 @@ export function CoreDataSyncAdapter(): ReactNull {
 
   // ColinkApi
   useAsync(async () => {
-    const orgJwt = localStorage.getItem("coScene_org_jwt");
+    const session = getBrowserSession() ?? getDesktopSession();
+    const orgJwt = session?.credential ?? localStorage.getItem("coScene_org_jwt");
     if (
       coordinatorConfig == undefined ||
       !coordinatorConfig.enabled ||
@@ -432,13 +631,37 @@ export function CoreDataSyncAdapter(): ReactNull {
       return;
     }
 
+    const transport = session == undefined ? axios : axios.create();
+    if (session != undefined) {
+      transport.interceptors.request.use((config) => {
+        session.assertCurrent(orgJwt);
+        config.signal = session.requestSignal(config.signal as AbortSignal | undefined);
+        return config;
+      });
+      transport.interceptors.response.use(
+        (response) => {
+          session.assertCurrent(orgJwt);
+          return response;
+        },
+        (error: unknown) => {
+          if (axios.isAxiosError(error) && error.response?.status === 401) {
+            session.rejectCredential(orgJwt);
+          }
+          session.assertCurrent(orgJwt);
+          throw error;
+        },
+      );
+    }
     const api = DevicesApiFactory(
       new Configuration({
         accessToken: () => {
+          session?.assertCurrent(orgJwt);
           return orgJwt;
         },
         basePath: `${coordinatorConfig.target_server}/api`,
       }),
+      undefined,
+      transport,
     );
 
     setColinkApi(api);

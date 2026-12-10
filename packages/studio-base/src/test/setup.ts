@@ -14,9 +14,9 @@
 //   found at http://www.apache.org/licenses/LICENSE-2.0
 //   You may not use this file except in compliance with the License.
 
+import { setImmediate } from "node:timers";
+import { deserialize, serialize } from "node:v8";
 import util from "util";
-
-import setImmediate from "@foxglove/studio-base/util/setImmediate";
 
 process.env.WASM_LZ4_ENVIRONMENT = "NODE";
 
@@ -25,7 +25,7 @@ function noOp() {
 }
 
 if (typeof window !== "undefined") {
-  global.TextDecoder = util.TextDecoder as typeof TextDecoder;
+  global.TextDecoder = util.TextDecoder;
 
   if (typeof window.URL.createObjectURL === "undefined") {
     Object.defineProperty(window.URL, "createObjectURL", { value: noOp });
@@ -37,6 +37,12 @@ if (typeof window !== "undefined") {
 }
 
 global.TextEncoder = util.TextEncoder;
+
+// fake-indexeddb 6 uses structuredClone; jsdom does not expose Node's implementation.
+// Test records contain serializable messages (including bigint and typed arrays).
+if (typeof global.structuredClone === "undefined") {
+  global.structuredClone = (value) => deserialize(serialize(value));
+}
 
 // React available everywhere (matches webpack config)
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -52,11 +58,25 @@ class ResizeObserverMock {
 
   public disconnect() {}
 
-  public observe() {
-    const entry = {
-      contentRect: { width: 150, height: 150 },
+  public observe(target: Element) {
+    const entry: ResizeObserverEntry = {
+      target,
+      contentRect: {
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 150,
+        bottom: 150,
+        width: 150,
+        height: 150,
+        toJSON: () => ({}),
+      },
+      borderBoxSize: [{ inlineSize: 150, blockSize: 150 }],
+      contentBoxSize: [{ inlineSize: 150, blockSize: 150 }],
+      devicePixelContentBoxSize: [{ inlineSize: 150, blockSize: 150 }],
     };
-    this.#callback([entry as ResizeObserverEntry], this);
+    this.#callback([entry], this);
   }
 
   public unobserve() {}

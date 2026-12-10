@@ -8,7 +8,7 @@
 import { Divider, Typography } from "@mui/material";
 import dayjs from "dayjs";
 import * as _ from "lodash-es";
-import { Fragment } from "react";
+import { Fragment, memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
@@ -21,15 +21,15 @@ import {
   TimelineInteractionStateStore,
   useTimelineInteractionState,
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
-import { useAppTimeFormat } from "@foxglove/studio-base/hooks";
+import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks";
+import { formatSourceTime } from "@foxglove/studio-base/util/formatTime";
 import {
   durationToNanoSeconds,
   formateTimeToReadableFormat,
 } from "@foxglove/studio-base/util/time";
 
 type PlaybackControlsTooltipItem =
-  | { type: "divider" }
-  | { type: "item"; title: string; value: string };
+  { type: "divider" } | { type: "item"; title: string; value: string };
 
 const useStyles = makeStyles()((theme) => ({
   tooltipDivider: {
@@ -37,6 +37,7 @@ const useStyles = makeStyles()((theme) => ({
     marginBlock: theme.spacing(0.5),
     opacity: 0.5,
   },
+
   tooltipWrapper: {
     fontFeatureSettings: `${theme.typography.fontFeatureSettings}, "zero"`,
     fontFamily: theme.typography.body1.fontFamily,
@@ -49,11 +50,18 @@ const useStyles = makeStyles()((theme) => ({
     flexDirection: "column",
     wordBreak: "break-all",
   },
+
   itemKey: {
     fontSize: "0.7rem",
     opacity: 0.7,
     textAlign: "end",
     textTransform: "lowercase",
+  },
+
+  layout1: {
+    maxWidth: "230px",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
 }));
 
@@ -65,9 +73,7 @@ export function PlaybackControlsTooltipContent(params: {
   stamp: Time;
 }): ReactNull | React.JSX.Element {
   const { stamp } = params;
-  const { timeFormat, formatTime, formatDate } = useAppTimeFormat();
-  const hoveredEvents = useTimelineInteractionState(selectHoveredEvents);
-  const hoveredBags = useTimelineInteractionState(selectHoveredBags);
+  const { timeFormat, formatTime, formatDate, timeZone } = usePlaybackTimeFormat();
   const startTime = useMessagePipeline(selectStartTime);
   const { classes } = useStyles();
   const { t } = useTranslation("event");
@@ -80,67 +86,15 @@ export function PlaybackControlsTooltipContent(params: {
 
   const tooltipItems: PlaybackControlsTooltipItem[] = [];
 
-  if (!_.isEmpty(hoveredEvents)) {
-    Object.values(hoveredEvents).forEach(({ event }) => {
-      const eventStartTime = fromNanoSec(
-        event.triggerTime!.seconds * BigInt(1e9) + BigInt(event.triggerTime!.nanos),
-      );
-      const eventEndTime = add(eventStartTime, fromNanoSec(durationToNanoSeconds(event.duration)));
-
-      tooltipItems.push({
-        type: "item",
-        title: t("momentName"),
-        value: event.displayName,
-      });
-      tooltipItems.push({
-        type: "item",
-        title: t("start"),
-        value: formatTime(eventStartTime),
-      });
-      tooltipItems.push({
-        type: "item",
-        title: t("end"),
-        value: formatTime(eventEndTime),
-      });
-
-      if (!_.isEmpty(event.customizedFields)) {
-        Object.entries(event.customizedFields).forEach(([key, val]) => {
-          tooltipItems.push({ type: "item", title: key, value: val });
-        });
-      }
-      tooltipItems.push({ type: "divider" });
-    });
-  }
-
-  if (!_.isEmpty(hoveredBags)) {
-    Object.values(hoveredBags).forEach((bag) => {
-      if (bag.startTime && bag.endTime) {
-        tooltipItems.push({
-          type: "item",
-          title: t("name"),
-          value: bag.displayName,
-        });
-        tooltipItems.push({
-          type: "item",
-          title: t("start"),
-          value: formatTime(bag.startTime),
-        });
-        tooltipItems.push({
-          type: "item",
-          title: t("end"),
-          value: formatTime(bag.endTime),
-        });
-        tooltipItems.push({
-          type: "item",
-          title: t("duration"),
-          value: dayjs(toDate(subtractTimes(bag.endTime, bag.startTime))).format("mm[min]ss[s]"),
-        });
-      }
-      tooltipItems.push({ type: "divider" });
-    });
-  }
-
   switch (timeFormat) {
+    case "REL":
+      tooltipItems.push({ type: "item", title: t("elapsed"), value: formatTime(stamp) });
+      tooltipItems.push({
+        type: "item",
+        title: t("time"),
+        value: formatSourceTime(stamp, timeZone),
+      });
+      break;
     case "TOD":
       tooltipItems.push({ type: "item", title: t("time"), value: formatTime(stamp) });
       tooltipItems.push({ type: "item", title: t("date"), value: formatDate(stamp) });
@@ -150,15 +104,29 @@ export function PlaybackControlsTooltipContent(params: {
       break;
   }
 
-  tooltipItems.push({
-    type: "item",
-    title: t("elapsed"),
-    value: formateTimeToReadableFormat(timeFromStart),
-  });
+  if (timeFormat !== "REL") {
+    tooltipItems.push({
+      type: "item",
+      title: t("elapsed"),
+      value: formateTimeToReadableFormat(timeFromStart),
+    });
+  }
 
   return (
     <div className={classes.tooltipWrapper}>
-      {tooltipItems.map((item, idx) => {
+      <MemoMomentDetails />
+      <MemoBagDetails />
+      <TooltipItems items={tooltipItems} />
+    </div>
+  );
+}
+
+function TooltipItems({ items }: { items: PlaybackControlsTooltipItem[] }): React.JSX.Element {
+  const { classes } = useStyles();
+  return (
+    <>
+      {" "}
+      {items.map((item, idx) => {
         if (item.type === "divider") {
           return <Divider key={`divider_${idx}`} className={classes.tooltipDivider} />;
         }
@@ -168,17 +136,98 @@ export function PlaybackControlsTooltipContent(params: {
               {item.title}
             </Typography>
             {/* CoScene Line feeds are possible */}
-            <Typography
-              variant="subtitle2"
-              maxWidth="230px"
-              overflow="hidden"
-              textOverflow="ellipsis"
-            >
+            <Typography variant="subtitle2" className={classes.layout1}>
               {item.value}
             </Typography>
           </Fragment>
         );
       })}
-    </div>
+    </>
   );
 }
+
+const MemoMomentDetails = memo(function MomentDetails() {
+  const hoveredEvents = useTimelineInteractionState(selectHoveredEvents);
+  const { formatTime } = usePlaybackTimeFormat();
+  const { t } = useTranslation("event");
+  const items = useMemo(() => {
+    const tooltipItems: PlaybackControlsTooltipItem[] = [];
+
+    if (!_.isEmpty(hoveredEvents)) {
+      Object.values(hoveredEvents).forEach(({ event }) => {
+        const eventStartTime = fromNanoSec(
+          event.triggerTime!.seconds * BigInt(1e9) + BigInt(event.triggerTime!.nanos),
+        );
+        const eventEndTime = add(
+          eventStartTime,
+          fromNanoSec(durationToNanoSeconds(event.duration)),
+        );
+
+        tooltipItems.push({
+          type: "item",
+          title: t("momentName"),
+          value: event.displayName,
+        });
+        tooltipItems.push({
+          type: "item",
+          title: t("start"),
+          value: formatTime(eventStartTime),
+        });
+        tooltipItems.push({
+          type: "item",
+          title: t("end"),
+          value: formatTime(eventEndTime),
+        });
+
+        if (!_.isEmpty(event.customizedFields)) {
+          Object.entries(event.customizedFields).forEach(([key, val]) => {
+            tooltipItems.push({ type: "item", title: key, value: val });
+          });
+        }
+        tooltipItems.push({ type: "divider" });
+      });
+    }
+
+    return tooltipItems;
+  }, [hoveredEvents, formatTime, t]);
+  return <TooltipItems items={items} />;
+});
+
+const MemoBagDetails = memo(function BagDetails() {
+  const hoveredBags = useTimelineInteractionState(selectHoveredBags);
+  const { formatTime } = usePlaybackTimeFormat();
+  const { t } = useTranslation("event");
+  const items = useMemo(() => {
+    const tooltipItems: PlaybackControlsTooltipItem[] = [];
+    if (!_.isEmpty(hoveredBags)) {
+      Object.values(hoveredBags).forEach((bag) => {
+        if (bag.startTime && bag.endTime) {
+          tooltipItems.push({
+            type: "item",
+            title: t("name"),
+            value: bag.displayName,
+          });
+          tooltipItems.push({
+            type: "item",
+            title: t("start"),
+            value: formatTime(bag.startTime),
+          });
+          tooltipItems.push({
+            type: "item",
+            title: t("end"),
+            value: formatTime(bag.endTime),
+          });
+          tooltipItems.push({
+            type: "item",
+            title: t("duration"),
+            value: dayjs(toDate(subtractTimes(bag.endTime, bag.startTime))).format("mm[min]ss[s]"),
+          });
+        }
+        tooltipItems.push({ type: "divider" });
+      });
+    }
+
+    return tooltipItems;
+  }, [hoveredBags, formatTime, t]);
+  return <TooltipItems items={items} />;
+});

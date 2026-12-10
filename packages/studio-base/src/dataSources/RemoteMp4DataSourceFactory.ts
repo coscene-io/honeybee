@@ -15,6 +15,7 @@ import { IterablePlayer } from "@foxglove/studio-base/players/IterablePlayer";
 import {
   DEFAULT_MP4_VIDEO_TOPIC,
   Mp4IterableSource,
+  resolveRemoteMp4Topic,
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/Mp4IterableSource";
 import { Player } from "@foxglove/studio-base/players/types";
 
@@ -26,6 +27,8 @@ class RemoteMp4DataSourceFactory implements IDataSourceFactory {
   // No supportedFileTypes: this is a connection-only source. Advertising ".mp4" would add it to
   // the local open-file/drag-drop pickers, which can only route files to `type: "file"` sources.
   public description = "Open an H.264/H.265 MP4 over HTTP Range requests.";
+
+  public requiredParams = ["url"];
 
   public formConfig = {
     fields: [
@@ -60,11 +63,7 @@ class RemoteMp4DataSourceFactory implements IDataSourceFactory {
       throw urlError;
     }
 
-    const requestedTopic = args.params?.topic;
-    const topic =
-      requestedTopic == undefined || requestedTopic.length === 0
-        ? DEFAULT_MP4_VIDEO_TOPIC
-        : requestedTopic;
+    const topic = resolveRemoteMp4Topic(args.params?.topic);
     if (!topic.startsWith("/")) {
       throw new Error("Topic must start with /");
     }

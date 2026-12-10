@@ -39,6 +39,7 @@ import { icons } from "./icons";
 import { prepareSettingsNodes } from "./utils";
 
 type NodeEditorProps = {
+  children?: React.JSX.Element;
   actionHandler: (action: SettingsTreeAction) => void;
   defaultOpen?: boolean;
   open?: boolean;
@@ -54,6 +55,7 @@ const useStyles = makeStyles()((theme) => ({
   actionButton: {
     padding: theme.spacing(0.5),
   },
+
   editNameField: {
     font: "inherit",
     gridColumn: "span 2",
@@ -64,6 +66,7 @@ const useStyles = makeStyles()((theme) => ({
       padding: theme.spacing(0.75, 1),
     },
   },
+
   focusedNode: {
     animation: `
       ${keyframes`
@@ -76,10 +79,12 @@ const useStyles = makeStyles()((theme) => ({
       0.5s ease-in-out
     `,
   },
+
   fieldPadding: {
     gridColumn: "span 2",
     height: theme.spacing(0.5),
   },
+
   iconWrapper: {
     position: "absolute",
     display: "flex",
@@ -126,6 +131,7 @@ const useStyles = makeStyles()((theme) => ({
       },
     },
   },
+
   nodeHeaderVisible: {
     "@media (pointer: fine)": {
       ".MuiCheckbox-root": {
@@ -148,16 +154,31 @@ const useStyles = makeStyles()((theme) => ({
     userSelect: "none",
     width: "100%",
   },
+
+  toggleButton: {
+    background: "none",
+    border: 0,
+    color: "inherit",
+    padding: 0,
+    textAlign: "start",
+  },
+
   nodeHeaderToggleHasProperties: {
     cursor: "pointer",
   },
+
   nodeHeaderToggleVisible: {
     opacity: 1,
   },
+
   errorTooltip: {
     whiteSpace: "pre-line",
     maxHeight: "15vh",
     overflowY: "auto",
+  },
+
+  layout1: {
+    flex: "auto",
   },
 }));
 
@@ -166,9 +187,9 @@ function ExpansionArrow({ expanded }: { expanded: boolean }): React.JSX.Element 
 
   const Component = expanded ? ArrowDownIcon : ArrowRightIcon;
   return (
-    <div className={classes.iconWrapper}>
+    <span className={classes.iconWrapper}>
       <Component />
-    </div>
+    </span>
   );
 }
 
@@ -296,7 +317,8 @@ function NodeEditorComponent(props: NodeEditorProps): React.JSX.Element {
 
   const { fields, children } = settings;
   const hasChildren = children != undefined && Object.keys(children).length > 0;
-  const hasProperties = fields != undefined || hasChildren;
+  const hasProperties = fields != undefined || hasChildren || props.children != undefined;
+  const Toggle = hasProperties && !state.editing ? "button" : "div";
 
   const rootRef = useRef<HTMLDivElement>(ReactNull);
 
@@ -443,8 +465,11 @@ function NodeEditorComponent(props: NodeEditorProps): React.JSX.Element {
         })}
         ref={rootRef}
       >
-        <div
+        <Toggle
+          type={Toggle === "button" ? "button" : undefined}
+          aria-expanded={Toggle === "button" ? isOpen : undefined}
           className={cx(classes.nodeHeaderToggle, {
+            [classes.toggleButton]: Toggle === "button",
             [classes.nodeHeaderToggleHasProperties]: hasProperties,
             [classes.nodeHeaderToggleVisible]: visible,
           })}
@@ -489,16 +514,19 @@ function NodeEditorComponent(props: NodeEditorProps): React.JSX.Element {
             />
           ) : (
             <Typography
+              component="span"
               noWrap={true}
-              flex="auto"
               variant="subtitle2"
-              fontWeight={indent < 2 ? 600 : 400}
-              color={visible ? "text.primary" : "text.disabled"}
+              color={visible ? "textPrimary" : "textDisabled"}
+              className={classes.layout1}
+              style={{
+                fontWeight: indent < 2 ? 600 : 400,
+              }}
             >
               <HighlightedText text={settings.label ?? t("general")} highlight={filter} />
             </Typography>
           )}
-        </div>
+        </Toggle>
         <Stack alignItems="center" direction="row">
           {settings.renamable === true && !state.editing && (
             <IconButton
@@ -582,6 +610,9 @@ function NodeEditorComponent(props: NodeEditorProps): React.JSX.Element {
         </>
       )}
       {isOpen && childNodes}
+      {isOpen && props.children && (
+        <div style={{ gridColumn: "span 2", minWidth: 0 }}>{props.children}</div>
+      )}
       {indent === 1 && <Divider style={{ gridColumn: "span 2" }} />}
     </>
   );

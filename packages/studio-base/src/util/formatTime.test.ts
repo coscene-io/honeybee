@@ -46,24 +46,24 @@ describe("formatTime.formatDate", () => {
 
 describe("formatTime.formatDuration", () => {
   it("uses milliseconds and pads values with zeros", () => {
-    expect(formatTime.formatDuration({ sec: 0, nsec: 0 })).toEqual("0:00:00.000");
-    expect(formatTime.formatDuration({ sec: 0, nsec: 999 })).toEqual("0:00:00.000");
-    expect(formatTime.formatDuration({ sec: 0, nsec: 1000 })).toEqual("0:00:00.000");
-    expect(formatTime.formatDuration({ sec: 0, nsec: 499999 })).toEqual("0:00:00.000");
-    expect(formatTime.formatDuration({ sec: 0, nsec: 500000 })).toEqual("0:00:00.001");
-    expect(formatTime.formatDuration({ sec: 0, nsec: 999e3 })).toEqual("0:00:00.001");
-    expect(formatTime.formatDuration({ sec: 0, nsec: 999e6 })).toEqual("0:00:00.999");
-    expect(formatTime.formatDuration({ sec: 1, nsec: 999e6 })).toEqual("0:00:01.999");
-    expect(formatTime.formatDuration({ sec: 1, nsec: 999999e3 })).toEqual("0:00:02.000");
-    expect(formatTime.formatDuration({ sec: 1, nsec: 999999999 })).toEqual("0:00:02.000");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 0 })).toEqual("00:00:00.000");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 999 })).toEqual("00:00:00.000");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 1000 })).toEqual("00:00:00.000");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 499999 })).toEqual("00:00:00.000");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 500000 })).toEqual("00:00:00.001");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 999e3 })).toEqual("00:00:00.001");
+    expect(formatTime.formatDuration({ sec: 0, nsec: 999e6 })).toEqual("00:00:00.999");
+    expect(formatTime.formatDuration({ sec: 1, nsec: 999e6 })).toEqual("00:00:01.999");
+    expect(formatTime.formatDuration({ sec: 1, nsec: 999999e3 })).toEqual("00:00:02.000");
+    expect(formatTime.formatDuration({ sec: 1, nsec: 999999999 })).toEqual("00:00:02.000");
     expect(formatTime.formatDuration({ sec: 3 * 60 * 60 + 2 * 60 + 1, nsec: 999e6 })).toEqual(
-      "3:02:01.999",
+      "03:02:01.999",
     );
     expect(formatTime.formatDuration({ sec: 3 * 60 * 60 + 59 * 60 + 59, nsec: 99e6 })).toEqual(
-      "3:59:59.099",
+      "03:59:59.099",
     );
-    expect(formatTime.formatDuration({ sec: -1, nsec: 0 })).toEqual("-0:00:01.000");
-    expect(formatTime.formatDuration({ sec: 0, nsec: -1000000 })).toEqual("-0:00:00.001");
+    expect(formatTime.formatDuration({ sec: -1, nsec: 0 })).toEqual("-00:00:01.000");
+    expect(formatTime.formatDuration({ sec: 0, nsec: -1000000 })).toEqual("-00:00:00.001");
   });
 });
 
@@ -152,5 +152,88 @@ describe("formatTime.getValidatedTimeAndMethodFromString", () => {
       time: { nsec: 0, sec: 1577914210 },
       method: "TOD",
     });
+  });
+});
+
+it("parses relative playback input in the selected mode without interpreting it as Unix seconds", () => {
+  expect(
+    formatTime.getValidatedTimeAndMethodFromString({
+      text: "14.605",
+      timeFormat: "REL",
+      playbackOrigin: { sec: 1700000000, nsec: 500000000 },
+    }),
+  ).toEqual({ time: { sec: 1700000015, nsec: 105000000 }, method: "REL" });
+  expect(
+    formatTime.getValidatedTimeAndMethodFromString({ text: "14.605", timeFormat: "REL" }),
+  ).toBeUndefined();
+});
+
+describe("formatTime.formatSourceTime", () => {
+  it.each([
+    { sec: 0, nsec: 0 },
+    { sec: 100, nsec: 123456789 },
+  ])("preserves simulation/source-relative time %o without a calendar date", (stamp) => {
+    expect(formatTime.formatSourceTime(stamp, "UTC")).toBe(
+      `${stamp.sec}.${String(stamp.nsec).padStart(9, "0")}`,
+    );
+  });
+  it("keeps calendar formatting for epoch-based timestamps", () => {
+    const stamp = { sec: 1700000000, nsec: 123000000 };
+    expect(formatTime.formatSourceTime(stamp, "UTC")).toBe(formatTime.format(stamp, "UTC"));
+  });
+});
+
+describe("formatTime integer-second cache", () => {
+  it("formats sub-second timestamps consistently within a cached second and across rollovers", () => {
+    expect(formatTime.format({ sec: 1700000000, nsec: 0 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.000 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 5_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.005 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 99_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.099 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 99_999_999 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.100 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 999_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:13:20.999 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 1_234_567_890 }, "UTC")).toBe(
+      "2023-11-14 10:13:21.234 PM UTC",
+    );
+    expect(formatTime.format({ sec: 1700000000, nsec: 5_000_000 }, "America/Los_Angeles")).toBe(
+      "2023-11-14 2:13:20.005 PM PST",
+    );
+    expect(formatTime.formatTime({ sec: 1700000000, nsec: 42_000_000 }, "Asia/Shanghai")).toBe(
+      "6:13:20.042 AM CST",
+    );
+  });
+
+  it("remains accurate across cache eviction beyond 64 distinct seconds", () => {
+    const baseSec = 1700000100;
+    for (let i = 0; i < 80; i++) {
+      const stamp = { sec: baseSec + i, nsec: (i % 10) * 100_000_000 };
+      const expected = `${formatTime.formatDate(stamp, "UTC")} ${formatTime.formatTime(stamp, "UTC")}`;
+      expect(formatTime.format(stamp, "UTC")).toBe(expected);
+    }
+    expect(formatTime.format({ sec: baseSec, nsec: 123_000_000 }, "UTC")).toBe(
+      "2023-11-14 10:15:00.123 PM UTC",
+    );
+  });
+
+  it("preserves negative timestamp error guards", () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(formatTime.formatDate({ sec: -1, nsec: 0 }, "UTC")).toBe("(invalid negative time)");
+      expect(formatTime.formatTime({ sec: 0, nsec: -1 }, "UTC")).toBe("(invalid negative time)");
+      expect(formatTime.format({ sec: -1, nsec: 0 }, "UTC")).toBe(
+        "(invalid negative time) (invalid negative time)",
+      );
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

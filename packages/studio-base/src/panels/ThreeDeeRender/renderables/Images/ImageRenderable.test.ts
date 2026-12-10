@@ -6,7 +6,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import race from "race-as-promised";
+import EventEmitter from "eventemitter3";
 import * as THREE from "three";
 
 import { PinholeCameraModel } from "@foxglove/den/image";
@@ -15,18 +15,17 @@ import {
   type RemoteVideoFrameReference,
   registerRemoteVideoFrameProvider,
 } from "@foxglove/studio-base/players/IterablePlayer/Mp4/RemoteVideoFrameRegistry";
+import { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
 
 import {
   type CompressedVideoFrameEvent,
   ImageRenderable,
   IMAGE_RENDERABLE_DEFAULT_SETTINGS,
-  ImageSetImageResult,
   ImageUserData,
 } from "./ImageRenderable";
 import type { AnyImage, CompressedVideo } from "./ImageTypes";
 import {
   AwaitTargetFrameResult,
-  DecodedVideoFrame,
   DecodeVideoFramesArgs,
   DecodeVideoFramesResult,
   WorkerImageDecoder,
@@ -49,7 +48,10 @@ class MockVideoFrame {
 }
 
 // Mocked dependencies
-const mockRenderer: IRenderer = {
+const emitter = new EventEmitter();
+const mockRenderer: IRenderer = Object.assign(emitter, {
+  currentTime: 1_000_000_000_000n,
+  isPlaybackStopped: jest.fn(() => false),
   queueAnimationFrame: jest.fn(),
   normalizeFrameId: jest.fn((id) => id),
   settings: {
@@ -60,11 +62,11 @@ const mockRenderer: IRenderer = {
       removeFromTopic: mockRemoveFromTopic,
     },
   },
-} as unknown as IRenderer;
+}) as unknown as IRenderer;
 
 const mockUserData: ImageUserData = {
   topic: "/test/image",
-  settings: { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS },
+  settings: { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS, visible: true },
   firstMessageTime: BigInt(0),
   cameraInfo: undefined,
   cameraModel: undefined,
@@ -127,9 +129,10 @@ function abortAwaitTargetFrame(): jest.Mock<
   Promise<AwaitTargetFrameResult>,
   [{ requestId: number }]
 > {
-  return jest.fn(
-    async ({ requestId }): Promise<AwaitTargetFrameResult> => ({ type: "Aborted", requestId }),
-  );
+  return jest.fn(async ({ requestId }): Promise<AwaitTargetFrameResult> => ({
+    type: "Aborted",
+    requestId,
+  }));
 }
 
 type TestDecodedImage = ImageBitmap | ImageData | VideoFrame;
@@ -137,7 +140,7 @@ type TestDecodedImage = ImageBitmap | ImageData | VideoFrame;
 function makeUserData(): ImageUserData {
   return {
     ...mockUserData,
-    settings: { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS },
+    settings: { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS, visible: true },
     texture: undefined,
     material: undefined,
     geometry: undefined,
@@ -191,58 +194,613 @@ class TestRemoteFrameRenderable extends ImageRenderable {
 }
 
 async function flushPromises(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let i = 0; i < 16; i++) {
+    await Promise.resolve();
+  }
 }
 
-function mockDateNow(start = 1_000): { advance: (ms: number) => void; restore: () => void } {
-  let now = start;
-  const spy = jest.spyOn(Date, "now").mockImplementation(() => now);
-  return {
-    advance: (ms: number) => {
-      now += ms;
-    },
-    restore: () => {
-      spy.mockRestore();
-    },
-  };
-}
-
-function makeDecodeVideoFrameMock(decodedFrames: Array<VideoFrame | undefined>) {
-  return jest.fn<Promise<DecodedVideoFrame | undefined>, [CompressedVideo, bigint]>(
-    async (frame, receiveTime): Promise<DecodedVideoFrame | undefined> => {
+function makeDecodeVideoFramesMock(decodedFrames: Array<VideoFrame | undefined>) {
+  return jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
+    async ({ frames, requestId }): Promise<DecodeVideoFramesResult> => {
       const decodedFrame = decodedFrames.shift();
       if (decodedFrame == undefined) {
-        return undefined;
+        return { type: "Timeout", requestId };
       }
+      const target = frames[frames.length - 1]!;
       return {
+        type: "TargetFrame",
+        requestId,
         frame: decodedFrame,
         originalTimestamp:
-          BigInt(frame.timestamp.sec) * 1_000_000_000n + BigInt(frame.timestamp.nsec),
-        receiveTime,
+          BigInt(target.frame.timestamp.sec) * 1_000_000_000n + BigInt(target.frame.timestamp.nsec),
+        receiveTime: target.receiveTime,
       };
     },
   );
 }
 
-describe("ImageRenderable", () => {
+function commit() {
+  emitter.emit("startFrame", mockRenderer.currentTime, mockRenderer);
+}
+
+describe("ImageRenderable candidate scheduling", () => {
   let originalVideoFrame: unknown;
-
   beforeAll(() => {
-    const globals = globalThis as unknown as { VideoFrame?: unknown };
-    originalVideoFrame = globals.VideoFrame;
-    globals.VideoFrame = MockVideoFrame;
+    originalVideoFrame = globalThis.VideoFrame;
+    (globalThis as unknown as { VideoFrame: unknown }).VideoFrame = MockVideoFrame;
   });
-
   afterAll(() => {
-    const globals = globalThis as unknown as { VideoFrame?: unknown };
-    globals.VideoFrame = originalVideoFrame;
+    (globalThis as unknown as { VideoFrame: unknown }).VideoFrame = originalVideoFrame;
   });
-
   beforeEach(() => {
+    mockRenderer.diagnostics = undefined;
     jest.clearAllMocks();
+    emitter.removeAllListeners();
+    mockRenderer.currentTime = 1_000_000_000_000n;
+    (mockRenderer.isPlaybackStopped as jest.Mock).mockReturnValue(false);
   });
 
+  it("stages decoded pixels and metadata until the same rAF commit", async () => {
+    const decoded = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([decoded]);
+    const pending = renderable.setImage(sampleImage, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 1 },
+    });
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    await pending;
+    expect(renderable.userData.image).toBeUndefined();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    commit();
+    expect(renderable.getDecodedImage()).toBe(decoded);
+    expect(renderable.userData.image).toBe(sampleImage);
+    expect(renderable.userData.receiveTime).toBe(1n);
+    expect(renderable.userData.messageTime).toBe(1n);
+    renderable.dispose();
+  });
+
+  it("lets a legal older active image display and decodes only the latest pending target", async () => {
+    let resolve!: (frame: VideoFrame) => void;
+    const firstFrame = new MockVideoFrame() as unknown as VideoFrame;
+    const lastFrame = new MockVideoFrame() as unknown as VideoFrame;
+    const active = new Promise<VideoFrame>((done) => {
+      resolve = done;
+    });
+    const renderable = new TestImageRenderable([active, lastFrame]);
+    const first = renderable.setImage(sampleImage, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 1 },
+    });
+    await flushPromises();
+    const skipped = renderable.setImage({ ...sampleImage }, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 2 },
+    });
+    const latest = renderable.setImage({ ...sampleImage }, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 3 },
+    });
+    await expect(skipped).resolves.toMatchObject({ ok: false, reason: "stale" });
+    resolve(firstFrame);
+    await first;
+    commit();
+    expect(renderable.userData.receiveTime).toBe(1n);
+    await latest;
+    commit();
+    expect(renderable.userData.receiveTime).toBe(3n);
+    expect((firstFrame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    renderable.dispose();
+  });
+
+  it("closes overwritten candidates and commits only the newest", async () => {
+    const first = new MockVideoFrame() as unknown as VideoFrame;
+    const second = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([first, second]);
+    await renderable.setImage(sampleImage);
+    await renderable.setImage({ ...sampleImage });
+    expect((first as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    commit();
+    expect(renderable.getDecodedImage()).toBe(second);
+    renderable.dispose();
+    expect((second as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("commits a backfilled frame when layer settings are enabled before Object3D visibility updates", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([frame]);
+    renderable.visible = false;
+    renderable.userData.settings.visible = true;
+    await renderable.setImage(sampleImage);
+    commit();
+    expect(renderable.getDecodedImage()).toBe(frame);
+    renderable.dispose();
+    expect((frame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains a hidden candidate for presentation after visibility returns", async () => {
+    const visibility = jest.spyOn(document, "visibilityState", "get");
+    visibility.mockReturnValue("hidden");
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([frame]);
+    await renderable.setImage(sampleImage);
+    commit();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    expect((frame as unknown as { close: jest.Mock }).close).not.toHaveBeenCalled();
+    visibility.mockReturnValue("visible");
+    commit();
+    expect(renderable.getDecodedImage()).toBe(frame);
+    renderable.dispose();
+    expect((frame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    visibility.mockRestore();
+  });
+
+  it("closes future candidates instead of displaying ahead of the head", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([frame]);
+    mockRenderer.currentTime = 0n;
+    await renderable.setImage(sampleImage, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 1 },
+    });
+    commit();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    expect((frame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not display backwards within a generation but permits a backwards seek", async () => {
+    const renderable = new TestImageRenderable(
+      Array.from({ length: 3 }, () => new MockVideoFrame() as unknown as VideoFrame),
+    );
+    await renderable.setImage(sampleImage, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 2 },
+    });
+    commit();
+    await renderable.setImage(sampleImage, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 1 },
+    });
+    commit();
+    expect(renderable.userData.receiveTime).toBe(2n);
+    renderable.resetForSeek();
+    await renderable.setImage(sampleImage, undefined, undefined, {
+      receiveTime: { sec: 0, nsec: 1 },
+    });
+    commit();
+    expect(renderable.userData.receiveTime).toBe(1n);
+    renderable.dispose();
+  });
+
+  it("keeps separate still-image coverage ranges across seek invalidation", async () => {
+    const session = new PlaybackDiagnostics();
+    mockRenderer.diagnostics = { session, panelId: "image" };
+    const renderable = new TestImageRenderable(
+      Array.from({ length: 3 }, () => new MockVideoFrame() as unknown as VideoFrame),
+    );
+    for (const sec of [10, 11, 60]) {
+      if (sec === 60) {
+        renderable.invalidateImage();
+      }
+      await renderable.setImage(sampleImage, undefined, undefined, {
+        receiveTime: { sec, nsec: 0 },
+      });
+      commit();
+    }
+    expect(session.topic(mockUserData.topic).coverage).toEqual([
+      { start: 10000000000n, end: 11000000000n },
+      { start: 60000000000n, end: 60000000000n },
+    ]);
+    renderable.dispose();
+  });
+
+  it("displays a still image with an invalid media stamp and measures its seek by receive time", async () => {
+    const session = new PlaybackDiagnostics();
+    mockRenderer.diagnostics = { session, panelId: "image" };
+    const renderable = new TestImageRenderable([new MockVideoFrame() as unknown as VideoFrame]);
+    const panel = session.panel("image", mockUserData.topic);
+    const target = { sec: 2, nsec: 0 };
+    panel.pending = { seek: { sequence: 1, started: performance.now(), target } };
+    mockRenderer.currentTime = 2000000000n;
+    const image = {
+      ...sampleImage,
+      header: { ...sampleImage.header, stamp: { sec: 1, nsec: 0.5 } },
+    };
+    await renderable.setImage(image, undefined, undefined, { receiveTime: target });
+    commit();
+    expect(renderable.userData.displayedFrameState?.image).toBe(image);
+    expect(panel.successes).toBe(1);
+    renderable.dispose();
+  });
+
+  it("does not use a settings-only redecode as the expected seek frame", async () => {
+    const session = new PlaybackDiagnostics();
+    mockRenderer.diagnostics = { session, panelId: "image" };
+    const renderable = new TestImageRenderable(
+      Array.from({ length: 3 }, () => new MockVideoFrame() as unknown as VideoFrame),
+    );
+    const panel = session.panel("image", mockUserData.topic);
+    const event = { receiveTime: { sec: 1, nsec: 0 } };
+    await renderable.setImage(sampleImage, undefined, undefined, event);
+    commit();
+    panel.pending = {
+      seek: { sequence: 1, started: performance.now(), target: { sec: 2, nsec: 0 } },
+    };
+    mockRenderer.currentTime = 2000000000n;
+    renderable.setSettings({ ...renderable.userData.settings, flatColor: "#ff0000" });
+    await flushPromises();
+    commit();
+    expect(panel.pending).toEqual({ seek: expect.anything() });
+    expect(panel.successes).toBe(0);
+    await renderable.setImage(sampleImage, undefined, undefined, event);
+    commit();
+    expect(panel.successes).toBe(1);
+    renderable.dispose();
+  });
+
+  it("clears the displayed frame only when its owning renderable is removed", async () => {
+    const session = new PlaybackDiagnostics();
+    mockRenderer.diagnostics = { session, panelId: "image" };
+    const make = () => new TestImageRenderable([new MockVideoFrame() as unknown as VideoFrame]);
+    const old = make();
+    const current = make();
+    await old.setImage(sampleImage);
+    commit();
+    await current.setImage(sampleImage);
+    commit();
+    const panel = session.panel("image", mockUserData.topic);
+    old.dispose();
+    expect(panel.displayedFrame).toBeDefined();
+    current.dispose();
+    expect(panel.displayedFrame).toBeUndefined();
+  });
+
+  it("deduplicates failed JPEG backfills by their original receive time", async () => {
+    const session = new PlaybackDiagnostics();
+    mockRenderer.diagnostics = { session, panelId: "image" };
+    const renderable = new TestImageRenderable([]);
+    for (const sec of [20n, 60n]) {
+      mockRenderer.currentTime = sec * 1000000000n;
+      renderable.invalidateImage();
+      await renderable.setImage(sampleImage, undefined, undefined, {
+        receiveTime: { sec: 10, nsec: 0 },
+      });
+    }
+    expect(console.error).toHaveBeenCalledTimes(2);
+    jest.mocked(console.error).mockClear();
+    const failures = session.topic(mockUserData.topic).findings.get("decodeError");
+    expect(Array.from(failures!.values())).toEqual([
+      expect.objectContaining({ start: 10000000000n, end: 10000000000n }),
+    ]);
+    renderable.dispose();
+  });
+
+  it("invalidates pending and active JPEG outputs on seek", async () => {
+    let resolve!: (frame: VideoFrame) => void;
+    const image = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([
+      new Promise((done) => {
+        resolve = done;
+      }),
+    ]);
+    const active = renderable.setImage(sampleImage);
+    await flushPromises();
+    const pending = renderable.setImage(sampleImage);
+    renderable.resetForSeek();
+    resolve(image);
+    await expect(active).resolves.toMatchObject({ ok: false, reason: "stale" });
+    await expect(pending).resolves.toMatchObject({ ok: false, reason: "stale" });
+    commit();
+    expect((image as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    renderable.dispose();
+  });
+
+  it("drops stopped JPEG pending instead of sequentially updating the tail", async () => {
+    let resolve!: (frame: VideoFrame) => void;
+    const image = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestImageRenderable([
+      new Promise((done) => {
+        resolve = done;
+      }),
+    ]);
+    const active = renderable.setImage(sampleImage);
+    await flushPromises();
+    const pending = renderable.setImage({ ...sampleImage });
+    (mockRenderer.isPlaybackStopped as jest.Mock).mockReturnValue(true);
+    commit();
+    await expect(pending).resolves.toMatchObject({ ok: false });
+    resolve(image);
+    await active;
+    commit();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    renderable.dispose();
+  });
+
+  it("maps an intermediate to its actual event and keeps metadata unchanged until rAF", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const first = videoFrameEvent(1n, 1, "key");
+    const last = videoFrameEvent(2n, 2, "delta");
+    const decodeVideoFrames = jest.fn(
+      async ({ requestId }: DecodeVideoFramesArgs): Promise<DecodeVideoFramesResult> => ({
+        type: "IntermediateFrame",
+        requestId,
+        frame,
+        receiveTime: 1n,
+        originalTimestamp: 1n,
+        batchIndex: 0,
+      }),
+    );
+    const awaitTargetFrame = abortAwaitTargetFrame();
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames,
+      awaitTargetFrame,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    const update = jest.fn();
+    const canDisplayFrame = jest.fn((event) => event === first);
+    await renderable.setCompressedVideoFrames([first, last], {
+      updateImageState: update,
+      retainLateTarget: false,
+      canDisplayFrame,
+    });
+    expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
+    expect(update).not.toHaveBeenCalled();
+    expect(canDisplayFrame).not.toHaveBeenCalled();
+    commit();
+    expect(canDisplayFrame).toHaveBeenCalledWith(first);
+    expect(update).toHaveBeenCalledWith(first);
+    expect(renderable.userData.receiveTime).toBe(1n);
+    expect(awaitTargetFrame).not.toHaveBeenCalled();
+    renderable.dispose();
+  });
+
+  it("duplicate video timestamps use the actual batch position", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const first = videoFrameEvent(1n, 1, "key");
+    const last = {
+      ...videoFrameEvent(1n, 1, "delta"),
+      message: { ...sampleVideo, frame_id: "last" },
+    };
+    const decodeVideoFrames = jest.fn(
+      async ({ requestId }: DecodeVideoFramesArgs): Promise<DecodeVideoFramesResult> => ({
+        type: "TargetFrame",
+        requestId,
+        frame,
+        receiveTime: 1n,
+        originalTimestamp: 1n,
+        batchIndex: 1,
+      }),
+    );
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    await renderable.setCompressedVideoFrames([first, last]);
+    commit();
+    expect(renderable.userData.image).toBe(last.message);
+    renderable.dispose();
+  });
+
+  it("a missing annotation match retains one candidate without blocking decoder completion", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const decodeVideoFrames = makeDecodeVideoFramesMock([frame]);
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    await expect(
+      renderable.setCompressedVideoFrames([videoFrameEvent(1n, 1, "key")], {
+        canDisplayFrame: () => false,
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    commit();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    expect((frame as unknown as { close: jest.Mock }).close).not.toHaveBeenCalled();
+    renderable.dispose();
+    expect((frame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds the last matched image and resumes on a delta when annotations catch up before rAF", async () => {
+    const first = new MockVideoFrame() as unknown as VideoFrame;
+    const unmatched = new MockVideoFrame() as unknown as VideoFrame;
+    const next = new MockVideoFrame() as unknown as VideoFrame;
+    const decodeVideoFrames = makeDecodeVideoFramesMock([first, unmatched, next]);
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    await renderable.setCompressedVideoFrames([videoFrameEvent(1n, 1, "key")]);
+    commit();
+    const updateImageState = jest.fn();
+    await expect(
+      renderable.setCompressedVideoFrames([videoFrameEvent(2n, 2, "delta")], {
+        canDisplayFrame: () => false,
+        updateImageState,
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    commit();
+    expect(renderable.getDecodedImage()).toBe(first);
+    expect(renderable.userData.receiveTime).toBe(1n);
+    expect(updateImageState).not.toHaveBeenCalled();
+    expect((unmatched as unknown as { close: jest.Mock }).close).not.toHaveBeenCalled();
+
+    const canDisplayFrame = jest.fn(() => false);
+    const target = videoFrameEvent(3n, 3, "delta");
+    await renderable.setCompressedVideoFrames([target], { canDisplayFrame, updateImageState });
+    expect((unmatched as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    expect(canDisplayFrame).not.toHaveBeenCalled();
+    canDisplayFrame.mockReturnValue(true);
+    commit();
+    expect(decodeVideoFrames).toHaveBeenCalledTimes(3);
+    expect(renderable.getDecodedImage()).toBe(next);
+    expect(renderable.userData.receiveTime).toBe(3n);
+    expect(updateImageState).toHaveBeenCalledTimes(1);
+    expect(updateImageState).toHaveBeenCalledWith(target);
+    renderable.dispose();
+  });
+
+  it("commits a retained candidate after an annotation-only tick while stopped without decoding again", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const decodeVideoFrames = makeDecodeVideoFramesMock([frame]);
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    const canDisplayFrame = jest.fn(() => false);
+    const updateImageState = jest.fn();
+    const event = videoFrameEvent(1n, 1, "key");
+    await renderable.setCompressedVideoFrames([event], { canDisplayFrame, updateImageState });
+    const queued = (mockRenderer.queueAnimationFrame as jest.Mock).mock.calls.length;
+    commit();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    expect((frame as unknown as { close: jest.Mock }).close).not.toHaveBeenCalled();
+    expect(mockRenderer.queueAnimationFrame).toHaveBeenCalledTimes(queued);
+    mockRenderer.isPlaybackStopped = jest.fn(() => true);
+    canDisplayFrame.mockReturnValue(true);
+    commit();
+    commit();
+    expect(renderable.getDecodedImage()).toBe(frame);
+    expect(updateImageState).toHaveBeenCalledTimes(1);
+    expect(updateImageState).toHaveBeenCalledWith(event);
+    expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
+    renderable.dispose();
+    expect((frame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes an annotation-blocked candidate when a seek invalidates it", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames: makeDecodeVideoFramesMock([frame]),
+      resetVideoDecoder: jest.fn(async () => {}),
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    const canDisplayFrame = jest.fn(() => false);
+    await renderable.setCompressedVideoFrames([videoFrameEvent(1n, 1, "key")], { canDisplayFrame });
+    commit();
+    renderable.resetForSeek();
+    canDisplayFrame.mockReturnValue(true);
+    commit();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    expect((frame as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    renderable.dispose();
+  });
+
+  it("playback timeouts keep the last image and do not request a late target", async () => {
+    const frame = new MockVideoFrame() as unknown as VideoFrame;
+    const awaitTargetFrame = abortAwaitTargetFrame();
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames: makeDecodeVideoFramesMock([frame, undefined]),
+      awaitTargetFrame,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    await renderable.setCompressedVideoFrames([videoFrameEvent(1n, 1, "key")]);
+    commit();
+    await expect(
+      renderable.setCompressedVideoFrames([videoFrameEvent(2n, 2, "delta")]),
+    ).resolves.toMatchObject({ ok: false, reason: "timeout" });
+    commit();
+    expect(renderable.getDecodedImage()).toBe(frame);
+    expect(awaitTargetFrame).not.toHaveBeenCalled();
+    renderable.dispose();
+  });
+
+  it.each([100, 2000])(
+    "keeps one late correction with a %i ms deadline without holding the current batch",
+    async (anyFrameTimeoutMs) => {
+      const session = new PlaybackDiagnostics();
+      mockRenderer.diagnostics = { session, panelId: "image" };
+      const panel = session.panel("image", mockUserData.topic);
+      let resolve!: (result: AwaitTargetFrameResult) => void;
+      const late = new MockVideoFrame() as unknown as VideoFrame;
+      const target = videoFrameEvent(1n, 1, "key");
+      const awaitTargetFrame = jest.fn(
+        async () =>
+          await new Promise<AwaitTargetFrameResult>((done) => {
+            resolve = done;
+          }),
+      );
+      const renderable = new TestVideoBatchRenderable({
+        decodeVideoFrames: makeDecodeVideoFramesMock([undefined]),
+        awaitTargetFrame,
+        terminate: jest.fn(),
+      } as unknown as WorkerImageDecoder);
+      await expect(
+        renderable.setCompressedVideoFrames([target], {
+          retainLateTarget: true,
+          anyFrameTimeoutMs,
+        }),
+      ).resolves.toMatchObject({ reason: "timeout" });
+      expect(awaitTargetFrame).toHaveBeenCalledWith({ requestId: 1, timeoutMs: anyFrameTimeoutMs });
+      expect(panel.decodeMs).toBeUndefined();
+      resolve({
+        type: "TargetFrame",
+        requestId: 1,
+        frame: late,
+        receiveTime: 1n,
+        originalTimestamp: 1n,
+      });
+      await flushPromises();
+      expect(renderable.getDecodedImage()).toBeUndefined();
+      commit();
+      expect(renderable.getDecodedImage()).toBe(late);
+      expect(panel.decodeMs).toBeGreaterThanOrEqual(0);
+      renderable.dispose();
+    },
+  );
+
+  it("closes a seek late correction after generation invalidation", async () => {
+    let resolve!: (result: AwaitTargetFrameResult) => void;
+    const late = new MockVideoFrame() as unknown as VideoFrame;
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames: makeDecodeVideoFramesMock([undefined]),
+      awaitTargetFrame: async () =>
+        await new Promise<AwaitTargetFrameResult>((done) => {
+          resolve = done;
+        }),
+      resetVideoDecoder: jest.fn(async () => {}),
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    await renderable.setCompressedVideoFrames([videoFrameEvent(1n, 1, "key")], {
+      retainLateTarget: true,
+    });
+    renderable.resetForSeek();
+    resolve({
+      type: "TargetFrame",
+      requestId: 1,
+      frame: late,
+      receiveTime: 1n,
+      originalTimestamp: 1n,
+    });
+    await flushPromises();
+    commit();
+    expect((late as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    renderable.dispose();
+  });
+  it("cancels a seek late target and closes a reply racing that cancellation", async () => {
+    let resolve!: (result: AwaitTargetFrameResult) => void;
+    const late = new MockVideoFrame() as unknown as VideoFrame;
+    const cancelTargetFrame = jest.fn(async () => {});
+    const renderable = new TestVideoBatchRenderable({
+      decodeVideoFrames: makeDecodeVideoFramesMock([undefined]),
+      awaitTargetFrame: async () =>
+        await new Promise<AwaitTargetFrameResult>((done) => {
+          resolve = done;
+        }),
+      cancelTargetFrame,
+      terminate: jest.fn(),
+    } as unknown as WorkerImageDecoder);
+    await renderable.setCompressedVideoFrames([videoFrameEvent(1n, 1, "key")], {
+      retainLateTarget: true,
+    });
+    renderable.cancelLateTargetFrame();
+    expect(cancelTargetFrame).toHaveBeenCalledWith(1);
+    resolve({
+      type: "TargetFrame",
+      requestId: 1,
+      frame: late,
+      receiveTime: 1n,
+      originalTimestamp: 1n,
+    });
+    await flushPromises();
+    commit();
+    expect((late as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+    renderable.dispose();
+  });
   it("should instantiate and set settings", () => {
     const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, { ...mockUserData });
     expect(renderable).toBeInstanceOf(ImageRenderable);
@@ -252,98 +810,45 @@ describe("ImageRenderable", () => {
     expect(renderable.userData.settings.distance).toBe(2);
   });
 
-  it("should set and decode image", async () => {
-    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, { ...mockUserData });
-    void renderable.setImage(sampleImage);
-    expect(renderable.userData.image).toBe(sampleImage);
-    expect(renderable.getDecodedImage()).toBe(undefined);
-
-    // @ts-expect-error decodeImage is protected, but ok to use on tests
-    await renderable.decodeImage(renderable.userData.image!, 100);
-    expect(renderable.getDecodedImage()).toBeInstanceOf(ImageBitmap);
-  });
-
-  it("applies MP4 rotation metadata before rendering a remote frame", async () => {
-    const originalOffscreenCanvas = globalThis.OffscreenCanvas;
+  it("preserves native pixels for a calibrated projection and supplies a stable consumer id", async () => {
     const frame = new MockVideoFrame(1920, 1080) as unknown as VideoFrame;
-    const bitmap = { width: 1080, height: 1920, close: jest.fn() } as unknown as ImageBitmap;
-    const context = {
-      drawImage: jest.fn(),
-      rotate: jest.fn(),
-      translate: jest.fn(),
-    };
-    const transferToImageBitmap = jest.fn(() => bitmap);
-    const canvases: Array<{ width: number; height: number }> = [];
-
-    class MockOffscreenCanvas {
-      public constructor(
-        public readonly width: number,
-        public readonly height: number,
-      ) {
-        canvases.push(this);
-      }
-
-      public getContext() {
-        return context;
-      }
-
-      public transferToImageBitmap() {
-        return transferToImageBitmap();
-      }
-    }
-
-    Object.defineProperty(globalThis, "OffscreenCanvas", {
-      configurable: true,
-      value: MockOffscreenCanvas,
-      writable: true,
-    });
-
     const reference: RemoteVideoFrameReference = {
       timestamp: { sec: 1, nsec: 0 },
-      duration: { sec: 0, nsec: 100_000_000 },
-      frame_id: "",
-      provider_id: "rotation-provider",
+      duration: { sec: 0, nsec: 1 },
+      frame_id: "camera",
+      provider_id: "calibrated-mp4",
       rotation: 90,
     };
     const provider = { getFrame: jest.fn(async () => frame) };
     const unregister = registerRemoteVideoFrameProvider(reference.provider_id, provider);
-
     try {
       const renderable = new TestRemoteFrameRenderable();
-      await expect(renderable.decodeRemoteFrame(reference)).resolves.toBe(bitmap);
-      expect(provider.getFrame).toHaveBeenCalledWith(
-        reference.timestamp,
-        expect.stringMatching(/^image-renderable-/),
-      );
-      expect(canvases).toEqual([{ width: 1080, height: 1920 }]);
-      expect(context.translate).toHaveBeenCalledWith(540, 960);
-      expect(context.rotate).toHaveBeenCalledWith(Math.PI / 2);
-      expect(context.drawImage).toHaveBeenCalledWith(frame, -960, -540, 1920, 1080);
-      expect(transferToImageBitmap).toHaveBeenCalledTimes(1);
-      expect((frame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
+      await expect(renderable.decodeRemoteFrame(reference)).resolves.toBe(frame);
+      await expect(renderable.decodeRemoteFrame(reference)).resolves.toBe(frame);
+      const otherRenderable = new TestRemoteFrameRenderable();
+      await expect(otherRenderable.decodeRemoteFrame(reference)).resolves.toBe(frame);
+      expect(provider.getFrame.mock.calls).toEqual([
+        [reference.timestamp, `image-renderable-${renderable.id}`],
+        [reference.timestamp, `image-renderable-${renderable.id}`],
+        [reference.timestamp, `image-renderable-${otherRenderable.id}`],
+      ]);
+      expect(otherRenderable.id).not.toBe(renderable.id);
     } finally {
       unregister();
-      Object.defineProperty(globalThis, "OffscreenCanvas", {
-        configurable: true,
-        value: originalOffscreenCanvas,
-        writable: true,
-      });
     }
   });
 
-  it("should dispose resources", () => {
-    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, { ...mockUserData });
-    renderable.userData.texture = new THREE.Texture();
-    renderable.userData.material = new THREE.ShaderMaterial();
-    renderable.userData.geometry = new THREE.PlaneGeometry();
+  it("does not start a new compressed video decode when display settings change", () => {
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, makeUserData());
+    renderable.userData.image = sampleVideo;
+    const setImage = jest.spyOn(renderable, "setImage").mockResolvedValue({ ok: true });
 
-    // @ts-expect-error isDisposed is protected, but ok to use on tests
-    expect(renderable.isDisposed()).toBe(false);
+    renderable.setSettings({
+      ...renderable.userData.settings,
+      flatColor: "#ff0000",
+    });
 
-    renderable.dispose();
-
-    // @ts-expect-error isDisposed is protected, but ok to use on tests
-    expect(renderable.isDisposed()).toBe(true);
+    expect(setImage).not.toHaveBeenCalled();
   });
 
   it("should set a new brightness value", () => {
@@ -370,17 +875,17 @@ describe("ImageRenderable", () => {
     expect(renderable.userData.settings.contrast).toBe(newContrastValue);
   });
 
-  it("should set camera model", () => {
-    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, { ...mockUserData });
+  it("anchors the label at the projected image center until the mesh is removed", () => {
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, makeUserData());
     const model = new PinholeCameraModel({
       width: 100,
       height: 100,
       binning_x: 0,
       binning_y: 0,
-      D: [1, 2, 3, 4, 5, 6, 7, 8],
+      D: [],
       distortion_model: "",
-      K: [],
-      P: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      K: [100, 0, 50, 0, 100, 50, 0, 0, 1],
+      P: [100, 0, 50, 0, 0, 100, 50, 0, 0, 0, 1, 0],
       R: [],
       roi: {
         x_offset: 0,
@@ -392,1437 +897,24 @@ describe("ImageRenderable", () => {
     });
     renderable.setCameraModel(model);
     expect(renderable.userData.cameraModel).toBe(model);
-  });
-
-  it("should update texture and queue render for a new video frame", async () => {
-    const time = mockDateNow();
-    try {
-      const frame = new MockVideoFrame() as unknown as VideoFrame;
-      const onDecoded = jest.fn();
-      const renderable = new TestImageRenderable([frame]);
-
-      void renderable.setImage(sampleVideo, undefined, onDecoded);
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(frame);
-      expect(renderable.userData.texture?.image).toBe(frame);
-      expect(mockRenderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-      expect(onDecoded).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
+    renderable.userData.texture = new THREE.Texture();
+    renderable.position.set(1, 2, 3);
+    renderable.rotation.y = Math.PI / 2;
+    const anchor = new THREE.Vector3();
+    for (const distance of [10, 2]) {
+      renderable.setSettings({ ...renderable.userData.settings, distance });
+      renderable.update();
+      expect(renderable.getLabelWorldPosition(anchor)).toBe(anchor);
+      expect(anchor.x).toBeCloseTo(1 + distance - 0.001);
+      expect(anchor.y).toBeCloseTo(2);
+      expect(anchor.z).toBeCloseTo(3);
     }
-  });
 
-  it("should skip texture update and render when video decode reuses the current frame", async () => {
-    const time = mockDateNow();
-    try {
-      const frame = new MockVideoFrame() as unknown as VideoFrame;
-      const onDecoded = jest.fn();
-      const renderable = new TestImageRenderable([frame, frame]);
-
-      void renderable.setImage(sampleVideo, undefined, onDecoded);
-      await flushPromises();
-
-      time.advance(20);
-      jest.clearAllMocks();
-      void renderable.setImage(
-        { ...sampleVideo, timestamp: { sec: 0, nsec: 2 } },
-        undefined,
-        onDecoded,
-      );
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(frame);
-      expect(renderable.userData.texture?.image).toBe(frame);
-      expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-      expect(onDecoded).not.toHaveBeenCalled();
-      expect((frame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("should reject an older decoded frame after a newer decode reuses the current frame", async () => {
-    const time = mockDateNow();
-    try {
-      const frame = new MockVideoFrame() as unknown as VideoFrame;
-      const staleFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveStaleFrame!: (value: TestDecodedImage) => void;
-      const staleFramePromise = new Promise<TestDecodedImage>((resolve) => {
-        resolveStaleFrame = resolve;
-      });
-      const renderable = new TestImageRenderable([frame, staleFramePromise, frame]);
-
-      void renderable.setImage(sampleVideo);
-      await flushPromises();
-
-      time.advance(20);
-      jest.clearAllMocks();
-      void renderable.setImage({ ...sampleVideo, timestamp: { sec: 0, nsec: 2 } });
-
-      time.advance(20);
-      void renderable.setImage({ ...sampleVideo, timestamp: { sec: 0, nsec: 3 } });
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(frame);
-      expect(renderable.userData.texture?.image).toBe(frame);
-      expect(renderable.userData.messageTime).toBe(3n);
-
-      resolveStaleFrame(staleFrame);
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(frame);
-      expect(renderable.userData.texture?.image).toBe(frame);
-      expect((staleFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("should close the previous video frame once when replacing it", async () => {
-    const time = mockDateNow();
-    try {
-      const frame1 = new MockVideoFrame() as unknown as VideoFrame;
-      const frame2 = new MockVideoFrame() as unknown as VideoFrame;
-      const renderable = new TestImageRenderable([frame1, frame2]);
-
-      void renderable.setImage(sampleVideo);
-      await flushPromises();
-
-      time.advance(20);
-      void renderable.setImage({ ...sampleVideo, timestamp: { sec: 0, nsec: 2 } });
-      await flushPromises();
-
-      expect(renderable.userData.texture?.image).toBe(frame2);
-      expect((frame1 as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect((frame2 as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("flushes the newest decoded frame after the render throttle window", async () => {
-    jest.useFakeTimers();
-    const time = mockDateNow();
-    try {
-      const frame1 = new MockVideoFrame() as unknown as VideoFrame;
-      const frame2 = new MockVideoFrame() as unknown as VideoFrame;
-      const onDecoded = jest.fn();
-      const renderable = new TestImageRenderable([frame1, frame2]);
-
-      void renderable.setImage(sampleVideo, undefined, onDecoded);
-      await flushPromises();
-
-      time.advance(1);
-      jest.clearAllMocks();
-      void renderable.setImage(
-        { ...sampleVideo, timestamp: { sec: 0, nsec: 2 } },
-        undefined,
-        onDecoded,
-      );
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(frame1);
-      expect(renderable.userData.texture?.image).toBe(frame1);
-      expect((frame2 as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-      expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-
-      time.advance(15);
-      jest.advanceTimersByTime(15);
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(frame2);
-      expect(renderable.userData.texture?.image).toBe(frame2);
-      expect((frame1 as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect((frame2 as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-      expect(mockRenderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-      expect(onDecoded).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
-      jest.useRealTimers();
-    }
-  });
-
-  it("closes the replaced pending decoded frame", async () => {
-    jest.useFakeTimers();
-    const time = mockDateNow();
-    try {
-      const frame1 = new MockVideoFrame() as unknown as VideoFrame;
-      const pendingFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const newestFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const renderable = new TestImageRenderable([frame1, pendingFrame, newestFrame]);
-
-      void renderable.setImage(sampleVideo);
-      await flushPromises();
-
-      time.advance(1);
-      void renderable.setImage({ ...sampleVideo, timestamp: { sec: 0, nsec: 2 } });
-      await flushPromises();
-
-      time.advance(1);
-      void renderable.setImage({ ...sampleVideo, timestamp: { sec: 0, nsec: 3 } });
-      await flushPromises();
-
-      expect((pendingFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-
-      time.advance(15);
-      jest.advanceTimersByTime(15);
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(newestFrame);
-      expect((newestFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-      jest.useRealTimers();
-    }
-  });
-
-  it("uses a custom display interval for compressed playback frames", async () => {
-    jest.useFakeTimers();
-    const time = mockDateNow();
-    try {
-      const firstFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const pendingFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const newestFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const firstEvent = videoFrameEvent(0n, 1, "key");
-      const pendingEvent = videoFrameEvent(10n, 2, "delta");
-      const newestEvent = videoFrameEvent(20n, 3, "delta");
-      const updateImageState = jest.fn();
-      const decodeVideoFrame = makeDecodeVideoFrameMock([firstFrame, pendingFrame, newestFrame]);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-
-      await expect(
-        renderable.setCompressedVideoFrames([firstEvent], {
-          minDisplayIntervalMs: 33,
-          updateImageState,
-        }),
-      ).resolves.toMatchObject({ ok: true, decodedFrame: firstEvent });
-
-      time.advance(1);
-      jest.clearAllMocks();
-      const pendingResult = renderable.setCompressedVideoFrames([pendingEvent], {
-        minDisplayIntervalMs: 33,
-        updateImageState,
-      });
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(firstFrame);
-      expect(updateImageState).not.toHaveBeenCalled();
-
-      time.advance(1);
-      const newestResult = renderable.setCompressedVideoFrames([newestEvent], {
-        minDisplayIntervalMs: 33,
-        updateImageState,
-      });
-      await flushPromises();
-
-      await expect(pendingResult).resolves.toEqual({ ok: false, reason: "failed" });
-      expect((pendingFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect(updateImageState).not.toHaveBeenCalled();
-
-      time.advance(15);
-      jest.advanceTimersByTime(15);
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(firstFrame);
-      expect(updateImageState).not.toHaveBeenCalled();
-
-      time.advance(17);
-      jest.advanceTimersByTime(17);
-      await flushPromises();
-
-      await expect(newestResult).resolves.toMatchObject({ ok: true, decodedFrame: newestEvent });
-      expect(renderable.getDecodedImage()).toBe(newestFrame);
-      expect((newestFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-      expect(updateImageState).toHaveBeenCalledTimes(1);
-      expect(updateImageState).toHaveBeenCalledWith(newestEvent);
-      expect(mockRenderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
-      jest.useRealTimers();
-    }
-  });
-
-  it("keeps the default compressed playback display interval when no override is provided", async () => {
-    jest.useFakeTimers();
-    const time = mockDateNow();
-    try {
-      const firstFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const secondFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const firstEvent = videoFrameEvent(0n, 1, "key");
-      const secondEvent = videoFrameEvent(10n, 2, "delta");
-      const decodeVideoFrame = makeDecodeVideoFrameMock([firstFrame, secondFrame]);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-
-      await expect(renderable.setCompressedVideoFrames([firstEvent])).resolves.toMatchObject({
-        ok: true,
-      });
-
-      time.advance(1);
-      jest.clearAllMocks();
-      const secondResult = renderable.setCompressedVideoFrames([secondEvent]);
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(firstFrame);
-      expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-
-      time.advance(15);
-      jest.advanceTimersByTime(15);
-      await flushPromises();
-
-      await expect(secondResult).resolves.toMatchObject({ ok: true });
-      expect(renderable.getDecodedImage()).toBe(secondFrame);
-      expect(mockRenderer.queueAnimationFrame).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
-      jest.useRealTimers();
-    }
-  });
-
-  it("displays an in-flight playback frame after a newer playback message arrives", async () => {
-    const time = mockDateNow();
-    try {
-      const decodedFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveFirstDecode: ((result: DecodedVideoFrame | undefined) => void) | undefined;
-      const firstDecodePromise = new Promise<DecodedVideoFrame | undefined>((resolve) => {
-        resolveFirstDecode = resolve;
-      });
-      const decodeVideoFrame = jest
-        .fn<Promise<DecodedVideoFrame | undefined>, [CompressedVideo, bigint]>()
-        .mockImplementationOnce(async () => await firstDecodePromise)
-        .mockResolvedValueOnce(undefined);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const firstEvent = videoFrameEvent(10n, 1, "key");
-      const secondEvent = videoFrameEvent(20n, 2, "delta");
-      const updateImageState = jest.fn();
-
-      const firstResult = renderable.setCompressedVideoFrames([firstEvent], { updateImageState });
-      await flushPromises();
-
-      time.advance(1);
-      const secondResult = renderable.setCompressedVideoFrames([secondEvent], { updateImageState });
-      await flushPromises();
-
-      await expect(secondResult).resolves.toEqual<ImageSetImageResult>({
-        ok: false,
-        reason: "failed",
-      });
-
-      time.advance(20);
-      if (resolveFirstDecode == undefined) {
-        throw new Error("Expected pending playback decode");
-      }
-      resolveFirstDecode({ frame: decodedFrame, originalTimestamp: 1n, receiveTime: 10n });
-      await flushPromises();
-
-      await expect(firstResult).resolves.toMatchObject({ ok: true, decodedFrame: firstEvent });
-      expect(renderable.getDecodedImage()).toBe(decodedFrame);
-      expect((decodedFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-      expect(updateImageState).toHaveBeenCalledTimes(1);
-      expect(updateImageState).toHaveBeenCalledWith(firstEvent);
-      expect(renderable.userData.displayedFrameState).toEqual({
-        image: firstEvent.message,
-        receiveTime: 10n,
-      });
-      expect(renderable.userData.latestMessageState).toEqual({
-        image: secondEvent.message,
-        receiveTime: 20n,
-      });
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("does not make an in-flight playback frame stale when a newer message reuses the current frame", async () => {
-    const time = mockDateNow();
-    try {
-      const initialFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const delayedFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveDelayedDecode: ((result: DecodedVideoFrame | undefined) => void) | undefined;
-      const delayedDecodePromise = new Promise<DecodedVideoFrame | undefined>((resolve) => {
-        resolveDelayedDecode = resolve;
-      });
-      const decodeVideoFrame = jest
-        .fn<Promise<DecodedVideoFrame | undefined>, [CompressedVideo, bigint]>()
-        .mockResolvedValueOnce({ frame: initialFrame, originalTimestamp: 1n, receiveTime: 10n })
-        .mockImplementationOnce(async () => await delayedDecodePromise)
-        .mockResolvedValueOnce(undefined);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const initialEvent = videoFrameEvent(10n, 1, "key");
-      const delayedEvent = videoFrameEvent(20n, 2, "delta");
-      const latestEvent = videoFrameEvent(30n, 3, "delta");
-      const updateImageState = jest.fn();
-
-      await expect(
-        renderable.setCompressedVideoFrames([initialEvent], { updateImageState }),
-      ).resolves.toMatchObject({ ok: true, decodedFrame: initialEvent });
-      updateImageState.mockClear();
-
-      time.advance(20);
-      const delayedResult = renderable.setCompressedVideoFrames([delayedEvent], {
-        updateImageState,
-      });
-      await flushPromises();
-
-      time.advance(1);
-      await expect(
-        renderable.setCompressedVideoFrames([latestEvent], { updateImageState }),
-      ).resolves.toEqual<ImageSetImageResult>({ ok: true });
-      expect(renderable.getDecodedImage()).toBe(initialFrame);
-      expect(updateImageState).not.toHaveBeenCalled();
-
-      time.advance(20);
-      if (resolveDelayedDecode == undefined) {
-        throw new Error("Expected delayed playback decode");
-      }
-      resolveDelayedDecode({ frame: delayedFrame, originalTimestamp: 2n, receiveTime: 20n });
-      await flushPromises();
-
-      await expect(delayedResult).resolves.toMatchObject({ ok: true, decodedFrame: delayedEvent });
-      expect(renderable.getDecodedImage()).toBe(delayedFrame);
-      expect((delayedFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-      expect(updateImageState).toHaveBeenCalledTimes(1);
-      expect(updateImageState).toHaveBeenCalledWith(delayedEvent);
-      expect(renderable.userData.latestMessageState).toEqual({
-        image: latestEvent.message,
-        receiveTime: 30n,
-      });
-      expect(renderable.userData.displayedFrameState).toEqual({
-        image: delayedEvent.message,
-        receiveTime: 20n,
-      });
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("closes pending decoded frame and cancels its timer on dispose", async () => {
-    jest.useFakeTimers();
-    const time = mockDateNow();
-    try {
-      const frame1 = new MockVideoFrame() as unknown as VideoFrame;
-      const pendingFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const renderable = new TestImageRenderable([frame1, pendingFrame]);
-
-      void renderable.setImage(sampleVideo);
-      await flushPromises();
-
-      time.advance(1);
-      jest.clearAllMocks();
-      void renderable.setImage({ ...sampleVideo, timestamp: { sec: 0, nsec: 2 } });
-      await flushPromises();
-
-      renderable.dispose();
-      expect((pendingFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-
-      time.advance(15);
-      jest.advanceTimersByTime(15);
-      await flushPromises();
-
-      expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-      jest.useRealTimers();
-    }
-  });
-
-  it("should not close the same video frame twice on dispose", async () => {
-    const time = mockDateNow();
-    try {
-      const frame = new MockVideoFrame() as unknown as VideoFrame;
-      const renderable = new TestImageRenderable([frame]);
-
-      void renderable.setImage(sampleVideo);
-      await flushPromises();
-      renderable.dispose();
-
-      expect((frame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("submits compressed playback frames one at a time without exact batch replay", async () => {
-    const time = mockDateNow();
-    try {
-      const keyFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const deltaFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const decodeVideoFrame = makeDecodeVideoFrameMock([keyFrame, deltaFrame]);
-      const decodeVideoFrames = jest.fn();
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames,
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      const delta = videoFrameEvent(20n, 2, "delta");
-
-      await expect(renderable.setCompressedVideoFrames([keyframe])).resolves.toMatchObject({
-        ok: true,
-        decodedFrame: keyframe,
-      });
-      time.advance(20);
-      await expect(renderable.setCompressedVideoFrames([delta])).resolves.toMatchObject({
-        ok: true,
-        decodedFrame: delta,
-      });
-
-      expect(decodeVideoFrame).toHaveBeenCalledTimes(2);
-      expect(decodeVideoFrame.mock.calls.map((call) => call[1])).toEqual([10n, 20n]);
-      expect(decodeVideoFrames).not.toHaveBeenCalled();
-      expect(renderable.getDecodedImage()).toBe(deltaFrame);
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("decodes explicit compressed video frame batches with one worker call", async () => {
-    const time = mockDateNow();
-    try {
-      const frame = new MockVideoFrame() as unknown as VideoFrame;
-      const decodeVideoFrames = jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-        async ({ requestId }) => ({
-          type: "TargetFrame",
-          requestId,
-          frame,
-          originalTimestamp: 2n,
-          receiveTime: 20n,
-        }),
-      );
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      const delta = videoFrameEvent(20n, 2, "delta");
-      const updateImageState = jest.fn();
-
-      await expect(
-        renderable.setCompressedVideoFrames([keyframe, delta], {
-          decodeMode: "exact",
-          updateImageState,
-        }),
-      ).resolves.toMatchObject({ ok: true, decodedFrame: delta });
-
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
-      expect(decodeVideoFrames.mock.calls[0]![0].frames.map((entry) => entry.receiveTime)).toEqual([
-        10n,
-        20n,
-      ]);
-      expect(renderable.getDecodedImage()).toBe(frame);
-      expect(renderable.userData.image).toBe(delta.message);
-      expect(updateImageState).toHaveBeenCalledTimes(1);
-      expect(updateImageState).toHaveBeenCalledWith(delta);
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("keeps received playback metadata separate from the displayed decoded frame", async () => {
-    const time = mockDateNow();
-    try {
-      const keyDecodedFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const decodeVideoFrame = makeDecodeVideoFrameMock([keyDecodedFrame, undefined]);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      const delta = videoFrameEvent(20n, 2, "delta");
-      const updateImageState = jest.fn();
-
-      await expect(
-        renderable.setCompressedVideoFrames([keyframe], { updateImageState }),
-      ).resolves.toMatchObject({ ok: true, decodedFrame: keyframe });
-      expect(renderable.userData.latestMessageState).toEqual({
-        image: keyframe.message,
-        receiveTime: 10n,
-      });
-      expect(renderable.userData.displayedFrameState).toEqual({
-        image: keyframe.message,
-        receiveTime: 10n,
-      });
-
-      time.advance(20);
-      updateImageState.mockClear();
-      await expect(
-        renderable.setCompressedVideoFrames([delta], { updateImageState }),
-      ).resolves.toEqual<ImageSetImageResult>({ ok: true });
-
-      expect(decodeVideoFrame).toHaveBeenCalledTimes(2);
-      expect(renderable.getDecodedImage()).toBe(keyDecodedFrame);
-      expect(renderable.userData.image).toBe(keyframe.message);
-      expect(renderable.userData.receiveTime).toBe(10n);
-      expect(renderable.userData.latestMessageState).toEqual({
-        image: delta.message,
-        receiveTime: 20n,
-      });
-      expect(renderable.userData.displayedFrameState).toEqual({
-        image: keyframe.message,
-        receiveTime: 10n,
-      });
-      expect(updateImageState).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("keeps playback metadata for delayed decoded frames beyond the former cache window", async () => {
-    const time = mockDateNow();
-    try {
-      const decodedFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const events = Array.from({ length: 130 }, (_value, index) =>
-        videoFrameEvent(BigInt(index + 1) * 10n, index + 1, index === 0 ? "key" : "delta"),
-      );
-      const firstEvent = events[0];
-      const lastEvent = events[events.length - 1];
-      if (firstEvent == undefined || lastEvent == undefined) {
-        throw new Error("Expected delayed playback events");
-      }
-      let decodeCount = 0;
-      const decodeVideoFrame = jest.fn<
-        Promise<DecodedVideoFrame | undefined>,
-        [CompressedVideo, bigint]
-      >(async (): Promise<DecodedVideoFrame | undefined> => {
-        decodeCount++;
-        if (decodeCount !== events.length) {
-          return undefined;
-        }
-        return { frame: decodedFrame, originalTimestamp: 1n, receiveTime: 10n };
-      });
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const updateImageState = jest.fn();
-
-      for (const event of events.slice(0, -1)) {
-        await expect(
-          renderable.setCompressedVideoFrames([event], { updateImageState }),
-        ).resolves.toEqual<ImageSetImageResult>({ ok: false, reason: "failed" });
-        time.advance(20);
-      }
-
-      await expect(
-        renderable.setCompressedVideoFrames([lastEvent], { updateImageState }),
-      ).resolves.toMatchObject({ ok: true, decodedFrame: firstEvent });
-
-      expect(renderable.getDecodedImage()).toBe(decodedFrame);
-      expect(updateImageState).toHaveBeenCalledTimes(1);
-      expect(updateImageState).toHaveBeenCalledWith(firstEvent);
-      expect(renderable.userData.displayedFrameState).toEqual({
-        image: firstEvent.message,
-        receiveTime: 10n,
-      });
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("bounds playback metadata retained for undecoded compressed video frames", async () => {
-    const time = mockDateNow();
-    try {
-      const decodedFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const events = Array.from({ length: 520 }, (_value, index) =>
-        videoFrameEvent(BigInt(index + 1) * 10n, index + 1, index === 0 ? "key" : "delta"),
-      );
-      const firstEvent = events[0];
-      const lastEvent = events[events.length - 1];
-      if (firstEvent == undefined || lastEvent == undefined) {
-        throw new Error("Expected playback events");
-      }
-      let decodeCount = 0;
-      const decodeVideoFrame = jest.fn<
-        Promise<DecodedVideoFrame | undefined>,
-        [CompressedVideo, bigint]
-      >(async (): Promise<DecodedVideoFrame | undefined> => {
-        decodeCount++;
-        if (decodeCount !== events.length) {
-          return undefined;
-        }
-        return { frame: decodedFrame, originalTimestamp: 1n, receiveTime: 10n };
-      });
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const updateImageState = jest.fn();
-
-      for (const event of events.slice(0, -1)) {
-        await renderable.setCompressedVideoFrames([event], { updateImageState });
-        time.advance(20);
-      }
-
-      await expect(
-        renderable.setCompressedVideoFrames([lastEvent], { updateImageState }),
-      ).resolves.toEqual<ImageSetImageResult>({ ok: true });
-
-      expect(renderable.getDecodedImage()).toBe(decodedFrame);
-      expect(updateImageState).not.toHaveBeenCalled();
-      expect(renderable.userData.displayedFrameState).toBeUndefined();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("closes decoded playback frames when the renderable is hidden", async () => {
-    const time = mockDateNow();
-    try {
-      const decoded = new MockVideoFrame() as unknown as VideoFrame;
-      const decodeVideoFrame = makeDecodeVideoFrameMock([decoded]);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      renderable.visible = false;
-
-      await expect(
-        renderable.setCompressedVideoFrames([keyframe]),
-      ).resolves.toEqual<ImageSetImageResult>({ ok: false, reason: "stale" });
-
-      expect((decoded as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect(renderable.getDecodedImage()).toBeUndefined();
-      expect(renderable.userData.displayedFrameState).toBeUndefined();
-      expect(renderable.userData.latestMessageState).toEqual({
-        image: keyframe.message,
-        receiveTime: 10n,
-      });
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("waits for the exact target during replay when an intermediate frame decodes first", async () => {
-    const time = mockDateNow();
-    try {
-      const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const targetFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveTarget!: (result: AwaitTargetFrameResult) => void;
-      const targetPromise = new Promise<AwaitTargetFrameResult>((resolve) => {
-        resolveTarget = resolve;
-      });
-      const decoder = {
-        decodeVideoFrames: jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-          async ({ requestId }) => ({
-            type: "IntermediateFrame",
-            requestId,
-            frame: intermediateFrame,
-            originalTimestamp: 1n,
-            receiveTime: 10n,
-          }),
-        ),
-        awaitTargetFrame: jest.fn(async () => await targetPromise),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      const target = videoFrameEvent(20n, 2, "delta");
-
-      const replayResult = renderable.setCompressedVideoFrames([keyframe, target], {
-        decodeMode: "exact",
-        allowIntermediateVideoFrame: false,
-      });
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBeUndefined();
-      expect((intermediateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-
-      time.advance(20);
-      resolveTarget({
-        type: "TargetFrame",
-        requestId: 1,
-        frame: targetFrame,
-        originalTimestamp: 2n,
-        receiveTime: 20n,
-      });
-      await flushPromises();
-
-      await expect(replayResult).resolves.toMatchObject({ ok: true, decodedFrame: target });
-      expect(renderable.getDecodedImage()).toBe(targetFrame);
-      expect(renderable.userData.image).toBe(target.message);
-      expect(renderable.userData.receiveTime).toBe(20n);
-      expect((targetFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("closes stale exact replay target frames without updating texture", async () => {
-    const time = mockDateNow();
-    try {
-      const decoded = new MockVideoFrame() as unknown as VideoFrame;
-      const decodeVideoFrames = jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-        async ({ requestId }) => ({
-          type: "IntermediateFrame",
-          requestId,
-          frame: decoded,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        }),
-      );
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      const updateImageState = jest.fn();
-
-      await expect(
-        renderable.setCompressedVideoFrames([keyframe], {
-          decodeMode: "exact",
-          updateImageState,
-          isVideoFrameRequestCurrent: () => false,
-        }),
-      ).resolves.toEqual<ImageSetImageResult>({
-        ok: false,
-        reason: "stale",
-      });
-
-      expect((decoded as unknown as { close: jest.Mock }).close).toHaveBeenCalledTimes(1);
-      expect(renderable.getDecodedImage()).toBeUndefined();
-      expect(renderable.userData.displayedFrameState).toBeUndefined();
-      expect(updateImageState).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("serializes compressed video decode batches while a previous worker decode is pending", async () => {
-    const time = mockDateNow();
-    try {
-      const firstFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const secondFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveFirstDecode!: (result: DecodeVideoFramesResult) => void;
-      const firstDecodePromise = new Promise<DecodeVideoFramesResult>((resolve) => {
-        resolveFirstDecode = resolve;
-      });
-      const decodeVideoFrames = jest
-        .fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>()
-        .mockImplementationOnce(async () => await firstDecodePromise)
-        .mockResolvedValueOnce({
-          type: "TargetFrame",
-          requestId: 2,
-          frame: secondFrame,
-          originalTimestamp: 2n,
-          receiveTime: 20n,
-        });
-      const resetVideoDecoder = jest.fn();
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder,
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const firstEvent = videoFrameEvent(10n, 1, "key");
-      const secondEvent = videoFrameEvent(20n, 2, "delta");
-
-      const firstResult = renderable.setCompressedVideoFrames([firstEvent], {
-        decodeMode: "exact",
-      });
-      await flushPromises();
-
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
-
-      time.advance(20);
-      const secondResult = renderable.setCompressedVideoFrames([secondEvent], {
-        decodeMode: "exact",
-      });
-      await flushPromises();
-
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
-      expect(resetVideoDecoder).not.toHaveBeenCalled();
-
-      resolveFirstDecode({
-        type: "TargetFrame",
-        requestId: 1,
-        frame: firstFrame,
-        originalTimestamp: 1n,
-        receiveTime: 10n,
-      });
-      await flushPromises();
-      await flushPromises();
-
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(2);
-      expect(decodeVideoFrames.mock.calls[1]![0].frames.map((entry) => entry.receiveTime)).toEqual([
-        20n,
-      ]);
-      await expect(firstResult).resolves.toEqual<ImageSetImageResult>({
-        ok: false,
-        reason: "failed",
-      });
-      await expect(secondResult).resolves.toMatchObject({ ok: true, decodedFrame: secondEvent });
-      expect(renderable.getDecodedImage()).toBe(secondFrame);
-      expect((firstFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect((secondFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("resetForSeek aborts pending and queued compressed video decode batches", async () => {
-    const time = mockDateNow();
-    try {
-      const lateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveFirstDecode!: (result: DecodeVideoFramesResult) => void;
-      const firstDecodePromise = new Promise<DecodeVideoFramesResult>((resolve) => {
-        resolveFirstDecode = resolve;
-      });
-      const decodeVideoFrames = jest
-        .fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>()
-        .mockImplementationOnce(async () => await firstDecodePromise)
-        .mockResolvedValueOnce({
-          type: "TargetFrame",
-          requestId: 2,
-          frame: new MockVideoFrame() as unknown as VideoFrame,
-          originalTimestamp: 2n,
-          receiveTime: 20n,
-        });
-      const resetVideoDecoder = jest.fn();
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder,
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const firstEvent = videoFrameEvent(10n, 1, "key");
-      const secondEvent = videoFrameEvent(20n, 2, "delta");
-
-      const activeResult = renderable.setCompressedVideoFrames([firstEvent], {
-        decodeMode: "exact",
-      });
-      await flushPromises();
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
-
-      time.advance(20);
-      const queuedResult = renderable.setCompressedVideoFrames([secondEvent], {
-        decodeMode: "exact",
-      });
-      await flushPromises();
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
-
-      renderable.resetForSeek();
-
-      await expect(activeResult).resolves.toEqual<ImageSetImageResult>({
-        ok: false,
-        reason: "failed",
-      });
-      await expect(queuedResult).resolves.toEqual<ImageSetImageResult>({
-        ok: false,
-        reason: "failed",
-      });
-      expect(resetVideoDecoder).toHaveBeenCalledTimes(1);
-
-      resolveFirstDecode({
-        type: "TargetFrame",
-        requestId: 1,
-        frame: lateFrame,
-        originalTimestamp: 1n,
-        receiveTime: 10n,
-      });
-      await flushPromises();
-
-      expect(decodeVideoFrames).toHaveBeenCalledTimes(1);
-      expect(renderable.getDecodedImage()).toBeUndefined();
-      expect((lateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("keeps the current video frame when compressed video decode times out", async () => {
-    const time = mockDateNow();
-    try {
-      const currentFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const decodeVideoFrame = makeDecodeVideoFrameMock([currentFrame, undefined]);
-      const decoder = {
-        decodeVideoFrame,
-        decodeVideoFrames: jest.fn(),
-        awaitTargetFrame: abortAwaitTargetFrame(),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const firstEvent = videoFrameEvent(10n, 1, "key");
-      const secondEvent = videoFrameEvent(20n, 2, "delta");
-
-      await expect(renderable.setCompressedVideoFrames([firstEvent])).resolves.toMatchObject({
-        ok: true,
-        decodedFrame: firstEvent,
-      });
-      expect(renderable.getDecodedImage()).toBe(currentFrame);
-      expect(renderable.userData.texture?.image).toBe(currentFrame);
-
-      time.advance(20);
-      jest.clearAllMocks();
-      await expect(
-        renderable.setCompressedVideoFrames([secondEvent]),
-      ).resolves.toEqual<ImageSetImageResult>({ ok: true });
-
-      expect(renderable.getDecodedImage()).toBe(currentFrame);
-      expect(renderable.userData.texture?.image).toBe(currentFrame);
-      expect((currentFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-      expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("closes stale exact target frames without updating texture or reporting decode failure", async () => {
-    const staleFrame = new MockVideoFrame() as unknown as VideoFrame;
-    const onDecoded = jest.fn();
-    const resetVideoDecoder = jest.fn();
-    const decoder = {
-      decodeVideoFrames: jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-        async ({ requestId }) => ({
-          type: "TargetFrame",
-          requestId,
-          frame: staleFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        }),
-      ),
-      awaitTargetFrame: abortAwaitTargetFrame(),
-      resetVideoDecoder,
-      terminate: jest.fn(),
-    } as unknown as WorkerImageDecoder;
-    const renderable = new TestVideoBatchRenderable(decoder);
-    const event = videoFrameEvent(10n, 1, "key");
-
-    jest.clearAllMocks();
-    await expect(
-      renderable.setCompressedVideoFrames([event], {
-        decodeMode: "exact",
-        onDecoded,
-        isVideoFrameRequestCurrent: () => false,
-      }),
-    ).resolves.toEqual<ImageSetImageResult>({
-      ok: false,
-      reason: "stale",
-    });
-
-    expect(renderable.getDecodedImage()).toBeUndefined();
-    expect(renderable.userData.texture).toBeUndefined();
-    expect((staleFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-    expect(onDecoded).not.toHaveBeenCalled();
-    expect(mockRenderer.queueAnimationFrame).not.toHaveBeenCalled();
-    expect(resetVideoDecoder).not.toHaveBeenCalled();
-  });
-
-  it("replaces an intermediate video frame when the target frame arrives later", async () => {
-    const time = mockDateNow();
-    try {
-      const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const targetFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveTarget!: (result: AwaitTargetFrameResult) => void;
-      const targetPromise = new Promise<AwaitTargetFrameResult>((resolve) => {
-        resolveTarget = resolve;
-      });
-      const decoder = {
-        decodeVideoFrames: jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-          async () => ({
-            type: "IntermediateFrame",
-            requestId: 1,
-            frame: intermediateFrame,
-            originalTimestamp: 1n,
-            receiveTime: 10n,
-          }),
-        ),
-        awaitTargetFrame: jest.fn(async () => await targetPromise),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const keyframe = videoFrameEvent(10n, 1, "key");
-      const target = videoFrameEvent(20n, 2, "delta");
-
-      void renderable.setCompressedVideoFrames([keyframe, target], { decodeMode: "exact" });
-
-      await flushPromises();
-      await flushPromises();
-      expect(renderable.getDecodedImage()).toBe(intermediateFrame);
-
-      time.advance(20);
-      resolveTarget({
-        type: "TargetFrame",
-        requestId: 1,
-        frame: targetFrame,
-        originalTimestamp: 2n,
-        receiveTime: 20n,
-      });
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(targetFrame);
-      expect((intermediateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect((targetFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("keeps the current video frame during seek replay until the target frame arrives", async () => {
-    const time = mockDateNow();
-    try {
-      const currentFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const targetFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveTarget!: (result: AwaitTargetFrameResult) => void;
-      const targetPromise = new Promise<AwaitTargetFrameResult>((resolve) => {
-        resolveTarget = resolve;
-      });
-      const decodeVideoFrames = jest
-        .fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>()
-        .mockResolvedValueOnce({
-          type: "TargetFrame",
-          requestId: 1,
-          frame: currentFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        })
-        .mockResolvedValueOnce({
-          type: "IntermediateFrame",
-          requestId: 2,
-          frame: intermediateFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        });
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: jest.fn(async () => await targetPromise),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-
-      await expect(
-        renderable.setCompressedVideoFrames([videoFrameEvent(10n, 1, "key")], {
-          decodeMode: "exact",
-        }),
-      ).resolves.toMatchObject({ ok: true });
-      expect(renderable.getDecodedImage()).toBe(currentFrame);
-      expect(renderable.userData.texture?.image).toBe(currentFrame);
-
-      time.advance(20);
-      const replayResult = renderable.setCompressedVideoFrames(
-        [videoFrameEvent(10n, 1, "key"), videoFrameEvent(20n, 2, "delta")],
-        { allowIntermediateVideoFrame: false },
-      );
-      await flushPromises();
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(currentFrame);
-      expect(renderable.userData.texture?.image).toBe(currentFrame);
-      expect((intermediateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-
-      time.advance(20);
-      resolveTarget({
-        type: "TargetFrame",
-        requestId: 2,
-        frame: targetFrame,
-        originalTimestamp: 2n,
-        receiveTime: 20n,
-      });
-
-      await expect(replayResult).resolves.toMatchObject<ImageSetImageResult>({ ok: true });
-      expect(renderable.getDecodedImage()).toBe(targetFrame);
-      expect((currentFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect((targetFrame as unknown as MockVideoFrame).close).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("resolves failed seek replay when the awaited target video frame is aborted", async () => {
-    const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-    const decoder = {
-      decodeVideoFrames: jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-        async ({ requestId }) => ({
-          type: "IntermediateFrame",
-          requestId,
-          frame: intermediateFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        }),
-      ),
-      awaitTargetFrame: jest.fn(
-        async ({ requestId }): Promise<AwaitTargetFrameResult> => ({ type: "Aborted", requestId }),
-      ),
-      resetVideoDecoder: jest.fn(),
-      terminate: jest.fn(),
-    } as unknown as WorkerImageDecoder;
-    const renderable = new TestVideoBatchRenderable(decoder);
-
-    await expect(
-      renderable.setCompressedVideoFrames(
-        [videoFrameEvent(10n, 1, "key"), videoFrameEvent(20n, 2, "delta")],
-        { allowIntermediateVideoFrame: false },
-      ),
-    ).resolves.toEqual<ImageSetImageResult>({ ok: false, reason: "failed" });
-    expect(renderable.getDecodedImage()).toBeUndefined();
-    expect((intermediateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-  });
-
-  it("times out no-intermediate seek replay when the awaited target video frame never arrives", async () => {
-    jest.useFakeTimers();
-    try {
-      const currentFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const targetPromise = new Promise<AwaitTargetFrameResult>(() => {});
-      const decodeVideoFrames = jest
-        .fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>()
-        .mockResolvedValueOnce({
-          type: "TargetFrame",
-          requestId: 1,
-          frame: currentFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        })
-        .mockResolvedValueOnce({
-          type: "IntermediateFrame",
-          requestId: 2,
-          frame: intermediateFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        });
-      const resetVideoDecoder = jest.fn();
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: jest.fn(async () => await targetPromise),
-        resetVideoDecoder,
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-
-      await expect(
-        renderable.setCompressedVideoFrames([videoFrameEvent(10n, 1, "key")], {
-          decodeMode: "exact",
-        }),
-      ).resolves.toMatchObject({ ok: true });
-
-      const replayResult = renderable.setCompressedVideoFrames(
-        [videoFrameEvent(10n, 1, "key"), videoFrameEvent(20n, 2, "delta")],
-        { allowIntermediateVideoFrame: false, targetFrameTimeoutMs: 25 },
-      );
-      await flushPromises();
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(currentFrame);
-      expect((intermediateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-
-      await jest.advanceTimersByTimeAsync(25);
-      await flushPromises();
-
-      await expect(
-        race([replayResult, Promise.resolve("pending")]),
-      ).resolves.toEqual<ImageSetImageResult>({ ok: false, reason: "failed" });
-      expect(renderable.getDecodedImage()).toBe(currentFrame);
-      expect(resetVideoDecoder).toHaveBeenCalledTimes(1);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it("resolves stale without resetting the decoder when a superseded no-intermediate target waits", async () => {
-    jest.useFakeTimers();
-    try {
-      const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const targetPromise = new Promise<AwaitTargetFrameResult>(() => {});
-      const decodeVideoFrames = jest.fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>(
-        async ({ requestId }) => ({
-          type: "IntermediateFrame",
-          requestId,
-          frame: intermediateFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        }),
-      );
-      const resetVideoDecoder = jest.fn();
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: jest.fn(async () => await targetPromise),
-        resetVideoDecoder,
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      let isCurrent = true;
-
-      const replayResult = renderable.setCompressedVideoFrames(
-        [videoFrameEvent(10n, 1, "key"), videoFrameEvent(20n, 2, "delta")],
-        {
-          allowIntermediateVideoFrame: false,
-          isVideoFrameRequestCurrent: () => isCurrent,
-          targetFrameTimeoutMs: 25,
-        },
-      );
-      await flushPromises();
-      await flushPromises();
-
-      isCurrent = false;
-      await jest.advanceTimersByTimeAsync(25);
-      await flushPromises();
-
-      await expect(replayResult).resolves.toEqual<ImageSetImageResult>({
-        ok: false,
-        reason: "stale",
-      });
-      expect(renderable.getDecodedImage()).toBeUndefined();
-      expect((intermediateFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-      expect(resetVideoDecoder).not.toHaveBeenCalled();
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it("closes a late target frame when a newer image has already been requested", async () => {
-    const time = mockDateNow();
-    try {
-      const intermediateFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const staleTargetFrame = new MockVideoFrame() as unknown as VideoFrame;
-      const latestFrame = new MockVideoFrame() as unknown as VideoFrame;
-      let resolveStaleTarget!: (result: AwaitTargetFrameResult) => void;
-      const staleTargetPromise = new Promise<AwaitTargetFrameResult>((resolve) => {
-        resolveStaleTarget = resolve;
-      });
-      const decodeVideoFrames = jest
-        .fn<Promise<DecodeVideoFramesResult>, [DecodeVideoFramesArgs]>()
-        .mockResolvedValueOnce({
-          type: "IntermediateFrame",
-          requestId: 1,
-          frame: intermediateFrame,
-          originalTimestamp: 1n,
-          receiveTime: 10n,
-        })
-        .mockResolvedValueOnce({
-          type: "TargetFrame",
-          requestId: 2,
-          frame: latestFrame,
-          originalTimestamp: 3n,
-          receiveTime: 30n,
-        });
-      const decoder = {
-        decodeVideoFrames,
-        awaitTargetFrame: jest.fn(async () => await staleTargetPromise),
-        resetVideoDecoder: jest.fn(),
-        terminate: jest.fn(),
-      } as unknown as WorkerImageDecoder;
-      const renderable = new TestVideoBatchRenderable(decoder);
-      const firstEvent = videoFrameEvent(10n, 1, "key");
-      const staleEvent = videoFrameEvent(20n, 2, "delta");
-      const latestEvent = videoFrameEvent(30n, 3, "key");
-
-      void renderable.setCompressedVideoFrames([firstEvent, staleEvent], { decodeMode: "exact" });
-      await flushPromises();
-      await flushPromises();
-      expect(renderable.getDecodedImage()).toBe(intermediateFrame);
-
-      time.advance(20);
-      void renderable.setCompressedVideoFrames([latestEvent], { decodeMode: "exact" });
-      await flushPromises();
-      await flushPromises();
-      expect(renderable.getDecodedImage()).toBe(latestFrame);
-
-      resolveStaleTarget({
-        type: "TargetFrame",
-        requestId: 1,
-        frame: staleTargetFrame,
-        originalTimestamp: 2n,
-        receiveTime: 20n,
-      });
-      await flushPromises();
-
-      expect(renderable.getDecodedImage()).toBe(latestFrame);
-      expect((staleTargetFrame as unknown as MockVideoFrame).close).toHaveBeenCalledTimes(1);
-    } finally {
-      time.restore();
-    }
-  });
-
-  it("should close the previous ImageBitmap when replacing it with the same dimensions", async () => {
-    const time = mockDateNow();
-    try {
-      const bitmap1 = await createImageBitmap(new ImageData(640, 480));
-      const bitmap2 = await createImageBitmap(new ImageData(640, 480));
-      const closeBitmap1 = jest.spyOn(bitmap1, "close");
-      const closeBitmap2 = jest.spyOn(bitmap2, "close");
-      const renderable = new TestImageRenderable([bitmap1, bitmap2]);
-
-      void renderable.setImage(sampleImage);
-      await flushPromises();
-
-      time.advance(20);
-      void renderable.setImage({
-        ...sampleImage,
-        header: { frame_id: "camera", stamp: { sec: 0, nsec: 2 } },
-      });
-      await flushPromises();
-
-      expect(renderable.userData.texture?.image).toBe(bitmap2);
-      expect(closeBitmap1).toHaveBeenCalledTimes(1);
-      expect(closeBitmap2).not.toHaveBeenCalled();
-    } finally {
-      time.restore();
-    }
+    renderable.setSettings({ ...renderable.userData.settings, cameraInfoTopic: "/other" });
+    expect(renderable.getLabelWorldPosition(anchor)).toBeUndefined();
+    renderable.dispose();
   });
 });
-
 describe("ImageRenderable error handling", () => {
   let originalVideoFrame: unknown;
 
@@ -1880,5 +972,243 @@ describe("ImageRenderable error handling", () => {
     renderable.removeError("decode");
     expect(mockRemove).toHaveBeenCalledWith(["imageMode", "imageTopic"], "decode");
     expect(mockRemoveFromTopic).toHaveBeenCalledWith(mockUserData.topic, "decode");
+  });
+
+  it("reuses WebGL2 material/uniforms on video frame swaps, respects canCommitNow hold guard, and closes VideoFrames exactly once", () => {
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, {
+      ...mockUserData,
+    });
+    const makeEvent = (sec: number): CompressedVideoFrameEvent => ({
+      topic: mockUserData.topic,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec, nsec: 0 },
+      sizeInBytes: 10,
+      message: {
+        timestamp: { sec, nsec: 0 },
+        frame_id: "camera",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    });
+
+    const vf1 = new MockVideoFrame(640, 480);
+    const vf2 = new MockVideoFrame(640, 480);
+    const closed1 = jest.fn();
+    const closed2 = jest.fn();
+    let allowCommit1 = false;
+
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf1 as unknown as VideoFrame,
+      event: makeEvent(1),
+      commitId: 1,
+      canCommitNow: () => allowCommit1,
+      onFrameClosed: closed1,
+    });
+
+    // Unrelated startFrame while commit barrier is still active must HOLD candidate without closing it!
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    expect(vf1.close).not.toHaveBeenCalled();
+    expect(closed1).not.toHaveBeenCalled();
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    // Barrier releases -> frame 1 commits and stays open while displayed!
+    allowCommit1 = true;
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    expect(renderable.getDecodedImage()).toBe(vf1);
+    expect(vf1.close).not.toHaveBeenCalled();
+    const firstMaterial = renderable.userData.material!;
+    expect(firstMaterial).toBeDefined();
+    const versionAfterFirstFrame = firstMaterial.version;
+
+    // Stage frame 2 (same dimensions) -> reuses material & uniforms in-place without recompiling shader!
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf2 as unknown as VideoFrame,
+      event: makeEvent(2),
+      commitId: 2,
+      canCommitNow: () => true,
+      onFrameClosed: closed2,
+    });
+    emitter.emit("startFrame", 2_000_000_000n, mockRenderer);
+    expect(renderable.getDecodedImage()).toBe(vf2);
+    expect(renderable.userData.material).toBe(firstMaterial);
+    // Material.version increments only if material.needsUpdate = true is assigned (shader recompile).
+    expect(firstMaterial.version).toBe(versionAfterFirstFrame);
+    // Previous displayed VideoFrame was closed exactly once upon swap!
+    expect(vf1.close).toHaveBeenCalledTimes(1);
+    expect(closed1).toHaveBeenCalledTimes(1);
+    expect(vf2.close).not.toHaveBeenCalled();
+
+    // clearDisplayedVideoFrame closes vf2 cleanly (used by clear_on_stale / no_frame_before_t).
+    renderable.clearDisplayedVideoFrame();
+    expect(vf2.close).toHaveBeenCalledTimes(1);
+    expect(closed2).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    renderable.dispose();
+    // Dispose does not double-close vf2!
+    expect(closed2).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops and closes pre-decoded VideoFrames without painting when isRequestCurrent returns false (Bug 7)", () => {
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, {
+      ...mockUserData,
+    });
+    const makeEvent = (sec: number): CompressedVideoFrameEvent => ({
+      topic: mockUserData.topic,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec, nsec: 0 },
+      sizeInBytes: 10,
+      message: {
+        timestamp: { sec, nsec: 0 },
+        frame_id: "camera",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    });
+
+    // Case 1: Already cancelled when stagePreDecodedVideoFrame is called.
+    const vfAlreadyCancelled = new MockVideoFrame(640, 480);
+    const closedAlready = jest.fn();
+    renderable.stagePreDecodedVideoFrame({
+      frame: vfAlreadyCancelled as unknown as VideoFrame,
+      event: makeEvent(1),
+      commitId: 10,
+      canCommitNow: () => true,
+      isRequestCurrent: () => false,
+      onFrameClosed: closedAlready,
+    });
+    expect(vfAlreadyCancelled.close).toHaveBeenCalledTimes(1);
+    expect(closedAlready).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    // Case 2: Valid when staged, then cancelled before startFrame commits!
+    const vfCancelledBeforeCommit = new MockVideoFrame(640, 480);
+    const closedLater = jest.fn();
+    let requestCurrent = true;
+    renderable.stagePreDecodedVideoFrame({
+      frame: vfCancelledBeforeCommit as unknown as VideoFrame,
+      event: makeEvent(2),
+      commitId: 11,
+      canCommitNow: () => true,
+      isRequestCurrent: () => requestCurrent,
+      onFrameClosed: closedLater,
+    });
+    expect(vfCancelledBeforeCommit.close).not.toHaveBeenCalled();
+
+    // Cancel commit (e.g. seek/disable/dispose happened before rAF) -> startFrame MUST drop & close!
+    requestCurrent = false;
+    emitter.emit("startFrame", 2_000_000_000n, mockRenderer);
+    expect(vfCancelledBeforeCommit.close).toHaveBeenCalledTimes(1);
+    expect(closedLater).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    renderable.dispose();
+    expect(closedLater).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses 2-triangle (1x1) plane geometry for undistorted planar images and 100x100 for distorted cameras", () => {
+    const undistortedModel = new PinholeCameraModel({
+      width: 640,
+      height: 480,
+      distortion_model: "plumb_bob",
+      D: [0, 0, 0, 0, 0],
+      K: [500, 0, 320, 0, 500, 240, 0, 0, 1],
+      R: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      P: [500, 0, 320, 0, 0, 500, 240, 0, 0, 0, 1, 0],
+      binning_x: 0,
+      binning_y: 0,
+      roi: { x_offset: 0, y_offset: 0, height: 0, width: 0, do_rectify: false },
+    });
+    const distortedModel = new PinholeCameraModel({
+      width: 640,
+      height: 480,
+      distortion_model: "plumb_bob",
+      D: [-0.25, 0.05, 0, 0, 0],
+      K: [500, 0, 320, 0, 500, 240, 0, 0, 1],
+      R: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      P: [500, 0, 320, 0, 0, 500, 240, 0, 0, 0, 1, 0],
+      binning_x: 0,
+      binning_y: 0,
+      roi: { x_offset: 0, y_offset: 0, height: 0, width: 0, do_rectify: false },
+    });
+
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, {
+      ...makeUserData(),
+      settings: { ...IMAGE_RENDERABLE_DEFAULT_SETTINGS, visible: true, planarProjectionFactor: 1 },
+    });
+
+    renderable.setCameraModel(undistortedModel);
+    renderable.update();
+    expect(renderable.userData.geometry?.getAttribute("position").count).toBe(4);
+
+    renderable.setCameraModel(distortedModel);
+    renderable.update();
+    expect(renderable.userData.geometry?.getAttribute("position").count).toBe(101 * 101);
+
+    renderable.dispose();
+  });
+
+  it("closes uploaded VideoFrames via texture.onUpdate during active playback without double-closing or reallocating texture", () => {
+    const isStoppedSpy = jest.spyOn(mockRenderer, "isPlaybackStopped").mockReturnValue(false);
+
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, makeUserData());
+    const makeEvent = (sec: number): CompressedVideoFrameEvent => ({
+      topic: mockUserData.topic,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: { sec, nsec: 0 },
+      sizeInBytes: 10,
+      message: {
+        timestamp: { sec, nsec: 0 },
+        frame_id: "camera",
+        format: "h264",
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+      },
+    });
+
+    const vf1 = new MockVideoFrame(1280, 720);
+    const closed1 = jest.fn();
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf1 as unknown as VideoFrame,
+      event: makeEvent(1),
+      commitId: 1,
+      canCommitNow: () => true,
+      onFrameClosed: closed1,
+    });
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    const firstTexture = renderable.userData.texture!;
+    expect(firstTexture.onUpdate).toBeDefined();
+
+    // Simulate Three.js WebGLTextures post-upload callback while playing -> releases HW frame immediately!
+    firstTexture.onUpdate();
+    expect(vf1.close).toHaveBeenCalledTimes(1);
+    expect(closed1).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    // Next frame at identical 1280x720 reuses the same THREE.Texture (cached #textureWidth/#textureHeight)
+    // and NEVER double-closes vf1!
+    const vf2 = new MockVideoFrame(1280, 720);
+    const closed2 = jest.fn();
+    renderable.stagePreDecodedVideoFrame({
+      frame: vf2 as unknown as VideoFrame,
+      event: makeEvent(2),
+      commitId: 2,
+      canCommitNow: () => true,
+      onFrameClosed: closed2,
+    });
+    emitter.emit("startFrame", 2_000_000_000n, mockRenderer);
+    expect(renderable.userData.texture).toBe(firstTexture);
+    expect(vf1.close).toHaveBeenCalledTimes(1);
+    expect(closed1).toHaveBeenCalledTimes(1);
+
+    // When paused (isPlaybackStopped === true), texture.onUpdate retains the VideoFrame for download/capture
+    isStoppedSpy.mockReturnValue(true);
+    firstTexture.onUpdate();
+    expect(vf2.close).not.toHaveBeenCalled();
+    expect(renderable.getDecodedImage()).toBe(vf2);
+
+    renderable.dispose();
+    expect(vf2.close).toHaveBeenCalledTimes(1);
+    expect(closed2).toHaveBeenCalledTimes(1);
+    isStoppedSpy.mockRestore();
   });
 });

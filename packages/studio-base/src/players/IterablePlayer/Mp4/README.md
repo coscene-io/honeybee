@@ -21,7 +21,10 @@ presentation order.
 The HTTP server must provide `Content-Length` and `Accept-Ranges: bytes`. Browser deployments also
 need CORS access and must expose `Accept-Ranges`. The source accepts H.264 and H.265 MP4 tracks only,
 and playback requires browser WebCodecs support for the track's exact codec/profile. MP4 track
-rotation metadata is applied at the renderer boundary before display.
+rotation is combined with the Image panel's view rotation. Calibration, picking, annotations and
+native segmentation captures keep the source pixel coordinates. The 3D camera projection also
+retains the original camera pixels. Superseded requests from the same panel share its newest
+queued decode; separate panels can still request different timestamps.
 
 ## Browser benchmark
 

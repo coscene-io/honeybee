@@ -15,6 +15,7 @@ import { UserScriptStateProvider } from "@foxglove/studio-base/context/UserScrip
 import EventsProvider from "@foxglove/studio-base/providers/EventsProvider";
 import PlaybackInteractionStateProvider from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
 import ProblemsContextProvider from "@foxglove/studio-base/providers/ProblemsContextProvider";
+import { GrowthBookRecommendedLayoutProvider } from "@foxglove/studio-base/providers/RecommendedLayoutProvider";
 import { StudioLogsSettingsProvider } from "@foxglove/studio-base/providers/StudioLogsSettingsProvider";
 import SubscriptionEntitlementProvider from "@foxglove/studio-base/providers/SubscriptionEntitlementProvider";
 import TasksProvider from "@foxglove/studio-base/providers/TasksProvider";
@@ -45,7 +46,7 @@ const selectDialogs = (store: DialogsStore) => store.dialogs;
 
 const GlobalDialogs = (): React.JSX.Element => {
   const dialogs = useDialogs(selectDialogs);
-  return <>{Array.from(dialogs.values()).map((dialog) => dialog)}</>;
+  return <>{Array.from(dialogs.values())}</>;
 };
 
 export function StudioApp(): React.JSX.Element {
@@ -73,6 +74,7 @@ export function StudioApp(): React.JSX.Element {
     <TasksProvider />,
     <SubscriptionEntitlementProvider />,
     <PlayerManager playerSources={dataSources} />,
+    <GrowthBookRecommendedLayoutProvider />,
     /* eslint-enable react/jsx-key */
   ];
 

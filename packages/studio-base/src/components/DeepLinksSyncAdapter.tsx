@@ -38,6 +38,7 @@ import { useSyncTimeFromUrl } from "@foxglove/studio-base/hooks/useSyncTimeFromU
 import { getDomainConfig } from "@foxglove/studio-base/util/appConfig";
 import { parseAppURLState } from "@foxglove/studio-base/util/appURLState";
 import type { AppURLState } from "@foxglove/studio-base/util/appURLState";
+import { getBrowserAuthUrl } from "@foxglove/studio-base/util/browserSession";
 import { isAuthlessDataSource } from "@foxglove/studio-base/util/coscene";
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 import {
@@ -55,12 +56,20 @@ const selectUserLoginStatus = (store: UserStore) => store.loginStatus;
 const selectWorkspaceDataSourceDialog = (store: WorkspaceContextStore) => store.dialogs.dataSource;
 const selectSelectEvent = (store: EventsStore) => store.selectEvent;
 const selectSetIsReadyForSyncLayout = (state: CoreDataStore) => state.setIsReadyForSyncLayout;
+const selectBeginExternalInitConfigUpdate = (state: CoreDataStore) =>
+  state.beginExternalInitConfigUpdate;
 
 const DEFAULT_DEEPLINKS = Object.freeze([]);
 
+export function getWebLoginRedirectUrl(
+  location: Pick<Location, "pathname" | "search" | "hash">,
+): string {
+  return getBrowserAuthUrl("/auth/login", location);
+}
+
 function ExpiredShareManifestDialog(): React.JSX.Element {
   return (
-    <Dialog open disableEscapeKeyDown>
+    <Dialog open>
       <DialogTitle>分享链接已过期</DialogTitle>
       <DialogContent>
         <Typography>该分享链接已过期，请联系分享者获取新的链接。</Typography>
@@ -87,7 +96,7 @@ export function DeepLinksSyncAdapter({
   const domainConfig = getDomainConfig();
 
   // 数据源和用户相关
-  const { selectSource } = usePlayerSelection();
+  const { availableSources, selectSource } = usePlayerSelection();
   const currentUser = useCurrentUser(selectUser);
   const loginStatus = useCurrentUser(selectUserLoginStatus);
 
@@ -160,23 +169,25 @@ export function DeepLinksSyncAdapter({
   // 处理状态标记
   const isSourceProcessed = useRef(false);
   const hasShownInvalidDomainToast = useRef(false);
+  const loginRedirectTimeout = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   // ========== 工具函数 ==========
   // 防抖的登录提示
   const debouncedPleaseLoginFirstToast = useMemo(() => {
     return _.debounce(() => {
       toast.error(t("pleaseLoginFirst", { ns: "openDialog" }));
-      setTimeout(() => {
+      loginRedirectTimeout.current = setTimeout(() => {
+        loginRedirectTimeout.current = undefined;
         if (isDesktopApp()) {
           window.open(`https://${domainConfig.webDomain}/studio/login`);
         } else {
-          window.location.href = `/login?redirectToPath=${encodeURIComponent(
-            window.location.pathname + window.location.search,
-          )}`;
+          window.location.href = getWebLoginRedirectUrl(
+            deepLinks[0] != undefined ? new URL(deepLinks[0]) : window.location,
+          );
         }
       }, 500);
     }, 1000);
-  }, [t, domainConfig.webDomain]);
+  }, [t, domainConfig.webDomain, deepLinks]);
 
   // ========== 配置和 API ==========
   const [lastExternalInitConfig, setLastExternalInitConfig] = useAppConfigurationValue<string>(
@@ -186,6 +197,7 @@ export function DeepLinksSyncAdapter({
   const consoleApi = useConsoleApi();
   const setExternalInitConfig = useSetExternalInitConfig();
   const setIsReadyForSyncLayout = useCoreData(selectSetIsReadyForSyncLayout);
+  const beginExternalInitConfigUpdate = useCoreData(selectBeginExternalInitConfigUpdate);
 
   /**
    * 从 lastExternalInitConfig 恢复项目配置
@@ -205,6 +217,7 @@ export function DeepLinksSyncAdapter({
       return;
     }
 
+    const update = beginExternalInitConfigUpdate();
     try {
       const parsedConfig = JSON.parse(lastExternalInitConfig) as ExternalInitConfig;
 
@@ -215,25 +228,43 @@ export function DeepLinksSyncAdapter({
       }
 
       const projectName = `warehouses/${parsedConfig.warehouseId}/projects/${parsedConfig.projectId}`;
-
       // 验证项目是否仍然存在
       const targetProject = await consoleApi.getProject({ projectName });
+      if (!update.isCurrent()) {
+        return;
+      }
 
       if (targetProject.name) {
         // 项目存在，设置配置（会自动设置 isReadyForSyncLayout）
-        await setExternalInitConfig(parsedConfig);
+        const committed = await setExternalInitConfig(parsedConfig, { update });
+        if (!committed && update.isCurrent()) {
+          // An independent non-CoreData API update (e.g. DataCollection) superseded
+          // setApiBaseInfo without bumping CoreData's update generation; unblock layout
+          // sync so startup layout initialization does not stay deadlocked.
+          setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
+        }
       } else {
         // 项目不存在，清理缓存
         await setLastExternalInitConfig(undefined);
+        if (!update.isCurrent()) {
+          return;
+        }
         setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
       }
     } catch (error) {
+      if (!update.isCurrent()) {
+        return;
+      }
       log.debug("Failed to restore from lastExternalInitConfig", error);
       await setLastExternalInitConfig(undefined);
+      if (!update.isCurrent()) {
+        return;
+      }
       setIsReadyForSyncLayout({ isReadyForSyncLayout: true });
     }
   }, [
     consoleApi,
+    beginExternalInitConfigUpdate,
     lastExternalInitConfig,
     setExternalInitConfig,
     setLastExternalInitConfig,
@@ -279,6 +310,26 @@ export function DeepLinksSyncAdapter({
     }
   }, [deepLinks, targetUrlState, domainConfig.webDomain, dialogActions.dataSource, t]);
 
+  useEffect(() => {
+    const authless = targetShareManifest?.status === "valid" || isAuthlessDataSource();
+    if (loginStatus === "notLogin" && unappliedSourceArgs?.ds && !authless) {
+      debouncedPleaseLoginFirstToast();
+    }
+
+    return () => {
+      debouncedPleaseLoginFirstToast.cancel();
+      if (loginRedirectTimeout.current != undefined) {
+        clearTimeout(loginRedirectTimeout.current);
+        loginRedirectTimeout.current = undefined;
+      }
+    };
+  }, [
+    debouncedPleaseLoginFirstToast,
+    loginStatus,
+    targetShareManifest?.status,
+    unappliedSourceArgs,
+  ]);
+
   // ========== 处理数据源初始化的主逻辑 ==========
   /**
    * 数据源初始化主逻辑
@@ -320,9 +371,6 @@ export function DeepLinksSyncAdapter({
 
     // 特殊情况：用户未登录但试图访问需要登录的数据源
     if (loginStatus === "notLogin" && unappliedSourceArgs?.ds && !authless) {
-      isSourceProcessed.current = true;
-      debouncedPleaseLoginFirstToast();
-      setUnappliedSourceArgs(undefined);
       return;
     }
 
@@ -341,15 +389,15 @@ export function DeepLinksSyncAdapter({
         dialogActions.dataSource.close();
       }
 
-      // 等待用户信息同步完成 (skip for authless data sources where there is
-      // intentionally no logged-in user)
-      if (!authless && currentUser?.userId == undefined) {
-        return;
-      }
+      const sourceId = unappliedSourceArgs.ds;
+      const foundSource = availableSources.find(
+        (source) => source.id === sourceId || source.legacyIds?.includes(sourceId) === true,
+      );
 
-      // 构建数据源参数
+      // 构建数据源参数 (do not block source initialization on GetUser when already logged in;
+      // remote layout sync separately waits for currentUser.userId via isUserContextReady)
       const sourceParams: DataSourceArgs = {
-        type: "connection",
+        type: foundSource?.type === "persistent-cache" ? "persistent-cache" : "connection",
         params: {
           ...(authless ? {} : currentUser),
           ...unappliedSourceArgs.dsParams,
@@ -377,11 +425,11 @@ export function DeepLinksSyncAdapter({
     currentUser,
     selectEvent,
     selectSource,
+    availableSources,
     unappliedSourceArgs,
     loginStatus,
     dataSourceDialog.open,
     dialogActions.dataSource,
-    debouncedPleaseLoginFirstToast,
     loadLastExternalInitConfig,
     setIsReadyForSyncLayout,
     shareManifestExpired,
@@ -397,11 +445,19 @@ export function DeepLinksSyncAdapter({
     }
   }, [loginStatus, setLastExternalInitConfig]);
 
+  const isUserContextReady =
+    targetShareManifest?.status === "valid" ||
+    isAuthlessDataSource() ||
+    loginStatus !== "alreadyLogin" ||
+    currentUser?.userId != undefined;
+
   /**
    * 同步 layout 和播放时间
    * 这些 hooks 会等待 isReadyForSyncLayout 标志后再执行
    */
-  useSyncLayoutFromUrl(shareManifestExpired ? undefined : targetUrlState);
+  useSyncLayoutFromUrl(shareManifestExpired ? undefined : targetUrlState, {
+    isUserContextReady,
+  });
   useSyncTimeFromUrl(shareManifestExpired ? undefined : targetUrlState);
 
   return shareManifestExpired ? <ExpiredShareManifestDialog /> : ReactNull;

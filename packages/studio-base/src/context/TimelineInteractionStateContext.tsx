@@ -56,6 +56,10 @@ export type TimelineInteractionStateStore = Immutable<{
   /** The point in time hovered over by the user. */
   hoverValue: undefined | HoverValue;
 
+  /** A one-shot request to focus the timeline viewport without seeking. */
+  eventToFocus: undefined | TimelinePositionedEvent;
+  setEventToFocus: (event: undefined | TimelinePositionedEvent) => void;
+
   /** The event that is currently being looped over. */
   loopedEvent: undefined | TimelinePositionedEvent;
 
@@ -71,13 +75,11 @@ export type TimelineInteractionStateStore = Immutable<{
   /** Sets new global bounds. */
   setGlobalBounds: (
     newBounds:
-      | undefined
-      | SyncBounds
-      | ((oldValue: undefined | SyncBounds) => undefined | SyncBounds),
+      undefined | SyncBounds | ((oldValue: undefined | SyncBounds) => undefined | SyncBounds),
   ) => void;
 
-  /** Sets or clears the directly hovered event. */
-  setHoveredEvent: (hoveredEvent: undefined | TimelinePositionedEvent) => void;
+  /** Sets or clears the directly hovered event. A source can only clear its own hover. */
+  setHoveredEvent: (hoveredEvent: undefined | TimelinePositionedEvent, source?: symbol) => void;
 
   setHoveredBag: (hoveredBag: undefined | BagFileInfo) => void;
 
@@ -88,9 +90,9 @@ export type TimelineInteractionStateStore = Immutable<{
   setLoopedEvent: (loopEvent: undefined | TimelinePositionedEvent) => void;
 }>;
 
-export const TimelineInteractionStateContext = createContext<
+export const TimelineInteractionStateContext: React.Context<
   undefined | StoreApi<TimelineInteractionStateStore>
->(undefined);
+> = createContext<undefined | StoreApi<TimelineInteractionStateStore>>(undefined);
 const selectClearHoverValue = (store: TimelineInteractionStateStore) => store.clearHoverValue;
 
 export function useClearHoverValue(): TimelineInteractionStateStore["clearHoverValue"] {

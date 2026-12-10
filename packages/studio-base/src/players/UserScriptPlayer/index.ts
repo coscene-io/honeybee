@@ -25,7 +25,7 @@ import { MutexLocked } from "@foxglove/den/async";
 import { filterMap } from "@foxglove/den/collection";
 import Log from "@foxglove/log";
 import { Time, compare } from "@foxglove/rostime";
-import { Metadata, ParameterValue } from "@foxglove/studio";
+import { Metadata, ParameterValue, UserScriptUtility } from "@foxglove/studio";
 import { Asset } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import {
   IPerformanceRegistry,
@@ -42,6 +42,7 @@ import {
   ProcessMessageOutput,
   RegistrationOutput,
   UserScriptLog,
+  UserScriptTiming,
 } from "@foxglove/studio-base/players/UserScriptPlayer/types";
 import { hasTransformerErrors } from "@foxglove/studio-base/players/UserScriptPlayer/utils";
 import {
@@ -59,6 +60,10 @@ import {
   PlaybackSpeed,
 } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
+import type {
+  MultiTopicRangeReaderFn,
+  PlaybackSyncBridge,
+} from "@foxglove/studio-base/services/videoSync/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import { UserScript, UserScripts } from "@foxglove/studio-base/types/panels";
 import Rpc from "@foxglove/studio-base/util/Rpc";
@@ -101,6 +106,7 @@ type RuntimeRpc = {
 
 /** Mutable state protected by a mutex lock */
 type ProtectedState = {
+  utilities: readonly UserScriptUtility[];
   scriptRegistrationCache: ScriptRegistrationCacheItem[];
   scriptRegistrations: readonly ScriptRegistration[];
   lastPlayerStateActiveData?: PlayerStateActiveData;
@@ -117,12 +123,15 @@ type ProtectedState = {
 export default class UserScriptPlayer implements Player {
   #player: Player;
   #perfRegistry?: IPerformanceRegistry;
+  // The sidebar samples this map only while its timing tab is visible.
+  public readonly timings = new Map<string, UserScriptTiming>();
   #totalTimeMetric?: PerformanceMetricID;
 
   // Datatypes and topics are derived from scriptRegistrations, but memoized so they only change when needed
   #memoizedScriptDatatypes: readonly RosDatatypes[] = [];
   #memoizedScriptTopics: readonly Topic[] = [];
   #scriptRegistrationsByOutputTopic = new Map<string, ScriptRegistration>();
+  #syncBridge?: PlaybackSyncBridge;
 
   #subscriptions: SubscribePayload[] = [];
   #scriptSubscriptions: Record<string, SubscribePayload> = {};
@@ -162,6 +171,7 @@ export default class UserScriptPlayer implements Player {
 
   #protectedState = new MutexLocked<ProtectedState>({
     userScripts: {},
+    utilities: [],
     scriptRegistrations: [],
     scriptRegistrationCache: [],
     lastPlayerStateActiveData: undefined,
@@ -172,7 +182,6 @@ export default class UserScriptPlayer implements Player {
 
   // exposed as a static to allow testing to mock/replace
   public static CreateTransformWorker = (): SharedWorker => {
-    // foxglove-depcheck-used: babel-plugin-transform-import-meta
     return new SharedWorker(new URL("./transformerWorker/index", import.meta.url), {
       // Although we are using SharedWorkers, we do not actually want to share worker instances
       // between tabs. We achieve this by passing in a unique name.
@@ -182,7 +191,6 @@ export default class UserScriptPlayer implements Player {
 
   // exposed as a static to allow testing to mock/replace
   public static CreateRuntimeWorker = (): SharedWorker => {
-    // foxglove-depcheck-used: babel-plugin-transform-import-meta
     return new SharedWorker(new URL("./runtimeWorker/index", import.meta.url), {
       // Although we are using SharedWorkers, we do not actually want to share worker instances
       // between tabs. We achieve this by passing in a unique name.
@@ -462,15 +470,108 @@ export default class UserScriptPlayer implements Player {
     this.#globalVariables = globalVariables;
   }
 
+  public setPlaybackSyncBridge(bridge?: PlaybackSyncBridge): boolean {
+    if (bridge == undefined) {
+      this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
+      this.#syncBridge = undefined;
+      this.#player.setPlaybackSyncBridge?.(undefined);
+      return false;
+    }
+    const wrappedBridge: PlaybackSyncBridge = {
+      isActive: () => bridge.isActive(),
+      getManagedVideoTopics: () => {
+        const topics = bridge.getManagedVideoTopics();
+        if (this.#scriptRegistrationsByOutputTopic.size === 0) {
+          return topics;
+        }
+        const filtered = new Set<string>();
+        for (const topic of topics) {
+          if (!this.#scriptRegistrationsByOutputTopic.has(topic)) {
+            filtered.add(topic);
+          }
+        }
+        return filtered;
+      },
+      getLookaheadConfig: () => bridge.getLookaheadConfig(),
+      setExcludedTopics: bridge.setExcludedTopics
+        ? (topics) => bridge.setExcludedTopics?.(topics)
+        : undefined,
+      setMultiTopicRangeReader: bridge.setMultiTopicRangeReader
+        ? (reader) => {
+            if (reader == undefined) {
+              bridge.setMultiTopicRangeReader?.(undefined);
+              return;
+            }
+            const wrappedReader: MultiTopicRangeReaderFn = async (args) => {
+              if (this.#scriptRegistrationsByOutputTopic.size === 0) {
+                return await reader(args);
+              }
+              const filteredTopics: string[] = [];
+              for (const topic of args.topics) {
+                if (!this.#scriptRegistrationsByOutputTopic.has(topic)) {
+                  filteredTopics.push(topic);
+                }
+              }
+              if (filteredTopics.length === 0) {
+                return [];
+              }
+              if (filteredTopics.length === args.topics.length) {
+                return await reader(args);
+              }
+              return await reader({
+                ...args,
+                topics: filteredTopics,
+              });
+            };
+            bridge.setMultiTopicRangeReader?.(wrappedReader);
+          }
+        : undefined,
+      onDiscontinuity: (reason, targetTimeNs) => bridge.onDiscontinuity(reason, targetTimeNs),
+      onSeekBackfill: (epoch, targetTimeNs, videoMessages) => {
+        bridge.onSeekBackfill(epoch, targetTimeNs, videoMessages);
+      },
+      onSpeedChange: (speed) => bridge.onSpeedChange(speed),
+      onPlaybackStateChange: (state) => {
+        bridge.onPlaybackStateChange(state);
+      },
+      planNextTarget: (args) => bridge.planNextTarget(args),
+      pushLookaheadMessages: (args) => {
+        bridge.pushLookaheadMessages(args);
+      },
+      preparePresentation: async (args) => await bridge.preparePresentation(args),
+    };
+    const attached = this.#player.setPlaybackSyncBridge?.(wrappedBridge) === true;
+    this.#syncBridge = attached ? bridge : undefined;
+    if (attached) {
+      bridge.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
+    }
+    return attached;
+  }
+
   // Called when userScript state is updated (i.e. scripts are saved)
-  public async setUserScripts(userScripts: UserScripts): Promise<void> {
+  public async setUserScripts(
+    userScripts: UserScripts,
+    utilities: readonly UserScriptUtility[] = [],
+  ): Promise<void> {
     const lifecycleGeneration = this.#lifecycleGeneration;
     const newPlayerState = await this.#protectedState.runExclusive(async (state) => {
+      const utilitiesChanged =
+        state.utilities !== utilities && !_.isEqual(state.utilities, utilities);
+      if (utilitiesChanged) {
+        state.utilities = utilities;
+        state.scriptRegistrationCache = [];
+      }
       for (const scriptId of Object.keys(userScripts)) {
         const prevScript = state.userScripts[scriptId];
         const newScript = userScripts[scriptId];
-        if (prevScript && newScript && prevScript.sourceCode !== newScript.sourceCode) {
-          // if source code of a user script changed then we need to mark it for re-processing input messages
+        if (
+          utilitiesChanged ||
+          (prevScript &&
+            newScript &&
+            (prevScript.sourceCode !== newScript.sourceCode ||
+              prevScript.rotationConvention !== newScript.rotationConvention))
+        ) {
+          // Reprocess the last input when the script or its dependencies change.
           this.#userScriptIdsNeedUpdate.add(scriptId);
         }
       }
@@ -548,9 +649,19 @@ export default class UserScriptPlayer implements Player {
       rosLib,
       typesLib,
       datatypes: scriptDatatypes,
+      utilities: state.utilities,
+      rotationConvention: userScript.rotationConvention,
     };
     const transformWorker = this.#getTransformWorker();
+    const compileStart = performance.now();
     const scriptData = await transformWorker.send<ScriptData>("transform", transformMessage);
+    const timing: UserScriptTiming = {
+      name,
+      compileMs: performance.now() - compileStart,
+      calls: 0,
+      totalMs: 0,
+      maxMs: 0,
+    };
     const { inputTopics, outputTopic, transpiledCode, projectCode, outputDatatype } = scriptData;
 
     // alertKey is a unique identifier for each user script so we can manage alerts from
@@ -700,6 +811,10 @@ export default class UserScriptPlayer implements Player {
           return undefined;
         }
 
+        timing.calls++;
+        timing.totalMs += result.elapsedMs;
+        timing.maxMs = Math.max(timing.maxMs, result.elapsedMs);
+
         const allDiagnostics = result.userScriptDiagnostics;
         if (result.error) {
           allDiagnostics.push({
@@ -770,6 +885,7 @@ export default class UserScriptPlayer implements Player {
     const blockProcessor = buildMessageProcessor();
 
     const result: ScriptRegistration = {
+      timing,
       scriptId,
       scriptData,
       inputs: inputTopics,
@@ -871,6 +987,7 @@ export default class UserScriptPlayer implements Player {
     // `scriptRegistrations` array is not re-defined, which will invalidate
     // downstream caches. (i.e. `this._getTopics`)
     if (state.scriptRegistrations.length === 0 && Object.entries(state.userScripts).length === 0) {
+      this.timings.clear();
       return;
     }
 
@@ -880,6 +997,7 @@ export default class UserScriptPlayer implements Player {
     }
     state.scriptRegistrations = [];
     this.#scriptRegistrationsByOutputTopic = new Map();
+    this.#syncBridge?.setExcludedTopics?.(new Set());
 
     const rosLib = await this.#getRosLib(state);
     const typesLib = await this.#getTypesLib(state);
@@ -916,7 +1034,9 @@ export default class UserScriptPlayer implements Player {
     // Clear the output -> input map and re-populate it again with with all the script registrations
     state.inputsByOutputTopic.clear();
 
+    this.timings.clear();
     for (const scriptRegistration of allScriptRegistrations) {
+      this.timings.set(scriptRegistration.scriptId, scriptRegistration.timing);
       const { scriptData, scriptId } = scriptRegistration;
 
       if (!scriptData.outputTopic) {
@@ -986,6 +1106,7 @@ export default class UserScriptPlayer implements Player {
     this.#scriptRegistrationsByOutputTopic = new Map(
       validScriptRegistrations.map((registration) => [registration.output.name, registration]),
     );
+    this.#syncBridge?.setExcludedTopics?.(new Set(this.#scriptRegistrationsByOutputTopic.keys()));
     const scriptTopics = state.scriptRegistrations.map(({ output }) => output);
     if (!_.isEqual(scriptTopics, this.#memoizedScriptTopics)) {
       this.#memoizedScriptTopics = scriptTopics;
@@ -1008,13 +1129,13 @@ export default class UserScriptPlayer implements Player {
     // necessary because we won't emit a new state otherwise if there are no other active
     // subscriptions.
     if (changedTopicsRequireEmitState && this.#playerState?.activeData) {
-      const newTopics = _.unionBy(
-        this.#playerState.activeData.topics,
+      // Rebuild from upstream metadata; the previous output includes removed script topics.
+      const newTopics = this.#getTopics(
+        state.lastPlayerStateActiveData.topics,
         this.#memoizedScriptTopics,
-        (top) => top.name,
       );
       const newDatatypes = this.#getDatatypes(
-        this.#playerState.activeData.datatypes,
+        state.lastPlayerStateActiveData.datatypes,
         this.#memoizedScriptDatatypes,
       );
       this.#playerState = {
@@ -1023,6 +1144,7 @@ export default class UserScriptPlayer implements Player {
           ...this.#playerState.activeData,
           datatypes: newDatatypes,
           topics: newTopics,
+          messages: [], // Metadata-only notification. The playback update supplies the next messages.
         },
       };
       await this.#queueEmitState(lifecycleGeneration);
@@ -1082,9 +1204,10 @@ export default class UserScriptPlayer implements Player {
           unit: "ms per frame",
         });
       }
-      using $timer = this.#totalTimeMetric
-        ? this.#perfRegistry?.scopeTimer(this.#totalTimeMetric)
-        : undefined;
+      using $timer =
+        this.#totalTimeMetric != undefined
+          ? this.#perfRegistry?.scopeTimer(this.#totalTimeMetric)
+          : undefined;
       void $timer;
 
       const { messages, topics, datatypes } = activeData;
@@ -1315,6 +1438,9 @@ export default class UserScriptPlayer implements Player {
   public subscribeMessageRange(args: SubscribeMessageRangeArgs): (() => void) | undefined {
     const scriptRegistration = this.#scriptRegistrationsByOutputTopic.get(args.topic);
     if (scriptRegistration != undefined) {
+      if (args.skipUserScripts === true) {
+        return undefined;
+      }
       return this.#subscribeScriptMessageRange(args, scriptRegistration);
     }
     return this.#player.subscribeMessageRange?.(args);
@@ -1347,18 +1473,27 @@ export default class UserScriptPlayer implements Player {
         .flatMap((topic) => inputMessagesByTopic.get(topic) ?? [])
         .sort((a, b) => compare(a.receiveTime, b.receiveTime));
 
-      Promise.resolve(
-        args.onNewRangeIterator(
-          this.#scriptMessageRangeIterator(
-            inputMessages,
-            scriptRegistration,
-            globalVariables,
-            () => aborted,
-          ),
-        ),
-      ).catch((err: unknown) => {
+      const handleCallbackError = (err: unknown) => {
         log.warn(`User script message range subscription failed: ${String(err)}`);
-      });
+        aborted = true;
+        for (const unsubscribe of unsubscribes) {
+          unsubscribe();
+        }
+      };
+      try {
+        void Promise.resolve(
+          args.onNewRangeIterator(
+            this.#scriptMessageRangeIterator(
+              inputMessages,
+              scriptRegistration,
+              globalVariables,
+              () => aborted,
+            ),
+          ),
+        ).catch(handleCallbackError);
+      } catch (err) {
+        handleCallbackError(err);
+      }
     };
 
     const handleInputMessages = (inputTopic: string, inputMessages: MessageEvent[]) => {
@@ -1402,6 +1537,8 @@ export default class UserScriptPlayer implements Player {
     return this.#player.subscribeMessageRange?.({
       topic: inputTopic,
       timeRange: args.timeRange,
+      // Script inputs are aggregated before the output iterator is emitted, so they must finish.
+      receiveLiveData: false,
       onNewRangeIterator: async (iterator) => {
         const inputMessages: MessageEvent[] = [];
         try {
@@ -1476,6 +1613,7 @@ export default class UserScriptPlayer implements Player {
         state.lastPlayerStateActiveData = undefined;
         state.inputsByOutputTopic.clear();
         this.#scriptRegistrationsByOutputTopic = new Map();
+        this.#syncBridge?.setExcludedTopics?.(new Set());
         this.#memoizedScriptDatatypes = [];
         this.#memoizedScriptTopics = [];
         this.#lastMessageByInputTopic.clear();
@@ -1515,6 +1653,7 @@ export default class UserScriptPlayer implements Player {
       this.#transformDispose = undefined;
     }
 
+    this.timings.clear();
     if (this.#totalTimeMetric != undefined) {
       this.#perfRegistry?.unregisterMetric(this.#totalTimeMetric);
       this.#totalTimeMetric = undefined;

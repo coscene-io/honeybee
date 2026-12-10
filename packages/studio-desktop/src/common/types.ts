@@ -17,10 +17,7 @@ export type ForwardedMenuEvent =
   | "open-help-slack";
 
 export type ForwardedWindowEvent =
-  | "enter-full-screen"
-  | "leave-full-screen"
-  | "maximize"
-  | "unmaximize";
+  "enter-full-screen" | "leave-full-screen" | "maximize" | "unmaximize";
 
 /** Registering an event listener returns a function that will un-register the listener */
 export type UnregisterFn = () => void;
@@ -125,9 +122,10 @@ interface Desktop {
 }
 
 interface Auth {
-  onAuthToken: (callback: (token: string) => void) => UnregisterFn;
-  onLogout: (callback: () => void) => UnregisterFn;
-  logout: () => void;
+  ready?: () => void;
+  onAuthToken: (callback: (token: string, sessionId?: string) => void) => UnregisterFn;
+  onLogout: (callback: (credential?: string, sessionId?: string) => void) => UnregisterFn;
+  logout: (credential?: string, sessionId?: string) => void;
 }
 
 export type {

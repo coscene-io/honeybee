@@ -26,12 +26,13 @@ describe("McapIterableSource", () => {
       // not available at runtime. We use node:buffer's Blob to test here, but the
       // type is technically not compatible with the global Blob type, so we cast
       // to get around this.
-      file: new Blob([tempBuffer.get()]) as unknown as globalThis.Blob,
+      file: new Blob([Uint8Array.from(tempBuffer.get())]) as unknown as globalThis.Blob,
     });
     const { problems } = await source.initialize();
     expect(problems).toEqual([
       {
         message: "This file contains no messages.",
+        messageKey: "fileContainsNoMessages",
         severity: "warn",
       },
     ]);

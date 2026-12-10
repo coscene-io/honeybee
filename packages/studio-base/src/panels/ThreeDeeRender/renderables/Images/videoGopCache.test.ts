@@ -5,10 +5,17 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { H264 } from "@foxglove/den/video";
 import { Time } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
 
-import { VideoGopCache } from "./videoGopCache";
+import { CompressedVideo } from "./ImageTypes";
+import {
+  DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES,
+  MIN_VIDEO_GOP_CACHE_MAX_BYTES,
+  VideoGopCache,
+  computeVideoGopCacheMaxBytes,
+} from "./videoGopCache";
 
 const TOPIC = "/camera";
 
@@ -35,14 +42,179 @@ function h264Frame(
 }
 
 describe("VideoGopCache", () => {
-  it("replays the GOP covering a receiveTime seek in publish timestamp order", () => {
+  it("lists every cached frame of a topic in receive order", () => {
     const cache = new VideoGopCache();
     const key = h264Frame(10, 100, "key");
     const delta1 = h264Frame(11, 101, "delta");
     const delta2 = h264Frame(12, 102, "delta");
-    cache.addFrames([delta2, key, delta1]);
+    cache.addFrames([key, delta2, delta1]);
+    cache.addFrames([h264Frame(13, 103, "key", 8, "/other")]);
 
-    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, delta1, delta2]);
+    expect(cache.framesForTopic(TOPIC)).toEqual([key, delta1, delta2]);
+    expect(cache.framesForTopic("/missing")).toEqual([]);
+  });
+
+  it("reuses the topic listing until the cache changes", () => {
+    const cache = new VideoGopCache();
+    cache.addFrames([h264Frame(10, 100, "key"), h264Frame(11, 101, "delta")]);
+    const first = cache.framesForTopic(TOPIC);
+    expect(cache.framesForTopic(TOPIC)).toBe(first);
+
+    const later = h264Frame(12, 102, "delta");
+    cache.addFrames([later]);
+    const second = cache.framesForTopic(TOPIC);
+    expect(second).not.toBe(first);
+    expect(second.at(-1)).toBe(later);
+
+    cache.clearTopic(TOPIC);
+    expect(cache.framesForTopic(TOPIC)).toEqual([]);
+  });
+
+  it("replays the GOP covering a receiveTime seek in physical insertion order", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const delta1 = h264Frame(11, 101, "delta");
+    const delta2 = h264Frame(12, 102, "delta");
+    cache.addFrames([key, delta2, delta1]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, delta2, delta1]);
+  });
+
+  it("deduplicates shared overlap outside the merge cursors when receive times decrease", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const later = h264Frame(3, 101, "delta");
+    const target = h264Frame(2, 102, "delta");
+    cache.addFrames([key, later, target]);
+    cache.addFrameRange([key, target]);
+
+    expect(cache.framesForPublishTime(TOPIC, t(102))).toEqual([key, later, target]);
+    expect(cache.framesForReceiveTime(TOPIC, t(3))).toEqual([key, later, target]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("deduplicates copied overlap when receive times decrease", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const later = h264Frame(3, 101, "delta");
+    const target = h264Frame(2, 102, "delta");
+    cache.addFrames([key, later, target]);
+    cache.addFrameRange([h264Frame(1, 100, "key"), h264Frame(2, 102, "delta")]);
+
+    expect(cache.framesForPublishTime(TOPIC, t(102))).toEqual([key, later, target]);
+    expect(cache.framesForReceiveTime(TOPIC, t(3))).toEqual([key, later, target]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it.each(["forward", "historical"])(
+    "merges %s copied overlap with a new tail when receive times decrease",
+    (direction) => {
+      const cache = new VideoGopCache();
+      const original = [
+        h264Frame(1, 100, "key"),
+        h264Frame(3, 101, "delta"),
+        h264Frame(2, 102, "delta"),
+      ];
+      const reread = [
+        h264Frame(1, 100, "key"),
+        h264Frame(2, 102, "delta"),
+        h264Frame(4, 103, "delta"),
+      ];
+      const expected = [...original, reread[2]!];
+      cache.addFrameRange(direction === "forward" ? original : reread);
+      cache.addFrameRange(direction === "forward" ? reread : original);
+
+      expect(cache.framesForReceiveTime(TOPIC, t(4))).toEqual(expected);
+      expect(cache.framesForPublishTime(TOPIC, t(103))).toEqual(expected);
+      expect(cache.byteSize()).toBe(32);
+    },
+  );
+
+  it("retains distinct frames in an equal-publish-time group when receive times decrease", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const first = h264Frame(3, 101, "delta");
+    const target = h264Frame(2, 101, "delta");
+    const end = h264Frame(4, 102, "delta");
+    cache.addFrameRange([key, first, target]);
+    cache.addFrameRange([h264Frame(1, 100, "key"), h264Frame(2, 101, "delta"), end]);
+
+    expect(cache.framesForPublishTime(TOPIC, t(102))).toEqual([key, first, target, end]);
+    expect(cache.byteSize()).toBe(32);
+  });
+
+  it("does not conflate equal receive times at different publish times on the fallback clock", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const first = h264Frame(3, 101, "delta");
+    const target = h264Frame(2, 102, "delta");
+    const sameReceive = h264Frame(2, 103, "delta");
+    const end = h264Frame(4, 104, "delta");
+    cache.addFrameRange([key, first, target]);
+    cache.addFrameRange([h264Frame(2, 102, "delta"), sameReceive, end]);
+
+    expect(cache.framesForPublishTime(TOPIC, t(104))).toEqual([
+      key,
+      first,
+      target,
+      sameReceive,
+      end,
+    ]);
+    expect(cache.byteSize()).toBe(40);
+  });
+
+  it("does not hide publish-time regression when both clocks decrease", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const later = h264Frame(3, 102, "delta");
+    const target = h264Frame(2, 101, "delta");
+    cache.addFrameRange([key, later, target]);
+    cache.addFrameRange([key, target]);
+
+    expect(cache.framesForPublishTime(TOPIC, t(101))).toEqual([key, later, target]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("does not match a copy across a shared identity later in a nonmonotonic range", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const shared = h264Frame(2, 101, "delta");
+    const copy = h264Frame(2, 101, "delta");
+    const later = h264Frame(3, 102, "delta");
+    cache.addFrames([key, shared]);
+    cache.addFrameRange([copy, later, shared]);
+
+    const replay = cache.framesForReceiveTime(TOPIC, t(3));
+    expect(replay).toEqual([key, copy, later, shared]);
+    expect(replay?.[1]).toBe(copy);
+    expect(replay?.[3]).toBe(shared);
+    expect(cache.byteSize()).toBe(32);
+  });
+
+  it("preserves same-source repeats across a nonmonotonic overlap", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(1, 100, "key");
+    const repeated = h264Frame(2, 101, "delta");
+    const later = h264Frame(3, 102, "delta");
+    cache.addFrames([key, repeated, later, repeated]);
+    cache.addFrameRange([key, repeated]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(3))).toEqual([key, repeated, later, repeated]);
+    expect(cache.byteSize()).toBe(32);
+  });
+
+  it("preserves a decreasing publish timestamp for the decoder to reject", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const laterTimestamp = h264Frame(11, 102, "delta");
+    const decreasingTimestamp = h264Frame(12, 101, "delta");
+    cache.addFrames([key, laterTimestamp, decreasingTimestamp]);
+
+    expect(cache.framesForPublishTime(TOPIC, t(101))).toEqual([
+      key,
+      laterTimestamp,
+      decreasingTimestamp,
+    ]);
   });
 
   it("does not skip a future-received delta when replaying by receiveTime", () => {
@@ -75,28 +247,29 @@ describe("VideoGopCache", () => {
     expect(cache.framesForPublishTime(TOPIC, t(102), t(100))).toEqual([middle, delta]);
   });
 
-  it("dedupes duplicate publish timestamps by keeping the last write", () => {
+  it("keeps every frame with a duplicate publish timestamp", () => {
     const cache = new VideoGopCache();
     const key = h264Frame(10, 100, "key");
     const first = h264Frame(11, 101, "delta", 8);
-    const replacement = h264Frame(12, 101, "delta", 16);
-    cache.addFrames([key, first, replacement]);
+    const duplicate = h264Frame(12, 101, "delta", 16);
+    cache.addFrames([key, first, duplicate]);
 
-    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, replacement]);
+    expect(cache.framesForPublishTime(TOPIC, t(101))).toEqual([key, first, duplicate]);
+    expect(cache.byteSize()).toBe(32);
   });
 
-  it("replaces an out-of-order duplicate publish timestamp without changing frame order", () => {
+  it("does not reorder or replace out-of-order duplicate publish timestamps", () => {
     const cache = new VideoGopCache();
     const key = h264Frame(10, 100, "key", 8);
     const later = h264Frame(12, 102, "delta", 8);
     const first = h264Frame(11, 101, "delta", 8);
-    const replacement = h264Frame(13, 101, "delta", 16);
+    const duplicate = h264Frame(13, 101, "delta", 16);
 
     cache.addFrames([key, later, first]);
-    cache.addFrame(replacement);
+    cache.addFrame(duplicate);
 
-    expect(cache.framesForReceiveTime(TOPIC, t(13))).toEqual([key, replacement, later]);
-    expect(cache.byteSize()).toBe(32);
+    expect(cache.framesForReceiveTime(TOPIC, t(13))).toEqual([key, later, first, duplicate]);
+    expect(cache.byteSize()).toBe(40);
   });
 
   it("does not stitch a post-seek delta onto an older cached range", () => {
@@ -123,6 +296,134 @@ describe("VideoGopCache", () => {
     cache.addFrame(targetDelta);
 
     expect(cache.framesForPublishTime(TOPIC, t(150))).toBeUndefined();
+  });
+
+  it("truncates cached future frames before appending a backward-seek target", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const originalTarget = h264Frame(11, 101, "delta");
+    const future1 = h264Frame(12, 102, "delta");
+    const future2 = h264Frame(13, 103, "delta");
+    const newTarget = h264Frame(11, 101, "delta", 16);
+    cache.addFrames([key, originalTarget, future1, future2]);
+
+    cache.handleSeek(t(11));
+    cache.addFrame(newTarget);
+
+    expect(cache.framesForPublishTime(TOPIC, t(101))).toEqual([key, originalTarget, newTarget]);
+    expect(cache.framesForPublishTime(TOPIC, t(103))).toBeUndefined();
+    expect(cache.byteSize()).toBe(32);
+  });
+
+  it("truncates cached future frames even after the seek range was selected", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const originalTarget = h264Frame(11, 101, "delta");
+    const future = h264Frame(12, 102, "delta");
+    const newTarget = h264Frame(11, 101, "delta", 16);
+    cache.addFrames([key, originalTarget, future]);
+
+    cache.handleSeek(t(11));
+    expect(cache.seekAndReturnFramesForPublishTime(TOPIC, t(101))).toEqual([key, originalTarget]);
+    cache.addFrame(newTarget);
+
+    expect(cache.framesForPublishTime(TOPIC, t(101))).toEqual([key, originalTarget, newTarget]);
+    expect(cache.framesForPublishTime(TOPIC, t(102))).toBeUndefined();
+  });
+
+  it("deduplicates copied seek backfills after truncation and resumes appending", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const target = h264Frame(11, 101, "delta");
+    const future = h264Frame(12, 102, "delta");
+    cache.addFrames([key, target, future]);
+
+    for (let i = 0; i < 10; i++) {
+      cache.handleSeek(t(11, 500_000_000));
+      expect(cache.addFrame(h264Frame(11, 101, "delta"))).toBe(true);
+      expect(cache.framesForReceiveTime(TOPIC, t(11))).toEqual([key, target]);
+      expect(cache.byteSize()).toBe(16);
+    }
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toBeUndefined();
+    cache.addFrame(future);
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, target, future]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("truncates at the copied backfill boundary when future publish timestamps are equal", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const target = h264Frame(11, 101, "delta");
+    const future = h264Frame(12, 101, "delta");
+    cache.addFrames([key, target, future]);
+    cache.handleSeek(t(11, 500_000_000));
+    cache.addFrame(h264Frame(11, 101, "delta"));
+
+    expect(cache.framesForReceiveTime(TOPIC, t(11))).toEqual([key, target]);
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toBeUndefined();
+    expect(cache.byteSize()).toBe(16);
+    cache.addFrame(future);
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, target, future]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("deduplicates only the first valid post-seek frame", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const target = h264Frame(11, 101, "delta");
+    cache.addFrames([key, target]);
+    cache.handleSeek(t(11));
+    expect(cache.addFrame({ ...target, message: {} })).toBe(false);
+    cache.addFrame(h264Frame(11, 101, "delta"));
+    expect(cache.byteSize()).toBe(16);
+
+    const repeated = h264Frame(11, 101, "delta");
+    cache.addFrame(repeated);
+    expect(cache.framesForReceiveTime(TOPIC, t(11))).toEqual([key, target, repeated]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("retains distinct same-size payloads with identical timestamps after seeking", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const target = h264Frame(11, 101, "delta");
+    const different = h264Frame(11, 101, "delta");
+    (different.message as { data: Uint8Array }).data[7] = 1;
+    cache.addFrames([key, target]);
+    cache.handleSeek(t(11));
+    cache.addFrame(different);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(11))).toEqual([key, target, different]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("deduplicates a legacy array backfill against the same typed-array payload", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const target = h264Frame(11, 101, "delta");
+    const message = target.message as CompressedVideo;
+    cache.addFrames([key, target]);
+    cache.handleSeek(t(11));
+    cache.addFrame({ ...target, message: { ...message, data: Array.from(message.data) } });
+
+    expect(cache.framesForReceiveTime(TOPIC, t(11))).toEqual([key, target]);
+    expect(cache.byteSize()).toBe(16);
+  });
+
+  it("retains changed frame metadata even when the payload object is shared", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const target = h264Frame(11, 101, "delta");
+    const changed = {
+      ...target,
+      message: { ...(target.message as CompressedVideo), frame_id: "other-camera" },
+    };
+    cache.addFrames([key, target]);
+    cache.handleSeek(t(11));
+    cache.addFrame(changed);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(11))).toEqual([key, target, changed]);
+    expect(cache.byteSize()).toBe(24);
   });
 
   it("continues appending deltas to the GOP selected by a cached receive-time seek", () => {
@@ -169,6 +470,222 @@ describe("VideoGopCache", () => {
     cache.addFrame(delta);
 
     expect(cache.framesForPublishTime(TOPIC, t(100), t(50))).toBeUndefined();
+  });
+
+  it("retains distinct frames with equal receive times when merging ranges", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const first = h264Frame(11, 101, "delta");
+    const second = h264Frame(11, 101, "delta", 16);
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, first]);
+    cache.addFrameRange([second, end]);
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, first, second, end]);
+  });
+
+  it("does not replay copied overlap frames after a cold seek followed by a warm seek", () => {
+    const cache = new VideoGopCache();
+    const frames = [0, 1, 2, 3, 4].map((i) => h264Frame(i, i, i === 0 ? "key" : "delta"));
+    cache.addFrames(frames.slice(0, 3));
+    cache.handleSeek(t(4));
+
+    for (let read = 0; read < 3; read++) {
+      cache.addFrameRange([0, 1, 2, 3, 4].map((i) => h264Frame(i, i, i === 0 ? "key" : "delta")));
+      cache.handleSeek(t(2));
+      expect(cache.seekAndReturnFramesForReceiveTime(TOPIC, t(2))).toEqual(frames.slice(0, 3));
+      expect(cache.byteSize()).toBe(40);
+    }
+  });
+
+  it("merges separately deserialized historical overlap frames", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const middle = h264Frame(11, 101, "delta");
+    const target = h264Frame(12, 102, "delta");
+    cache.addFrameRange([middle, target]);
+    cache.handleSeek(t(10));
+    cache.addFrameRange([key, h264Frame(11, 101, "delta")]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, middle, target]);
+    expect(cache.byteSize()).toBe(24);
+  });
+
+  it("preserves repeated messages within a range when deduplicating copied overlap", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const repeated = h264Frame(11, 101, "delta");
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, repeated, repeated]);
+    cache.addFrameRange([
+      h264Frame(10, 100, "key"),
+      h264Frame(11, 101, "delta"),
+      h264Frame(11, 101, "delta"),
+      end,
+    ]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, repeated, repeated, end]);
+    expect(cache.byteSize()).toBe(32);
+  });
+
+  it("retains different same-size payloads at the same timestamps when merging", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const first = h264Frame(11, 101, "delta");
+    const second = h264Frame(11, 101, "delta");
+    (second.message as CompressedVideo).data[7] = 1;
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, first]);
+    cache.addFrameRange([second, end]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, first, second, end]);
+    expect(cache.byteSize()).toBe(32);
+  });
+
+  it.each(["shared", "copied"])(
+    "aligns a %s overlap after a different frame with the same timestamp",
+    (identity) => {
+      const cache = new VideoGopCache();
+      const key = h264Frame(10, 100, "key");
+      const first = h264Frame(11, 101, "delta");
+      const second = h264Frame(11, 101, "delta");
+      (second.message as CompressedVideo).data[7] = 1;
+      const secondCopy = h264Frame(11, 101, "delta");
+      (secondCopy.message as CompressedVideo).data[7] = 1;
+      const end = h264Frame(12, 102, "delta");
+      cache.addFrameRange([key, second]);
+      cache.addFrameRange([first, identity === "shared" ? second : secondCopy, end]);
+
+      expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, first, second, end]);
+      expect(cache.byteSize()).toBe(32);
+    },
+  );
+
+  it("preserves repeated messages around an overlapping same-time sequence", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const repeated = h264Frame(11, 101, "delta");
+    const middle = h264Frame(11, 101, "delta");
+    (middle.message as CompressedVideo).data[7] = 1;
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, repeated, middle, repeated]);
+    cache.addFrameRange([middle, repeated, end]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([
+      key,
+      repeated,
+      middle,
+      repeated,
+      end,
+    ]);
+    expect(cache.byteSize()).toBe(40);
+  });
+
+  it("uses a shared message to align otherwise identical same-time messages", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const first = h264Frame(11, 101, "delta");
+    const shared = h264Frame(11, 101, "delta");
+    const last = h264Frame(11, 101, "delta");
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, first, shared]);
+    cache.addFrameRange([shared, last, end]);
+
+    const replay = cache.framesForReceiveTime(TOPIC, t(12));
+    expect(replay).toEqual([key, first, shared, last, end]);
+    expect(replay?.[1]).toBe(first);
+    expect(replay?.[2]).toBe(shared);
+    expect(replay?.[3]).toBe(last);
+    expect(cache.byteSize()).toBe(40);
+  });
+
+  it("does not choose a longer content overlap that bypasses a shared message", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const frames = [1, 1, 2, 1, 1].map((value) => {
+      const event = h264Frame(11, 101, "delta");
+      (event.message as CompressedVideo).data[7] = value;
+      return event;
+    });
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, ...frames.slice(0, 3)]);
+    cache.addFrameRange([...frames.slice(2), end]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, ...frames, end]);
+    expect(cache.byteSize()).toBe(56);
+  });
+
+  it("retains shared messages once when neither equal-time range is contiguous", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const frames = [1, 2, 3].map((value) => {
+      const event = h264Frame(11, 101, "delta");
+      (event.message as CompressedVideo).data[7] = value;
+      return event;
+    });
+    const end = h264Frame(12, 102, "delta");
+    cache.addFrameRange([key, frames[0]!, frames[2]!]);
+    cache.addFrameRange([...frames, end]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, ...frames, end]);
+    expect(cache.byteSize()).toBe(40);
+  });
+
+  it.each([
+    ["forward", "equal"],
+    ["historical", "equal"],
+    ["forward", "increasing"],
+    ["historical", "increasing"],
+  ])(
+    "fills a sparse same-receive-time range from a %s reread with %s publish times",
+    (direction, clock) => {
+      const cache = new VideoGopCache();
+      const key = h264Frame(10, 100, "key");
+      const frame = (value: number): MessageEvent => {
+        const event = h264Frame(11, clock === "equal" ? 101 : 100 + value, "delta");
+        (event.message as CompressedVideo).data[7] = value;
+        return event;
+      };
+      const incomplete = [key, frame(1), frame(3)];
+      const end = h264Frame(12, 104, "delta");
+      const complete = [frame(1), frame(2), frame(3), end];
+      cache.addFrameRange(direction === "forward" ? incomplete : complete);
+      cache.addFrameRange(direction === "forward" ? complete : incomplete);
+
+      const expected = [key, ...complete];
+      expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual(expected);
+      expect(cache.framesForPublishTime(TOPIC, t(104))).toEqual(expected);
+      expect(cache.byteSize()).toBe(40);
+    },
+  );
+
+  it.each(["forward", "backward"])("joins %s overlaps within an equal-time group", (direction) => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const frames = [1, 2, 3, 4].map((value) => {
+      const message = h264Frame(11, 101, "delta");
+      (message.message as CompressedVideo).data[7] = value;
+      return message;
+    });
+    const end = h264Frame(12, 102, "delta");
+    const early = frames.slice(0, 3);
+    const late = frames.slice(1);
+    cache.addFrameRange([key, ...(direction === "forward" ? early : late)]);
+    cache.addFrameRange([...(direction === "forward" ? late : early), end]);
+
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, ...frames, end]);
+    expect(cache.byteSize()).toBe(48);
+  });
+
+  it("merges a historical range fetched later in stream chronology", () => {
+    const cache = new VideoGopCache();
+    const key = h264Frame(10, 100, "key");
+    const middle = h264Frame(11, 101, "delta");
+    const target = h264Frame(12, 102, "delta");
+    cache.addFrameRange([middle, target]);
+    cache.handleSeek(t(10));
+    cache.addFrameRange([key, middle]);
+    expect(cache.framesForReceiveTime(TOPIC, t(12))).toEqual([key, middle, target]);
+    expect(cache.byteSize()).toBe(24);
   });
 
   it("merges overlapping cached ranges and replays from the nearest keyframe", () => {
@@ -229,9 +746,9 @@ describe("VideoGopCache", () => {
     cache.addFrame(h264Frame(2, 1, "key", 16));
     cache.addFrame(h264Frame(11, 11, "delta", 8));
 
-    expect(cache.byteSize()).toBe(32);
+    expect(cache.byteSize()).toBe(40);
     expect(cache.framesForPublishTime(TOPIC, t(11))).toEqual([
-      h264Frame(10, 10, "key", 8),
+      h264Frame(2, 1, "key", 16),
       h264Frame(11, 11, "delta", 8),
     ]);
   });
@@ -300,5 +817,64 @@ describe("VideoGopCache", () => {
     // ...but its keyframe location survives, so a later seek can read exactly that GOP.
     expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(2))).toEqual(t(1));
     expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(4))).toEqual(t(3));
+  });
+
+  it("reuses pre-parsed frameInfo across addFrame, addFrames, and addFrameRange and exposes getFrameInfo", () => {
+    const getFrameInfoSpy = jest.spyOn(H264, "GetFrameInfo");
+    const isAnnexBSpy = jest.spyOn(H264, "IsAnnexB");
+    try {
+      const cache = new VideoGopCache();
+      const key1 = h264Frame(1, 10, "key");
+      const delta1 = h264Frame(2, 11, "delta");
+      const key2 = h264Frame(3, 12, "key");
+      const delta2 = h264Frame(4, 13, "delta");
+
+      const metaMap = new Map<MessageEvent, { isKeyframe: boolean; mayNeedRewrite: boolean }>([
+        [key1, { isKeyframe: true, mayNeedRewrite: true }],
+        [delta1, { isKeyframe: false, mayNeedRewrite: false }],
+        [key2, { isKeyframe: true, mayNeedRewrite: false }],
+        [delta2, { isKeyframe: false, mayNeedRewrite: false }],
+      ]);
+
+      expect(cache.addFrame(key1, metaMap.get(key1))).toBe(true);
+      cache.addFrames([delta1], (msg) => metaMap.get(msg));
+      cache.addFrameRange([key2, delta2], (msg) => metaMap.get(msg));
+
+      expect(getFrameInfoSpy).not.toHaveBeenCalled();
+      expect(isAnnexBSpy).not.toHaveBeenCalled();
+
+      expect(cache.getFrameInfo(key1)).toEqual({ isKeyframe: true, mayNeedRewrite: true });
+      expect(cache.getFrameInfo(delta1)).toEqual({ isKeyframe: false, mayNeedRewrite: false });
+      expect(cache.getFrameInfo(key2)).toEqual({ isKeyframe: true, mayNeedRewrite: false });
+      expect(cache.getFrameInfo(delta2)).toEqual({ isKeyframe: false, mayNeedRewrite: false });
+      expect(cache.framesForReceiveTime(TOPIC, t(4))).toEqual([key2, delta2]);
+    } finally {
+      getFrameInfoSpy.mockRestore();
+      isAnnexBSpy.mockRestore();
+    }
+  });
+
+  it("computes heap-aware GOP cache byte budgets clamped to [16 MiB, 64 MiB]", () => {
+    const MiB = 1024 * 1024;
+    expect(computeVideoGopCacheMaxBytes(undefined)).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
+    expect(computeVideoGopCacheMaxBytes({} as Performance)).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
+    // Low free heap (50 MiB free -> 10% = 5 MiB -> clamped up to 16 MiB).
+    expect(
+      computeVideoGopCacheMaxBytes({
+        memory: { jsHeapSizeLimit: 200 * MiB, usedJSHeapSize: 150 * MiB },
+      } as unknown as Performance),
+    ).toBe(MIN_VIDEO_GOP_CACHE_MAX_BYTES);
+    // Mid free heap (320 MiB free -> 10% = 32 MiB).
+    expect(
+      computeVideoGopCacheMaxBytes({
+        memory: { jsHeapSizeLimit: 520 * MiB, usedJSHeapSize: 200 * MiB },
+      } as unknown as Performance),
+    ).toBe(32 * MiB);
+    // High free heap (2048 MiB free -> 10% = 204.8 MiB -> clamped down to 64 MiB).
+    expect(
+      computeVideoGopCacheMaxBytes({
+        memory: { jsHeapSizeLimit: 4096 * MiB, usedJSHeapSize: 2048 * MiB },
+      } as unknown as Performance),
+    ).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
   });
 });

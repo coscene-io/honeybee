@@ -6,23 +6,41 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Event } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha2/resources/event_pb";
-import {
-  CustomFieldSchema,
-  CustomFieldValue,
-} from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
+import { CustomFieldValue } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { createContext } from "react";
 import { AsyncState } from "react-use/lib/useAsyncFn";
 import { StoreApi, useStore } from "zustand";
 
 import { useGuaranteedContext } from "@foxglove/hooks";
 import { Time } from "@foxglove/rostime";
+import type { MomentCustomFieldSchema } from "@foxglove/studio-base/services/api/moment-custom-field/types";
 
 export type KeyValue = { key: string; value: string };
 
+export type MomentCreationScope = {
+  projectName: string;
+  baseUrl?: string;
+  userId?: string;
+};
+
+export type MomentCreationDefaults = MomentCreationScope & { values: CustomFieldValue[] };
+
+export type MomentNumberOperator = "=" | "!=" | ">=" | ">" | "<=" | "<";
+
+export type MomentCustomFieldFilter =
+  | Exclude<CustomFieldValue["value"], { case: "number" | "time" | undefined }>
+  | { case: "number"; operator: MomentNumberOperator; value: number }
+  | { case: "number"; operator: "between"; min: number; max: number }
+  | { case: "time"; start?: number; end?: number };
+
+export type MomentCustomFieldFilters = ReadonlyMap<string, MomentCustomFieldFilter>;
+
 export type ToModifyEvent = {
   name: string;
+  /** Timeline projection that opened this editor; absent for list-based editing. */
+  timelineRenderId?: string;
   eventName: string;
-  startTime: undefined | Date;
+  startTime: undefined | Time;
   duration: undefined | number;
   durationUnit: "sec" | "nsec";
   description: undefined | string;
@@ -111,7 +129,16 @@ export type EventsStore = {
   toModifyEvent: ToModifyEvent | undefined;
 
   // customFieldValues: CustomFieldValue[];
-  customFieldSchema?: CustomFieldSchema;
+  customFieldSchema?: MomentCustomFieldSchema;
+
+  /** Resource name of the project that owns the current schema. */
+  customFieldSchemaProjectName?: string;
+
+  customFieldFilters?: MomentCustomFieldFilters;
+  setCustomFieldFilters: (projectName: string, filters: MomentCustomFieldFilters) => void;
+
+  lastCreatedMomentDefaults?: MomentCreationDefaults;
+  setLastCreatedMomentDefaults: (defaults: MomentCreationDefaults) => void;
 
   /** Refreshes events from api. */
   refreshEvents: () => void;
@@ -133,7 +160,7 @@ export type EventsStore = {
 
   setToModifyEvent: (toModifyEvent: ToModifyEvent | undefined) => void;
 
-  setCustomFieldSchema: (customFieldSchema?: CustomFieldSchema) => void;
+  setCustomFieldSchema: (customFieldSchema?: MomentCustomFieldSchema, projectName?: string) => void;
 };
 
 export const EventsContext = createContext<undefined | StoreApi<EventsStore>>(undefined);
