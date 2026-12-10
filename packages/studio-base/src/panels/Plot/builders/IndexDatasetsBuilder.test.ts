@@ -35,7 +35,9 @@ function buildSeriesItems(
       key,
       lineSize: 1,
       messagePath: item.value,
-      showLine: true,
+      showLine: item.showLine ?? true,
+      ...(item.interpolation != undefined ? { interpolation: item.interpolation } : undefined),
+      ...(item.yAxisID != undefined ? { yAxisID: item.yAxisID } : undefined),
     } satisfies SeriesItem;
   });
 }
@@ -511,6 +513,67 @@ describe("IndexDatasetsBuilder", () => {
       { label: "/bar.val[:]", value: 5 },
       { label: "/bar.val[:]", value: 6 },
       { label: "/bar.val[:]", value: 7 },
+    ]);
+  });
+
+  it("sets stepped: 'before' and yAxisID and clears stepped cleanly when toggling back to linear", async () => {
+    const builder = new IndexDatasetsBuilder();
+    builder.setSeries(
+      buildSeriesItems([
+        { value: "/foo.val[:]" },
+        { value: "/bar.val[:]", interpolation: "step", yAxisID: "y1" },
+      ]),
+    );
+    builder.handlePlayerState(
+      buildPlayerState({
+        messages: [
+          {
+            topic: "/foo",
+            schemaName: "foo",
+            receiveTime: { sec: 1, nsec: 0 },
+            sizeInBytes: 0,
+            message: { val: [1, 2] },
+          },
+          {
+            topic: "/bar",
+            schemaName: "bar",
+            receiveTime: { sec: 1, nsec: 0 },
+            sizeInBytes: 0,
+            message: { val: [10, 20] },
+          },
+        ],
+      }),
+    );
+
+    const initial = await builder.getViewportDatasets();
+    expect(initial.datasetsByConfigIndex[0]?.yAxisID).toBe("y");
+    expect(initial.datasetsByConfigIndex[0]?.stepped).toBeUndefined();
+    expect("stepped" in initial.datasetsByConfigIndex[0]!).toBe(false);
+
+    expect(initial.datasetsByConfigIndex[1]?.yAxisID).toBe("y1");
+    expect(initial.datasetsByConfigIndex[1]?.stepped).toBe("before");
+
+    // Toggle series 1 back to linear and primary yAxisID while preserving loaded data.
+    builder.setSeries(
+      buildSeriesItems([
+        { value: "/foo.val[:]", interpolation: "step", yAxisID: "y1" },
+        { value: "/bar.val[:]", interpolation: "linear", yAxisID: "y" },
+      ]),
+    );
+    const toggled = await builder.getViewportDatasets();
+    expect(toggled.datasetsByConfigIndex[0]?.yAxisID).toBe("y1");
+    expect(toggled.datasetsByConfigIndex[0]?.stepped).toBe("before");
+    expect(toggled.datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 0, y: 1, value: 1, receiveTime: { sec: 1, nsec: 0 } },
+      { x: 1, y: 2, value: 2, receiveTime: { sec: 1, nsec: 0 } },
+    ]);
+
+    expect(toggled.datasetsByConfigIndex[1]?.yAxisID).toBe("y");
+    expect(toggled.datasetsByConfigIndex[1]?.stepped).toBeUndefined();
+    expect("stepped" in toggled.datasetsByConfigIndex[1]!).toBe(false);
+    expect(toggled.datasetsByConfigIndex[1]?.data).toEqual([
+      { x: 0, y: 10, value: 10, receiveTime: { sec: 1, nsec: 0 } },
+      { x: 1, y: 20, value: 20, receiveTime: { sec: 1, nsec: 0 } },
     ]);
   });
 });

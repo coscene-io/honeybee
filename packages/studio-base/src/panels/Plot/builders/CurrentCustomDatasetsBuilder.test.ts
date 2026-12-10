@@ -36,6 +36,8 @@ function buildSeriesItems(
       lineSize: 1,
       messagePath: item.value,
       showLine: true,
+      ...(item.yAxisID != undefined ? { yAxisID: item.yAxisID } : undefined),
+      ...(item.interpolation != undefined ? { interpolation: item.interpolation } : undefined),
     } satisfies SeriesItem;
   });
 }
@@ -414,6 +416,45 @@ describe("CurrentCustomDatasetsBuilder", () => {
         ],
       },
     ]);
+  });
+
+  it("passes yAxisID through without applying step interpolation and updates existing series", async () => {
+    const builder = new CurrentCustomDatasetsBuilder();
+    builder.setXPath(parseMessagePath("/sample.x[:]"));
+    builder.setSeries(
+      buildSeriesItems([
+        { value: "/sample.y[:]", interpolation: "step" },
+        { value: "/sample.z[:]", yAxisID: "y1", interpolation: "step" },
+      ]),
+    );
+    builder.handlePlayerState(
+      buildPlayerState({
+        messages: [
+          {
+            topic: "/sample",
+            schemaName: "sample",
+            receiveTime: { sec: 1, nsec: 0 },
+            sizeInBytes: 0,
+            message: { x: [1, 2], y: [10, 20], z: [100, 200] },
+          },
+        ],
+      }),
+    );
+
+    const initial = await builder.getViewportDatasets();
+    expect(initial.datasetsByConfigIndex[0]?.yAxisID).toBe("y");
+    expect(initial.datasetsByConfigIndex[0]?.stepped).toBeUndefined();
+    expect(initial.datasetsByConfigIndex[1]?.yAxisID).toBe("y1");
+    expect(initial.datasetsByConfigIndex[1]?.stepped).toBeUndefined();
+
+    builder.setSeries(
+      buildSeriesItems([{ value: "/sample.y[:]", yAxisID: "y1" }, { value: "/sample.z[:]" }]),
+    );
+    const updated = await builder.getViewportDatasets();
+    expect(updated.datasetsByConfigIndex[0]?.yAxisID).toBe("y1");
+    expect(updated.datasetsByConfigIndex[1]?.yAxisID).toBe("y");
+    expect(updated.datasetsByConfigIndex[0]?.data).toHaveLength(2);
+    expect(updated.datasetsByConfigIndex[1]?.data).toHaveLength(2);
   });
 });
 

@@ -27,6 +27,10 @@ export type TimeBasedChartTooltipData = {
   value: number | bigint | boolean | string;
   constantName?: string;
   timeLabel?: string;
+  /** True when the displayed value is latched from an earlier sample rather than an exact hit. */
+  latched?: boolean;
+  /** Concise relative age label for a latched value (e.g. "0.4s"). */
+  latchedAgeLabel?: string;
 };
 
 type Props = Immutable<{
@@ -35,6 +39,7 @@ type Props = Immutable<{
   labelsByConfigIndex?: Record<string, undefined | string>;
   // Flag indicating the containing chart has multiple datasets
   multiDataset: boolean;
+  highlightedConfigIndex?: number;
 }>;
 
 const useStyles = makeStyles()((theme) => ({
@@ -46,6 +51,7 @@ const useStyles = makeStyles()((theme) => ({
   },
   grid: {
     columnGap: theme.spacing(0.5),
+    rowGap: 1,
     display: "grid",
     gridTemplateColumns: "auto minmax(0px, max-content) minmax(auto, max-content)",
     alignItems: "center",
@@ -65,10 +71,29 @@ const useStyles = makeStyles()((theme) => ({
   path: {
     opacity: 0.9,
     whiteSpace: "nowrap",
+    paddingInline: theme.spacing(0.25),
   },
   value: {
     fontWeight: 600,
     paddingLeft: theme.spacing(2),
+    paddingRight: theme.spacing(0.5),
+    whiteSpace: "nowrap",
+  },
+  highlightedCell: {
+    backgroundColor: theme.palette.action.selected,
+  },
+  highlightedPath: {
+    opacity: 1,
+    fontWeight: 700,
+  },
+  latched: {
+    opacity: 0.65,
+  },
+  latchedAge: {
+    fontWeight: 400,
+    fontStyle: "italic",
+    opacity: 0.85,
+    marginLeft: theme.spacing(0.5),
   },
   overflow: {
     gridColumn: "2/4",
@@ -104,6 +129,7 @@ export default function TimeBasedChartTooltipContent(
   const {
     colorsByConfigIndex: colorsByDatasetIndex,
     content,
+    highlightedConfigIndex,
     labelsByConfigIndex: labelsByDatasetIndex,
     multiDataset,
   } = props;
@@ -124,12 +150,16 @@ export default function TimeBasedChartTooltipContent(
       { tooltip: TimeBasedChartTooltipData; hasMultipleValues: boolean }
     >();
 
-    // group items by path
+    // group items by path; prefer an exact hit over a latched fallback for the same series
     for (const item of content) {
       const datasetIndex = item.configIndex;
       const existing = out.get(datasetIndex);
       if (existing) {
-        existing.hasMultipleValues = true;
+        if (existing.tooltip.latched === true && item.latched !== true) {
+          existing.tooltip = item;
+        } else if (item.latched !== true) {
+          existing.hasMultipleValues = true;
+        }
         continue;
       }
 
@@ -162,9 +192,12 @@ export default function TimeBasedChartTooltipContent(
 
     return (
       <Stack className={classes.root} data-testid="TimeBasedChartTooltipContent">
-        <div>
+        <div className={cx({ [classes.latched]: tooltip.latched === true })}>
           {value}
           {tooltip.constantName != undefined ? ` (${tooltip.constantName})` : ""}
+          {tooltip.latched === true && tooltip.latchedAgeLabel != undefined && (
+            <span className={classes.latchedAge}>({tooltip.latchedAgeLabel})</span>
+          )}
         </div>
         {content.length > 1 && <OverflowMessage />}
         {tooltip.timeLabel && <div className={classes.timeLabel}>{tooltip.timeLabel}</div>}
@@ -178,6 +211,8 @@ export default function TimeBasedChartTooltipContent(
         const color = colorsByDatasetIndex?.[datasetIndex];
         const label = labelsByDatasetIndex?.[datasetIndex];
         const tooltip = item.tooltip;
+        const isHighlighted = highlightedConfigIndex === datasetIndex;
+        const isLatched = tooltip.latched === true;
         const value =
           typeof tooltip.value === "string"
             ? tooltip.value
@@ -188,14 +223,42 @@ export default function TimeBasedChartTooltipContent(
         return (
           <Fragment key={idx}>
             {color ? (
-              <Square12Filled className={classes.icon} primaryFill={color} />
+              <Square12Filled
+                className={cx(classes.icon, {
+                  [classes.highlightedCell]: isHighlighted,
+                  [classes.latched]: isLatched,
+                })}
+                primaryFill={color}
+              />
             ) : (
-              <span className={classes.colorIconReplacement} />
+              <span
+                className={cx(classes.colorIconReplacement, {
+                  [classes.highlightedCell]: isHighlighted,
+                })}
+              />
             )}
-            <div className={classes.path}>{label ?? ""}</div>
-            <div className={classes.value}>
+            <div
+              className={cx(classes.path, {
+                [classes.highlightedCell]: isHighlighted,
+                [classes.highlightedPath]: isHighlighted,
+                [classes.latched]: isLatched,
+              })}
+              data-highlighted={isHighlighted ? "true" : undefined}
+            >
+              {label ?? ""}
+            </div>
+            <div
+              className={cx(classes.value, {
+                [classes.highlightedCell]: isHighlighted,
+                [classes.latched]: isLatched,
+              })}
+              data-latched={isLatched ? "true" : undefined}
+            >
               {value}
               {tooltip.constantName != undefined ? ` (${tooltip.constantName})` : ""}
+              {isLatched && tooltip.latchedAgeLabel != undefined && (
+                <span className={classes.latchedAge}>({tooltip.latchedAgeLabel})</span>
+              )}
             </div>
             {item.hasMultipleValues && <OverflowMessage />}
             {tooltip.timeLabel && idx === sortedItems.length - 1 && (

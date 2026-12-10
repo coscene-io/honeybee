@@ -109,4 +109,32 @@ describe("PackedDataset", () => {
     expect(clonedShape.data).toEqual([{ x: 1, y: 2, value: 2 }]);
     expect(Object.keys(clonedShape)).toEqual(["packedData"]);
   });
+
+  it("round-trips and transfers optional inWindow masks across both worker stages", () => {
+    const writer = new PackedDatasetWriter(3, { trackInWindow: true });
+    writer.set(0, 1, 10, 10, "outside");
+    writer.set(1, 2, 20, 20, "inside");
+    writer.set(2, 3, 30, undefined, "outside");
+    const datasetWorkerResult = writer.finish();
+
+    expect(datasetWorkerResult.inWindow).toEqual(new Uint8Array([0, 1, 0]));
+    const firstTransferables = getPackedDatasetTransferables(datasetWorkerResult);
+    expect(firstTransferables).toHaveLength(4);
+    expect(firstTransferables[3]).toBe(datasetWorkerResult.inWindow?.buffer);
+
+    const mainThreadResult = structuredClone(datasetWorkerResult, {
+      transfer: firstTransferables,
+    });
+    expect(datasetWorkerResult.inWindow?.byteLength).toBe(0);
+
+    const chartWorkerResult = structuredClone(mainThreadResult, {
+      transfer: getPackedDatasetTransferables(mainThreadResult),
+    });
+    expect(mainThreadResult.inWindow?.byteLength).toBe(0);
+    expect(unpackPackedDatasetData(chartWorkerResult)).toEqual([
+      { x: 1, y: 10, value: 10, inWindow: false },
+      { x: 2, y: 20, value: 20, inWindow: true },
+      { x: 3, y: 30, inWindow: false },
+    ]);
+  });
 });
