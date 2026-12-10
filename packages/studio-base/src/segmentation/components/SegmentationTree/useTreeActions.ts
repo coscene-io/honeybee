@@ -12,6 +12,7 @@ import { useStableActions } from "@foxglove/studio-base/hooks/useStableCallback"
 import type { TreeMenuActions } from "./TreeContextMenu";
 import type { TreeToolbarActions } from "./TreeToolbar";
 import { annotateInstance, chooseNode, claimFrame, dropNode, dropReason } from "./treeCommands";
+import { defaultDeleteScope } from "./treeLogic";
 import type { TreeRowActions } from "./treeRowActions";
 import { ownsRowEvent } from "./treeShortcuts";
 import type { TreeEnv } from "./treeState";
@@ -143,7 +144,7 @@ export function useRowActions(deps: Deps): TreeRowActions {
       if (
         event.key !== "Enter" ||
         event.defaultPrevented ||
-        env.locked ||
+        env.hardLocked ||
         !ownsRowEvent(event.target, event.currentTarget)
       ) {
         return;
@@ -152,10 +153,13 @@ export function useRowActions(deps: Deps): TreeRowActions {
         // Enter confirms the edit in progress; every change is already staged.
         event.preventDefault();
         event.stopPropagation();
-        env.run(() => {
-          state.setEditing(false);
-        });
-      } else if (!state.editing && node.type === "polygon") {
+        env.run(
+          () => {
+            state.setEditing(false);
+          },
+          { allowWhileImagePending: true },
+        );
+      } else if (!state.editing && !env.editLocked && node.type === "polygon") {
         event.preventDefault();
         event.stopPropagation();
         if (!claimFrame(env, node)) {
@@ -186,14 +190,27 @@ export function useToolbarActions(deps: Deps): TreeToolbarActions {
       dlg.open({ type: "merge", nodes: env.selection });
     },
     openDelete: () => {
-      dlg.setScope("frame");
+      dlg.setScope(
+        defaultDeleteScope({
+          document: env.document,
+          nodes: env.selection,
+          frameId: env.state.currentFrameId,
+          editLocked: env.editLocked,
+        }),
+      );
       dlg.open({ type: "delete", nodes: env.selection });
     },
     toggleSelecting: () => {
+      if (env.hardLocked) {
+        return;
+      }
       setSelecting((value) => !value);
       env.state.setSelection([]);
     },
     toggleEditing: (event) => {
+      if (env.hardLocked || (!env.state.editing && env.editLocked)) {
+        return;
+      }
       env.state.setEditing(!env.state.editing);
       if (event.detail > 0) {
         onPointerActivate?.();
@@ -212,8 +229,12 @@ export function useMenuActions({ env, dlg }: Deps): TreeMenuActions {
       dlg.setMenu(undefined);
     },
     focus: (menu) => {
-      env.state.setFocus(menu.node);
-      env.state.setViewMode("instance");
+      if (env.state.focus?.type === menu.node.type && env.state.focus.id === menu.node.id) {
+        env.state.setFocus(undefined);
+      } else if (claimFrame(env, menu.node)) {
+        env.state.setFocus(menu.node);
+        env.state.setViewMode("instance");
+      }
       dlg.setMenu(undefined);
     },
     rename: (menu) => {

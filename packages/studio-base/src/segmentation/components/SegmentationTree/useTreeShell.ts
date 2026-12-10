@@ -47,8 +47,8 @@ export function useTreeShell({
   const { document, index, surfaces, treeFrameIds, overview, selection, contextKey } =
     useTreeIndex(state);
   const hintId = useId();
-  const locked =
-    disabled || editLocked || ["running", "stopping"].includes(state.propagationStatus);
+  const hardLocked = disabled || ["running", "stopping"].includes(state.propagationStatus);
+  const locked = hardLocked || editLocked;
   const [selecting, setSelecting] = useState(false);
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const [error, setError] = useState<string>();
@@ -61,12 +61,14 @@ export function useTreeShell({
     selection,
     selecting,
     disabled,
+    hardLocked,
+    editLocked,
     locked,
     contextKey,
     t,
     setError,
-    run: (action) => {
-      if (locked) {
+    run: (action, options) => {
+      if (hardLocked || (editLocked && options?.allowWhileImagePending !== true)) {
         return;
       }
       try {

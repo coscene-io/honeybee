@@ -39,7 +39,8 @@ export type RowContext = {
   currentFrameId: string | undefined;
   drawing: boolean;
   disabled: boolean;
-  locked: boolean;
+  hardLocked: boolean;
+  editLocked: boolean;
   selection: SegmentationNodeRef[];
   focus: SegmentationNodeRef | undefined;
   selecting: boolean;
@@ -84,7 +85,8 @@ function rowElement(ctx: RowContext, spec: RowSpec): React.JSX.Element {
       opacity={ctx.dragSource?.id === node.id ? (ctx.dropTarget ? 0.25 : 0.55) : 1}
       withinFocus={nodeWithinFocus(ctx.document, node, ctx.focus)}
       selecting={ctx.selecting}
-      locked={ctx.locked}
+      hardLocked={ctx.hardLocked}
+      editLocked={ctx.editLocked}
       disabled={ctx.disabled}
       hintId={ctx.hintId}
       actions={ctx.actions}

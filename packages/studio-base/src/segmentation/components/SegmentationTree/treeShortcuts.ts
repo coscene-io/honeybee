@@ -9,11 +9,26 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
 /**
  * Canvas shortcuts that also apply with focus in the tree: view (F, Shift+F, 0, +/-, hold O),
- * history (Cmd/Ctrl+Z, Shift+Z, Y), help (?) and Esc while drawing. They act on the canvas that
- * holds the edit. Tree-only keys (Enter, typing in a name field) and keys with a different meaning
+ * history (Cmd/Ctrl+Z, Shift+Z, Y), help (?), and while drawing P / Q (switch tool) and Esc.
+ * Focus stays on the tree's + after it starts a drawing, and the drawing help names P. They act on
+ * the canvas that holds the edit. Tree-only keys (Enter, typing in a name field) and keys with a different meaning
  * here (Space plays, arrows step frames, Delete) stay with the tree and the app.
  */
-const TREE_FORWARDED_KEYS = new Set(["f", "F", "0", "+", "=", "-", "o", "O", "?"]);
+const TREE_FORWARDED_KEYS = new Set([
+  "f",
+  "F",
+  "0",
+  "+",
+  "=",
+  "-",
+  "o",
+  "O",
+  "?",
+  "p",
+  "P",
+  "q",
+  "Q",
+]);
 
 function activeCanvasViewport(): HTMLElement | undefined {
   return (

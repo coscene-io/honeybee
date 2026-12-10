@@ -19,7 +19,7 @@ import { TreeList } from "./TreeList";
 import { TreeToolbar } from "./TreeToolbar";
 import { flatTreeRows } from "./flatTreeRows";
 import { confirmDialog } from "./treeCommands";
-import { canMergeNodes } from "./treeLogic";
+import { contextMenuAvailability, toolbarActionAvailability } from "./treeLogic";
 import { forwardCanvasShortcut } from "./treeShortcuts";
 import { useMenuActions, useRowActions, useToolbarActions } from "./useTreeActions";
 import { useClassCreation, useTreeDialog, useTreeDrag } from "./useTreeDialog";
@@ -45,8 +45,9 @@ export type SegmentationTreeProps = {
   /** Turns the whole tree off, navigation included. */
   disabled?: boolean;
   /**
-   * Locks edits but keeps navigation: rows can still be chosen and camera strips still switch
-   * frames, for example while the edited camera is still waiting for its image.
+   * Holds back frame-dependent edits (drawing, canvas editing, current-frame geometry changes)
+   * while the edited camera is waiting for its image. Navigation, exiting edit mode, and
+   * record-wide metadata actions (focus, rename, move class, delete all frames) stay available.
    */
   editLocked?: boolean;
   onPointerActivate?: () => void;
@@ -61,7 +62,7 @@ export function SegmentationTree({
   const { classes } = useStyles();
   const shell = useTreeShell({ store, disabled, editLocked });
   const { env, hintId, collapsed, setCollapsed, setSelecting, error, setError } = shell;
-  const { state, document, selection, selecting, locked, t } = env;
+  const { state, document, selection, selecting, hardLocked, locked, t } = env;
   const dlg = useTreeDialog(env);
   const drag = useTreeDrag();
   const creation = useClassCreation(env);
@@ -91,7 +92,8 @@ export function SegmentationTree({
     currentFrameId: state.currentFrameId,
     drawing: state.drawing != undefined,
     disabled,
-    locked,
+    hardLocked,
+    editLocked: env.editLocked,
     selection,
     focus: state.focus,
     selecting,
@@ -109,6 +111,26 @@ export function SegmentationTree({
   const dismissError = useStableCallback(() => {
     setError(undefined);
   });
+  const toolbarAvailability = toolbarActionAvailability({
+    document,
+    selection,
+    hasFocus: state.focus != undefined,
+    editing: state.editing,
+    creating: creation.creating,
+    supportsInstanceMerge: state.supportsInstanceMerge,
+    hardLocked,
+    editLocked: env.editLocked,
+  });
+  const menuAvailability = dlg.menu
+    ? contextMenuAvailability({
+        document,
+        node: dlg.menu.node,
+        focus: state.focus,
+        currentFrameId: state.currentFrameId,
+        supportsInstanceMerge: state.supportsInstanceMerge,
+        editLocked: env.editLocked,
+      })
+    : undefined;
 
   return (
     <Stack spacing={1} className={classes.root} onKeyDown={forwardCanvasShortcut}>
@@ -119,10 +141,8 @@ export function SegmentationTree({
         editing={state.editing}
         selecting={selecting}
         disabled={disabled}
-        locked={locked}
-        newDisabled={locked || !document || creation.creating}
-        mergeDisabled={locked || !canMergeNodes(selection, state)}
-        deleteDisabled={locked || selection.length === 0}
+        hardLocked={hardLocked}
+        availability={toolbarAvailability}
         hintId={hintId}
         actions={toolbarActions}
       />
@@ -151,7 +171,7 @@ export function SegmentationTree({
             name={creation.newName}
             error={creation.creationError}
             locked={locked}
-            cancelDisabled={disabled || ["running", "stopping"].includes(state.propagationStatus)}
+            cancelDisabled={hardLocked}
             onName={(value) => {
               creation.setNewName(value);
               creation.setCreationError(undefined);
@@ -161,21 +181,19 @@ export function SegmentationTree({
           />
         )}
       </Box>
-      <TreeContextMenu
-        menu={dlg.menu}
-        canMerge={dlg.menu != undefined && canMergeNodes([dlg.menu.node], state)}
-        actions={menuActions}
-      />
+      <TreeContextMenu menu={dlg.menu} availability={menuAvailability} actions={menuActions} />
       <TreeDialogView
         dialog={dlg.dialog}
         document={document}
+        currentFrameId={state.currentFrameId}
         focus={state.focus}
         dragged={dlg.dialogDragSource.current}
         error={error}
         name={dlg.name}
         target={dlg.target}
         scope={dlg.scope}
-        locked={locked}
+        hardLocked={hardLocked}
+        editLocked={env.editLocked}
         onName={dlg.setName}
         onTarget={dlg.setTarget}
         onScope={dlg.setScope}

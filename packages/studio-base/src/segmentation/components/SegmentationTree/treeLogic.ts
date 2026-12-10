@@ -9,8 +9,9 @@ import type { WindowedView } from "@foxglove/studio-base/components/Events/Windo
 
 import type { TreeDialog } from "./treeTypes";
 import { canDropNode, compactSelection, nodeInstances, polygonInstance } from "../../editorTree";
-import { polygonsOf } from "../../maskGeometry";
+import { polygonsOf, summaryHasGeometry } from "../../maskGeometry";
 import type { SegmentationSurface } from "../../runtime";
+import { frameInstanceKey } from "../../service";
 import type { SegmentationDocument, SegmentationFrame, SegmentationNodeRef } from "../../types";
 
 /** Instance and class merges need service support; polygons can always move between instances. */
@@ -253,4 +254,283 @@ export function presenceCellsOf(
     }
     return hasGeometry(adjacent.id) ? "1" : "0";
   }).join("");
+}
+
+export type DisabledReasonKey =
+  | "classHasNoInstances"
+  | "errorInstanceMergeUnsupported"
+  | "mergeNeedsAnotherInstance"
+  | "noAnnotationInCurrentFrame"
+  | "noOtherClassToMoveTo"
+  | "selectBeforeEdit"
+  | "selectItemsToDelete"
+  | "selectItemsToMerge"
+  | "selectedClassesHaveNoInstances"
+  | "waitingForImage";
+
+export type ActionAvailability = {
+  disabled: boolean;
+  /** Translation key explaining why the action is disabled (omitted when hard-locked). */
+  reasonKey?: DisabledReasonKey;
+};
+
+/** Whether an instance has any annotation (geometry, summary, or unreadable entry) on `frameId`. */
+export function instanceHasAnnotationInFrame(
+  document: SegmentationDocument,
+  instanceId: string,
+  frameId: string | undefined,
+): boolean {
+  if (frameId == undefined) {
+    return false;
+  }
+  const key = frameInstanceKey(frameId, instanceId);
+  return (
+    document.annotations[key] != undefined ||
+    summaryHasGeometry(document.annotationSummaries[key]) ||
+    document.unreadableObservations?.[key] != undefined
+  );
+}
+
+/** Whether deleting `nodes` in the current frame would actually remove anything. */
+export function nodesHaveCurrentFrameAnnotation(
+  document: SegmentationDocument,
+  nodes: readonly SegmentationNodeRef[],
+  frameId: string | undefined,
+): boolean {
+  const compact = compactSelection(document, [...nodes]);
+  if (compact.polygons.length > 0) {
+    return true;
+  }
+  return instancesOfCompact(document, compact).some((id) =>
+    instanceHasAnnotationInFrame(document, id, frameId),
+  );
+}
+
+/** Whether confirming `dialog` touches current-frame geometry and thus waits for the frame image. */
+export function dialogRequiresImage(
+  document: SegmentationDocument | undefined,
+  dialog: TreeDialog | undefined,
+  scope: "frame" | "all",
+): boolean {
+  if (!document || !dialog) {
+    return false;
+  }
+  if (dialog.type === "merge") {
+    return compactSelection(document, dialog.nodes).polygons.length > 0;
+  }
+  if (dialog.type === "delete") {
+    return scope === "frame" || compactSelection(document, dialog.nodes).polygons.length > 0;
+  }
+  return false;
+}
+
+/** Default scope when opening a delete dialog for `nodes` from the toolbar. */
+export function defaultDeleteScope(input: {
+  document: SegmentationDocument | undefined;
+  nodes: readonly SegmentationNodeRef[];
+  frameId: string | undefined;
+  editLocked: boolean;
+}): "frame" | "all" {
+  const { document, nodes, frameId, editLocked } = input;
+  if (!document) {
+    return "frame";
+  }
+  const compact = compactSelection(document, [...nodes]);
+  if (compact.polygons.length > 0 && instancesOfCompact(document, compact).length === 0) {
+    return "frame";
+  }
+  return editLocked || !nodesHaveCurrentFrameAnnotation(document, nodes, frameId) ? "all" : "frame";
+}
+
+/** Whether the "Current frame" option in a delete dialog is semantically valid. */
+export function deleteFrameScopeAvailability(input: {
+  document: SegmentationDocument | undefined;
+  nodes: readonly SegmentationNodeRef[];
+  frameId: string | undefined;
+  editLocked: boolean;
+}): ActionAvailability {
+  const { document, nodes, frameId, editLocked } = input;
+  if (!document || !nodesHaveCurrentFrameAnnotation(document, nodes, frameId)) {
+    return { disabled: true, reasonKey: "noAnnotationInCurrentFrame" };
+  }
+  if (editLocked) {
+    return { disabled: true, reasonKey: "waitingForImage" };
+  }
+  return { disabled: false };
+}
+
+export type ToolbarAvailability = {
+  newAction: ActionAvailability;
+  mergeAction: ActionAvailability;
+  deleteAction: ActionAvailability;
+  editAction: ActionAvailability;
+};
+
+/** Availability and disabled reasons for the tree toolbar's action buttons. */
+export function toolbarActionAvailability(input: {
+  document: SegmentationDocument | undefined;
+  selection: readonly SegmentationNodeRef[];
+  hasFocus: boolean;
+  editing: boolean;
+  creating: boolean;
+  supportsInstanceMerge: boolean;
+  hardLocked: boolean;
+  editLocked: boolean;
+}): ToolbarAvailability {
+  const {
+    document,
+    selection,
+    hasFocus,
+    editing,
+    creating,
+    supportsInstanceMerge,
+    hardLocked,
+    editLocked,
+  } = input;
+
+  const newAction: ActionAvailability =
+    hardLocked || !document || creating
+      ? { disabled: true }
+      : editLocked
+        ? { disabled: true, reasonKey: "waitingForImage" }
+        : { disabled: false };
+
+  let mergeAction: ActionAvailability;
+  if (hardLocked || !document) {
+    mergeAction = { disabled: true };
+  } else if (selection.length === 0) {
+    mergeAction = { disabled: true, reasonKey: "selectItemsToMerge" };
+  } else if (!canMergeNodes(selection, { supportsInstanceMerge })) {
+    mergeAction = { disabled: true, reasonKey: "errorInstanceMergeUnsupported" };
+  } else {
+    const compact = compactSelection(document, [...selection]);
+    const sourceInstances = instancesOfCompact(document, compact);
+    if (compact.polygons.length === 0 && sourceInstances.length === 0) {
+      mergeAction = { disabled: true, reasonKey: "selectedClassesHaveNoInstances" };
+    } else if (compact.polygons.length > 0 && editLocked) {
+      mergeAction = { disabled: true, reasonKey: "waitingForImage" };
+    } else {
+      const nodes = [...selection];
+      const hasEffectiveTarget = mergeTargetsOf(
+        document,
+        { type: "merge", nodes },
+        undefined,
+        undefined,
+      ).some((target) => {
+        const plan = mergePlan(document, nodes, target.id);
+        return plan.instances.length > 0 || plan.polygons.length > 0;
+      });
+      mergeAction = hasEffectiveTarget
+        ? { disabled: false }
+        : { disabled: true, reasonKey: "mergeNeedsAnotherInstance" };
+    }
+  }
+
+  let deleteAction: ActionAvailability;
+  if (hardLocked || !document) {
+    deleteAction = { disabled: true };
+  } else if (selection.length === 0) {
+    deleteAction = { disabled: true, reasonKey: "selectItemsToDelete" };
+  } else {
+    const compact = compactSelection(document, [...selection]);
+    const sourceInstances = instancesOfCompact(document, compact);
+    if (compact.polygons.length === 0 && sourceInstances.length === 0) {
+      deleteAction = { disabled: true, reasonKey: "selectedClassesHaveNoInstances" };
+    } else if (compact.polygons.length > 0 && sourceInstances.length === 0 && editLocked) {
+      deleteAction = { disabled: true, reasonKey: "waitingForImage" };
+    } else {
+      deleteAction = { disabled: false };
+    }
+  }
+
+  let editAction: ActionAvailability;
+  if (hardLocked) {
+    editAction = { disabled: true };
+  } else if (editing) {
+    // Exiting edit mode never depends on the frame image.
+    editAction = { disabled: false };
+  } else if (!hasFocus) {
+    editAction = { disabled: true, reasonKey: "selectBeforeEdit" };
+  } else if (editLocked) {
+    editAction = { disabled: true, reasonKey: "waitingForImage" };
+  } else {
+    editAction = { disabled: false };
+  }
+
+  return { newAction, mergeAction, deleteAction, editAction };
+}
+
+export type ContextMenuAvailability = {
+  isFocused: boolean;
+  showMerge: boolean;
+  merge: ActionAvailability;
+  move: ActionAvailability;
+  drawAnother: ActionAvailability;
+  deleteCurrentFrame: ActionAvailability;
+  deleteAllFrames: ActionAvailability;
+  deleteAllInstances: ActionAvailability;
+  deleteClass: ActionAvailability;
+  deletePolygon: ActionAvailability;
+};
+
+/** Per-item availability and disabled reasons for a tree node's `⋮` / right-click menu. */
+export function contextMenuAvailability(input: {
+  document: SegmentationDocument | undefined;
+  node: SegmentationNodeRef;
+  focus: SegmentationNodeRef | undefined;
+  currentFrameId: string | undefined;
+  supportsInstanceMerge: boolean;
+  editLocked: boolean;
+}): ContextMenuAvailability {
+  const { document, node, focus, currentFrameId, supportsInstanceMerge, editLocked } = input;
+  const isFocused = focus?.type === node.type && focus.id === node.id;
+  const showMerge = canMergeNodes([node], { supportsInstanceMerge });
+  const classEmpty =
+    node.type === "class" && (!document || nodeInstances(document, node).length === 0);
+
+  const merge: ActionAvailability = classEmpty
+    ? { disabled: true, reasonKey: "classHasNoInstances" }
+    : node.type === "polygon" && editLocked
+      ? { disabled: true, reasonKey: "waitingForImage" }
+      : { disabled: false };
+
+  const move: ActionAvailability = classEmpty
+    ? { disabled: true, reasonKey: "classHasNoInstances" }
+    : !document || moveTargetsOf(document, node, undefined, undefined).length === 0
+      ? { disabled: true, reasonKey: "noOtherClassToMoveTo" }
+      : { disabled: false };
+
+  const drawAnother: ActionAvailability = editLocked
+    ? { disabled: true, reasonKey: "waitingForImage" }
+    : { disabled: false };
+
+  const deleteCurrentFrame: ActionAvailability =
+    node.type !== "instance" ||
+    !document ||
+    !instanceHasAnnotationInFrame(document, node.id, currentFrameId)
+      ? { disabled: true, reasonKey: "noAnnotationInCurrentFrame" }
+      : editLocked
+        ? { disabled: true, reasonKey: "waitingForImage" }
+        : { disabled: false };
+
+  const deleteAllInstances: ActionAvailability = classEmpty
+    ? { disabled: true, reasonKey: "classHasNoInstances" }
+    : { disabled: false };
+
+  const deletePolygon: ActionAvailability = editLocked
+    ? { disabled: true, reasonKey: "waitingForImage" }
+    : { disabled: false };
+
+  return {
+    isFocused,
+    showMerge,
+    merge,
+    move,
+    drawAnother,
+    deleteCurrentFrame,
+    deleteAllFrames: { disabled: false },
+    deleteAllInstances,
+    deleteClass: { disabled: false },
+    deletePolygon,
+  };
 }

@@ -8,6 +8,7 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { StoreApi } from "zustand";
 
+import { clampBrushRadius, initialBrushRadius, sourcePixelsPerScreenPixel } from "./canvasMath";
 import type { CanvasContext, CanvasUi } from "./canvasUi";
 import { hasPolygonArea, screenToNormalized } from "../../editorGeometry";
 import type { EditorPoint } from "../../editorGeometry";
@@ -146,6 +147,47 @@ export function sourceSize(c: CanvasContext): { width: number; height: number } 
   return { width: video?.width ?? c.ui.size.width, height: video?.height ?? c.ui.size.height };
 }
 
+/** What the brush radius is sized for: the shown frame's camera. */
+function brushSourceKey(c: CanvasContext): string {
+  return c.d.frame?.videoId ?? "";
+}
+
+/**
+ * Sizes the brush the first time it shows for this canvas's camera: the remembered screen radius,
+ * or about 2% of the canvas, converted at the current zoom. Once sized it is left alone, so zooming
+ * mid-stroke never changes the radius; only the user ([ ], the slider) or another camera does.
+ */
+export function sizeBrushForSource(c: CanvasContext): void {
+  const { nativeView, brushActive } = c.d;
+  const key = brushSourceKey(c);
+  if (!brushActive || !nativeView || c.ui.brushSizedFor.current === key) {
+    return;
+  }
+  const radius = initialBrushRadius({
+    view: nativeView,
+    sourceWidth: sourceSize(c).width,
+    rememberedScreenRadius: c.ui.rememberedBrushScreenRadius,
+  });
+  if (radius == undefined) {
+    return;
+  }
+  c.ui.brushSizedFor.current = key;
+  c.ui.setBrush((current) => (current.radius === radius ? current : { ...current, radius }));
+}
+
+/** The user set the radius ([ ], the slider): it wins on this camera and is remembered on screen. */
+export function setBrushRadiusByUser(c: CanvasContext, requested: number): void {
+  const radius = clampBrushRadius(requested);
+  c.ui.brushSizedFor.current = brushSourceKey(c);
+  c.ui.setBrush((current) => ({ ...current, radius }));
+  const ratio = c.d.nativeView
+    ? sourcePixelsPerScreenPixel(c.d.nativeView, sourceSize(c).width)
+    : undefined;
+  if (ratio != undefined) {
+    c.ui.rememberBrushScreenRadius(radius / ratio);
+  }
+}
+
 /** Applies a finished brush or eraser stroke to the focused instance's mask. */
 export function finishStroke(c: CanvasContext, points: EditorPoint[]): void {
   const { focusedInstanceId, focusedObservation } = c.d;
@@ -162,6 +204,9 @@ export function finishStroke(c: CanvasContext, points: EditorPoint[]): void {
     }
     if (focusedObservation?.kind === "polygons") {
       throw new Error(c.t("convertBeforePainting"));
+    }
+    if (brush.mode === "erase" && !focusedObservation) {
+      return;
     }
     const mask = applyStroke(focusedObservation, runs, brush.mode);
     c.state.replaceMask(
@@ -202,7 +247,8 @@ export function claimShownFrame(c: CanvasContext): boolean {
   const live = c.store.getState();
   try {
     if (live.drawing != undefined) {
-      if (c.host.session.getState().strokeFrameId != undefined) {
+      const strokeFrame = c.host.session.getState().strokeFrameId;
+      if (strokeFrame != undefined && strokeFrame !== shownFrameId) {
         return false;
       }
       live.retargetDrawing(shownFrameId);
@@ -217,10 +263,33 @@ export function claimShownFrame(c: CanvasContext): boolean {
   return true;
 }
 
-/** Remembers which frame the drawing started on, once its first point is placed. */
+/** Remembers which frame the drawing started on and publishes its draft undo immediately. */
 export function markStrokeFrame(c: CanvasContext): void {
-  if (c.host.session.getState().strokeFrameId == undefined) {
-    c.host.session.setState({ strokeFrameId: c.props.frameId ?? c.d.frameId });
+  const live = c.host.session.getState();
+  const targetFrameId = c.props.frameId ?? c.d.frameId;
+  if (live.strokeFrameId != undefined && live.strokeFrameId !== targetFrameId) {
+    return;
+  }
+  if (live.strokeFrameId !== targetFrameId || live.draftHistory !== c.ui.draftHistory) {
+    c.host.session.setState({
+      strokeFrameId: targetFrameId,
+      draftHistory: c.ui.draftHistory,
+    });
+  }
+}
+
+/** Releases this canvas's draft ownership on the shared session (stroke lock and draft undo). */
+export function releaseDraftSession(c: CanvasContext): void {
+  const live = c.host.session.getState();
+  const ownsStroke =
+    live.strokeFrameId != undefined &&
+    (c.props.frameId == undefined || live.strokeFrameId === c.props.frameId);
+  const ownsHistory = live.draftHistory === c.ui.draftHistory;
+  if (ownsStroke || ownsHistory) {
+    c.host.session.setState({
+      ...(ownsStroke ? { strokeFrameId: undefined } : {}),
+      ...(ownsHistory ? { draftHistory: undefined } : {}),
+    });
   }
 }
 
@@ -229,7 +298,11 @@ export function switchTool(c: CanvasContext, next: CreationTool): void {
     return;
   }
   c.ui.setDraft([]);
-  c.host.session.setState({ strokeFrameId: undefined });
+  c.ui.quickRequest.current?.abort();
+  c.ui.setQuickPoints([]);
+  c.ui.setQuickResult(undefined);
+  c.ui.setQuickBusy(false);
+  releaseDraftSession(c);
   run(c, () => {
     c.state.setCreationTool(next);
   });
@@ -238,7 +311,8 @@ export function switchTool(c: CanvasContext, next: CreationTool): void {
 /** Commits the quick mask or the drawn polygon of the drawing in progress. */
 export function finishDrawing(c: CanvasContext): void {
   const { drawing, locked, frameId, document, quickMode } = c.d;
-  const { quickBusy, quickResult, draft } = c.ui;
+  const { quickBusy, quickResult } = c.ui;
+  const draft = c.ui.draftRef.current;
   if (!drawing || locked || !frameId) {
     return;
   }
@@ -255,11 +329,15 @@ export function finishDrawing(c: CanvasContext): void {
     const mask = { ...quickResult.mask, source: "quick" as const };
     run(c, () => {
       c.state.addMask(drawing.instanceId, mask);
+      c.ui.quickRequest.current?.abort();
+      c.ui.setQuickPoints([]);
+      c.ui.setQuickResult(undefined);
+      c.ui.setQuickBusy(false);
+      releaseDraftSession(c);
       if (before === "polygons") {
         c.ui.setNotice(c.t("polygonsMergedIntoMask"));
       }
     });
-    c.host.session.setState({ strokeFrameId: undefined });
     return;
   }
   if (draft.length < 3) {
@@ -273,11 +351,11 @@ export function finishDrawing(c: CanvasContext): void {
   run(c, () => {
     c.state.addPolygon(drawing.instanceId, draft);
     c.ui.setDraft([]);
+    releaseDraftSession(c);
     if (before === "mask") {
       c.ui.setNotice(c.t("polygonRasterized"));
     }
   });
-  c.host.session.setState({ strokeFrameId: undefined });
 }
 
 /** Enter on a selected polygon: start editing it. */

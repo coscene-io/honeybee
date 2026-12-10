@@ -9,19 +9,27 @@ import {
   affectedInstancesOf,
   canMergeNodes,
   classOfNode,
+  contextMenuAvailability,
+  defaultDeleteScope,
+  deleteFrameScopeAvailability,
   dialogNodesOf,
+  dialogRequiresImage,
   dialogStillValid,
   dialogTitleKey,
   indentStyle,
+  instanceHasAnnotationInFrame,
   mergePlan,
   mergeTargetsOf,
   moveTargetsOf,
   nodeExists,
+  nodesHaveCurrentFrameAnnotation,
   pinnedRowsOf,
   presenceCellsOf,
+  toolbarActionAvailability,
   treeFrameIdsOf,
 } from "./treeLogic";
 import type { TreeDialog } from "./treeTypes";
+import { frameInstanceKey } from "../../service";
 import { createSeedDocument } from "../../testing/mockService";
 import type { SegmentationDocument, SegmentationFrame } from "../../types";
 
@@ -226,5 +234,343 @@ describe("row layout", () => {
     expect(cells[20]).toBe("1");
     expect(cells[19]).toBe("0");
     expect(cells[21]).toBe(".");
+  });
+});
+
+describe("semantic action availability", () => {
+  const docWithFrames: SegmentationDocument = {
+    ...document,
+    classes: [
+      { id: "a", name: "A", color: "red" },
+      { id: "b", name: "B", color: "blue" },
+      { id: "empty", name: "Empty", color: "green" },
+    ],
+    annotations: {
+      [frameInstanceKey("f1", "i")]: {
+        frameId: "f1",
+        instanceId: "i",
+        kind: "polygons",
+        polygons: [{ id: "p", points: [] }],
+      },
+    },
+    annotationSummaries: {
+      [frameInstanceKey("f1", "i")]: { polygonCount: 1, pointCount: 3 },
+      [frameInstanceKey("f1", "j")]: { polygonCount: 0, pointCount: 0, maskArea: 42 },
+      [frameInstanceKey("f2", "k")]: { polygonCount: 1, pointCount: 3 },
+    },
+    unreadableObservations: {
+      [frameInstanceKey("f1", "u-unreadable")]: {
+        frameId: "f1",
+        instanceId: "u-unreadable",
+        reason: "unreadableNoGeometry",
+      },
+    },
+  };
+
+  it("detects current-frame annotations from geometry, summaries, or unreadable entries", () => {
+    expect(instanceHasAnnotationInFrame(docWithFrames, "i", "f1")).toBe(true);
+    expect(instanceHasAnnotationInFrame(docWithFrames, "j", "f1")).toBe(true);
+    expect(instanceHasAnnotationInFrame(docWithFrames, "u-unreadable", "f1")).toBe(true);
+    expect(instanceHasAnnotationInFrame(docWithFrames, "k", "f1")).toBe(false);
+    expect(instanceHasAnnotationInFrame(docWithFrames, "k", "f2")).toBe(true);
+    expect(instanceHasAnnotationInFrame(docWithFrames, "i", undefined)).toBe(false);
+
+    expect(
+      nodesHaveCurrentFrameAnnotation(docWithFrames, [{ type: "instance", id: "k" }], "f1"),
+    ).toBe(false);
+    expect(nodesHaveCurrentFrameAnnotation(docWithFrames, [{ type: "class", id: "b" }], "f1")).toBe(
+      false,
+    );
+    expect(nodesHaveCurrentFrameAnnotation(docWithFrames, [{ type: "class", id: "a" }], "f1")).toBe(
+      true,
+    );
+    expect(
+      nodesHaveCurrentFrameAnnotation(docWithFrames, [{ type: "polygon", id: "p" }], "f1"),
+    ).toBe(true);
+  });
+
+  it("picks delete scope and current-frame scope availability accurately", () => {
+    expect(
+      defaultDeleteScope({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "i" }],
+        frameId: "f1",
+        editLocked: false,
+      }),
+    ).toBe("frame");
+    expect(
+      defaultDeleteScope({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "k" }],
+        frameId: "f1",
+        editLocked: false,
+      }),
+    ).toBe("all");
+    expect(
+      defaultDeleteScope({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "i" }],
+        frameId: "f1",
+        editLocked: true,
+      }),
+    ).toBe("all");
+    expect(
+      defaultDeleteScope({
+        document: docWithFrames,
+        nodes: [{ type: "polygon", id: "p" }],
+        frameId: "f1",
+        editLocked: false,
+      }),
+    ).toBe("frame");
+
+    expect(
+      deleteFrameScopeAvailability({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "k" }],
+        frameId: "f1",
+        editLocked: false,
+      }),
+    ).toEqual({ disabled: true, reasonKey: "noAnnotationInCurrentFrame" });
+    expect(
+      deleteFrameScopeAvailability({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "k" }],
+        frameId: "f1",
+        editLocked: true,
+      }),
+    ).toEqual({ disabled: true, reasonKey: "noAnnotationInCurrentFrame" });
+    expect(
+      deleteFrameScopeAvailability({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "i" }],
+        frameId: "f1",
+        editLocked: true,
+      }),
+    ).toEqual({ disabled: true, reasonKey: "waitingForImage" });
+    expect(
+      deleteFrameScopeAvailability({
+        document: docWithFrames,
+        nodes: [{ type: "instance", id: "i" }],
+        frameId: "f1",
+        editLocked: false,
+      }),
+    ).toEqual({ disabled: false });
+  });
+
+  it("distinguishes frame-dependent dialogs from record-wide metadata dialogs", () => {
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "rename", node: { type: "instance", id: "i" } },
+        "frame",
+      ),
+    ).toBe(false);
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "move", node: { type: "instance", id: "i" } },
+        "frame",
+      ),
+    ).toBe(false);
+    expect(dialogRequiresImage(docWithFrames, { type: "delete-class", id: "a" }, "all")).toBe(
+      false,
+    );
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "merge", nodes: [{ type: "instance", id: "k" }] },
+        "all",
+      ),
+    ).toBe(false);
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "merge", nodes: [{ type: "polygon", id: "p" }] },
+        "all",
+      ),
+    ).toBe(true);
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "delete", nodes: [{ type: "instance", id: "k" }] },
+        "all",
+      ),
+    ).toBe(false);
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "delete", nodes: [{ type: "instance", id: "i" }] },
+        "frame",
+      ),
+    ).toBe(true);
+    expect(
+      dialogRequiresImage(
+        docWithFrames,
+        { type: "delete", nodes: [{ type: "polygon", id: "p" }] },
+        "all",
+      ),
+    ).toBe(true);
+  });
+
+  it("computes toolbar action availability for absent instances, waiting images, and empty classes", () => {
+    const base = {
+      document: docWithFrames,
+      selection: [{ type: "instance", id: "k" } as const],
+      hasFocus: true,
+      editing: false,
+      creating: false,
+      supportsInstanceMerge: true,
+      hardLocked: false,
+      editLocked: false,
+    };
+
+    // Absent instance in editLocked: Done editing, Merge, and Delete stay enabled; New/Edit wait for image.
+    const whileEditingPending = toolbarActionAvailability({
+      ...base,
+      editing: true,
+      editLocked: true,
+    });
+    expect(whileEditingPending.newAction).toEqual({ disabled: true, reasonKey: "waitingForImage" });
+    expect(whileEditingPending.mergeAction).toEqual({ disabled: false });
+    expect(whileEditingPending.deleteAction).toEqual({ disabled: false });
+    expect(whileEditingPending.editAction).toEqual({ disabled: false });
+
+    const notEditingPending = toolbarActionAvailability({
+      ...base,
+      editing: false,
+      editLocked: true,
+    });
+    expect(notEditingPending.editAction).toEqual({ disabled: true, reasonKey: "waitingForImage" });
+
+    // Empty class selection disables both Merge and Delete with a clear reason.
+    const emptyClassSelected = toolbarActionAvailability({
+      ...base,
+      selection: [{ type: "class", id: "empty" }],
+    });
+    expect(emptyClassSelected.mergeAction).toEqual({
+      disabled: true,
+      reasonKey: "selectedClassesHaveNoInstances",
+    });
+    expect(emptyClassSelected.deleteAction).toEqual({
+      disabled: true,
+      reasonKey: "selectedClassesHaveNoInstances",
+    });
+
+    // Live service (supportsInstanceMerge: false) explains why instance merge is disabled.
+    const noInstanceMerge = toolbarActionAvailability({
+      ...base,
+      supportsInstanceMerge: false,
+    });
+    expect(noInstanceMerge.mergeAction).toEqual({
+      disabled: true,
+      reasonKey: "errorInstanceMergeUnsupported",
+    });
+
+    // Selecting all instances leaves no merge target.
+    const allSelected = toolbarActionAvailability({
+      ...base,
+      selection: [
+        { type: "instance", id: "i" },
+        { type: "instance", id: "j" },
+        { type: "instance", id: "k" },
+      ],
+    });
+    expect(allSelected.mergeAction).toEqual({
+      disabled: true,
+      reasonKey: "mergeNeedsAnotherInstance",
+    });
+
+    // Polygon-only selection during editLocked holds back frame edits.
+    const polygonPending = toolbarActionAvailability({
+      ...base,
+      selection: [{ type: "polygon", id: "p" }],
+      editLocked: true,
+    });
+    expect(polygonPending.deleteAction).toEqual({ disabled: true, reasonKey: "waitingForImage" });
+    expect(polygonPending.mergeAction).toEqual({ disabled: true, reasonKey: "waitingForImage" });
+  });
+
+  it("computes per-item context menu availability across absent, pending, single-class, and empty-class states", () => {
+    const absentMenu = contextMenuAvailability({
+      document: docWithFrames,
+      node: { type: "instance", id: "k" },
+      focus: { type: "instance", id: "k" },
+      currentFrameId: "f1",
+      supportsInstanceMerge: true,
+      editLocked: true,
+    });
+    expect(absentMenu.isFocused).toBe(true);
+    expect(absentMenu.deleteCurrentFrame).toEqual({
+      disabled: true,
+      reasonKey: "noAnnotationInCurrentFrame",
+    });
+    expect(absentMenu.deleteAllFrames).toEqual({ disabled: false });
+    expect(absentMenu.move).toEqual({ disabled: false });
+    expect(absentMenu.merge).toEqual({ disabled: false });
+
+    const presentPendingMenu = contextMenuAvailability({
+      document: docWithFrames,
+      node: { type: "instance", id: "i" },
+      focus: undefined,
+      currentFrameId: "f1",
+      supportsInstanceMerge: true,
+      editLocked: true,
+    });
+    expect(presentPendingMenu.deleteCurrentFrame).toEqual({
+      disabled: true,
+      reasonKey: "waitingForImage",
+    });
+    expect(presentPendingMenu.deleteAllFrames).toEqual({ disabled: false });
+
+    const singleClassDoc: SegmentationDocument = {
+      ...docWithFrames,
+      classes: [{ id: "a", name: "A", color: "red" }],
+      instances: [{ id: "i", classId: "a", name: "I" }],
+    };
+    const singleClassMenu = contextMenuAvailability({
+      document: singleClassDoc,
+      node: { type: "instance", id: "i" },
+      focus: undefined,
+      currentFrameId: "f1",
+      supportsInstanceMerge: false,
+      editLocked: false,
+    });
+    expect(singleClassMenu.move).toEqual({ disabled: true, reasonKey: "noOtherClassToMoveTo" });
+    expect(singleClassMenu.showMerge).toBe(false);
+
+    const emptyClassMenu = contextMenuAvailability({
+      document: docWithFrames,
+      node: { type: "class", id: "empty" },
+      focus: undefined,
+      currentFrameId: "f1",
+      supportsInstanceMerge: true,
+      editLocked: false,
+    });
+    expect(emptyClassMenu.merge).toEqual({ disabled: true, reasonKey: "classHasNoInstances" });
+    expect(emptyClassMenu.move).toEqual({ disabled: true, reasonKey: "classHasNoInstances" });
+    expect(emptyClassMenu.deleteAllInstances).toEqual({
+      disabled: true,
+      reasonKey: "classHasNoInstances",
+    });
+    expect(emptyClassMenu.deleteClass).toEqual({ disabled: false });
+
+    const polygonPendingMenu = contextMenuAvailability({
+      document: docWithFrames,
+      node: { type: "polygon", id: "p" },
+      focus: undefined,
+      currentFrameId: "f1",
+      supportsInstanceMerge: false,
+      editLocked: true,
+    });
+    expect(polygonPendingMenu.showMerge).toBe(true);
+    expect(polygonPendingMenu.merge).toEqual({ disabled: true, reasonKey: "waitingForImage" });
+    expect(polygonPendingMenu.drawAnother).toEqual({
+      disabled: true,
+      reasonKey: "waitingForImage",
+    });
+    expect(polygonPendingMenu.deletePolygon).toEqual({
+      disabled: true,
+      reasonKey: "waitingForImage",
+    });
   });
 });

@@ -10,6 +10,7 @@ import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import { BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN } from "./canvasMath";
 import type { Brush } from "./canvasTypes";
 import type { CreationTool } from "../../types";
 
@@ -126,8 +127,8 @@ function BrushControls({
         <input
           aria-label={t("brushSize")}
           type="range"
-          min={1}
-          max={200}
+          min={BRUSH_RADIUS_MIN}
+          max={BRUSH_RADIUS_MAX}
           value={brush.radius}
           onChange={(event) => {
             actions.setBrushRadius(Number(event.target.value));

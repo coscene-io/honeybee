@@ -22,17 +22,20 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { memo } from "react";
+import { memo, useId } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import {
   affectedInstancesOf,
+  deleteFrameScopeAvailability,
   dialogNodesOf,
+  dialogRequiresImage,
   dialogTitleKey,
   mergeTargetsOf,
   moveTargetsOf,
 } from "./treeLogic";
+import type { ActionAvailability } from "./treeLogic";
 import type { TreeDialog } from "./treeTypes";
 import { compactSelection } from "../../editorTree";
 import type { SegmentationDocument, SegmentationNodeRef } from "../../types";
@@ -46,6 +49,7 @@ const useStyles = makeStyles()((theme) => ({
     "& dd": { margin: 0, fontFamily: "monospace" },
   },
   scope: { marginTop: theme.spacing(2) },
+  scopeReason: { display: "block", marginTop: theme.spacing(0.75) },
 }));
 
 type Affected = {
@@ -66,19 +70,23 @@ function AffectedSummary({
   const { t } = useTranslation("segmentation");
   const { compact, instances } = affected;
   const names = (ids: string[], items: readonly { id: string; name: string }[]) =>
-    ids.map((id) => items.find((item) => item.id === id)?.name ?? id).join("、");
+    ids
+      .map((id) => items.find((item) => item.id === id)?.name ?? id)
+      .join(t("affectedNameSeparator"));
+  const item = (label: string, value: string | number) =>
+    t("affectedItem", { label, value, interpolation: { escapeValue: false } });
   return (
     <>
       {dialog.type !== "rename" && document && (
         <Typography variant="body2" data-testid="affected-summary">
           {[
             compact.classes.length > 0 &&
-              `${t("classes")}：${names(compact.classes, document.classes)}`,
-            instances.length > 0 && `${t("instances")}：${names(instances, document.instances)}`,
-            compact.polygons.length > 0 && `${t("polygonsFrame")}：${compact.polygons.length}`,
+              item(t("classes"), names(compact.classes, document.classes)),
+            instances.length > 0 && item(t("instances"), names(instances, document.instances)),
+            compact.polygons.length > 0 && item(t("polygonsFrame"), compact.polygons.length),
           ]
             .filter(Boolean)
-            .join("；")}
+            .join(t("affectedClauseSeparator"))}
         </Typography>
       )}
       {dialog.type !== "rename" && (
@@ -170,10 +178,16 @@ function TargetSelect({
   );
 }
 
-function DialogFields(props: FieldsProps): React.JSX.Element {
-  const { dialog, document, focus, dragged, name, scope, onName, onScope } = props;
+function DialogFields(
+  props: FieldsProps & { frameScope: ActionAvailability; onSubmit: () => void },
+): React.JSX.Element {
+  const { dialog, document, focus, dragged, name, scope, frameScope, onName, onScope, onSubmit } =
+    props;
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const frameReasonId = useId();
+  const frameReason =
+    frameScope.disabled && frameScope.reasonKey ? t(frameScope.reasonKey) : undefined;
   return (
     <>
       {dialog?.type === "rename" && (
@@ -185,6 +199,13 @@ function DialogFields(props: FieldsProps): React.JSX.Element {
           slotProps={{ htmlInput: { maxLength: 100 } }}
           onChange={(event) => {
             onName(event.target.value);
+          }}
+          onKeyDown={(event) => {
+            // Enter confirms, as in the new-class row; not while an IME is composing.
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              onSubmit();
+            }
           }}
           className={classes.dialogField}
         />
@@ -221,9 +242,25 @@ function DialogFields(props: FieldsProps): React.JSX.Element {
             }}
             className={classes.scope}
           >
-            <ToggleButton value="frame">{t("currentFrame")}</ToggleButton>
+            <ToggleButton
+              value="frame"
+              disabled={frameScope.disabled}
+              aria-describedby={frameReason ? frameReasonId : undefined}
+            >
+              {t("currentFrame")}
+            </ToggleButton>
             <ToggleButton value="all">{t("allFrames")}</ToggleButton>
           </ToggleButtonGroup>
+          {frameReason && (
+            <Typography
+              id={frameReasonId}
+              variant="caption"
+              color="text.secondary"
+              className={classes.scopeReason}
+            >
+              {frameReason}
+            </Typography>
+          )}
         </>
       )}
     </>
@@ -231,8 +268,10 @@ function DialogFields(props: FieldsProps): React.JSX.Element {
 }
 
 type TreeDialogViewProps = FieldsProps & {
+  currentFrameId: string | undefined;
   error: string | undefined;
-  locked: boolean;
+  hardLocked: boolean;
+  editLocked: boolean;
   onClose: () => void;
   onConfirm: () => void;
 };
@@ -241,7 +280,19 @@ type TreeDialogViewProps = FieldsProps & {
 export const TreeDialogView = memo(function TreeDialogView(
   props: TreeDialogViewProps,
 ): React.JSX.Element {
-  const { dialog, document, error, name, target, locked, onClose, onConfirm } = props;
+  const {
+    dialog,
+    document,
+    currentFrameId,
+    error,
+    name,
+    target,
+    scope,
+    hardLocked,
+    editLocked,
+    onClose,
+    onConfirm,
+  } = props;
   const { t } = useTranslation("segmentation");
   const compact = document
     ? compactSelection(document, dialogNodesOf(dialog))
@@ -251,6 +302,21 @@ export const TreeDialogView = memo(function TreeDialogView(
         (id) => dialog?.type !== "merge" || id !== target,
       )
     : [];
+  const frameScope: ActionAvailability =
+    dialog?.type === "delete"
+      ? deleteFrameScopeAvailability({
+          document,
+          nodes: dialog.nodes,
+          frameId: currentFrameId,
+          editLocked,
+        })
+      : { disabled: false };
+  const confirmDisabled =
+    hardLocked ||
+    (editLocked && dialogRequiresImage(document, dialog, scope)) ||
+    (dialog?.type === "delete" && scope === "frame" && frameScope.disabled) ||
+    ((dialog?.type === "merge" || dialog?.type === "move") && !target) ||
+    (dialog?.type === "rename" && !name.trim());
   return (
     <Dialog open={dialog != undefined} onClose={onClose} fullWidth maxWidth="xs">
       <DialogTitle>{t(dialogTitleKey(dialog))}</DialogTitle>
@@ -259,18 +325,19 @@ export const TreeDialogView = memo(function TreeDialogView(
         {dialog && (
           <AffectedSummary dialog={dialog} document={document} affected={{ compact, instances }} />
         )}
-        <DialogFields {...props} />
+        <DialogFields
+          {...props}
+          frameScope={frameScope}
+          onSubmit={() => {
+            if (!confirmDisabled) {
+              onConfirm();
+            }
+          }}
+        />
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose}>{t("cancel")}</Button>
-        <Button
-          disabled={
-            locked ||
-            ((dialog?.type === "merge" || dialog?.type === "move") && !target) ||
-            (dialog?.type === "rename" && !name.trim())
-          }
-          onClick={onConfirm}
-        >
+        <Button disabled={confirmDisabled} onClick={onConfirm}>
           {dialog?.type === "delete" || dialog?.type === "delete-class"
             ? t("delete")
             : t("confirm")}

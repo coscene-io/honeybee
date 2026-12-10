@@ -67,9 +67,14 @@ export type TreeEnv = {
   selection: SegmentationNodeRef[];
   selecting: boolean;
   disabled: boolean;
+  /** True when read-only, loading, or propagation is running/stopping. */
+  hardLocked: boolean;
+  /** True while the edited camera is waiting for its image (blocks frame/canvas edits only). */
+  editLocked: boolean;
+  /** True when either hardLocked or editLocked is active. */
   locked: boolean;
   contextKey: string;
   t: TFunction<"segmentation">;
   setError: (message: string | undefined) => void;
-  run: (action: () => undefined) => void;
+  run: (action: () => undefined, options?: { allowWhileImagePending?: boolean }) => void;
 };

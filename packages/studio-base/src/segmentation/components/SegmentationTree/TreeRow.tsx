@@ -82,6 +82,14 @@ const useStyles = makeStyles()((theme) => ({
         theme.palette.action.selectedOpacity + theme.palette.action.hoverOpacity,
       ),
     },
+    "&.Mui-disabled": {
+      borderColor: theme.palette.action.disabled,
+      color: theme.palette.action.disabled,
+      backgroundColor: "transparent",
+    },
+  },
+  tooltipAnchor: {
+    display: "inline-flex",
   },
 }));
 
@@ -101,7 +109,8 @@ export type TreeRowProps = {
   opacity: number;
   withinFocus: boolean;
   selecting: boolean;
-  locked: boolean;
+  hardLocked: boolean;
+  editLocked: boolean;
   disabled: boolean;
   /** Hover text for the label, such as the full topic a short camera name stands for. */
   labelTitle?: string;
@@ -135,48 +144,71 @@ function RowLabel({ node, label, presence }: RowLabelProps): React.JSX.Element {
   );
 }
 
-type RowButtonsProps = Pick<TreeRowProps, "node" | "label" | "locked" | "actions">;
+type RowButtonsProps = Pick<
+  TreeRowProps,
+  "node" | "label" | "hardLocked" | "editLocked" | "actions"
+>;
 
-function RowButtons({ node, label, locked, actions }: RowButtonsProps): React.JSX.Element {
+function RowButtons({
+  node,
+  label,
+  hardLocked,
+  editLocked,
+  actions,
+}: RowButtonsProps): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const editDisabled = hardLocked || editLocked;
+  const addTooltip =
+    editLocked && !hardLocked
+      ? t("waitingForImage")
+      : node.type === "class"
+        ? t("addInstanceTooltip")
+        : t("annotateInstance");
+  const deletePolygonTooltip =
+    editLocked && !hardLocked ? t("waitingForImage") : t("deleteUndoable");
   return (
     <>
       {node.type !== "polygon" && (
-        <Tooltip title={node.type === "class" ? t("addInstanceTooltip") : t("annotateInstance")}>
-          <IconButton
-            size="small"
-            disabled={locked}
-            className={classes.addButton}
-            aria-label={
-              node.type === "class"
-                ? t("addInstanceTo", { name: label })
-                : t("annotateNode", { name: label })
-            }
-            onClick={() => {
-              actions.add(node);
-            }}
-          >
-            +
-          </IconButton>
+        <Tooltip title={addTooltip}>
+          <span className={classes.tooltipAnchor}>
+            <IconButton
+              size="small"
+              disabled={editDisabled}
+              className={classes.addButton}
+              aria-label={
+                node.type === "class"
+                  ? t("addInstanceTo", { name: label })
+                  : t("annotateNode", { name: label })
+              }
+              onClick={() => {
+                actions.add(node);
+              }}
+            >
+              +
+            </IconButton>
+          </span>
         </Tooltip>
       )}
       {node.type === "polygon" && (
-        <IconButton
-          size="small"
-          disabled={locked}
-          aria-label={t("deleteNode", { label })}
-          title={t("deleteUndoable")}
-          onClick={() => {
-            actions.deletePolygon(node.id);
-          }}
-        >
-          ×
-        </IconButton>
+        <Tooltip title={deletePolygonTooltip}>
+          <span className={classes.tooltipAnchor}>
+            <IconButton
+              size="small"
+              disabled={editDisabled}
+              aria-label={t("deleteNode", { label })}
+              onClick={() => {
+                actions.deletePolygon(node.id);
+              }}
+            >
+              ×
+            </IconButton>
+          </span>
+        </Tooltip>
       )}
       <IconButton
         size="small"
-        disabled={locked}
+        disabled={hardLocked}
         aria-label={t("nodeActions", { label })}
         onClick={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
@@ -276,7 +308,8 @@ export const TreeRow = memo(function TreeRow({
   opacity,
   withinFocus,
   selecting,
-  locked,
+  hardLocked,
+  editLocked,
   disabled,
   presence,
   strip,
@@ -287,6 +320,7 @@ export const TreeRow = memo(function TreeRow({
   const { classes, cx } = useStyles();
   const { t } = useTranslation("segmentation");
   const key = `${node.type}:${node.id}`;
+  const locked = hardLocked || editLocked;
   return (
     <Box
       role="treeitem"
@@ -312,7 +346,7 @@ export const TreeRow = memo(function TreeRow({
       onContextMenu={(event) => {
         event.stopPropagation();
         event.preventDefault();
-        if (!locked) {
+        if (!hardLocked) {
           actions.openMenu(node, event.clientX, event.clientY);
         }
       }}
@@ -339,7 +373,7 @@ export const TreeRow = memo(function TreeRow({
               size="small"
               checked={selected}
               indeterminate={indeterminate}
-              disabled={locked}
+              disabled={hardLocked}
               slotProps={{ input: { "aria-label": `Select ${label}` } }}
               onChange={() => {
                 actions.choose(node);
@@ -372,7 +406,13 @@ export const TreeRow = memo(function TreeRow({
             disabled={disabled}
             actions={actions}
           />
-          <RowButtons node={node} label={label} locked={locked} actions={actions} />
+          <RowButtons
+            node={node}
+            label={label}
+            hardLocked={hardLocked}
+            editLocked={editLocked}
+            actions={actions}
+          />
         </Box>
       </Box>
     </Box>

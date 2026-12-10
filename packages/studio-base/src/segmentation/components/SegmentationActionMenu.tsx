@@ -20,8 +20,9 @@ import {
   redoSegmentationEdit,
   undoSegmentationEdit,
 } from "../editHistory";
-import { endSegmentationSession, openWorkflowPanel, type SegmentationRuntime } from "../runtime";
+import { openWorkflowPanel, type SegmentationRuntime } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
+import { useEndAnnotationControl } from "./EndAnnotationConfirm";
 import { SubmissionControls } from "./WorkflowControls";
 
 const useStyles = makeStyles()((theme) => ({
@@ -32,14 +33,19 @@ const useStyles = makeStyles()((theme) => ({
   },
   content: { padding: theme.spacing(1.5, 1.5, 1) },
   submit: { whiteSpace: "nowrap", gap: theme.spacing(0.75) },
+  submitClean: {
+    borderColor: theme.palette.divider,
+    color: theme.palette.text.secondary,
+  },
   count: {
     minWidth: 18,
+    height: 18,
     padding: theme.spacing(0, 0.5),
     borderRadius: 9,
-    backgroundColor: theme.palette.warning.main,
-    color: theme.palette.warning.contrastText,
+    backgroundColor: theme.palette.background.paper,
+    color: theme.palette.mode === "dark" ? theme.palette.warning.main : theme.palette.warning.dark,
     fontSize: 11,
-    fontWeight: 600,
+    fontWeight: 700,
     lineHeight: "18px",
     textAlign: "center",
   },
@@ -49,11 +55,13 @@ const useStyles = makeStyles()((theme) => ({
 function ActionButtons({
   runtime,
   sourceReady,
+  onEndAnnotation,
 }: {
   runtime: SegmentationRuntime;
   sourceReady: boolean;
+  onEndAnnotation?: () => void;
 }): React.JSX.Element {
-  const { classes } = useStyles();
+  const { classes, cx } = useStyles();
   const { t } = useTranslation("segmentation");
   const { store } = runtime;
   const locked = useStore(store, (state) =>
@@ -69,8 +77,10 @@ function ActionButtons({
   const canRedo = useStore(store, canRedoSegmentationEdit);
   const staged = useStore(store, (state) => state.stagedOperations.length);
   const host = useSegmentationHost();
+  const fallbackEnd = useEndAnnotationControl();
+  const requestEnd = onEndAnnotation ?? fallbackEnd.requestEnd;
   const [submitAnchor, setSubmitAnchor] = useState<HTMLElement>();
-  const busy = !frameReady || loading;
+  const busy = !frameReady || loading || locked;
   const dirty = staged > 0;
   const closeSubmit = () => {
     setSubmitAnchor(undefined);
@@ -98,10 +108,12 @@ function ActionButtons({
         <ArrowRedo20Regular />
       </AppBarIconButton>
       <Button
-        className={classes.submit}
-        variant="outlined"
+        className={cx(classes.submit, !dirty && classes.submitClean)}
+        variant={dirty ? "contained" : "outlined"}
         size="small"
-        color="inherit"
+        color={dirty ? "warning" : "inherit"}
+        disableElevation
+        title={dirty ? t("submitPendingHint", { count: staged }) : t("submit")}
         aria-haspopup="dialog"
         aria-expanded={submitAnchor != undefined}
         onClick={(event) => {
@@ -143,7 +155,7 @@ function ActionButtons({
               disabled={locked}
               onClick={() => {
                 closeSubmit();
-                endSegmentationSession(host.session);
+                requestEnd();
               }}
             >
               {t("endAnnotation")}
@@ -151,13 +163,20 @@ function ActionButtons({
           </MenuList>
         </div>
       </Popover>
+      {onEndAnnotation == undefined && fallbackEnd.dialog}
     </>
   );
 }
 
 /** Undo, redo and submit for the open record session, shown once in the app bar. */
-export function SegmentationActionMenu(): React.JSX.Element | undefined {
+export function SegmentationActionMenu({
+  onEndAnnotation,
+}: {
+  onEndAnnotation?: () => void;
+} = {}): React.JSX.Element | undefined {
   const runtime = useSegmentationSession((session) => (session.open ? session.runtime : undefined));
   const sourceReady = useSegmentationSession((session) => session.sourceReady);
-  return runtime ? <ActionButtons runtime={runtime} sourceReady={sourceReady} /> : undefined;
+  return runtime ? (
+    <ActionButtons runtime={runtime} sourceReady={sourceReady} onEndAnnotation={onEndAnnotation} />
+  ) : undefined;
 }

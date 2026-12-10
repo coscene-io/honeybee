@@ -7,7 +7,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { ThemeProvider } from "@mui/material/styles";
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 import { CoreDataContext } from "@foxglove/studio-base/context/CoreDataContext";
 import MockCurrentLayoutProvider from "@foxglove/studio-base/providers/CurrentLayoutProvider/MockCurrentLayoutProvider";
@@ -150,6 +150,128 @@ describe("SegmentationAppBarControls", () => {
     expect(within(bar).getByRole("button", { name: "Submit" })).toBeTruthy();
     expect(within(bar).queryByRole("button", { name: "切换画布" })).toBeNull();
     fireEvent.click(within(bar).getByRole("button", { name: "End annotation" }));
+    expect(screen.queryByRole("dialog", { name: "Unsubmitted annotation changes" })).toBeNull();
+    expect(testHost().session.getState().open).toBe(false);
+    runtime.dispose();
+  });
+
+  it("asks before ending when staged edits exist and supports continue, submit, or discard", async () => {
+    const document = createSeedDocument();
+    const runtime = createMockSegmentationRuntime(document);
+    setMockControls(runtime.service, { delayMs: 0 });
+    const submitSpy = jest.spyOn(runtime.service, "submit");
+    await runtime.initialize();
+    testHost().session.setState({
+      runtime,
+      open: true,
+      panelId: "head",
+      sourceReady: true,
+      workflow: { open: false, nonce: 0 },
+    });
+    renderBar();
+
+    act(() => {
+      runtime.store.getState().moveInstance("instance-1", "class-2");
+      runtime.store.getState().deleteInstance("instance-2", "all");
+    });
+
+    const getBar = () => screen.getByTestId("segmentation-app-bar");
+    fireEvent.click(within(getBar()).getByRole("button", { name: "End annotation" }));
+    expect(testHost().session.getState().open).toBe(true);
+    const dialog = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    expect(
+      within(dialog).getByText(
+        "You have 2 staged changes that have not been submitted to the server yet.",
+      ),
+    ).toBeTruthy();
+
+    // Continue annotating leaves the session open and keeps the staged edits.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Continue annotating" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Unsubmitted annotation changes" })).toBeNull();
+    });
+    expect(testHost().session.getState().open).toBe(true);
+    expect(runtime.store.getState().stagedOperations).toHaveLength(2);
+    expect(submitSpy).not.toHaveBeenCalled();
+
+    // Submit and end queues submission and closes the annotation session.
+    fireEvent.click(within(getBar()).getByRole("button", { name: "End annotation" }));
+    const confirmSubmit = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    fireEvent.click(within(confirmSubmit).getByRole("button", { name: "Submit 2 and end" }));
+    expect(testHost().session.getState().open).toBe(false);
+    expect(runtime.store.getState().stagedOperations).toHaveLength(0);
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+
+    // Re-open, stage a delete, and choose Discard changes and end.
+    act(() => {
+      testHost().session.setState({ open: true, sourceReady: true });
+      runtime.store.getState().deleteInstance("instance-1", "all");
+    });
+    expect(
+      runtime.store.getState().document?.instances.some((item) => item.id === "instance-1"),
+    ).toBe(false);
+    fireEvent.click(within(getBar()).getByRole("button", { name: "End annotation" }));
+    const confirmDiscard = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    fireEvent.click(
+      within(confirmDiscard).getByRole("button", { name: "Discard changes and end" }),
+    );
+    expect(testHost().session.getState().open).toBe(false);
+    expect(runtime.store.getState().stagedOperations).toHaveLength(0);
+    expect(
+      runtime.store.getState().document?.instances.some((item) => item.id === "instance-1"),
+    ).toBe(true);
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    runtime.dispose();
+  });
+
+  it("asks before ending when an unfinished drawing draft or failed submission exists", async () => {
+    const document = createSeedDocument();
+    const runtime = createMockSegmentationRuntime(document);
+    setMockControls(runtime.service, { delayMs: 0 });
+    await runtime.initialize();
+    testHost().session.setState({
+      runtime,
+      open: true,
+      panelId: "head",
+      sourceReady: true,
+      draftHistory: { undo: () => true },
+      workflow: { open: false, nonce: 0 },
+    });
+    renderBar();
+
+    const getBar = () => screen.getByTestId("segmentation-app-bar");
+    fireEvent.click(within(getBar()).getByRole("button", { name: "End annotation" }));
+    const draftDialog = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    expect(within(draftDialog).getByText(/unfinished drawing draft on the canvas/)).toBeTruthy();
+    expect(within(draftDialog).queryByRole("button", { name: /^Submit/ })).toBeNull();
+    fireEvent.click(within(draftDialog).getByRole("button", { name: "Discard changes and end" }));
+    expect(testHost().session.getState().open).toBe(false);
+    expect(testHost().session.getState().draftHistory).toBeUndefined();
+
+    // Failed submission batch without staged edits offers opening the queue or ending anyway.
+    setMockControls(runtime.service, { delayMs: 0, failNext: true });
+    act(() => {
+      testHost().session.setState({ open: true, sourceReady: true });
+      runtime.store.getState().renameInstance("instance-1", "Will fail");
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    fireEvent.click(within(getBar()).getByRole("button", { name: "End annotation" }));
+    const failedDialog = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    expect(within(failedDialog).getByText(/1 submission batch failed/)).toBeTruthy();
+    fireEvent.click(within(failedDialog).getByRole("button", { name: "Open submission queue" }));
+    expect(testHost().session.getState().open).toBe(true);
+    expect(testHost().session.getState().workflow.open).toBe(true);
+    expect(testHost().session.getState().workflow.target).toBe("seg-submissions");
+
+    fireEvent.click(within(getBar()).getByRole("button", { name: "End annotation" }));
+    const failedAgain = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    fireEvent.click(within(failedAgain).getByRole("button", { name: "End anyway" }));
     expect(testHost().session.getState().open).toBe(false);
     runtime.dispose();
   });

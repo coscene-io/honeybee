@@ -69,10 +69,16 @@ export function requestQuickMask(c: CanvasContext, points: QuickPoint[]): void {
         // The contract: no foreground selected, keep the previous result.
         ui.setNotice(c.t("quickSelectsNothing"));
         ui.setError(undefined);
+        if (ui.quickRequest.current === controller) {
+          ui.setQuickBusy(false);
+        }
         return;
       }
       ui.setQuickResult(quickPreview(result.mask, result.score));
       ui.setError(undefined);
+      if (ui.quickRequest.current === controller) {
+        ui.setQuickBusy(false);
+      }
     })
     .catch((err: unknown) => {
       if (!controller.signal.aborted) {
@@ -96,9 +102,9 @@ export function addQuickPoint(
   if (!next) {
     return;
   }
-  markStrokeFrame(c);
   requestQuickMask(c, [
-    ...c.ui.quickPoints,
+    ...c.ui.quickPointsRef.current,
     { x: clampUnit(next.x), y: clampUnit(next.y), positive: kind === "positive" },
   ]);
+  markStrokeFrame(c);
 }

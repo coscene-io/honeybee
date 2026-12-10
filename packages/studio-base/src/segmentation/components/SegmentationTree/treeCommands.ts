@@ -7,7 +7,9 @@
 
 import {
   canMergeNodes,
+  deleteFrameScopeAvailability,
   dialogNodesOf,
+  dialogRequiresImage,
   dialogStillValid,
   instancesOfCompact,
   mergePlan,
@@ -177,7 +179,23 @@ export function dropNode(
 export function confirmDialog(env: TreeEnv, dlg: TreeDialogState): void {
   const { dialog, name, target, scope } = dlg;
   const { document, state } = env;
-  if (!dialog || env.locked) {
+  if (
+    !dialog ||
+    env.hardLocked ||
+    (env.editLocked && dialogRequiresImage(document, dialog, scope))
+  ) {
+    return;
+  }
+  if (
+    dialog.type === "delete" &&
+    scope === "frame" &&
+    deleteFrameScopeAvailability({
+      document,
+      nodes: dialog.nodes,
+      frameId: state.currentFrameId,
+      editLocked: env.editLocked,
+    }).disabled
+  ) {
     return;
   }
   try {
