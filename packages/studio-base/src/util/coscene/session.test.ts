@@ -144,6 +144,23 @@ it("does not treat a permission denial as logout", async () => {
   (console.error as jest.Mock).mockClear();
 });
 
+it.each([false, true])(
+  "distinguishes native fetch cancellation from deadline expiry (deadline=%s)",
+  async (deadline) => {
+    const controller = new AbortController();
+    const failure = new DOMException("request aborted", "AbortError");
+    controller.abort(deadline ? new ConnectError("deadline", Code.DeadlineExceeded) : failure);
+    const next = jest.fn().mockRejectedValue(failure);
+    await expect(intercept(next)(request(controller.signal))).rejects.toBe(failure);
+    if (deadline) {
+      expect(console.error).toHaveBeenCalled();
+    } else {
+      expect(console.error).not.toHaveBeenCalled();
+    }
+    (console.error as jest.Mock).mockClear();
+  },
+);
+
 it("combines request cancellation with the document session", async () => {
   const controller = new AbortController();
   const req = request(controller.signal);
