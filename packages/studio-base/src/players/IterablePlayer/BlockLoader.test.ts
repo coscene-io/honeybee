@@ -46,6 +46,53 @@ class TestSource implements IDeserializedIterableSource {
 const consoleErrorMock = console.error as ReturnType<typeof jest.fn>;
 
 describe("BlockLoader", () => {
+  it.each([
+    { changeTopics: true, failWith: "AbortError", shouldReload: true },
+    { changeTopics: true, failWith: "NetworkError", shouldReload: false },
+    { changeTopics: false, failWith: "AbortError", shouldReload: false },
+  ])(
+    "handles $failWith from the active read when changeTopics=$changeTopics",
+    async ({ changeTopics, failWith, shouldReload }) => {
+      const source = new TestSource();
+      const loader = new BlockLoader({
+        maxBlocks: 1,
+        cacheSizeBytes: 100,
+        minBlockDurationNs: 1,
+        source,
+        start: { sec: 0, nsec: 0 },
+        end: { sec: 1, nsec: 0 },
+        problemManager: new PlayerProblemManager(),
+      });
+      const topicsRead: string[][] = [];
+      const error = new DOMException("source read failed", failWith);
+      source.messageIterator = async function* ({ topics, abortSignal }: MessageIteratorArgs) {
+        topicsRead.push([...topics.keys()]);
+        if (topics.has("first")) {
+          if (changeTopics) {
+            loader.setTopics(mockTopicSelection("next"));
+          }
+          expect(abortSignal?.aborted).toBe(changeTopics);
+          throw error;
+        }
+        yield { type: "stamp" as const, stamp: { sec: 1, nsec: 0 } };
+      };
+      loader.setTopics(mockTopicSelection("first"));
+      const loading = loader.startLoading({
+        progress: async () => {
+          if (topicsRead.at(-1)?.[0] === "next") {
+            await loader.stopLoading();
+          }
+        },
+      });
+      if (shouldReload) {
+        await loading;
+        expect(topicsRead).toEqual([["first"], ["next"]]);
+      } else {
+        await expect(loading).rejects.toBe(error);
+      }
+    },
+  );
+
   it("should make an empty block loader", async () => {
     const loader = new BlockLoader({
       maxBlocks: 4,

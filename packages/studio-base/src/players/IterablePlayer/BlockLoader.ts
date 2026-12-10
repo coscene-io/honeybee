@@ -263,14 +263,12 @@ export class BlockLoader {
 
       // If the source provides a message cursor we use its message cursor, otherwise we make one
       // using the source's message iterator.
+      const signal = this.#abortController.signal;
       const cursor =
-        this.#source.getMessageCursor?.({ ...iteratorArgs, abort: this.#abortController.signal }) ??
+        this.#source.getMessageCursor?.({ ...iteratorArgs, abort: signal }) ??
         new IteratorCursor(
-          this.#source.messageIterator({
-            ...iteratorArgs,
-            abortSignal: this.#abortController.signal,
-          }),
-          this.#abortController.signal,
+          this.#source.messageIterator({ ...iteratorArgs, abortSignal: signal }),
+          signal,
         );
 
       log.debug("Loading range", { blockId, endBlockId });
@@ -280,7 +278,24 @@ export class BlockLoader {
         // until (inclusive) of the end of of the block
         const untilTime = clampTime(this.#blockIdToEndTime(currentBlockId), this.#start, this.#end);
 
-        const results = await cursor.readUntil(untilTime);
+        let results: Awaited<ReturnType<typeof cursor.readUntil>>;
+        try {
+          results = await cursor.readUntil(untilTime);
+        } catch (error) {
+          // A source can reject its pending read when this preload pass is superseded.
+          // Let startLoading continue with the new topics, preserving unrelated read failures.
+          if (
+            signal.aborted &&
+            typeof error === "object" &&
+            error != undefined &&
+            "name" in error &&
+            error.name === "AbortError"
+          ) {
+            await cursor.end();
+            return;
+          }
+          throw error;
+        }
         // No results means cursor aborted or eof
         if (!results) {
           await cursor.end();
