@@ -30,6 +30,7 @@ import {
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
 import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks/usePlaybackTimeFormat";
 
+const selectNothing = () => undefined;
 const selectSeek = (ctx: MessagePipelineContext) => ctx.seekPlayback;
 const selectHoveredEvent = (store: TimelineInteractionStateStore) => store.hoveredEvent;
 const selectEventsAtHoverValue = (store: TimelineInteractionStateStore) => store.eventsAtHoverValue;
@@ -202,15 +203,21 @@ export default function MomentsList({
 }: {
   events: TimelinePositionedEvent[];
 }): React.JSX.Element {
-  const eventsAtHoverValue = useTimelineInteractionState(selectEventsAtHoverValue);
-  const hoveredEvent = useTimelineInteractionState(selectHoveredEvent);
-  const loopedEvent = useTimelineInteractionState(selectLoopedEvent);
+  const [disabledScroll, setDisabledScroll] = useState(false);
+  const eventsAtHoverValue = useTimelineInteractionState(
+    disabledScroll ? selectNothing : selectEventsAtHoverValue,
+  );
+  const hoveredEvent = useTimelineInteractionState(
+    disabledScroll ? selectNothing : selectHoveredEvent,
+  );
+  const loopedEvent = useTimelineInteractionState(
+    disabledScroll ? selectNothing : selectLoopedEvent,
+  );
   const selectedEventId = useEvents(selectSelectedEventId);
   const seek = useMessagePipeline(selectSeek);
   const selectEvent = useEvents(selectSelectEvent);
 
   const { classes, cx } = useStyles();
-  const [disabledScroll, setDisabledScroll] = useState(false);
   const pointerInside = useRef(false);
   const selectedRef = useRef(selectedEventId);
   selectedRef.current = selectedEventId;
@@ -252,7 +259,7 @@ export default function MomentsList({
     [events],
   );
   const hoveredNames = useMemo(() => {
-    const names = new Set(Object.keys(eventsAtHoverValue));
+    const names = new Set(eventsAtHoverValue ? Object.keys(eventsAtHoverValue) : []);
     if (hoveredEvent != undefined) {
       names.add(hoveredEvent.event.name);
     }
