@@ -237,8 +237,12 @@ describe("useSyncLayoutFromUrl", () => {
     const history = layout("users/u/layouts/history");
     jest.mocked(layoutManager.getLayout).mockRejectedValue(new Error("unavailable"));
     jest.mocked(layoutManager.getHistory).mockResolvedValue(history);
-    renderHook(() => useSyncLayoutFromUrl({ layoutId: "users/u/layouts/missing" as LayoutID }));
-    await waitFor(() => expect(setSelectedLayoutId).toHaveBeenCalledWith(history.id));
+    renderHook(() => {
+      useSyncLayoutFromUrl({ layoutId: "users/u/layouts/missing" as LayoutID });
+    });
+    await waitFor(() => {
+      expect(setSelectedLayoutId).toHaveBeenCalledWith(history.id);
+    });
     expect(openLayoutDrawer).not.toHaveBeenCalled();
     expect(console.warn).toHaveBeenCalled();
     jest.mocked(console.warn).mockClear();
@@ -253,12 +257,14 @@ describe("useSyncLayoutFromUrl", () => {
       loadLayout: jest.fn().mockResolvedValue({ layout: "Panel!1" }),
     };
     jest.mocked(layoutManager.getHistory).mockRejectedValue(new Error("history unavailable"));
-    renderHook(() => useSyncLayoutFromUrl(undefined));
-    await waitFor(() =>
+    renderHook(() => {
+      useSyncLayoutFromUrl(undefined);
+    });
+    await waitFor(() => {
       expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith(
         expect.objectContaining({ id: descriptor.id }),
-      ),
-    );
+      );
+    });
     expect(console.warn).toHaveBeenCalled();
     jest.mocked(console.warn).mockClear();
   });
@@ -274,12 +280,20 @@ describe("useSyncLayoutFromUrl", () => {
           await new Promise<Layout | undefined>((resolve, reject) => {
             finish =
               outcome === "resolve"
-                ? () => resolve(layout("users/u/layouts/history"))
-                : () => reject(new Error("history unavailable"));
+                ? () => {
+                    resolve(layout("users/u/layouts/history"));
+                  }
+                : () => {
+                    reject(new Error("history unavailable"));
+                  };
           }),
       );
-      const { unmount } = renderHook(() => useSyncLayoutFromUrl(undefined));
-      await waitFor(() => expect(layoutManager.getHistory).toHaveBeenCalled());
+      const { unmount } = renderHook(() => {
+        useSyncLayoutFromUrl(undefined);
+      });
+      await waitFor(() => {
+        expect(layoutManager.getHistory).toHaveBeenCalled();
+      });
       unmount();
       await act(async () => {
         finish();
