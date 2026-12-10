@@ -324,6 +324,51 @@ describe("useSyncLayoutFromUrl", () => {
     },
   );
 
+  it.each(["resolve", "reject"] as const)(
+    "ignores a recommended layout %s after workspace unmount",
+    async (outcome) => {
+      const descriptor = recommendedLayout("default");
+      const data = { layout: "Panel!1", configById: {}, globalVariables: {}, userNodes: {} };
+      let finish: () => void = () => {
+        throw new Error("layout was not requested");
+      };
+      const loadLayout = jest.fn(
+        async () =>
+          await new Promise<typeof data>((resolve, reject) => {
+            finish = () => {
+              if (outcome === "resolve") {
+                resolve(data);
+              } else {
+                reject(new Error("layout unavailable"));
+              }
+            };
+          }),
+      );
+      recommendedLayoutState = {
+        status: "ready",
+        layouts: [descriptor],
+        automaticLayout: descriptor,
+        loadLayout,
+      };
+      jest.mocked(layoutManager.getHistory).mockResolvedValue(undefined);
+
+      const { unmount } = renderHook(() => {
+        useSyncLayoutFromUrl(undefined);
+      });
+      await waitFor(() => {
+        expect(loadLayout).toHaveBeenCalledWith(descriptor);
+      });
+      unmount();
+      await act(async () => {
+        finish();
+      });
+
+      expect(currentLayoutActions.setCurrentLayout).not.toHaveBeenCalled();
+      expect(openLayoutDrawer).not.toHaveBeenCalled();
+      expect(mockEnqueueSnackbar).not.toHaveBeenCalled();
+    },
+  );
+
   it("opens the drawer and reports an automatic recommendation load failure", async () => {
     const descriptor = recommendedLayout("default");
     recommendedLayoutState = {
