@@ -307,6 +307,45 @@ describe("AnnotationOverlay2D", () => {
     overlay.dispose();
   });
 
+  it("redraws replacements and clears removed topics when the same annotation map is reused", () => {
+    const overlay = new AnnotationOverlay2D();
+    overlay.mount(document.createElement("div"));
+    const transform = new ImageViewTransform();
+    transform.setCanvasSize(600, 400);
+    transform.setImageDimensions(600, 400);
+    const render = () => overlay.renderIfDirty(transform, 600, 400, 1);
+
+    const topic = "/cam/annotations";
+    const entries = new Map(makeAllAnnotations());
+    const initial = entries.get(topic)!;
+    overlay.setAnnotations(entries);
+    expect(render()).toBe(true);
+    expect(mockCtx.fillText).toHaveBeenCalledTimes(1);
+
+    // A new message on the same topic can replace all previous shapes.
+    entries.set(topic, { originalMessage: makeMessageEvent(topic, {}), annotations: [] });
+    expect(overlay.setAnnotations(entries)).toBe(true);
+    expect(render()).toBe(true);
+    expect(mockCtx.fillText).toHaveBeenCalledTimes(1);
+    expect(overlay.hitTest(105, 100, transform)).toHaveLength(0);
+
+    entries.set(topic, initial);
+    expect(overlay.setAnnotations(entries)).toBe(true);
+    expect(render()).toBe(true);
+    expect(mockCtx.fillText).toHaveBeenCalledTimes(2);
+    expect(overlay.setAnnotations(entries)).toBe(false);
+    expect(render()).toBe(false);
+
+    // Disabling the last topic must erase the canvas exactly once.
+    entries.delete(topic);
+    expect(overlay.setAnnotations(entries)).toBe(true);
+    expect(render()).toBe(true);
+    expect(mockCtx.clearRect).toHaveBeenCalledTimes(4);
+    expect(mockCtx.fillText).toHaveBeenCalledTimes(2);
+    expect(render()).toBe(false);
+    overlay.dispose();
+  });
+
   it("performs analytical 2D hit-testing for circle, points, polygon, line_strip, line_list, and text with exact details", () => {
     const container = document.createElement("div");
     const overlay = new AnnotationOverlay2D();

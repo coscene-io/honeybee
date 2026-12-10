@@ -42,9 +42,9 @@ OuterElementType.displayName = "OuterElement";
  */
 export const ReactWindowListboxAdapter = React.forwardRef<
   HTMLDivElement,
-  React.HTMLAttributes<HTMLElement>
+  React.HTMLAttributes<HTMLElement> & { ownerState?: unknown }
 >(function ListboxComponent(props, ref) {
-  const { children, ...other } = props;
+  const { children, ownerState: _ownerState, ...other } = props;
   const itemData: React.ReactNode[] = [];
   (children as React.ReactNode[]).forEach((item) => {
     if (item != undefined && typeof item === "object" && "children" in item) {

@@ -25,6 +25,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { useForm } from "react-hook-form";
 import { toast } from "react-hot-toast";
 import { useTranslation } from "react-i18next";
+import { makeStyles } from "tss-react/mui";
 import { v4 as uuidv4 } from "uuid";
 
 import { areEqual, Time } from "@foxglove/rostime";
@@ -52,6 +53,23 @@ import { secondsToDuration } from "@foxglove/studio-base/util/time";
 import { buildMomentCustomizedFields } from "../momentDoubtful";
 import { isSameMomentCreationScope, restoreMomentCustomFieldValues } from "./customFieldDefaults";
 import { CreateEventForm, CreateTaskForm } from "./types";
+
+const useStyles = makeStyles()((theme) => ({
+  form: {
+    width: "min(500px, calc(100vw - 40px))",
+    maxHeight: "calc(100dvh - 100px)",
+  },
+  title: {
+    paddingInline: theme.spacing(3),
+    flexShrink: 0,
+  },
+  fields: {
+    paddingInline: theme.spacing(3),
+    minHeight: 0,
+    overflowY: "auto",
+    overscrollBehaviorY: "contain",
+  },
+}));
 
 const selectRefreshEvents = (store: EventsStore) => store.refreshEvents;
 const selectToModifyEvent = (store: EventsStore) => store.toModifyEvent;
@@ -113,6 +131,7 @@ export function CreateEventContainer({ onClose }: { onClose: () => void }): Reac
 }
 
 function CreateEventFormContainer({ onClose }: { onClose: () => void }): React.ReactNode {
+  const { classes } = useStyles();
   const [isComposition, setIsComposition] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [enabledCreateNewTask, setEnabledCreateNewTask] = useState(false);
@@ -394,12 +413,12 @@ function CreateEventFormContainer({ onClose }: { onClose: () => void }): React.R
   };
 
   return (
-    <>
-      <Stack paddingX={3} paddingY={2} style={{ width: "500px" }}>
-        <Stack>
-          <Typography variant="h4">{isEditing ? t("editMoment") : t("createMoment")}</Typography>
-        </Stack>
+    <Stack className={classes.form} paddingY={2}>
+      <Typography id="event-form-title" component="h2" variant="h4" className={classes.title}>
+        {isEditing ? t("editMoment") : t("createMoment")}
+      </Typography>
 
+      <div className={classes.fields}>
         <EventForm
           form={eventForm}
           recordName={isEditing ? toModifyEvent.record : openRecordName}
@@ -426,37 +445,44 @@ function CreateEventFormContainer({ onClose }: { onClose: () => void }): React.R
         )}
 
         {enabledCreateNewTask && <TaskForm form={taskForm} />}
+      </div>
 
-        <Stack paddingTop={2} direction="row" justifyContent="space-between" gap={2}>
-          <Stack>
-            <Button
-              variant="text"
-              onClick={() => {
-                window.open(fieldConfigurationUrl, "_blank");
-              }}
-            >
-              {t("fieldConfiguration")}
-            </Button>
-          </Stack>
-          <Stack gap={2} direction="row">
-            <Button variant="outlined" onClick={onClose}>
-              {t("cancel")}
-            </Button>
-            <Button
-              variant="contained"
-              id="create-moment"
-              ref={createMomentBtnRef}
-              disabled={isLoading}
-              onClick={onSubmit}
-            >
-              {isLoading && (
-                <CircularProgress color="inherit" size="1rem" style={{ marginRight: "0.5rem" }} />
-              )}
-              {isEditing ? t("save") : t("createMoment")}
-            </Button>
-          </Stack>
+      <Stack
+        paddingX={3}
+        paddingTop={2}
+        flexShrink={0}
+        direction="row"
+        justifyContent="space-between"
+        gap={2}
+      >
+        <Stack>
+          <Button
+            variant="text"
+            onClick={() => {
+              window.open(fieldConfigurationUrl, "_blank");
+            }}
+          >
+            {t("fieldConfiguration")}
+          </Button>
+        </Stack>
+        <Stack gap={2} direction="row">
+          <Button variant="outlined" onClick={onClose}>
+            {t("cancel")}
+          </Button>
+          <Button
+            variant="contained"
+            id="create-moment"
+            ref={createMomentBtnRef}
+            disabled={isLoading}
+            onClick={onSubmit}
+          >
+            {isLoading && (
+              <CircularProgress color="inherit" size="1rem" style={{ marginRight: "0.5rem" }} />
+            )}
+            {isEditing ? t("save") : t("createMoment")}
+          </Button>
         </Stack>
       </Stack>
-    </>
+    </Stack>
   );
 }

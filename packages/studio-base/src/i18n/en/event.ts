@@ -12,7 +12,9 @@ export const event = {
   alignEndToCursor: "Align end to cursor",
   close: "Close",
 
-  addPhoto: "Add Photo",
+  addImage: "Add image",
+  replaceImage: "Replace image",
+  removeImage: "Remove image",
   cancel: "Cancel",
   copiedMomentToClipboard: "Copied moment to clipboard",
   createMoment: "Create Moment",

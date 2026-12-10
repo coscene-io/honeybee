@@ -6,15 +6,24 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { timestampDate } from "@bufbuild/protobuf/wkt";
+import type { User as CoUser } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha1/resources/user_pb";
 import type { CustomFieldValue } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { Avatar, Badge, Box, Stack } from "@mui/material";
 import dayjs from "dayjs";
-import { useEffect, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useAsyncFn } from "react-use";
 import { makeStyles } from "tss-react/mui";
 
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
+
+type FieldUserCache = { users: Map<string, CoUser>; pending: Map<string, Promise<void>> };
+
+export function createFieldUserCache(): FieldUserCache {
+  return { users: new Map<string, CoUser>(), pending: new Map<string, Promise<void>>() };
+}
+
+// Share lookups only within the current Moment dataset. Standalone fields keep their own cache.
+export const FieldUserCacheContext = createContext<FieldUserCache | undefined>(undefined);
 
 const useStyles = makeStyles()((theme) => ({
   layout1: {
@@ -43,26 +52,72 @@ export function ConvertCustomFieldValue({
 
   const consoleApi = useConsoleApi();
   const { t } = useTranslation("general");
+  const [, setCacheVersion] = useState(0);
 
-  const [users, getUsers] = useAsyncFn(
-    async (userIds?: string[]) => {
-      if (userIds == undefined) {
-        return;
-      }
-
-      const user = await consoleApi.batchGetUsers(userIds.map((id) => `users/${id}`));
-      return user.users;
-    },
-    [consoleApi],
+  const userIds =
+    customFieldValue?.value.case === "user" ? customFieldValue.value.value.ids : undefined;
+  const sharedCache = useContext(FieldUserCacheContext);
+  const cache = useMemo(
+    () => sharedCache ?? createFieldUserCache(),
+    // Standalone fields must refresh when their data or API changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sharedCache, consoleApi, customFieldValue],
   );
+  const names = useMemo(
+    () => [
+      ...new Set(
+        (userIds ?? []).filter(Boolean).map((id) => (id.startsWith("users/") ? id : `users/${id}`)),
+      ),
+    ],
+    [userIds],
+  );
+  const resolvedUsers = names
+    .map((name) => cache.users.get(name))
+    .filter((user) => user != undefined);
+  const complete = resolvedUsers.length === names.length;
 
   useEffect(() => {
-    if (customFieldValue?.value.case === "user") {
-      getUsers(customFieldValue.value.value.ids).catch((err: unknown) => {
-        console.error(err);
-      });
+    if (complete) {
+      return;
     }
-  }, [customFieldValue, getUsers]);
+    const missing = names.filter((name) => !cache.users.has(name) && !cache.pending.has(name));
+    if (missing.length > 0) {
+      const request = consoleApi
+        .batchGetUsers(missing)
+        .then(({ users }) => {
+          for (const user of users) {
+            cache.users.set(user.name, user);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error(error);
+        })
+        .finally(() => {
+          for (const name of missing) {
+            cache.pending.delete(name);
+          }
+        });
+      for (const name of missing) {
+        cache.pending.set(name, request);
+      }
+    }
+    let active = true;
+    const pending = new Set<Promise<void>>();
+    for (const name of names) {
+      const request = cache.pending.get(name);
+      if (request != undefined) {
+        pending.add(request);
+      }
+    }
+    void Promise.all(pending).then(() => {
+      if (active) {
+        setCacheVersion((version) => version + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [cache, complete, consoleApi, names]);
 
   // 包装内容以支持noWrap
   const wrapContent = (content: ReactNode): ReactNode => {
@@ -137,11 +192,12 @@ export function ConvertCustomFieldValue({
           direction="row"
           style={{
             flexWrap: noWrap ? "nowrap" : "wrap",
+            minHeight: userIds != undefined && userIds.length > 0 ? 24 : undefined,
             ...(noWrap ? { overflow: "hidden" } : undefined),
           }}
           className={classes.layout1}
         >
-          {users.value?.map((user) => (
+          {resolvedUsers.map((user) => (
             <Stack direction="row" key={user.name} className={classes.layout2}>
               <Avatar
                 src={user.avatar ?? undefined}

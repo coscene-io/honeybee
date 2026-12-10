@@ -494,7 +494,11 @@ export function EventsSyncAdapter(): React.JSX.Element {
 
       const mark = positionEventMark({ currentTime: current, startTime: start, endTime: end });
       const nextMark = rollingEditEnabled
-        ? getSnappedEventMark({ mark, events: eventsRef.current })
+        ? getSnappedEventMark({
+            mark,
+            events: eventsRef.current,
+            direction: marks.length === 0 ? "earlier" : "later",
+          })
         : mark;
       const nextMarks = [...marks, nextMark].sort((a, b) => a.position - b.position);
 

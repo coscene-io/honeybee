@@ -90,4 +90,30 @@ describe("time.secondsToDuration", () => {
       nanos: 0,
     });
   });
+
+  it("carries nanos into seconds when rounding reaches 1e9", () => {
+    expect(time.secondsToDuration(14.999999999999998)).toMatchObject({
+      seconds: 15n,
+      nanos: 0,
+    });
+    expect(time.secondsToDuration(14.9999999995)).toMatchObject({
+      seconds: 15n,
+      nanos: 0,
+    });
+    expect(time.secondsToDuration(0.9999999999)).toMatchObject({
+      seconds: 1n,
+      nanos: 0,
+    });
+  });
+
+  it("preserves valid sub-second nanos below 1e9", () => {
+    expect(time.secondsToDuration(14.9999999994)).toMatchObject({
+      seconds: 14n,
+      nanos: 999_999_999,
+    });
+    expect(time.secondsToDuration(10.25)).toMatchObject({
+      seconds: 10n,
+      nanos: 250_000_000,
+    });
+  });
 });
