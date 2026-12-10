@@ -21,6 +21,9 @@ cp "$asset" cos-config.js
 echo '{"version":"fixture"}' > _version.json
 node "$web/precompressAssets.mjs" "$PWD"
 [[ ! -f cos-config.js.br && ! -f cos-config.js.gz ]]
+# Deployment-provided runtime files may change without a rebuild.
+cp "$asset.br" cos-config.js.br
+cp "$asset.br" index.html.br
 
 # Use the shipping routes on a private loopback port; keep the developer's Caddy admin API untouched.
 port=$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')

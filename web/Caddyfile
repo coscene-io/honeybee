@@ -19,8 +19,9 @@
 		# Caddy 2.5 uses the same strong ETag for the identity and precompressed bodies.
 		header @hashed -ETag
 
-		file_server {
+		file_server @hashed {
 			precompressed br gzip
 		}
+		file_server
 	}
 }
