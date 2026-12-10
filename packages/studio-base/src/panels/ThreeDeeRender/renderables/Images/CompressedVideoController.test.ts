@@ -398,6 +398,18 @@ describe("awaited video tick scheduling", () => {
     expect(reset).not.toHaveBeenCalled();
   });
 
+  it("does not bridge a different frame with the same receive time as the paused frontier", async () => {
+    const { controller, renderer, display } = setup();
+    await controller.enqueueVideoFrames([frame(1, "key"), frame(2)]);
+    renderer.stopped = true;
+    await controller.enqueueVideoFrames([{ ...frame(3), receiveTime: frame(2).receiveTime }]);
+    renderer.stopped = false;
+    await controller.enqueueVideoFrames([frame(4)]);
+    expect(display).toHaveBeenCalledTimes(1);
+    await controller.enqueueVideoFrames([frame(5, "key")]);
+    expect(display).toHaveBeenCalledTimes(2);
+  });
+
   it("awaits the final EOF batch once and leaves empty stopped ticks idle", async () => {
     const { controller, renderer, display } = setup();
     renderer.stopped = true;

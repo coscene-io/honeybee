@@ -312,7 +312,11 @@ export class CompressedVideoController {
         const keepsDecodedGop =
           this.#continuous &&
           frontier != undefined &&
-          frames.every((frame) => toNanoSec(frame.receiveTime) <= toNanoSec(frontier.receiveTime));
+          frames.every(
+            (frame) =>
+              compare(frame.receiveTime, frontier.receiveTime) < 0 ||
+              sameVideoFrameMessage(frame, frontier),
+          );
         if (!keepsDecodedGop) {
           this.#continuous = false;
           this.#decoderFrontier = undefined;
