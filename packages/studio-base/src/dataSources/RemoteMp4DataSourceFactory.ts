@@ -7,6 +7,7 @@
 
 import path from "path";
 
+import { REMOTE_FILE_READ_AHEAD_DEFAULT_SECONDS } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import {
   DataSourceFactoryInitializeArgs,
   IDataSourceFactory,
@@ -78,7 +79,10 @@ class RemoteMp4DataSourceFactory implements IDataSourceFactory {
       metricsCollector: args.metricsCollector,
       urlParams: { url, topic },
       sourceId: this.id,
-      readAheadDuration: { sec: 10, nsec: 0 },
+      readAheadDuration: args.readAheadDuration ?? {
+        sec: REMOTE_FILE_READ_AHEAD_DEFAULT_SECONDS,
+        nsec: 0,
+      },
       enablePlaybackSpillCache: args.enablePlaybackSpillCache === true,
     });
   }

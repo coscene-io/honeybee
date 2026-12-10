@@ -32,10 +32,12 @@ import { v4 as uuidv4 } from "uuid";
 
 import { useWarnImmediateReRender } from "@foxglove/hooks";
 import Logger from "@foxglove/log";
+import { fromSec } from "@foxglove/rostime";
 import { Immutable } from "@foxglove/studio";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { useSetShowtUrlKey } from "@foxglove/studio-base/components/CoreDataSyncAdapter";
 import { MessagePipelineProvider } from "@foxglove/studio-base/components/MessagePipeline";
+import { READ_AHEAD_DURATION_MIN_SECONDS } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import { useAnalytics } from "@foxglove/studio-base/context/AnalyticsContext";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
@@ -428,7 +430,11 @@ export default function PlayerManager(
   const positiveRequestWindow =
     requestWindow != undefined && requestWindow > 0 ? requestWindow : undefined;
   const positiveReadAheadDuration =
-    readAheadDuration != undefined && readAheadDuration > 0 ? readAheadDuration : undefined;
+    readAheadDuration != undefined &&
+    Number.isFinite(readAheadDuration) &&
+    readAheadDuration >= READ_AHEAD_DURATION_MIN_SECONDS
+      ? readAheadDuration
+      : undefined;
 
   const [currentSourceParams, setCurrentSourceParams] = useState<
     { sourceId: string; args?: DataSourceArgs } | undefined
@@ -683,7 +689,7 @@ export default function PlayerManager(
                   : undefined,
               readAheadDuration:
                 positiveReadAheadDuration != undefined
-                  ? { sec: positiveReadAheadDuration, nsec: 0 }
+                  ? fromSec(positiveReadAheadDuration)
                   : undefined,
               enablePlaybackSpillCache,
               manifestStorageSource,

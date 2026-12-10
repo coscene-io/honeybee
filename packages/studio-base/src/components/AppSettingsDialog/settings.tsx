@@ -47,6 +47,7 @@ import Stack from "@foxglove/studio-base/components/Stack";
 import {
   READ_AHEAD_DURATION_DEFAULT_SECONDS,
   READ_AHEAD_DURATION_MIN_SECONDS,
+  REMOTE_FILE_READ_AHEAD_DEFAULT_SECONDS,
   REQUEST_WINDOW_DEFAULT_SECONDS,
 } from "@foxglove/studio-base/constants/appSettingsDefaults";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
@@ -950,7 +951,8 @@ export function ReadAheadDuration(): React.ReactElement {
     AppSetting.READ_AHEAD_DURATION,
   );
   const dataSource = useCoreData(selectDataSource);
-  const shouldShowReloadTip = dataSource?.id === "coscene-data-platform";
+  const remoteFile = dataSource?.id === "remote-file" || dataSource?.id === "remote-mp4";
+  const shouldShowReloadTip = remoteFile || dataSource?.id === "coscene-data-platform";
   const { reloadCurrentSource } = usePlayerSelection();
   const [showTips, setShowTips] = useState(false);
 
@@ -982,9 +984,11 @@ export function ReadAheadDuration(): React.ReactElement {
       </FormLabel>
       <TextField
         fullWidth
-        value={readAheadDuration}
+        value={readAheadDuration ?? ""}
         type="number"
-        placeholder={String(READ_AHEAD_DURATION_DEFAULT_SECONDS)}
+        placeholder={String(
+          remoteFile ? REMOTE_FILE_READ_AHEAD_DEFAULT_SECONDS : READ_AHEAD_DURATION_DEFAULT_SECONDS,
+        )}
         onChange={onChangeReadAheadDuration}
       />
       {shouldShowReloadTip && showTips && (

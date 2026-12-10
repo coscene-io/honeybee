@@ -9,6 +9,7 @@
 import { act, render } from "@testing-library/react";
 import { Fragment, StrictMode, useContext, useEffect, useRef } from "react";
 
+import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import type { CoreDataStore } from "@foxglove/studio-base/context/CoreDataContext";
 import PlayerSelectionContext, {
   DataSourceArgs,
@@ -89,7 +90,11 @@ const mockUserScriptActions = { setTimings: jest.fn() };
 jest.mock("@foxglove/studio-base/context/UserScriptStateContext", () => ({
   useUserScriptState: () => mockUserScriptActions,
 }));
-jest.mock("@foxglove/studio-base/hooks", () => ({ useAppConfigurationValue: () => [] }));
+let mockReadAheadDuration: number | undefined;
+jest.mock("@foxglove/studio-base/hooks", () => ({
+  useAppConfigurationValue: (key: AppSetting) =>
+    key === AppSetting.READ_AHEAD_DURATION ? [mockReadAheadDuration] : [],
+}));
 jest.mock("@foxglove/studio-base/hooks/useConfirm", () => ({ useConfirm: () => undefined }));
 jest.mock("@foxglove/studio-base/hooks/useIndexedDbRecents", () => ({
   __esModule: true,
@@ -198,9 +203,33 @@ describe("PlayerManager source selection", () => {
     mockConsoleApi.getApiBaseInfoGeneration.mockReturnValue(0);
     mockSetShowtUrlKey.mockReset().mockResolvedValue(true);
     mockStore.dataSource = undefined;
+    mockReadAheadDuration = undefined;
     localStorage.clear();
     sessionStorage.clear();
     jest.mocked(getBrowserSession).mockReturnValue(undefined);
+  });
+
+  it.each([
+    [2.5, { sec: 2, nsec: 500_000_000 }],
+    [0.5, undefined],
+    [Infinity, undefined],
+  ] as const)("normalizes the stored read-ahead %p when connecting", async (setting, expected) => {
+    mockReadAheadDuration = setting;
+    const initialize = jest.fn(() => makePlayer() as unknown as Player);
+    const view = renderManager([
+      { id: "remote-file", type: "connection", displayName: "Remote file", initialize },
+    ]);
+    await act(async () => {
+      await view
+        .selection()
+        .selectSource("remote-file", {
+          type: "connection",
+          params: { url: "https://example.com/test.mcap" },
+        });
+    });
+    expect(initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ readAheadDuration: expected }),
+    );
   });
 
   it("closes an online player when another document replaces the session", async () => {

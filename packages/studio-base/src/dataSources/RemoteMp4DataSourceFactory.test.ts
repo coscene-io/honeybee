@@ -32,6 +32,20 @@ describe("RemoteMp4DataSourceFactory", () => {
     mockMp4IterableSource.mockClear();
   });
 
+  it.each([undefined, { sec: 2, nsec: 500_000_000 }])(
+    "uses the explicit playback read-ahead or the existing ten-second default (%p)",
+    (readAheadDuration) => {
+      new RemoteMp4DataSourceFactory().initialize({
+        metricsCollector: undefined as never,
+        params: { url: "https://storage.example.com/recording.mp4" },
+        readAheadDuration,
+      });
+      expect(mockIterablePlayer.mock.calls[0]?.[0]).toMatchObject({
+        readAheadDuration: readAheadDuration ?? { sec: 10, nsec: 0 },
+      });
+    },
+  );
+
   it("creates a player with deep-link URL and default topic", () => {
     const factory = new RemoteMp4DataSourceFactory();
     factory.initialize({

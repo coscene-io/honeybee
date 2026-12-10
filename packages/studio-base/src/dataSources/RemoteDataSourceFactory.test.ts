@@ -32,6 +32,20 @@ describe("RemoteDataSourceFactory", () => {
     mockWorkerSerializedIterableSource.mockClear();
   });
 
+  it.each([undefined, { sec: 2, nsec: 500_000_000 }])(
+    "uses the explicit playback read-ahead or the existing ten-second default (%p)",
+    (readAheadDuration) => {
+      new RemoteDataSourceFactory().initialize({
+        metricsCollector: undefined as never,
+        params: { url: "https://storage.example.com/recording.mcap" },
+        readAheadDuration,
+      });
+      expect(mockIterablePlayer.mock.calls[0]?.[0]).toMatchObject({
+        readAheadDuration: readAheadDuration ?? { sec: 10, nsec: 0 },
+      });
+    },
+  );
+
   it.each([false, true])("passes playback spill cache setting %s to the player", (enabled) => {
     const factory = new RemoteDataSourceFactory();
 

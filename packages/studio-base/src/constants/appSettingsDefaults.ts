@@ -10,6 +10,7 @@ import { Time } from "@foxglove/rostime";
 export const REQUEST_WINDOW_DEFAULT_SECONDS = 10;
 export const READ_AHEAD_DURATION_DEFAULT_SECONDS = 20;
 export const READ_AHEAD_DURATION_MIN_SECONDS = 1;
+export const REMOTE_FILE_READ_AHEAD_DEFAULT_SECONDS = 10;
 export const SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT = true;
 
 export function getRequestWindowDefaultTime(): Time {
