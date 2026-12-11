@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { decompressedChunkBytes } from "@foxglove/mcap-support/src/decompressedChunkBytes";
 import { Bag, Filelike } from "@foxglove/rosbag";
 import { BlobReader } from "@foxglove/rosbag/web";
 import { parse as parseMessageDefinition } from "@foxglove/rosmsg";
@@ -72,7 +73,7 @@ export class BagIterableSource implements ISerializedIterableSource {
           return bzip2.decompress(buffer, size, { small: false });
         },
         lz4: (buffer: Uint8Array, size: number) => {
-          return Uint8Array.from(decompressLZ4(buffer, size));
+          return decompressedChunkBytes(decompressLZ4(buffer, size));
         },
       },
     });

@@ -15,7 +15,15 @@ import { v4 as uuidv4 } from "uuid";
 
 import { scaleValue as scale } from "@foxglove/den/math";
 import Logger from "@foxglove/log";
-import { subtract, Time, toSec, fromNanoSec, add, isTimeInRangeInclusive } from "@foxglove/rostime";
+import {
+  compare,
+  subtract,
+  Time,
+  toSec,
+  fromNanoSec,
+  add,
+  isTimeInRangeInclusive,
+} from "@foxglove/rostime";
 import { deleteEventWithFile } from "@foxglove/studio-base/components/Events/deleteEventWithFile";
 import { useVisibleEvents } from "@foxglove/studio-base/components/Events/useVisibleEvents";
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
@@ -500,7 +508,7 @@ export function EventsSyncAdapter(): React.JSX.Element {
             direction: marks.length === 0 ? "earlier" : "later",
           })
         : mark;
-      const nextMarks = [...marks, nextMark].sort((a, b) => a.position - b.position);
+      const nextMarks = [...marks, nextMark].sort((a, b) => compare(a.time, b.time));
 
       setEventMarks(nextMarks);
     },
