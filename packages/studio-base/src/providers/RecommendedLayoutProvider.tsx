@@ -151,6 +151,11 @@ export default function RecommendedLayoutProvider({
     dataSource == undefined &&
     !hasSelectedDataSource &&
     (record.loading || showtUrlKey != undefined);
+  const dataSourceKey =
+    typeof dataSource?.params?.key === "string" && dataSource.params.key.length > 0
+      ? dataSource.params.key
+      : undefined;
+  const hasPlaybackKey = showtUrlKey != undefined || dataSourceKey != undefined;
 
   useEffect(() => {
     if (dataSource != undefined || selectedSource != undefined) {
@@ -169,6 +174,18 @@ export default function RecommendedLayoutProvider({
       !hasCurrentRecord ||
       !deviceType
     ) {
+      // The static recommended-layouts manifest does not depend on externalInitConfig.recordId,
+      // record metadata, or topics. Warm and cache it immediately once a record playback source
+      // and key are selected so it overlaps with syncBaseInfo and getRecord().
+      if (
+        enabled &&
+        isRecordPlayback &&
+        hasPlaybackKey &&
+        recordPlaybackSourceError == undefined &&
+        (!recordId || record.loading || !showtUrlKey)
+      ) {
+        void loadRecommendedLayoutManifest().catch(() => {});
+      }
       setManifestState((prev) => (prev.status === "idle" ? prev : { status: "idle" }));
       return;
     }
@@ -218,6 +235,7 @@ export default function RecommendedLayoutProvider({
     deviceType,
     enabled,
     hasCurrentRecord,
+    hasPlaybackKey,
     isRecordPlayback,
     isRecordStale,
     isSelectionKeyMismatched,

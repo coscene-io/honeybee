@@ -30,12 +30,14 @@ const mockStore = {
   record: {},
   project: {},
   jobRun: {},
+  externalInitConfig: undefined as CoreDataStore["externalInitConfig"],
   dataSource: undefined as CoreDataStore["dataSource"],
   setDataSource: mockSetDataSource,
 };
 const mockConsoleApi = {
   setType: jest.fn(),
   syncMedia: jest.fn(async () => {}),
+  startSyncMedia: jest.fn(async () => {}),
   getApiBaseInfoGeneration: jest.fn(() => 0),
 };
 const mockSetShowtUrlKey = jest.fn(
@@ -69,9 +71,16 @@ jest.mock("@foxglove/studio-base/context/AnalyticsContext", () => ({
 jest.mock("@foxglove/studio-base/context/CoSceneConsoleApiContext", () => ({
   useConsoleApi: () => mockConsoleApi,
 }));
-jest.mock("@foxglove/studio-base/context/CoreDataContext", () => ({
-  useCoreData: (selector: (state: typeof mockStore) => unknown) => selector(mockStore),
-}));
+jest.mock("@foxglove/studio-base/context/CoreDataContext", () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const React = require("react") as typeof import("react");
+  return {
+    CoreDataContext: React.createContext({
+      getState: () => mockStore,
+    }),
+    useCoreData: (selector: (state: typeof mockStore) => unknown) => selector(mockStore),
+  };
+});
 jest.mock("@foxglove/studio-base/context/CurrentLayoutContext", () => ({
   __esModule: true,
   default: jest.requireActual<typeof import("@foxglove/studio-base/context/CurrentLayoutContext")>(
@@ -198,6 +207,9 @@ describe("PlayerManager source selection", () => {
     mockConsoleApi.getApiBaseInfoGeneration.mockReturnValue(0);
     mockSetShowtUrlKey.mockReset().mockResolvedValue(true);
     mockStore.dataSource = undefined;
+    mockStore.externalInitConfig = undefined;
+    mockConsoleApi.syncMedia.mockResolvedValue(undefined);
+    mockConsoleApi.startSyncMedia.mockResolvedValue(undefined);
     localStorage.clear();
     sessionStorage.clear();
     jest.mocked(getBrowserSession).mockReturnValue(undefined);
@@ -827,9 +839,7 @@ describe("PlayerManager source selection", () => {
 
   it("starts coscene-data-platform syncMedia in the background without blocking source initialization", async () => {
     const syncGate = deferred<void>();
-    mockConsoleApi.syncMedia.mockImplementationOnce(async () => {
-      await syncGate.promise;
-    });
+    mockConsoleApi.startSyncMedia.mockReturnValueOnce(syncGate.promise);
     const player = makePlayer();
     const initialize = jest.fn(() => player as unknown as Player);
     const view = renderManager([
@@ -848,7 +858,9 @@ describe("PlayerManager source selection", () => {
         });
       });
 
-      expect(mockConsoleApi.syncMedia).toHaveBeenCalledWith({ key: "record-key", force: true });
+      // initialize finished even though syncMedia has not settled yet
+      expect(mockConsoleApi.startSyncMedia).toHaveBeenCalledWith({ key: "record-key" });
+      expect(mockConsoleApi.syncMedia).not.toHaveBeenCalled();
       expect(initialize).toHaveBeenCalledTimes(1);
       expect(player.setListener).toHaveBeenCalled();
     } finally {
@@ -910,6 +922,7 @@ describe("PlayerManager source selection", () => {
         });
       });
 
+      expect(mockConsoleApi.startSyncMedia).not.toHaveBeenCalled();
       expect(mockConsoleApi.syncMedia).not.toHaveBeenCalled();
       expect(initialize).not.toHaveBeenCalled();
       expect(mockStore.dataSource).toBeUndefined();

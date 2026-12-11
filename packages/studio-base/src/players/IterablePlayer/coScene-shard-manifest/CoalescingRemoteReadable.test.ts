@@ -147,4 +147,569 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("cancels and rejects partial range reads when the server responds with HTTP 200", async () => {
+    const cancel = jest.fn().mockResolvedValue(undefined);
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: { cancel },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+      await expect(readable.read(0n, 4n)).rejects.toThrow("HTTP 206");
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("supports adjusting readAheadBytes after initialization", async () => {
+    const rangeHeaders: string[] = [];
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const range = headers.get("range") ?? "";
+      rangeHeaders.push(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const length = match ? Number(match[2]) - Number(match[1]) + 1 : 0;
+      const bytes = new Uint8Array(length);
+      return {
+        ok: true,
+        status: 206,
+        arrayBuffer: async () => bytes.buffer,
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 64);
+      await readable.read(0n, 2n);
+      readable.setReadAheadBytes(16);
+      await readable.read(16n, 2n);
+
+      expect(rangeHeaders).toEqual(["bytes=0-3", "bytes=16-31"]);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("validates Content-Range start, end, total, and syntax on HTTP 206 responses", async () => {
+    const originalFetch = global.fetch;
+
+    const make206 = (contentRange: string, cancel = jest.fn().mockResolvedValue(undefined)) => ({
+      ok: true,
+      status: 206,
+      headers: new Headers({ "content-range": contentRange }),
+      body: { cancel },
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    });
+
+    try {
+      // Exact Content-Range match succeeds
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/16" }),
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+      const okReadable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+      await expect(okReadable.read(4n, 4n)).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+
+      // Wildcard total '*' succeeds when start/end match
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/*" }),
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+      const starReadable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+      await expect(starReadable.read(4n, 4n)).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+
+      // Wrong offset / end / total / malformed header must cancel body and reject
+      for (const badHeader of ["bytes 0-3/16", "bytes 4-8/16", "bytes 4-7/32", "items 4-7/16"]) {
+        const cancel = jest.fn().mockResolvedValue(undefined);
+        global.fetch = jest
+          .fn()
+          .mockResolvedValue(make206(badHeader, cancel)) as jest.MockedFunction<typeof fetch>;
+        const badReadable = new CoalescingRemoteReadable("https://example.com/file.mcap", 4, 16);
+        await expect(badReadable.read(4n, 4n)).rejects.toThrow("Content-Range");
+        expect(cancel).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("refreshes expired URLs once (single-flight across concurrent reads) on HTTP 401/403 and retries", async () => {
+    const originalFetch = global.fetch;
+    const refreshGate = deferred<string>();
+    const refreshUrl = jest.fn(async () => await refreshGate.promise);
+    const requestedUrls: string[] = [];
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        requestedUrls.push(url);
+        if (url.includes("sig=expired")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(start);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        { refreshUrl },
+      );
+
+      // Issue two concurrent misses against the expired URL; both hit 403 and share one refresh.
+      const readA = readable.read(0n, 4n);
+      const readB = readable.read(8n, 4n);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      refreshGate.resolve("https://example.com/file.mcap?sig=fresh");
+
+      await expect(readA).resolves.toEqual(new Uint8Array([0, 0, 0, 0]));
+      await expect(readB).resolves.toEqual(new Uint8Array([8, 8, 8, 8]));
+      expect(refreshUrl).toHaveBeenCalledTimes(1);
+      expect(requestedUrls.filter((u) => u.includes("sig=fresh"))).toHaveLength(2);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("propagates errors when URL refresh fails after HTTP 401/403", async () => {
+    const originalFetch = global.fetch;
+    const refreshUrl = jest.fn().mockRejectedValue(new Error("presign token expired"));
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      statusText: "Unauthorized",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        { refreshUrl },
+      );
+      await expect(readable.read(0n, 4n)).rejects.toThrow("presign token expired");
+      expect(refreshUrl).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("rejects missing Content-Range and wildcard /* total in strict contentRangeValidation mode", async () => {
+    const originalFetch = global.fetch;
+    try {
+      // Missing Content-Range header
+      const cancelMissing = jest.fn().mockResolvedValue(undefined);
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers(),
+        body: { cancel: cancelMissing },
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+
+      const strictMissing = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap",
+        4,
+        16,
+        undefined,
+        { contentRangeValidation: "strict" },
+      );
+      await expect(strictMissing.read(4n, 4n)).rejects.toThrow("missing Content-Range");
+      expect(cancelMissing).toHaveBeenCalledTimes(1);
+
+      // Wildcard total /*
+      const cancelWildcard = jest.fn().mockResolvedValue(undefined);
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/*" }),
+        body: { cancel: cancelWildcard },
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+
+      const strictWildcard = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap",
+        4,
+        16,
+        undefined,
+        { contentRangeValidation: "strict" },
+      );
+      await expect(strictWildcard.read(4n, 4n)).rejects.toThrow("wildcard Content-Range");
+      expect(cancelWildcard).toHaveBeenCalledTimes(1);
+
+      // Exact Content-Range succeeds in strict mode
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 4-7/16" }),
+        arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer,
+      }) as jest.MockedFunction<typeof fetch>;
+
+      const strictOk = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap",
+        4,
+        16,
+        undefined,
+        { contentRangeValidation: "strict" },
+      );
+      await expect(strictOk.read(4n, 4n)).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("aborts immediately when abortSignal fires while refreshUrl is hanging", async () => {
+    const originalFetch = global.fetch;
+    const hungRefresh = deferred<string>();
+    const externalAbort = new AbortController();
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        externalAbort.signal,
+        {
+          refreshUrl: async () => await hungRefresh.promise,
+        },
+      );
+
+      const readPromise = readable.read(0n, 4n);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      externalAbort.abort();
+      await expect(readPromise).rejects.toThrow("aborted");
+    } finally {
+      hungRefresh.resolve("https://example.com/file.mcap?sig=late");
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("releases a stuck URL refresh on timeout so a subsequent 403 starts a fresh refresh and ignores late stale completions", async () => {
+    const originalFetch = global.fetch;
+    const stuckFirstRefresh = deferred<string>();
+    const requestedUrls: string[] = [];
+    let refreshAttempt = 0;
+
+    const refreshUrl = jest.fn(async () => {
+      refreshAttempt += 1;
+      if (refreshAttempt === 1) {
+        return await stuckFirstRefresh.promise;
+      }
+      return "https://example.com/file.mcap?sig=fresh";
+    });
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        requestedUrls.push(url);
+        if (url.includes("sig=expired") || url.includes("sig=stale")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(start + 1);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        {
+          refreshUrl,
+          refreshUrlTimeoutMs: 30,
+        },
+      );
+
+      // First read hits 403 and triggers stuckFirstRefresh, which times out and clears #activeRefresh.
+      await expect(readable.read(0n, 4n)).rejects.toThrow("URL refresh timed out");
+      expect(refreshUrl).toHaveBeenCalledTimes(1);
+
+      // Next read hits 403, starts a fresh refresh #2, and succeeds cleanly.
+      await expect(readable.read(4n, 4n)).resolves.toEqual(new Uint8Array([5, 5, 5, 5]));
+      expect(refreshUrl).toHaveBeenCalledTimes(2);
+
+      // Late completion of stuckFirstRefresh with a stale URL must be ignored and never clobber sig=fresh.
+      stuckFirstRefresh.resolve("https://example.com/file.mcap?sig=stale");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await expect(readable.read(8n, 4n)).resolves.toEqual(new Uint8Array([9, 9, 9, 9]));
+      expect(requestedUrls.at(-1)).toBe("https://example.com/file.mcap?sig=fresh");
+      expect(refreshUrl).toHaveBeenCalledTimes(2);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("evicts failed active windows on timeout and 403 so same-offset retries (including concurrent waiters) trigger a fresh refresh and succeed", async () => {
+    const originalFetch = global.fetch;
+    const stuckFirstRefresh = deferred<string>();
+    const refreshSignals: AbortSignal[] = [];
+    let refreshAttempt = 0;
+
+    const refreshUrl = jest.fn(async (signal: AbortSignal) => {
+      refreshSignals.push(signal);
+      refreshAttempt += 1;
+      if (refreshAttempt === 1) {
+        return await stuckFirstRefresh.promise;
+      }
+      if (refreshAttempt === 2) {
+        throw new Error("transient presign 503");
+      }
+      return "https://example.com/file.mcap?sig=fresh";
+    });
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("sig=expired")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(42);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        8,
+        16,
+        undefined,
+        {
+          refreshUrl,
+          refreshUrlTimeoutMs: 30,
+        },
+      );
+
+      // 1. Two concurrent waiters on the same active window [0..8) both fail when refresh #1 times out,
+      //    and refresh #1's AbortSignal is actually aborted.
+      const firstReadA = readable.read(0n, 4n);
+      const firstReadB = readable.read(0n, 4n);
+      await expect(firstReadA).rejects.toThrow("URL refresh timed out");
+      await expect(firstReadB).rejects.toThrow("URL refresh timed out");
+      expect(refreshSignals[0]?.aborted).toBe(true);
+
+      // 2. Retry at the EXACT SAME offset 0n, 4n must NOT replay the old cached window error:
+      //    it triggers refresh #2 (which fails with transient 503) and evicts the failed window again.
+      await expect(readable.read(0n, 4n)).rejects.toThrow("transient presign 503");
+      expect(refreshUrl).toHaveBeenCalledTimes(2);
+
+      // 3. Retry at the EXACT SAME offset 0n, 4n again triggers refresh #3 and returns fresh bytes!
+      await expect(readable.read(0n, 4n)).resolves.toEqual(new Uint8Array([42, 42, 42, 42]));
+      expect(refreshUrl).toHaveBeenCalledTimes(3);
+    } finally {
+      stuckFirstRefresh.resolve("https://example.com/file.mcap?sig=stale");
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("aborts the AbortSignal passed to refreshUrl when all waiting callers abort", async () => {
+    const originalFetch = global.fetch;
+    const hungRefresh = deferred<string>();
+    const externalAbort = new AbortController();
+    let capturedRefreshSignal: AbortSignal | undefined;
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        externalAbort.signal,
+        {
+          refreshUrl: async (signal: AbortSignal) => {
+            capturedRefreshSignal = signal;
+            return await hungRefresh.promise;
+          },
+        },
+      );
+
+      const readPromise = readable.read(0n, 4n);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedRefreshSignal?.aborted).toBe(false);
+
+      externalAbort.abort();
+      await expect(readPromise).rejects.toThrow("aborted");
+      expect(capturedRefreshSignal?.aborted).toBe(true);
+    } finally {
+      hungRefresh.resolve("https://example.com/file.mcap?sig=late");
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("immediately unbinds external abortSignal listeners on abandonment even with a non-cooperative never-settling refresher", async () => {
+    const originalFetch = global.fetch;
+    const externalAbort = new AbortController();
+
+    const activeListeners = new Set<EventListenerOrEventListenerObject>();
+    const addSpy = jest
+      .spyOn(externalAbort.signal, "addEventListener")
+      .mockImplementation((type, listener, options) => {
+        if (type === "abort") {
+          activeListeners.add(listener);
+        }
+        EventTarget.prototype.addEventListener.call(externalAbort.signal, type, listener, options);
+      });
+    const removeSpy = jest
+      .spyOn(externalAbort.signal, "removeEventListener")
+      .mockImplementation((type, listener, options) => {
+        if (type === "abort") {
+          activeListeners.delete(listener);
+        }
+        EventTarget.prototype.removeEventListener.call(
+          externalAbort.signal,
+          type,
+          listener,
+          options,
+        );
+      });
+
+    let allowSuccess = false;
+    const refreshSignals: AbortSignal[] = [];
+    const refreshUrl = jest.fn(async (signal: AbortSignal) => {
+      refreshSignals.push(signal);
+      if (!allowSuccess) {
+        // Non-cooperative refresher: ignores abortSignal and NEVER settles!
+        return await new Promise<string>(() => {});
+      }
+      return "https://example.com/file.mcap?sig=fresh";
+    });
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("sig=expired")) {
+          return {
+            ok: false,
+            status: 403,
+            statusText: "Forbidden",
+            body: { cancel: jest.fn().mockResolvedValue(undefined) },
+          };
+        }
+        const range = new Headers(init?.headers).get("range") ?? "";
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const bytes = new Uint8Array(end - start + 1).fill(99);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/16` }),
+          arrayBuffer: async () => bytes.buffer,
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        externalAbort.signal,
+        {
+          refreshUrl,
+          refreshUrlTimeoutMs: 25,
+        },
+      );
+
+      // Repeatedly hit 403 with a non-cooperative never-settling refresher:
+      // every abandonment MUST immediately unbind its externalAbort.signal listener (0 leaks).
+      for (let i = 0; i < 3; i++) {
+        await expect(readable.read(0n, 4n)).rejects.toThrow("URL refresh timed out");
+        expect(refreshSignals[i]?.aborted).toBe(true);
+        expect(activeListeners.size).toBe(0);
+      }
+
+      // Next attempt with a healthy refresher recovers cleanly and leaves 0 listeners behind.
+      allowSuccess = true;
+      await expect(readable.read(0n, 4n)).resolves.toEqual(new Uint8Array([99, 99, 99, 99]));
+      expect(activeListeners.size).toBe(0);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+      global.fetch = originalFetch;
+    }
+  });
 });
