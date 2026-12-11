@@ -6,6 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import type { McapTypes } from "@mcap/core";
+import race from "race-as-promised";
 
 // HTTP-served IReadable that batches small reads into bigger range requests
 // and streams the response body, so callers get their bytes as soon as the
@@ -57,11 +58,50 @@ type ActiveFetch = {
   done: boolean;
 };
 
+type ActiveUrlRefresh = {
+  generation: number;
+  failedUrl: string;
+  abortController: AbortController;
+  promise: Promise<string>;
+  waiters: number;
+  settled: boolean;
+  cleanup: () => void;
+};
+
+export const DEFAULT_REFRESH_URL_TIMEOUT_MS = 10_000;
+
+export type CoalescingRemoteReadableOptions = {
+  /**
+   * Optional single-flight URL refresher invoked once when a Range request receives HTTP 401/403
+   * (e.g., when a pre-signed object-storage URL expires during a long playback session).
+   * Receives an `AbortSignal` that aborts if all waiting reads cancel, the readable aborts, or
+   * `refreshUrlTimeoutMs` elapses.
+   */
+  refreshUrl?: (signal: AbortSignal) => Promise<string>;
+  /**
+   * Maximum time in milliseconds to wait for an in-flight `refreshUrl()` call before abandoning it
+   * so subsequent requests can initiate a fresh refresh attempt. Defaults to 10_000 ms.
+   */
+  refreshUrlTimeoutMs?: number;
+  /**
+   * Controls `Content-Range` enforcement on HTTP 206 responses:
+   * - `"strict"`: requires `Content-Range: bytes <start>-<end>/<total>` with an exact numeric
+   *   `<total>` matching `fileSizeBytes` (relies on `Access-Control-Expose-Headers: Content-Range`).
+   * - `"if-present"` (default): validates `Content-Range` whenever exposed by the response.
+   */
+  contentRangeValidation?: "strict" | "if-present";
+};
+
 export class CoalescingRemoteReadable implements McapTypes.IReadable {
   #url: string;
   #readAhead: bigint;
   #fileSize: bigint;
   #abortSignal?: AbortSignal;
+  #refreshUrl?: (signal: AbortSignal) => Promise<string>;
+  #refreshUrlTimeoutMs: number;
+  #contentRangeValidation: "strict" | "if-present";
+  #refreshGeneration = 0;
+  #activeRefresh?: ActiveUrlRefresh;
   #active?: ActiveFetch;
 
   public constructor(
@@ -69,6 +109,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     readAheadBytes: number,
     fileSizeBytes: number,
     abortSignal?: AbortSignal,
+    options?: CoalescingRemoteReadableOptions,
   ) {
     if (!Number.isFinite(fileSizeBytes) || fileSizeBytes < 0) {
       throw new Error(`CoalescingRemoteReadable invalid file size: ${fileSizeBytes}`);
@@ -77,6 +118,13 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     this.#readAhead = BigInt(Math.max(0, Math.floor(readAheadBytes)));
     this.#fileSize = BigInt(Math.floor(fileSizeBytes));
     this.#abortSignal = abortSignal;
+    this.#refreshUrl = options?.refreshUrl;
+    this.#refreshUrlTimeoutMs = options?.refreshUrlTimeoutMs ?? DEFAULT_REFRESH_URL_TIMEOUT_MS;
+    this.#contentRangeValidation = options?.contentRangeValidation ?? "if-present";
+  }
+
+  public setReadAheadBytes(readAheadBytes: number): void {
+    this.#readAhead = BigInt(Math.max(0, Math.floor(readAheadBytes)));
   }
 
   public async open(): Promise<void> {
@@ -106,9 +154,16 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
       );
     }
 
-    // Active window covers this read?
+    // Active window covers this read? Never reuse a failed or aborted window so retries at the
+    // same offset can trigger a fresh URL refresh / range fetch.
     const active = this.#active;
-    if (active != undefined && offset >= active.offset && offset + size <= active.end) {
+    if (
+      active != undefined &&
+      active.error == undefined &&
+      !active.abortController.signal.aborted &&
+      offset >= active.offset &&
+      offset + size <= active.end
+    ) {
       const localStart = Number(offset - active.offset);
       const neededBytes = localStart + Number(size);
       await waitForBytes(active, neededBytes);
@@ -121,6 +176,9 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     // turn an internal cache miss into an AbortError.
     if (active != undefined && !active.done && active.waiters.length === 0) {
       active.abortController.abort();
+      if (this.#active === active) {
+        this.#active = undefined;
+      }
     }
 
     const requested = size > this.#readAhead ? size : this.#readAhead;
@@ -166,8 +224,147 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable {
     }
 
     const end = offset + size - 1n;
-    void runFetch(this.#url, offset, end, sizeNum, abortController.signal, state);
+    const rangeMode = offset > 0n || offset + size < this.#fileSize ? "partial" : "full";
+    const refreshUrl =
+      this.#refreshUrl != undefined
+        ? async (failedUrl: string, signal: AbortSignal) =>
+            await this.#refreshUrlSingleFlight(failedUrl, signal)
+        : undefined;
+    void runFetch({
+      getUrl: () => this.#url,
+      refreshUrl,
+      offset,
+      end,
+      fileSize: this.#fileSize,
+      sizeNum,
+      rangeMode,
+      contentRangeValidation: this.#contentRangeValidation,
+      signal: abortController.signal,
+      state,
+      onFailure: () => {
+        if (this.#active === state) {
+          this.#active = undefined;
+        }
+      },
+    });
     return state;
+  }
+
+  async #refreshUrlSingleFlight(failedUrl: string, signal: AbortSignal): Promise<string> {
+    if (this.#refreshUrl == undefined) {
+      throw new Error("URL refresh callback is not configured");
+    }
+    if (isAborted(this.#abortSignal) || isAborted(signal)) {
+      throw abortError();
+    }
+    // Another concurrent Range request already refreshed the URL.
+    if (this.#url !== failedUrl) {
+      return this.#url;
+    }
+
+    let entry = this.#activeRefresh;
+    if (entry == undefined) {
+      const generation = ++this.#refreshGeneration;
+      const refresher = this.#refreshUrl;
+      const refreshAbortController = new AbortController();
+      const externalAbortSignal = this.#abortSignal;
+      let onExternalAbort: (() => void) | undefined;
+      if (externalAbortSignal != undefined) {
+        onExternalAbort = () => {
+          refreshAbortController.abort();
+        };
+        if (externalAbortSignal.aborted) {
+          refreshAbortController.abort();
+        } else {
+          externalAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timeoutId != undefined) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        if (externalAbortSignal != undefined && onExternalAbort != undefined) {
+          externalAbortSignal.removeEventListener("abort", onExternalAbort);
+          onExternalAbort = undefined;
+        }
+      };
+
+      const nextEntry: ActiveUrlRefresh = {
+        generation,
+        failedUrl,
+        abortController: refreshAbortController,
+        promise: Promise.resolve(""),
+        waiters: 0,
+        settled: false,
+        cleanup,
+      };
+
+      const rawRefreshPromise = (async () => {
+        const nextUrl = await refresher(refreshAbortController.signal);
+        if (isAborted(this.#abortSignal) || isAborted(refreshAbortController.signal)) {
+          throw abortError();
+        }
+        if (typeof nextUrl !== "string" || nextUrl.trim().length === 0) {
+          throw new Error("URL refresh returned an empty URL");
+        }
+        // Ignore late completion if this attempt was abandoned (all waiters aborted) or timed out.
+        if (generation !== this.#refreshGeneration) {
+          throw new Error("URL refresh was superseded");
+        }
+        if (this.#url === failedUrl) {
+          this.#url = nextUrl;
+        }
+        return this.#url;
+      })();
+      rawRefreshPromise.catch(() => {});
+
+      const racers: Array<Promise<string>> = [rawRefreshPromise];
+      if (this.#refreshUrlTimeoutMs > 0) {
+        racers.push(
+          new Promise<string>((_resolve, reject) => {
+            timeoutId = setTimeout(() => {
+              cleanup();
+              if (this.#activeRefresh === nextEntry) {
+                this.#refreshGeneration++;
+                this.#activeRefresh = undefined;
+              }
+              refreshAbortController.abort();
+              reject(new Error(`URL refresh timed out after ${this.#refreshUrlTimeoutMs}ms`));
+            }, this.#refreshUrlTimeoutMs);
+          }),
+        );
+      }
+
+      const boundedPromise = race(racers).finally(() => {
+        nextEntry.settled = true;
+        cleanup();
+        if (this.#activeRefresh === nextEntry) {
+          this.#activeRefresh = undefined;
+        }
+      });
+      // Prevent unhandled rejection noise if every waiting caller already aborted.
+      boundedPromise.catch(() => {});
+
+      nextEntry.promise = boundedPromise;
+      this.#activeRefresh = nextEntry;
+      entry = nextEntry;
+    }
+
+    entry.waiters++;
+    try {
+      return await raceWithAbort(entry.promise, signal);
+    } finally {
+      entry.waiters--;
+      if (entry.waiters === 0 && !entry.settled && this.#activeRefresh === entry) {
+        entry.cleanup();
+        this.#refreshGeneration++;
+        this.#activeRefresh = undefined;
+        entry.abortController.abort();
+      }
+    }
   }
 }
 
@@ -219,21 +416,167 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-async function runFetch(
-  url: string,
-  offset: bigint,
-  end: bigint,
-  sizeNum: number,
-  signal: AbortSignal,
-  state: ActiveFetch,
-): Promise<void> {
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (isAborted(signal)) {
+    throw abortError();
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<T>((_resolve, reject) => {
+    onAbort = () => {
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
   try {
-    const resp = await fetch(url, {
-      headers: { range: `bytes=${offset}-${end}` },
-      signal,
-    });
+    return await race([promise, abortPromise]);
+  } finally {
+    if (onAbort != undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
+
+/**
+ * Validates `Content-Range: bytes <start>-<end>/<total>` on HTTP 206 responses.
+ * In `"strict"` mode (used by direct object-storage playback, which relies on
+ * `Access-Control-Expose-Headers: Content-Range` on the storage proxy/bucket), the header MUST
+ * be present and MUST carry an exact numeric `<total>` matching `expectedFileSize`.
+ */
+function validateContentRange(args: {
+  header: string | undefined;
+  expectedStart: bigint;
+  expectedEnd: bigint;
+  expectedFileSize: bigint;
+  validationMode: "strict" | "if-present";
+  url: string;
+}): void {
+  const { header, expectedStart, expectedEnd, expectedFileSize, validationMode, url } = args;
+  if (header == undefined) {
+    if (validationMode === "strict") {
+      throw new Error(
+        `Range ${expectedStart}-${expectedEnd} on ${url} missing Content-Range header (requires Access-Control-Expose-Headers: Content-Range)`,
+      );
+    }
+    return;
+  }
+  const match = CONTENT_RANGE_PATTERN.exec(header.trim());
+  if (!match) {
+    throw new Error(
+      `Range ${expectedStart}-${expectedEnd} on ${url} returned malformed Content-Range: ${header}`,
+    );
+  }
+  const actualStart = BigInt(match[1]!);
+  const actualEnd = BigInt(match[2]!);
+  const totalPart = match[3]!;
+  if (actualStart !== expectedStart || actualEnd !== expectedEnd) {
+    throw new Error(
+      `Range ${expectedStart}-${expectedEnd} on ${url} returned mismatched Content-Range: ${header}`,
+    );
+  }
+  if (totalPart === "*") {
+    if (validationMode === "strict") {
+      throw new Error(
+        `Range ${expectedStart}-${expectedEnd} on ${url} returned wildcard Content-Range total "*", expected ${expectedFileSize}`,
+      );
+    }
+    return;
+  }
+  if (BigInt(totalPart) !== expectedFileSize) {
+    throw new Error(
+      `Range ${expectedStart}-${expectedEnd} on ${url} returned Content-Range total ${totalPart}, expected ${expectedFileSize}`,
+    );
+  }
+}
+
+type RunFetchArgs = {
+  getUrl: () => string;
+  refreshUrl?: (failedUrl: string, signal: AbortSignal) => Promise<string>;
+  offset: bigint;
+  end: bigint;
+  fileSize: bigint;
+  sizeNum: number;
+  rangeMode: "partial" | "full";
+  contentRangeValidation: "strict" | "if-present";
+  signal: AbortSignal;
+  state: ActiveFetch;
+  onFailure: () => void;
+};
+
+async function runFetch({
+  getUrl,
+  refreshUrl,
+  offset,
+  end,
+  fileSize,
+  sizeNum,
+  rangeMode,
+  contentRangeValidation,
+  signal,
+  state,
+  onFailure,
+}: RunFetchArgs): Promise<void> {
+  try {
+    let url = getUrl();
+    let resp: Response | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      url = getUrl();
+      const response = await fetch(url, {
+        headers: { range: `bytes=${offset}-${end}` },
+        signal,
+      });
+      if (
+        attempt === 0 &&
+        (response.status === 401 || response.status === 403) &&
+        refreshUrl != undefined
+      ) {
+        void response.body?.cancel().catch(() => {});
+        if (isAborted(signal)) {
+          throw abortError();
+        }
+        await refreshUrl(url, signal);
+        if (isAborted(signal)) {
+          throw abortError();
+        }
+        continue;
+      }
+      resp = response;
+      break;
+    }
+
+    if (resp == undefined) {
+      throw new Error(`Range ${offset}-${end} on ${url} did not produce a response`);
+    }
     if (!resp.ok && resp.status !== 206) {
+      void resp.body?.cancel().catch(() => {});
       throw new Error(`Range ${offset}-${end} on ${url} failed: ${resp.status} ${resp.statusText}`);
+    }
+    if (rangeMode === "partial" && resp.status !== 206) {
+      void resp.body?.cancel().catch(() => {});
+      throw new Error(
+        `Range ${offset}-${end} on ${url} expected HTTP 206 Partial Content, got ${resp.status}`,
+      );
+    }
+    if (resp.status === 206) {
+      const headers = resp.headers as Partial<Headers> | undefined;
+      const contentRangeHeader =
+        typeof headers?.get === "function"
+          ? (headers.get("content-range") ?? undefined)
+          : undefined;
+      try {
+        validateContentRange({
+          header: contentRangeHeader,
+          expectedStart: offset,
+          expectedEnd: end,
+          expectedFileSize: fileSize,
+          validationMode: contentRangeValidation,
+          url,
+        });
+      } catch (err) {
+        void resp.body?.cancel().catch(() => {});
+        throw err;
+      }
     }
     const body = resp.body;
     if (body == undefined) {
@@ -259,6 +602,7 @@ async function runFetch(
         break;
       }
       if (state.bytesDownloaded + value.byteLength > sizeNum) {
+        void reader.cancel().catch(() => {});
         throw new Error(
           `Range ${offset}-${end} returned more bytes than requested (got ${
             state.bytesDownloaded + value.byteLength
@@ -278,6 +622,7 @@ async function runFetch(
     notifyWaiters(state);
   } catch (err) {
     state.error = err;
+    onFailure();
     notifyWaiters(state);
   } finally {
     if (state.externalAbortSignal != undefined && state.externalAbortHandler != undefined) {

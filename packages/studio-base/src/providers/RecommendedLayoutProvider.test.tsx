@@ -964,4 +964,38 @@ describe("RecommendedLayoutProvider", () => {
       });
     });
   });
+
+  it("warms the static manifest fetch before the Record / deviceType finishes loading", () => {
+    coreData = {
+      dataSource: { id: "coscene-data-platform", type: "connection" },
+      externalInitConfig: { recordId: "record-a" },
+      record: { loading: true },
+      showtUrlKey: "records/record-a",
+    };
+
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    expect(result.current.status).toBe("loading");
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms the static manifest fetch before externalInitConfig.recordId arrives when a record playback key is already selected", () => {
+    coreData = {
+      dataSource: {
+        id: "coscene-data-platform",
+        type: "connection",
+        params: { key: "records/record-a" },
+      },
+      record: { loading: true },
+    };
+
+    const { result } = renderHook(() => useRecommendedLayouts(), {
+      wrapper: RecommendedLayoutProvider,
+    });
+
+    expect(result.current).toMatchObject({ status: "ready", layouts: [] });
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
+  });
 });

@@ -77,3 +77,28 @@ it("rejects an old JSON body completed after login replacement", async () => {
   await expect(pending).rejects.toThrow("Desktop session changed");
   expect(localStorage.getItem("coScene_org_jwt")).toBe("Bearer replacement");
 });
+
+it("aborts in-flight startSyncMedia and clears synced state when the desktop session aborts", async () => {
+  const api = new CoSceneConsoleApi("https://api.test", "https://bff.test", "Bearer initial");
+  let capturedSignal: AbortSignal | undefined;
+  fetchMock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    capturedSignal = init?.signal ?? undefined;
+    return await new Promise<Response>((_resolve, reject) => {
+      capturedSignal?.addEventListener(
+        "abort",
+        () => {
+          reject(new DOMException("aborted", "AbortError"));
+        },
+        { once: true },
+      );
+    });
+  });
+
+  const pendingSync = api.startSyncMedia({ key: "desktop-sync-key" });
+  await Promise.resolve();
+  expect(capturedSignal?.aborted).toBe(false);
+
+  await clearDesktopCredential();
+  expect(capturedSignal?.aborted).toBe(true);
+  await expect(pendingSync).rejects.toThrow();
+});

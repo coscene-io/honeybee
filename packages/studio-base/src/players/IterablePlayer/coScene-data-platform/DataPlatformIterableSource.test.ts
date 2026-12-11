@@ -162,6 +162,80 @@ describe("DataPlatformIterableSource", () => {
     expect(getStreams).not.toHaveBeenCalled();
   });
 
+  it("forwards abortSignal from initialize() to consoleApi.topics()", async () => {
+    let topicsSignal: AbortSignal | undefined;
+    const topics = jest.fn(async (_key: string, options?: { abortSignal?: AbortSignal }) => {
+      topicsSignal = options?.abortSignal;
+      return await new Promise<
+        Awaited<ReturnType<DataPlatformInterableSourceConsoleApi["topics"]>>
+      >((_resolve, reject) => {
+        options?.abortSignal?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const source = new DataPlatformIterableSource({
+      api: {
+        topics,
+        getStreams: jest.fn(),
+      },
+      params: { key: "record-id", projectName: "warehouses/w/projects/p" },
+    });
+
+    const abortController = new AbortController();
+    const initPromise = source.initialize(abortController.signal);
+    await waitFor(() => topicsSignal != undefined);
+
+    abortController.abort();
+    expect(topicsSignal?.aborted).toBe(true);
+    await expect(initPromise).rejects.toThrow("Aborted");
+  });
+
+  it("attaches structured topic metadata to schema initialization PlayerProblems", async () => {
+    const source = new DataPlatformIterableSource({
+      api: {
+        topics: async () => ({
+          start: "1970-01-01T00:00:00.000Z",
+          end: "1970-01-01T00:00:03.000Z",
+          metaData: [
+            {
+              topic: "/missing_schema",
+              encoding: "cdr",
+              schemaName: "std_msgs/msg/String",
+              schemaEncoding: "ros2msg",
+              schema: undefined,
+              version: "1",
+            },
+            {
+              topic: "/bad_schema",
+              encoding: "unsupported_encoding",
+              schemaName: "BadMsg",
+              schemaEncoding: "unsupported_schema_encoding",
+              schema: new Uint8Array([1, 2, 3]),
+              version: "1",
+            },
+          ],
+        }),
+        getStreams: jest.fn(),
+      },
+      params: { key: "record-id", projectName: "warehouses/w/projects/p" },
+    });
+
+    const init = await source.initialize();
+    expect(init.topics).toEqual([]);
+    expect(init.problems).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ severity: "error", topic: "/missing_schema" }),
+        expect.objectContaining({ severity: "error", topic: "/bad_schema" }),
+      ]),
+    );
+  });
+
   it("preserves hasCompressedVideoTopic from raw metadata even when CompressedVideo schemas fail or are missing", async () => {
     const api: DataPlatformInterableSourceConsoleApi = {
       async topics() {

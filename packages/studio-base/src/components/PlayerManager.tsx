@@ -30,7 +30,7 @@ import { useTranslation } from "react-i18next";
 import { useLatest, useMountedState } from "react-use";
 import { v4 as uuidv4 } from "uuid";
 
-import { useWarnImmediateReRender } from "@foxglove/hooks";
+import { useGuaranteedContext, useWarnImmediateReRender } from "@foxglove/hooks";
 import Logger from "@foxglove/log";
 import { Immutable } from "@foxglove/studio";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
@@ -38,7 +38,11 @@ import { useSetShowtUrlKey } from "@foxglove/studio-base/components/CoreDataSync
 import { MessagePipelineProvider } from "@foxglove/studio-base/components/MessagePipeline";
 import { useAnalytics } from "@foxglove/studio-base/context/AnalyticsContext";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
-import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
+import {
+  CoreDataContext,
+  CoreDataStore,
+  useCoreData,
+} from "@foxglove/studio-base/context/CoreDataContext";
 import {
   LayoutState,
   useCurrentLayoutSelector,
@@ -178,9 +182,14 @@ function useBeforeConnectionSource(): (
             return false;
           }
           // Start honeybeeServer media sync in the background so direct-read sources
-          // (e.g. ShardManifest) are not blocked, while overlapping with manifestExists
-          // HEAD probing. DataPlatform fallback and getPlaylist await this shared promise.
-          void consoleApi.syncMedia({ key: params.key, force: true }).catch((error: unknown) => {
+          // (ShardManifest, direct/hybrid mini.mcap) are not blocked, while overlapping with
+          // manifestExists HEAD probing and file discovery. DataPlatform fallback, raw profile,
+          // getPlaylist, and lazy raw-topic getStreams await this shared sync.
+          void (
+            typeof consoleApi.startSyncMedia === "function"
+              ? consoleApi.startSyncMedia({ key: params.key })
+              : consoleApi.syncMedia({ key: params.key, force: true })
+          ).catch((error: unknown) => {
             log.warn("Background syncMedia failed:", error);
           });
           break;
@@ -276,6 +285,7 @@ export default function PlayerManager(
   const isMounted = useMountedState();
 
   const consoleApi = useConsoleApi();
+  const coreDataStore = useGuaranteedContext(CoreDataContext);
 
   const metricsCollector = useMemo(
     () =>
@@ -675,6 +685,7 @@ export default function PlayerManager(
                 ...args.params,
               },
               consoleApi,
+              externalInitConfig: coreDataStore.getState().externalInitConfig,
               sessionId,
               retentionWindowMs,
               requestWindow:
@@ -872,6 +883,7 @@ export default function PlayerManager(
       beforeConnectionSource,
       confirm,
       consoleApi,
+      coreDataStore,
       entitlement,
       entitlementDialog,
       retentionWindowMs,
