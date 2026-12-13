@@ -6,15 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import Logger from "@foxglove/log";
-import {
-  Time,
-  clampTime,
-  compare,
-  fromNanoSec,
-  fromSec,
-  subtract,
-  toNanoSec,
-} from "@foxglove/rostime";
+import { Time, clampTime, compare, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { VideoRun } from "@foxglove/studio-base/services/videoDiagnostics";
@@ -30,6 +22,7 @@ import type { VideoFrameMetadata } from "./WorkerImageDecoder";
 import { normalizeCompressedVideo } from "./imageNormalizers";
 import {
   VideoGopCache,
+  buildVideoLookbackStarts,
   computeVideoGopCacheMaxBytes,
   parseVideoFrameInfo,
   sameVideoFrameMessage,
@@ -42,7 +35,6 @@ import { IRenderer } from "../../IRenderer";
 import { PartialMessageEvent } from "../../SceneExtension";
 
 const log = Logger.getLogger(__filename);
-const LOOKBACK_WINDOWS_SEC = [1, 2, 5, 10, 20, 40, 60] as const;
 const LOOKBACK_RANGE_RETRY_DELAYS_MS = [50, 250, 1000] as const;
 const LOOKBACK_RANGE_READ_TIMEOUT_MS = 5_000;
 type RangeReadResolution = "success" | "cancelled" | "exception" | "timeout" | "unavailable";
@@ -528,10 +520,14 @@ export class CompressedVideoController {
         this.#topic,
         targetTime,
       );
-      const starts = [
-        ...(knownKeyframe != undefined ? [knownKeyframe] : []),
-        ...LOOKBACK_WINDOWS_SEC.map((seconds) => subtract(targetTime, fromSec(seconds))),
-      ];
+      const knownKeyframeCoversTarget =
+        knownKeyframe != undefined &&
+        this.#cache.isKeyframeKnownToCover(this.#topic, knownKeyframe, targetTime);
+      const starts = buildVideoLookbackStarts({
+        targetTime,
+        knownKeyframe,
+        knownKeyframeCoversTarget,
+      });
       let collected: MessageEvent[] = [];
       let coveredStart: Time | undefined;
       const parsedLookback = new Map<MessageEvent, VideoFrameInfo>();

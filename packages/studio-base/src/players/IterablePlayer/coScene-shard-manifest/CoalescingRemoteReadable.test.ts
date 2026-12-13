@@ -1318,4 +1318,96 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("caches an exact-size streaming fetch in the LRU as soon as all bytes arrive before the trailing stream EOF tick", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(1024);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+
+    const eofGate = deferred<void>();
+    const requestedRanges: string[] = [];
+    const fetchSignals: AbortSignal[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const signal = init?.signal as AbortSignal | undefined;
+      if (signal != undefined) {
+        fetchSignals.push(signal);
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const slice = fileData.subarray(start, end + 1);
+
+      // Stream the first fetch (MessageIndex [512..575]) with all bytes in chunk 1, but hold
+      // the trailing { done: true } EOF tick on eofGate to simulate browser ReadableStream timing.
+      if (start === 512 && end === 575) {
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({
+            "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+          }),
+          body: {
+            getReader: () => {
+              let sent = false;
+              return {
+                cancel: jest.fn().mockResolvedValue(undefined),
+                read: async () => {
+                  if (!sent) {
+                    sent = true;
+                    return { done: false, value: slice };
+                  }
+                  await eofGate.promise;
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/mini.mcap",
+        512,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 1024 },
+      );
+      readable.setExactReadRanges([{ start: 512n, end: 576n }]);
+
+      // 1. Read MessageIndex [512..576): resolves as soon as all 64 bytes arrive (while eofGate
+      //    is STILL pending!).
+      await expect(readable.read(512n, 64n)).resolves.toEqual(fileData.subarray(512, 576));
+
+      // 2. Immediately issue the following Chunk read [0..512) BEFORE eofGate resolves:
+      //    MessageIndex fetch MUST NOT be aborted and MUST be retained in the completed LRU!
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      expect(fetchSignals[0]?.aborted).toBe(false);
+
+      // 3. Re-reading MessageIndex [512..576) hits the LRU cache with 0 extra HTTP requests.
+      await expect(readable.read(512n, 64n)).resolves.toEqual(fileData.subarray(512, 576));
+      expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511"]);
+    } finally {
+      eofGate.resolve();
+      global.fetch = originalFetch;
+    }
+  });
 });

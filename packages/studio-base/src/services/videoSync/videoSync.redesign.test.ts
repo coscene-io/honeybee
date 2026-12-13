@@ -6,9 +6,10 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { fromMillis, fromNanoSec, fromSec } from "@foxglove/rostime";
+import { fromMillis, fromNanoSec, fromSec, toNanoSec } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
+import { VideoGopCache } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/videoGopCache";
 import { BufferedIterableSource } from "@foxglove/studio-base/players/IterablePlayer/BufferedIterableSource";
 import type {
   IDeserializedIterableSource,
@@ -1434,6 +1435,114 @@ describe("Track 2 100x Video Sync Redesign", () => {
 
       expect(p1Draws).toHaveLength(1);
       expect(p2Draws).toHaveLength(1);
+      coordinator.dispose();
+    });
+
+    it("tries short lookback windows before a stale distant knownKeyframe on unseen forward seeks (70s -> 95s) and jumps directly for verified evicted GOPs", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+      });
+      coordinator.setAttachedToPlayer("attached");
+
+      const requestedWindows: Array<{
+        topics: readonly string[];
+        startSec: number;
+        endSec: number;
+      }> = [];
+      coordinator.setMultiTopicRangeReader(async (args) => {
+        const startSec = Number(toNanoSec(args.start)) / 1e9;
+        const endSec = Number(toNanoSec(args.end)) / 1e9;
+        requestedWindows.push({ topics: args.topics, startSec, endSec });
+        if (startSec === 94 && endSec === 95) {
+          return [makePacket("/cam0", 95_000, "ref-p")];
+        }
+        if (startSec === 93 && endSec === 94) {
+          return [makePacket("/cam0", 93_500, "key")];
+        }
+        if (startSec === 1 && endSec === 120) {
+          return [makePacket("/cam1", 1_000, "key"), makePacket("/cam1", 120_000, "ref-p")];
+        }
+        return [];
+      });
+
+      const draws: ImperativeCommitPayload[] = [];
+      coordinator.registerParticipant("p0", "/cam0", {
+        mode: "imperative",
+        onImperativeCommit: (p) => draws.push(p),
+      });
+
+      // 1. Observe a continuous GOP at 69.5s..70s (keyframe at 69.5s, delta at 70s).
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      const playEpoch1 = coordinator.onDiscontinuity("reset-iterator", 69_500n * MS);
+      coordinator.pushLookaheadMessages({
+        epoch: playEpoch1,
+        videoMessages: [makePacket("/cam0", 69_500, "key"), makePacket("/cam0", 70_000, "ref-p")],
+        sourceWatermarkNs: 70_000n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks();
+
+      // 2. Seek forward across an unseen 25s gap to 95s (backfill is a delta frame).
+      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1 });
+      requestedWindows.length = 0;
+      const seekEpoch = coordinator.onDiscontinuity("seek", 95_000_000_000n);
+      coordinator.onSeekBackfill(seekEpoch, 95_000_000_000n, [
+        makePacket("/cam0", 95_000, "ref-p"),
+      ]);
+      for (let i = 0; i < 6; i++) {
+        await flushMicrotasks();
+      }
+
+      // Must probe [94s..95s] then [93s..94s], NEVER downloading [69.5s..95s]!
+      expect(requestedWindows.map(({ startSec, endSec }) => ({ startSec, endSec }))).toEqual([
+        { startSec: 94, endSec: 95 },
+        { startSec: 93, endSec: 94 },
+      ]);
+
+      // 3. Observe a genuine continuous 1s..120s GOP on /cam1, evict payloads from VideoGopCache,
+      //    then seek to 120s: verified coverage must jump directly to [1s..120s] in 1 request!
+      coordinator.unregisterParticipant("p0");
+      coordinator.registerParticipant("p1", "/cam1", {
+        mode: "imperative",
+        onImperativeCommit: (p) => draws.push(p),
+      });
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      const playEpoch2 = coordinator.onDiscontinuity("reset-iterator", 1_000n * MS);
+      coordinator.pushLookaheadMessages({
+        epoch: playEpoch2,
+        videoMessages: [makePacket("/cam1", 1_000, "key"), makePacket("/cam1", 120_000, "ref-p")],
+        sourceWatermarkNs: 120_000n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks();
+      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1 });
+      const gopCacheSpy = jest
+        .spyOn(VideoGopCache.prototype, "seekAndReturnFramesForReceiveTime")
+        .mockReturnValue(undefined);
+      const framesSpy = jest
+        .spyOn(VideoGopCache.prototype, "framesForReceiveTime")
+        .mockReturnValue(undefined);
+      try {
+        requestedWindows.length = 0;
+        const seekEpoch2 = coordinator.onDiscontinuity("seek", 120_000_000_000n);
+        coordinator.onSeekBackfill(seekEpoch2, 120_000_000_000n, [
+          makePacket("/cam1", 120_000, "ref-p"),
+        ]);
+        for (let i = 0; i < 6; i++) {
+          await flushMicrotasks();
+        }
+        expect(requestedWindows.map(({ startSec, endSec }) => ({ startSec, endSec }))).toEqual([
+          { startSec: 1, endSec: 120 },
+        ]);
+      } finally {
+        gopCacheSpy.mockRestore();
+        framesSpy.mockRestore();
+      }
+
       coordinator.dispose();
     });
 

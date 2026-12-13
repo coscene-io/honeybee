@@ -1050,12 +1050,28 @@ async function runFetch({
       }
       state.buffer.set(value, state.bytesDownloaded);
       state.bytesDownloaded += value.byteLength;
-      notifyWaiters(state);
-      if (state.bytesDownloaded < sizeNum) {
-        onWaitersChanged();
-        if (isAborted(signal)) {
-          return;
+      if (state.bytesDownloaded === sizeNum) {
+        // All requested bytes for this Range window have arrived; mark done and unbind external
+        // abort listeners before waking waiters so an immediately-following miss caches this
+        // window in the LRU instead of aborting it while awaiting the stream's trailing EOF tick.
+        state.done = true;
+        cleanupExternalAbortListener(state);
+        onComplete();
+        notifyWaiters(state);
+        try {
+          const trailing = await reader.read();
+          if (!trailing.done) {
+            cancelReaderBestEffort(reader);
+          }
+        } catch {
+          // Best-effort EOF drain; the exact requested byte range is already complete.
         }
+        return;
+      }
+      notifyWaiters(state);
+      onWaitersChanged();
+      if (isAborted(signal)) {
+        return;
       }
     }
     if (state.bytesDownloaded !== sizeNum) {

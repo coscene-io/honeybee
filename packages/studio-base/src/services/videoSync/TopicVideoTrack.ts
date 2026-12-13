@@ -9,15 +9,7 @@
 
 import { NalFlags, scanNalFast } from "@foxglove/den/video";
 import Logger from "@foxglove/log";
-import {
-  type Time,
-  clampTime,
-  compare,
-  fromNanoSec,
-  fromSec,
-  subtract,
-  toNanoSec,
-} from "@foxglove/rostime";
+import { type Time, clampTime, compare, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import {
@@ -26,6 +18,7 @@ import {
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/WorkerImageDecoder";
 import {
   VideoGopCache,
+  buildVideoLookbackStarts,
   computeVideoGopCacheMaxBytes,
   parseVideoFrameInfo,
   sameVideoFrameMessage,
@@ -66,7 +59,6 @@ import {
 
 const log = Logger.getLogger(__filename);
 
-const LOOKBACK_WINDOWS_SEC = [1, 2, 5, 10, 20, 40, 60] as const;
 const LOOKBACK_RANGE_RETRY_DELAYS_MS = [50, 250, 1000] as const;
 const LOOKBACK_RANGE_READ_TIMEOUT_MS = 5_000;
 const MAX_KNOWN_FRAMES = 512;
@@ -3138,10 +3130,14 @@ export class TopicVideoTrack {
     try {
       const startTime = fromNanoSec(this.startTimeNs?.() ?? 0n);
       const knownKeyframe = this.cache.nearestKeyframeReceiveTimeAtOrBefore(this.topic, targetTime);
-      const starts = [
-        ...(knownKeyframe != undefined ? [knownKeyframe] : []),
-        ...LOOKBACK_WINDOWS_SEC.map((seconds) => subtract(targetTime, fromSec(seconds))),
-      ];
+      const knownKeyframeCoversTarget =
+        knownKeyframe != undefined &&
+        this.cache.isKeyframeKnownToCover(this.topic, knownKeyframe, targetTime);
+      const starts = buildVideoLookbackStarts({
+        targetTime,
+        knownKeyframe,
+        knownKeyframeCoversTarget,
+      });
       let collected: MessageEvent[] = [];
       let coveredStart: Time | undefined;
       const parsedLookback = new Map<MessageEvent, PreParsedVideoFrameInfo>();
