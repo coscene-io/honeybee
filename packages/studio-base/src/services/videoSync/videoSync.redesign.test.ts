@@ -1546,6 +1546,77 @@ describe("Track 2 100x Video Sync Redesign", () => {
       coordinator.dispose();
     });
 
+    it("jumps directly to knownKeyframe in 1 range read when seek targetTime falls between frames after an evicted GOP", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+      });
+      coordinator.setAttachedToPlayer("attached");
+      const requestedWindows: Array<{
+        topics: readonly string[];
+        startSec: number;
+        endSec: number;
+      }> = [];
+      coordinator.setMultiTopicRangeReader(async (args) => {
+        const startSec = Number(toNanoSec(args.start)) / 1e9;
+        const endSec = Number(toNanoSec(args.end)) / 1e9;
+        requestedWindows.push({ topics: args.topics, startSec, endSec });
+        if (startSec === 1 && endSec === 120.015) {
+          return [makePacket("/cam0", 1_000, "key"), makePacket("/cam0", 120_000, "ref-p")];
+        }
+        return [];
+      });
+
+      const draws: ImperativeCommitPayload[] = [];
+      coordinator.registerParticipant("p0", "/cam0", {
+        mode: "imperative",
+        onImperativeCommit: (p) => draws.push(p),
+      });
+
+      // Observe a continuous 1s..120.000s GOP on /cam0.
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      const playEpoch = coordinator.onDiscontinuity("reset-iterator", 1_000n * MS);
+      coordinator.pushLookaheadMessages({
+        epoch: playEpoch,
+        videoMessages: [makePacket("/cam0", 1_000, "key"), makePacket("/cam0", 120_000, "ref-p")],
+        sourceWatermarkNs: 120_000n * MS,
+        sourceExhausted: false,
+      });
+      await flushMicrotasks();
+      coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1 });
+
+      // Evict payloads from VideoGopCache while preserving KeyframeTimeIndex coverage.
+      const gopCacheSpy = jest
+        .spyOn(VideoGopCache.prototype, "seekAndReturnFramesForReceiveTime")
+        .mockReturnValue(undefined);
+      const framesSpy = jest
+        .spyOn(VideoGopCache.prototype, "framesForReceiveTime")
+        .mockReturnValue(undefined);
+      try {
+        requestedWindows.length = 0;
+        // Seek to 120.015s (15ms after the last observed frame) with 120.000s delta backfill.
+        const seekTargetNs = 120_015_000_000n;
+        const seekEpoch = coordinator.onDiscontinuity("seek", seekTargetNs);
+        coordinator.onSeekBackfill(seekEpoch, seekTargetNs, [
+          makePacket("/cam0", 120_000, "ref-p"),
+        ]);
+        for (let i = 0; i < 6; i++) {
+          await flushMicrotasks();
+        }
+        expect(requestedWindows.map(({ startSec, endSec }) => ({ startSec, endSec }))).toEqual([
+          { startSec: 1, endSec: 120.015 },
+        ]);
+      } finally {
+        gopCacheSpy.mockRestore();
+        framesSpy.mockRestore();
+      }
+
+      coordinator.dispose();
+    });
+
     it("resolves awaitCommitSettled(commitId) strictly after rAF flush or cancel (Addendum #8 / #42)", async () => {
       const pool = new MockDecodeWorkerPool();
       const rafQueue: Array<() => void> = [];

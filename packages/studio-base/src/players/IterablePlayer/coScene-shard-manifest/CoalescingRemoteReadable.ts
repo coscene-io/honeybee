@@ -1074,14 +1074,9 @@ async function runFetch({
         return;
       }
     }
-    if (state.bytesDownloaded !== sizeNum) {
-      throw new Error(
-        `Range ${offset}-${end} truncated: got ${state.bytesDownloaded}, expected ${sizeNum}`,
-      );
-    }
-    state.done = true;
-    onComplete();
-    notifyWaiters(state);
+    throw new Error(
+      `Range ${offset}-${end} truncated: got ${state.bytesDownloaded}, expected ${sizeNum}`,
+    );
   } catch (err) {
     state.error ??= err;
     onFailure();

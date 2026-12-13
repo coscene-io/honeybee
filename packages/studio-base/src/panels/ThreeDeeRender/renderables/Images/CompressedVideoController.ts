@@ -438,7 +438,7 @@ export class CompressedVideoController {
           : this.#cache.seekAndReturnFramesForReceiveTime(this.#topic, targetTime);
       const needsLookback = frames == undefined;
       if (needsLookback && this.#renderer.subscribeMessageRange != undefined) {
-        frames = await this.#lookbackFrames(generation, targetTime);
+        frames = await this.#lookbackFrames(generation, targetTime, backfillTarget?.receiveTime);
       }
       if (
         generation !== this.#generation ||
@@ -501,7 +501,11 @@ export class CompressedVideoController {
     }
   }
 
-  async #lookbackFrames(generation: number, targetTime: Time): Promise<MessageEvent[] | undefined> {
+  async #lookbackFrames(
+    generation: number,
+    targetTime: Time,
+    coverageTargetTime: Time = targetTime,
+  ): Promise<MessageEvent[] | undefined> {
     this.#state.lookbackGeneration = generation;
     const diag = this.#renderer.diagnostics;
     const stats = diag?.session.panel(diag.panelId, this.#topic);
@@ -522,7 +526,7 @@ export class CompressedVideoController {
       );
       const knownKeyframeCoversTarget =
         knownKeyframe != undefined &&
-        this.#cache.isKeyframeKnownToCover(this.#topic, knownKeyframe, targetTime);
+        this.#cache.isKeyframeKnownToCover(this.#topic, knownKeyframe, coverageTargetTime);
       const starts = buildVideoLookbackStarts({
         targetTime,
         knownKeyframe,

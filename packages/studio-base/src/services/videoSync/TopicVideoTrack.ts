@@ -2750,17 +2750,19 @@ export class TopicVideoTrack {
 
       let frames: MessageEvent[] | undefined;
       const targetBackfill = normalizedBackfill.at(-1);
-      if (
+      const validBackfillTarget =
         targetBackfill != undefined &&
         toNanoSec(targetBackfill.receiveTime) <= targetNs &&
         lookupFrameInfo(targetBackfill) != undefined
-      ) {
+          ? targetBackfill
+          : undefined;
+      if (validBackfillTarget != undefined) {
         const cached = this.cache.seekAndReturnFramesForReceiveTime(
           this.topic,
-          targetBackfill.receiveTime,
+          validBackfillTarget.receiveTime,
         );
         const cachedTarget = cached?.at(-1);
-        if (cachedTarget != undefined && sameVideoFrameMessage(cachedTarget, targetBackfill)) {
+        if (cachedTarget != undefined && sameVideoFrameMessage(cachedTarget, validBackfillTarget)) {
           playbackPerformanceMetrics.recordGopCacheLookup("hit");
           frames = cached;
           this.cache.addFrames(normalizedBackfill, lookupFrameInfo);
@@ -2790,7 +2792,11 @@ export class TopicVideoTrack {
         needsLookback &&
         (this.requestCoalescedRange != undefined || this.subscribeMessageRange != undefined)
       ) {
-        frames = await this.lookbackFrames(generation, targetTime);
+        frames = await this.lookbackFrames(
+          generation,
+          targetTime,
+          validBackfillTarget?.receiveTime,
+        );
       }
 
       if (
@@ -3122,6 +3128,7 @@ export class TopicVideoTrack {
   private async lookbackFrames(
     generation: number,
     targetTime: Time,
+    coverageTargetTime: Time = targetTime,
   ): Promise<MessageEvent[] | undefined> {
     const metricsSeekId = playbackPerformanceMetrics.captureActiveSeek();
     const finishMetricsTask = playbackPerformanceMetrics.beginVisualTask();
@@ -3132,7 +3139,7 @@ export class TopicVideoTrack {
       const knownKeyframe = this.cache.nearestKeyframeReceiveTimeAtOrBefore(this.topic, targetTime);
       const knownKeyframeCoversTarget =
         knownKeyframe != undefined &&
-        this.cache.isKeyframeKnownToCover(this.topic, knownKeyframe, targetTime);
+        this.cache.isKeyframeKnownToCover(this.topic, knownKeyframe, coverageTargetTime);
       const starts = buildVideoLookbackStarts({
         targetTime,
         knownKeyframe,
