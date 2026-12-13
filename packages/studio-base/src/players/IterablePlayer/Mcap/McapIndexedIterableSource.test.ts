@@ -156,7 +156,7 @@ describe("McapIndexedIterableSource cancellation and read-ahead", () => {
     // Configure large playback read-ahead after init to verify backfill uses exact reads.
     readable.setReadAheadBytes(mcapBytes.byteLength);
 
-    const source = new McapIndexedIterableSource(reader);
+    const source = new McapIndexedIterableSource(reader, { exactBackfillReads: true });
     await source.initialize();
 
     requestedLengths.length = 0;
@@ -281,23 +281,31 @@ describe("McapIndexedIterableSource cancellation and read-ahead", () => {
     expect(backfill[0]?.receiveTime).toEqual(fromNanoSec(10_000_000_000n));
   });
 
-  it("orders multi-topic backfill by earliest messageIndexOffset so shared-chunk topics reuse one MessageIndex fetch", async () => {
+  it("preserves single-window read-ahead reuse for multi-topic backfill when maxCachedBytes is unset (ShardManifest regression)", async () => {
+    // Simulate a multi-topic shard with 2 chunks where maxCachedBytes is unset (0) and
+    // McapIndexedIterableSource uses default options (exactBackfillReads: false).
+    // All 6 topics share Chunk 2; Chunk 2 must be fetched only ONCE across all 6 topics.
     const mcapBytes = await buildMultiChunkMcap(
       [
-        { topic: "/t1", timeNs: 1_000_000_000n, payloadBytes: 2048, label: "t1" },
-        { topic: "/t2", timeNs: 1_100_000_000n, payloadBytes: 2048, label: "t2" },
-        { topic: "/t3", timeNs: 1_200_000_000n, payloadBytes: 2048, label: "t3" },
+        { topic: "/t1", timeNs: 1_000_000_000n, payloadBytes: 4096, label: "c1-t1" },
+        { topic: "/t2", timeNs: 1_000_000_000n, payloadBytes: 4096, label: "c1-t2" },
+        { topic: "/t1", timeNs: 5_000_000_000n, payloadBytes: 512, label: "c2-t1" },
+        { topic: "/t2", timeNs: 5_100_000_000n, payloadBytes: 512, label: "c2-t2" },
+        { topic: "/t3", timeNs: 5_200_000_000n, payloadBytes: 512, label: "c2-t3" },
+        { topic: "/t4", timeNs: 5_300_000_000n, payloadBytes: 512, label: "c2-t4" },
+        { topic: "/t5", timeNs: 5_400_000_000n, payloadBytes: 512, label: "c2-t5" },
+        { topic: "/t6", timeNs: 5_500_000_000n, payloadBytes: 512, label: "c2-t6" },
       ],
-      64 * 1024,
+      6144,
     );
 
-    const requestedRanges: string[] = [];
+    const requestedRanges: Array<{ start: number; end: number }> = [];
     global.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const range = new Headers(init?.headers).get("range") ?? "";
-      requestedRanges.push(range);
       const match = /^bytes=(\d+)-(\d+)$/.exec(range);
       const start = Number(match?.[1] ?? 0);
       const end = Number(match?.[2] ?? 0);
+      requestedRanges.push({ start, end });
       const slice = mcapBytes.subarray(start, end + 1);
       return {
         ok: true,
@@ -310,27 +318,37 @@ describe("McapIndexedIterableSource cancellation and read-ahead", () => {
       } as Response;
     });
 
+    // maxCachedBytes is intentionally unset (default 0), matching ShardManifestIterableSource.
     const readable = new CoalescingRemoteReadable(
-      "https://example.com/multi.mcap",
+      "https://example.com/tail-shard.mcap",
       128,
       mcapBytes.byteLength,
-      undefined,
-      { maxCachedBytes: 64 * 1024 },
     );
     const reader = await McapIndexedReader.Initialize({ readable });
+    expect(reader.chunkIndexes).toHaveLength(2);
+    // Set shard playback read-ahead large enough to cover Chunk 2 + its trailing MessageIndex,
+    // without covering the whole file.
+    const targetChunk = reader.chunkIndexes[1]!;
+    expect(targetChunk.messageIndexOffsets.size).toBe(6);
+    const chunkPlusIndexBytes = Number(targetChunk.chunkLength + targetChunk.messageIndexLength);
+    readable.setReadAheadBytes(chunkPlusIndexBytes + 512);
+
     const source = new McapIndexedIterableSource(reader);
     await source.initialize();
 
     requestedRanges.length = 0;
-    // Request topics in reverse channel order (/t3, /t2, /t1) — without ordering this would issue
-    // 3 progressively wider MessageIndex Range requests instead of 1.
     const msgs = await source.getBackfillMessages({
-      topics: mockTopicSelection("/t3", "/t2", "/t1"),
-      time: fromNanoSec(1_500_000_000n),
+      topics: mockTopicSelection("/t6", "/t5", "/t4", "/t3", "/t2", "/t1"),
+      time: fromNanoSec(6_000_000_000n),
     });
 
-    expect(msgs.map((m) => m.topic)).toEqual(["/t1", "/t2", "/t3"]);
-    // Exactly 2 Range requests total: 1 MessageIndex read + 1 Chunk read (0 duplicate index RTTs).
+    expect(msgs.map((m) => m.topic)).toEqual(["/t1", "/t2", "/t3", "/t4", "/t5", "/t6"]);
+    // Topic 1 reads MessageIndex N then Chunk N (with readAhead covering Chunk N + MessageIndex N);
+    // Topics 2..6 must ALL hit that single active window — zero chunk re-downloads!
+    const chunkFetches = requestedRanges.filter(
+      (r) => BigInt(r.start) === targetChunk.chunkStartOffset,
+    );
+    expect(chunkFetches).toHaveLength(1);
     expect(requestedRanges).toHaveLength(2);
   });
 });

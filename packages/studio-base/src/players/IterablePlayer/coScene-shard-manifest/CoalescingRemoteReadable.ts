@@ -14,18 +14,23 @@ import race from "race-as-promised";
 // window to download.
 //
 // Behavior:
-//   read(offset, size) —
-//     - cache hit (active range covers [offset, offset+size]): wait until
-//       the requested prefix has arrived, then resolve with a slice.
-//     - cache miss: abort any in-flight fetch, start a new range request for
-//       max(size, readAhead) bytes (clamped to file end), stream into a
-//       pre-allocated buffer, resolve the caller as soon as `size` bytes are
-//       available; keep streaming in the background to fill the rest of the
-//       window for subsequent reads.
+//   read(offset, size, options?) —
+//     - ready active hit (#active covers [offset, offset+size] and those bytes are already
+//       downloaded): resolve immediately with a slice.
+//     - completed-window LRU hit (when maxCachedBytes > 0 and a cached completed window covers
+//       [offset, offset+size]): promote to MRU and resolve immediately without waiting on an
+//       unfinished #active window.
+//     - in-flight active hit (#active covers [offset, offset+size] and is still streaming):
+//       wait until the requested prefix arrives (or options.abortSignal fires), then resolve.
+//     - cache miss: move a completed #active window into the bounded LRU (when enabled); abort
+//       an unwaited in-flight #active window; if #active still has active waiters, mark it as
+//       superseded so it stays alive only until its remaining waiters resolve/abort, then abort
+//       immediately. Start a new range request sized by exact ranges (setExactReadRanges) or
+//       max(size, effectiveReadAhead) clamped to file end, resolve as soon as `size` bytes arrive,
+//       and continue streaming the rest of the window in the background.
 //
-// One active window per instance: a backwards seek or a jump beyond the
-// current window aborts the in-flight fetch and starts a new one. Memory
-// cost is bounded by readAheadBytes per open shard.
+// Memory cost is bounded by the active window (max(size, readAheadBytes)) plus maxCachedBytes
+// (default 0) plus any temporarily superseded fetches still serving active waiters.
 //
 // KNOWN ISSUE — seek latency under HTTP/1.1 connection limits:
 //   When a seek invalidates the active window, we abort() the in-flight
@@ -49,7 +54,6 @@ type FetchWaiter = {
   needed: number;
   resolve: () => void;
   reject: (e: unknown) => void;
-  cleanup: () => void;
 };
 
 type ActiveFetch = {
@@ -102,6 +106,11 @@ export type CoalescingReadOptions = {
    * reverse backfill reads).
    */
   readAheadBytes?: number;
+  /**
+   * Optional upper bound on read-ahead bytes for this cache miss (never increases beyond the
+   * configured read-ahead window; e.g., `0` or the overlapping chunk span for bounded lookbacks).
+   */
+  maxReadAheadBytes?: number;
 };
 
 export type CoalescingRemoteReadableOptions = {
@@ -147,6 +156,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
   #refreshGeneration = 0;
   #activeRefresh?: ActiveUrlRefresh;
   #active?: ActiveFetch;
+  #supersededFetches = new Set<ActiveFetch>();
 
   public constructor(
     url: string,
@@ -214,6 +224,12 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       }
       this.#active = undefined;
     }
+    for (const superseded of Array.from(this.#supersededFetches)) {
+      this.#supersededFetches.delete(superseded);
+      if (!superseded.done) {
+        superseded.abortController.abort();
+      }
+    }
   }
 
   public async open(): Promise<void> {
@@ -251,16 +267,32 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       );
     }
 
-    // Active window covers this read? Never reuse a failed or aborted window so retries at the
-    // same offset can trigger a fresh URL refresh / range fetch.
+    // 1. Ready hit in #active (already downloaded — instant, zero wait).
+    // Never reuse a failed or aborted window so retries at the same offset trigger a fresh fetch.
     const active = this.#active;
-    if (
+    const activeCovers =
       active != undefined &&
       active.error == undefined &&
       !active.abortController.signal.aborted &&
       offset >= active.offset &&
-      offset + size <= active.end
-    ) {
+      offset + size <= active.end;
+    if (activeCovers) {
+      const localStart = Number(offset - active.offset);
+      const neededBytes = localStart + Number(size);
+      if (active.done || active.bytesDownloaded >= neededBytes) {
+        return active.buffer.subarray(localStart, neededBytes);
+      }
+    }
+
+    // 2. Instant hit in completed-window LRU before waiting on an unfinished #active window.
+    const cached = this.#findCompletedWindow(offset, size);
+    if (cached != undefined) {
+      const localStart = Number(offset - cached.offset);
+      return cached.buffer.subarray(localStart, localStart + Number(size));
+    }
+
+    // 3. Fall back to waiting on an unfinished #active window covering [offset, offset + size).
+    if (activeCovers) {
       const localStart = Number(offset - active.offset);
       const neededBytes = localStart + Number(size);
       await this.#waitForFetchBytes(active, neededBytes, readAbortSignal);
@@ -270,24 +302,21 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       return active.buffer.subarray(localStart, neededBytes);
     }
 
-    // Completed LRU window cache hit?
-    const cached = this.#findCompletedWindow(offset, size);
-    if (cached != undefined) {
-      const localStart = Number(offset - cached.offset);
-      return cached.buffer.subarray(localStart, localStart + Number(size));
-    }
-
     // Miss: start a new streaming range fetch. Retain a completed previous window in the bounded
     // LRU cache when enabled; if the previous fetch is only filling read-ahead in the background
-    // with no waiters, abort it immediately; if another read() is actively waiting on it, let that
-    // fetch finish so concurrent MCAP reads do not turn an internal cache miss into an AbortError.
+    // with no waiters, abort it immediately; if another read() is actively waiting on it, mark it
+    // superseded so it stays alive only until its remaining waiters settle and then aborts.
     if (active != undefined) {
       if (active.done && active.error == undefined && !active.abortController.signal.aborted) {
         this.#cacheCompletedWindow(active);
-      } else if (!active.done && active.waiters.length === 0) {
-        active.abortController.abort();
-        if (this.#active === active) {
-          this.#active = undefined;
+      } else if (!active.done) {
+        if (active.waiters.length === 0) {
+          active.abortController.abort();
+          if (this.#active === active) {
+            this.#active = undefined;
+          }
+        } else {
+          this.#supersededFetches.add(active);
         }
       }
     }
@@ -345,10 +374,16 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       return { fetchOffset: offset, fetchSize: size };
     }
 
-    const effectiveReadAhead =
+    let effectiveReadAhead =
       options?.readAheadBytes != undefined && Number.isFinite(options.readAheadBytes)
         ? BigInt(Math.max(0, Math.floor(options.readAheadBytes)))
         : this.#readAhead;
+    if (options?.maxReadAheadBytes != undefined && Number.isFinite(options.maxReadAheadBytes)) {
+      const cap = BigInt(Math.max(0, Math.floor(options.maxReadAheadBytes)));
+      if (cap < effectiveReadAhead) {
+        effectiveReadAhead = cap;
+      }
+    }
     const requested = size > effectiveReadAhead ? size : effectiveReadAhead;
     const remaining = fileSize - offset;
     const fetchSize = requested < remaining ? requested : remaining;
@@ -452,7 +487,6 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
           cleanup();
           reject(asError(err));
         },
-        cleanup,
       };
 
       state.waiters.push(waiter);
@@ -469,6 +503,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
           }
           cleanup();
           if (!state.done && state.waiters.length === 0) {
+            this.#supersededFetches.delete(state);
             state.abortController.abort();
             if (this.#active === state) {
               this.#active = undefined;
@@ -530,12 +565,20 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       contentRangeValidation: this.#contentRangeValidation,
       signal: abortController.signal,
       state,
+      onWaitersChanged: () => {
+        if (this.#supersededFetches.has(state) && !state.done && state.waiters.length === 0) {
+          this.#supersededFetches.delete(state);
+          state.abortController.abort();
+        }
+      },
       onComplete: () => {
+        this.#supersededFetches.delete(state);
         if (this.#active !== state) {
           this.#cacheCompletedWindow(state);
         }
       },
       onFailure: () => {
+        this.#supersededFetches.delete(state);
         if (this.#active === state) {
           this.#active = undefined;
         }
@@ -800,6 +843,7 @@ type RunFetchArgs = {
   contentRangeValidation: "strict" | "if-present";
   signal: AbortSignal;
   state: ActiveFetch;
+  onWaitersChanged: () => void;
   onComplete: () => void;
   onFailure: () => void;
 };
@@ -834,6 +878,7 @@ async function runFetch({
   contentRangeValidation,
   signal,
   state,
+  onWaitersChanged,
   onComplete,
   onFailure,
 }: RunFetchArgs): Promise<void> {
@@ -961,6 +1006,12 @@ async function runFetch({
       state.buffer.set(value, state.bytesDownloaded);
       state.bytesDownloaded += value.byteLength;
       notifyWaiters(state);
+      if (state.bytesDownloaded < sizeNum) {
+        onWaitersChanged();
+        if (isAborted(signal)) {
+          return;
+        }
+      }
     }
     if (state.bytesDownloaded !== sizeNum) {
       throw new Error(

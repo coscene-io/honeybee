@@ -3065,48 +3065,89 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     expect(stalledProducerFetch?.signal?.aborted).toBe(true);
     await producerIter.return?.();
 
-    // Part B: Rapid consecutive seeks (25s -> 45s -> 70s -> 95s) where prior seeks stall on their
-    // chunk fetches; aborting each superseded seek immediately aborts its Range request and lets
-    // the final 95s seek resolve promptly without waiting on prior reads.
+    // Part B: Overlapping producer + bounded keyframe lookback + rapid consecutive seeks
+    // (25s -> 45s -> 70s -> 95s) where prior reads stall mid-chunk and overlap with incoming seeks.
     recordedFetches.length = 0;
-    const rapidSeekTimes = [25_000_000_000n, 45_000_000_000n, 70_000_000_000n];
-    const priorPromises: Promise<MessageEvent[]>[] = [];
-    for (const targetNs of rapidSeekTimes) {
-      const seekAbort = new AbortController();
-      stallPredicate = (_start, length) => length > 64 * 1024;
-      const beforeCount = recordedFetches.length;
-      const promise = hybrid.getBackfillMessages({
-        topics: mockTopicSelection("/cam/front"),
-        time: fromNanoSec(targetNs),
-        abortSignal: seekAbort.signal,
-      });
-      for (
-        let i = 0;
-        i < 20 && !recordedFetches.slice(beforeCount).some((f) => f.length > 64 * 1024);
-        i++
-      ) {
+    stallPredicate = (_start, length) => length > 64 * 1024;
+    const waitForChunkFetchAfter = async (index: number): Promise<RecordedFetch> => {
+      for (let i = 0; i < 40; i++) {
+        const match = recordedFetches.slice(index).find((f) => f.length > 64 * 1024);
+        if (match != undefined) {
+          return match;
+        }
         await Promise.resolve();
       }
-      const chunkFetch = recordedFetches.slice(beforeCount).find((f) => f.length > 64 * 1024);
-      expect(chunkFetch).toBeDefined();
-      expect(chunkFetch?.signal?.aborted).toBe(false);
-      // Backfill chunk fetches must be exact chunk size (<400 KiB), NOT stretched to >1 MiB!
-      expect(chunkFetch!.length).toBeLessThan(400 * 1024);
+      throw new Error(`Expected chunk fetch after index ${index}`);
+    };
 
-      seekAbort.abort();
-      priorPromises.push(promise);
-      await expect(promise).resolves.toEqual([]);
-      expect(chunkFetch?.signal?.aborted).toBe(true);
-    }
-    await Promise.all(priorPromises);
+    // Overlap a running forward producer (25s), a bounded keyframe lookback at an earlier chunk
+    // (1s..25s, superseding the producer's active window), and a backfill seek (45s) concurrently,
+    // then launch 70s before cancelling 45s + lookback + producer.
+    const overlapProducerStart = recordedFetches.length;
+    const overlapProducerIter = buffered.messageIterator({
+      topics: mockTopicSelection("/cam/front"),
+      start: fromNanoSec(25_000_000_000n),
+    });
+    const overlapProducerFetch = await waitForChunkFetchAfter(overlapProducerStart);
 
-    // Final 95s seek runs un-stalled and resolves cleanly with exact MessageIndex + exact Chunk.
+    const lookbackAbort = new AbortController();
+    const lookbackStart = recordedFetches.length;
+    const lookbackPromise = drainIterator(
+      hybrid.messageIterator({
+        topics: mockTopicSelection("/cam/front"),
+        start: fromNanoSec(1_000_000_000n),
+        end: fromNanoSec(25_000_000_000n),
+        consumptionType: "full",
+        abortSignal: lookbackAbort.signal,
+      }),
+    );
+    const lookbackFetch = await waitForChunkFetchAfter(lookbackStart);
+    expect(lookbackFetch.length).toBeLessThan(400 * 1024);
+
+    const seek45Abort = new AbortController();
+    const seek45Start = recordedFetches.length;
+    const seek45Promise = hybrid.getBackfillMessages({
+      topics: mockTopicSelection("/cam/front"),
+      time: fromNanoSec(45_000_000_000n),
+      abortSignal: seek45Abort.signal,
+    });
+    const seek45Fetch = await waitForChunkFetchAfter(seek45Start);
+    expect(seek45Fetch.length).toBeLessThan(400 * 1024);
+
+    // Launch 70s backfill WHILE 45s, lookback, and producer are still in flight, then cancel them!
+    const seek70Abort = new AbortController();
+    const seek70Start = recordedFetches.length;
+    const seek70Promise = hybrid.getBackfillMessages({
+      topics: mockTopicSelection("/cam/front"),
+      time: fromNanoSec(70_000_000_000n),
+      abortSignal: seek70Abort.signal,
+    });
+    const seek70Fetch = await waitForChunkFetchAfter(seek70Start);
+    expect(seek70Fetch.length).toBeLessThan(400 * 1024);
+
+    lookbackAbort.abort();
+    seek45Abort.abort();
+    await buffered.stopProducer();
+    await overlapProducerIter.return?.();
+    await lookbackPromise;
+    await expect(seek45Promise).resolves.toEqual([]);
+    expect(overlapProducerFetch.signal?.aborted).toBe(true);
+    expect(lookbackFetch.signal?.aborted).toBe(true);
+    expect(seek45Fetch.signal?.aborted).toBe(true);
+    expect(seek70Fetch.signal?.aborted).toBe(false);
+
+    // Cancel 70s as the final 95s seek arrives un-stalled.
     const beforeFinalCount = recordedFetches.length;
     stallPredicate = undefined;
-    const finalBackfill = await hybrid.getBackfillMessages({
+    seek70Abort.abort();
+    const finalBackfillPromise = hybrid.getBackfillMessages({
       topics: mockTopicSelection("/cam/front"),
       time: fromNanoSec(95_000_000_000n),
     });
+    await expect(seek70Promise).resolves.toEqual([]);
+    expect(seek70Fetch.signal?.aborted).toBe(true);
+
+    const finalBackfill = await finalBackfillPromise;
     expect(finalBackfill).toHaveLength(1);
     expect(finalBackfill[0]?.receiveTime).toEqual(fromNanoSec(95_000_000_000n));
     expect((finalBackfill[0]?.message as { data: string }).data.startsWith("t95")).toBe(true);
@@ -3119,5 +3160,90 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     expect(finalFetches.every((f) => f.signal?.aborted === false)).toBe(true);
 
     await buffered.terminate();
+  });
+
+  it("reuses LRU-cached seek chunk N during a cross-chunk keyframe lookback without oversized read-ahead", async () => {
+    // 5 chunks (~260 KiB each, total >1 MiB so playback read-ahead is >1 MiB).
+    const chunkPayloadSize = 260 * 1024;
+    const miniBytes = await buildIndexedMcap(
+      [
+        {
+          topic: "/cam/front",
+          messages: [
+            { timeNs: 1_000_000_000n, text: "t01".padEnd(chunkPayloadSize, "a") },
+            { timeNs: 25_000_000_000n, text: "t25".padEnd(chunkPayloadSize, "b") },
+            { timeNs: 45_000_000_000n, text: "t45".padEnd(chunkPayloadSize, "c") },
+            { timeNs: 70_000_000_000n, text: "t70".padEnd(chunkPayloadSize, "d") },
+            { timeNs: 95_000_000_000n, text: "t95".padEnd(chunkPayloadSize, "e") },
+          ],
+        },
+      ],
+      { chunkSize: 200 * 1024 },
+    );
+    expect(miniBytes.byteLength).toBeGreaterThan(1024 * 1024);
+
+    const recordedFetches: Array<{ start: number; end: number; length: number }> = [];
+    global.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      recordedFetches.push({ start, end, length: end - start + 1 });
+      const slice = miniBytes.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${miniBytes.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      } as Response;
+    });
+
+    const source = new HybridDirectMiniMcapIterableSource({
+      miniFile: {
+        url: miniUrl,
+        sizeBytes: miniBytes.byteLength,
+        displayName: "lookback-5chunks.mini.mcap",
+      },
+    });
+    await source.initialize();
+
+    // 1. Seek backfill at 70s caches Chunk N (70s) and its MessageIndex in the LRU.
+    recordedFetches.length = 0;
+    const backfill = await source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/front"),
+      time: fromNanoSec(70_000_000_000n),
+    });
+    expect(backfill).toHaveLength(1);
+    expect((backfill[0]?.message as { data: string }).data.startsWith("t70")).toBe(true);
+    expect(recordedFetches).toHaveLength(2);
+
+    // 2. Bounded cross-chunk keyframe lookback from 45s (Chunk N-1) to 70s (Chunk N):
+    //    - Must fetch ONLY Chunk N-1 + MessageIndex N-1 with exact sizes (never >1 MiB read-ahead)
+    //    - Must serve Chunk N + MessageIndex N from LRU with 0 extra fetches!
+    recordedFetches.length = 0;
+    const lookbackMessages: MessageEvent[] = [];
+    for await (const item of source.messageIterator({
+      topics: mockTopicSelection("/cam/front"),
+      start: fromNanoSec(45_000_000_000n),
+      end: fromNanoSec(70_000_000_000n),
+      consumptionType: "full",
+    })) {
+      if (item.type === "message-event") {
+        lookbackMessages.push(item.msgEvent);
+      }
+    }
+
+    expect(lookbackMessages.map((m) => (m.message as { data: string }).data.slice(0, 3))).toEqual([
+      "t45",
+      "t70",
+    ]);
+    expect(recordedFetches).toHaveLength(2);
+    expect(recordedFetches[0]!.length).toBeLessThan(8 * 1024);
+    expect(recordedFetches[1]!.length).toBeLessThan(400 * 1024);
+
+    await source.terminate();
   });
 });

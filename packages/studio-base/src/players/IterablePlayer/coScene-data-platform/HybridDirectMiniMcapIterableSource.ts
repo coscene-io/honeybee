@@ -46,9 +46,11 @@ const log = Logger.getLogger(__filename);
 const INIT_READ_AHEAD_BYTES = 4 * 1024;
 const PLAYBACK_READ_AHEAD_MIN_BYTES = 1 * 1024 * 1024; // 1 MiB
 const PLAYBACK_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
-// Bounded LRU cache of recent completed Range windows (~4-5 chunks on typical 3 MiB/chunk
-// .mini.mcap files) so MessageIndex -> Chunk reads, multi-topic backfills, and nearby seeks reuse
-// downloaded bytes without extra Range fetches.
+// Bounded LRU budget (in addition to the active streaming window) for recently completed Range
+// windows (~4-5 exact chunks or ~2 full 8 MiB forward read-ahead windows on typical 3 MiB/chunk
+// .mini.mcap files). Paired with exact MessageIndex ranges and exact backfill/bounded-lookback
+// reads so multi-topic backfills, cross-chunk keyframe lookbacks, and nearby seeks reuse completed
+// bytes without redundant Range fetches.
 const MINI_READABLE_MAX_CACHED_BYTES = 16 * 1024 * 1024; // 16 MiB
 
 function collectMessageIndexRanges(
@@ -812,7 +814,10 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       );
     }
 
-    const miniMcapSource = new McapIndexedIterableSource(miniReader);
+    const miniMcapSource = new McapIndexedIterableSource(miniReader, {
+      exactBackfillReads: true,
+      exactBoundedRangeReads: true,
+    });
     const miniSource = new DeserializingIterableSource(miniMcapSource);
     const miniInit = await miniSource.initialize();
     this.#miniSource = miniSource;

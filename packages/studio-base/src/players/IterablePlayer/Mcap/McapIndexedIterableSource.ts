@@ -27,7 +27,26 @@ const log = Logger.getLogger(__filename);
 export type McapIndexedReadOptions = {
   abortSignal?: AbortSignal;
   readAheadBytes?: number;
+  maxReadAheadBytes?: number;
 };
+
+export type McapIndexedIterableSourceOptions = {
+  /**
+   * When true, reverse `getBackfillMessages` reads pass `maxReadAheadBytes: 0` (exact chunk/index
+   * fetches) instead of stretching misses to the underlying readable's forward read-ahead window.
+   * Only enable when the underlying readable caches recently completed windows (e.g. an LRU cache)
+   * so multi-topic backfills do not evict and re-download the same chunk once per topic.
+   */
+  exactBackfillReads?: boolean;
+  /**
+   * When true, bounded `messageIterator` calls (`consumptionType === "full"` with an explicit
+   * `end`, such as keyframe lookbacks) cap `maxReadAheadBytes` to avoid oversized forward
+   * read-ahead past the requested range or re-downloading chunks already cached in the LRU.
+   */
+  exactBoundedRangeReads?: boolean;
+};
+
+const MAX_EXACT_BOUNDED_LOOKBACK_CHUNKS = 3;
 
 function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
@@ -46,6 +65,8 @@ function isAbortError(error: unknown): boolean {
 
 export class McapIndexedIterableSource implements ISerializedIterableSource {
   #reader: McapIndexedReader<McapIndexedReadOptions>;
+  #exactBackfillReads: boolean;
+  #exactBoundedRangeReads: boolean;
   #channelInfoById = new Map<
     number,
     {
@@ -54,14 +75,18 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
       schemaName: string | undefined;
     }
   >();
-  #channelIdsByTopic = new Map<string, number[]>();
   #start?: Time;
   #end?: Time;
 
   public readonly sourceType = "serialized";
 
-  public constructor(reader: McapIndexedReader<McapIndexedReadOptions>) {
+  public constructor(
+    reader: McapIndexedReader<McapIndexedReadOptions>,
+    options?: McapIndexedIterableSourceOptions,
+  ) {
     this.#reader = reader;
+    this.#exactBackfillReads = options?.exactBackfillReads ?? false;
+    this.#exactBoundedRangeReads = options?.exactBoundedRangeReads ?? false;
   }
 
   public async initialize(): Promise<Initalization> {
@@ -83,7 +108,6 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     const publishersByTopic = new Map<string, Set<string>>();
 
     this.#channelInfoById.clear();
-    this.#channelIdsByTopic.clear();
 
     for (const channel of this.#reader.channelsById.values()) {
       const schema = this.#reader.schemasById.get(channel.schemaId);
@@ -111,12 +135,6 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
         parsedChannel,
         schemaName: schema?.name,
       });
-      let topicChannelIds = this.#channelIdsByTopic.get(channel.topic);
-      if (topicChannelIds == undefined) {
-        topicChannelIds = [];
-        this.#channelIdsByTopic.set(channel.topic, topicChannelIds);
-      }
-      topicChannelIds.push(channel.id);
 
       let topic = topicsByName.get(channel.topic);
       if (!topic) {
@@ -180,13 +198,21 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     }
 
     const topicNames = Array.from(topics.keys());
+    const startNs = toNanoSec(start);
+    const endNs = toNanoSec(end);
+    const maxReadAheadBytes =
+      this.#exactBoundedRangeReads && args.consumptionType === "full" && args.end != undefined
+        ? this.#computeBoundedRangeMaxReadAheadBytes(startNs, endNs, topics)
+        : undefined;
     const readOptions: McapIndexedReadOptions | undefined =
-      abortSignal != undefined ? { abortSignal } : undefined;
+      abortSignal != undefined || maxReadAheadBytes != undefined
+        ? { abortSignal, maxReadAheadBytes }
+        : undefined;
 
     try {
       for await (const message of this.#reader.readMessages({
-        startTime: toNanoSec(start),
-        endTime: toNanoSec(end),
+        startTime: startNs,
+        endTime: endNs,
         topics: topicNames,
         validateCrcs: false,
         readOptions,
@@ -247,17 +273,20 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     }
 
     const targetTimeNs = toNanoSec(time);
-    const readOptions: McapIndexedReadOptions = {
-      abortSignal,
-      // Reverse backfill seeks only need the target chunk(s) and their message indexes; avoid
-      // stretching misses into multi-MiB forward read-ahead that gets discarded on seeks.
-      readAheadBytes: 0,
-    };
+    const readOptions: McapIndexedReadOptions | undefined =
+      abortSignal != undefined || this.#exactBackfillReads
+        ? {
+            abortSignal,
+            // When opt-in exact backfill is enabled (paired with an LRU-backed readable), keep
+            // reverse seeks to exact chunk/index fetches rather than stretching into forward
+            // multi-MiB read-ahead that is discarded on rapid scrubs.
+            maxReadAheadBytes: this.#exactBackfillReads ? 0 : undefined,
+          }
+        : undefined;
 
-    const orderedTopics = this.#orderBackfillTopics(topics.keys(), targetTimeNs);
     const messages: MessageEvent<Uint8Array>[] = [];
     try {
-      for (const topic of orderedTopics) {
+      for (const topic of topics.keys()) {
         if (isAborted(abortSignal)) {
           return [];
         }
@@ -306,64 +335,61 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     return messages;
   }
 
-  /**
-   * Orders backfill topics so channels with earlier `messageIndexOffsets` in the latest chunk
-   * overlapping `targetTimeNs` run first. When multiple topics share that chunk, the first read
-   * covers the widest `[offset, messageIndexEnd)` suffix so later topics hit the cached window.
-   */
-  #orderBackfillTopics(topics: Iterable<string>, targetTimeNs: bigint): string[] {
-    const topicList = Array.from(topics);
-    if (topicList.length <= 1) {
-      return topicList;
-    }
-
-    let targetChunk: McapTypes.TypedMcapRecords["ChunkIndex"] | undefined;
-    for (let i = this.#reader.chunkIndexes.length - 1; i >= 0; i--) {
-      const chunk = this.#reader.chunkIndexes[i]!;
-      if (chunk.messageStartTime <= targetTimeNs) {
-        targetChunk = chunk;
-        break;
+  #computeBoundedRangeMaxReadAheadBytes(
+    startNs: bigint,
+    endNs: bigint,
+    topics: MessageIteratorArgs["topics"],
+  ): number {
+    const relevantChannels = new Set<number>();
+    for (const channel of this.#reader.channelsById.values()) {
+      if (topics.has(channel.topic)) {
+        relevantChannels.add(channel.id);
       }
     }
-    if (targetChunk == undefined) {
-      return topicList;
-    }
 
-    const offsetByTopic = new Map<string, bigint>();
-    for (const topic of topicList) {
-      const channelIds = this.#channelIdsByTopic.get(topic);
-      if (channelIds == undefined) {
+    let matchingChunkCount = 0;
+    let minStartOffset: bigint | undefined;
+    let maxEndOffset: bigint | undefined;
+
+    for (const chunk of this.#reader.chunkIndexes) {
+      if (chunk.messageStartTime > endNs || chunk.messageEndTime < startNs) {
         continue;
       }
-      let minOffset: bigint | undefined;
-      for (const channelId of channelIds) {
-        const offset = targetChunk.messageIndexOffsets.get(channelId);
-        if (offset != undefined && (minOffset == undefined || offset < minOffset)) {
-          minOffset = offset;
+      if (chunk.messageIndexOffsets.size > 0 && relevantChannels.size > 0) {
+        let hasRelevantChannel = false;
+        for (const channelId of relevantChannels) {
+          if (chunk.messageIndexOffsets.has(channelId)) {
+            hasRelevantChannel = true;
+            break;
+          }
+        }
+        if (!hasRelevantChannel) {
+          continue;
         }
       }
-      if (minOffset != undefined) {
-        offsetByTopic.set(topic, minOffset);
+
+      matchingChunkCount += 1;
+      const chunkStart = chunk.chunkStartOffset;
+      const chunkEnd = chunk.chunkStartOffset + chunk.chunkLength + chunk.messageIndexLength;
+      if (minStartOffset == undefined || chunkStart < minStartOffset) {
+        minStartOffset = chunkStart;
       }
-    }
-    if (offsetByTopic.size <= 1) {
-      return topicList;
+      if (maxEndOffset == undefined || chunkEnd > maxEndOffset) {
+        maxEndOffset = chunkEnd;
+      }
     }
 
-    topicList.sort((a, b) => {
-      const offsetA = offsetByTopic.get(a);
-      const offsetB = offsetByTopic.get(b);
-      if (offsetA == undefined && offsetB == undefined) {
-        return 0;
-      }
-      if (offsetA == undefined) {
-        return 1;
-      }
-      if (offsetB == undefined) {
-        return -1;
-      }
-      return offsetA < offsetB ? -1 : offsetA > offsetB ? 1 : 0;
-    });
-    return topicList;
+    if (
+      matchingChunkCount <= MAX_EXACT_BOUNDED_LOOKBACK_CHUNKS ||
+      minStartOffset == undefined ||
+      maxEndOffset == undefined
+    ) {
+      return 0;
+    }
+
+    const spanBytes = maxEndOffset - minStartOffset;
+    return spanBytes >= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number.MAX_SAFE_INTEGER
+      : Number(spanBytes);
   }
 }
