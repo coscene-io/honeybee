@@ -11,6 +11,7 @@ import { McapChunkBuilder, McapRecordBuilder, McapWriter } from "@mcap/core";
 import { TempBuffer } from "@foxglove/mcap-support";
 import { fromNanoSec } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
+import { BufferedIterableSource } from "@foxglove/studio-base/players/IterablePlayer/BufferedIterableSource";
 import {
   IIterableSource,
   Initalization,
@@ -2799,5 +2800,324 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     });
     expect((await noVideoSource.initialize()).hasCompressedVideoTopic).toBe(false);
     await noVideoSource.terminate();
+  });
+
+  it("cancels in-flight mini.mcap Range fetches on pure-mini and mixed mini+raw getBackfillMessages abort", async () => {
+    const miniBytes = await buildIndexedMcap(
+      [
+        {
+          topic: "/cam/h264",
+          messages: [
+            { timeNs: 1_000_000_000n, text: "m1".padEnd(3000, ".") },
+            { timeNs: 5_000_000_000n, text: "m5".padEnd(3000, ".") },
+          ],
+        },
+      ],
+      { chunkSize: 2048 },
+    );
+    const rawBytes = await buildIndexedMcap([
+      {
+        topic: "/lidar/points",
+        messages: [{ timeNs: 5_000_000_000n, text: "raw-lidar-5" }],
+      },
+    ]);
+
+    let stallMiniReads = false;
+    const stalledMiniSignals: AbortSignal[] = [];
+    let onMiniStall: (() => void) | undefined;
+
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const bytes = url === miniUrl ? miniBytes : rawBytes;
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+
+      if (url === miniUrl && stallMiniReads) {
+        const signal = init?.signal as AbortSignal | undefined;
+        if (signal != undefined) {
+          stalledMiniSignals.push(signal);
+        }
+        onMiniStall?.();
+        return await new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("signal is aborted without reason", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }
+
+      const slice = bytes.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${bytes.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      } as Response;
+    });
+
+    let rawBackfillSignal: AbortSignal | undefined;
+    let stallRawBackfill = false;
+    let onRawBackfillEntered: (() => void) | undefined;
+    const fakeFallback = makeFakeRawFallbackSource({
+      backfillMessages: [
+        {
+          topic: "/lidar/points",
+          receiveTime: fromNanoSec(5_000_000_000n),
+          message: { data: "raw-lidar-5" },
+          sizeInBytes: 16,
+          schemaName: "std_msgs/msg/String",
+        },
+      ],
+    });
+    fakeFallback.getBackfillMessages.mockImplementation(
+      async (args: { abortSignal?: AbortSignal }) => {
+        rawBackfillSignal = args.abortSignal;
+        onRawBackfillEntered?.();
+        if (stallRawBackfill) {
+          return await new Promise<MessageEvent[]>((_resolve, reject) => {
+            args.abortSignal?.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("signal is aborted without reason", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        return [
+          {
+            topic: "/lidar/points",
+            receiveTime: fromNanoSec(5_000_000_000n),
+            message: { data: "raw-lidar-5" },
+            sizeInBytes: 16,
+            schemaName: "std_msgs/msg/String",
+          },
+        ];
+      },
+    );
+
+    const source = new HybridDirectMiniMcapIterableSource({
+      miniFile: { url: miniUrl, sizeBytes: miniBytes.byteLength, displayName: "mini.mcap" },
+      pairedRawFile: { url: rawUrl, sizeBytes: rawBytes.byteLength, displayName: "raw.mcap" },
+      createRawFallbackSource: () => fakeFallback.source,
+    });
+    await source.initialize();
+
+    // 1. Pure-mini backfill abort cancels in-flight Range fetch immediately and returns [].
+    stallMiniReads = true;
+    const firstMiniStalled = new Promise<void>((resolve) => {
+      onMiniStall = resolve;
+    });
+    const pureMiniAbort = new AbortController();
+    const pureMiniPromise = source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264"),
+      time: fromNanoSec(5_000_000_000n),
+      abortSignal: pureMiniAbort.signal,
+    });
+    await firstMiniStalled;
+    expect(stalledMiniSignals).toHaveLength(1);
+    expect(stalledMiniSignals[0]?.aborted).toBe(false);
+
+    pureMiniAbort.abort();
+    await expect(pureMiniPromise).resolves.toEqual([]);
+    expect(stalledMiniSignals[0]?.aborted).toBe(true);
+
+    // 2. Mixed mini+raw backfill abort cancels BOTH mini Range fetch and raw fallback signal.
+    stallRawBackfill = true;
+    const secondMiniStalled = new Promise<void>((resolve) => {
+      onMiniStall = resolve;
+    });
+    const rawEntered = new Promise<void>((resolve) => {
+      onRawBackfillEntered = resolve;
+    });
+    const mixedAbort = new AbortController();
+    const mixedPromise = source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264", "/lidar/points"),
+      time: fromNanoSec(5_000_000_000n),
+      abortSignal: mixedAbort.signal,
+    });
+    await Promise.all([secondMiniStalled, rawEntered]);
+    expect(stalledMiniSignals).toHaveLength(2);
+    expect(stalledMiniSignals[1]?.aborted).toBe(false);
+    expect(rawBackfillSignal?.aborted).toBe(false);
+
+    mixedAbort.abort();
+    await expect(mixedPromise).resolves.toEqual([]);
+    expect(stalledMiniSignals[1]?.aborted).toBe(true);
+    expect(rawBackfillSignal?.aborted).toBe(true);
+
+    // 3. Subsequent replacement seek succeeds cleanly on both mini and raw topics.
+    stallMiniReads = false;
+    stallRawBackfill = false;
+    const recovered = await source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264", "/lidar/points"),
+      time: fromNanoSec(5_000_000_000n),
+    });
+    expect(recovered.map((m) => m.topic).sort()).toEqual(["/cam/h264", "/lidar/points"]);
+    await source.terminate();
+  });
+
+  it("aborts in-flight mini.mcap read-ahead via BufferedIterableSource.stopProducer() and resolves rapid consecutive seeks without MessageIndex read-ahead thrashing", async () => {
+    // Build a >1 MiB multi-chunk .mini.mcap (5 chunks at 1s, 25s, 45s, 70s, 95s, ~260 KiB each)
+    // so HybridDirectMiniMcapIterableSource configures >1 MiB playback read-ahead.
+    const chunkPayloadSize = 260 * 1024;
+    const miniBytes = await buildIndexedMcap(
+      [
+        {
+          topic: "/cam/front",
+          messages: [
+            { timeNs: 1_000_000_000n, text: "t01".padEnd(chunkPayloadSize, "a") },
+            { timeNs: 25_000_000_000n, text: "t25".padEnd(chunkPayloadSize, "b") },
+            { timeNs: 45_000_000_000n, text: "t45".padEnd(chunkPayloadSize, "c") },
+            { timeNs: 70_000_000_000n, text: "t70".padEnd(chunkPayloadSize, "d") },
+            { timeNs: 95_000_000_000n, text: "t95".padEnd(chunkPayloadSize, "e") },
+          ],
+        },
+      ],
+      { chunkSize: 200 * 1024 },
+    );
+    expect(miniBytes.byteLength).toBeGreaterThan(1024 * 1024);
+
+    type RecordedFetch = {
+      start: number;
+      end: number;
+      length: number;
+      signal: AbortSignal | undefined;
+    };
+    const recordedFetches: RecordedFetch[] = [];
+    let stallPredicate: ((start: number, length: number) => boolean) | undefined;
+
+    global.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const length = end - start + 1;
+      const signal = init?.signal as AbortSignal | undefined;
+      recordedFetches.push({ start, end, length, signal });
+
+      if (stallPredicate?.(start, length) === true) {
+        return await new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("signal is aborted without reason", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }
+
+      const slice = miniBytes.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${miniBytes.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      } as Response;
+    });
+
+    const hybrid = new HybridDirectMiniMcapIterableSource({
+      miniFile: {
+        url: miniUrl,
+        sizeBytes: miniBytes.byteLength,
+        displayName: "bench-5chunks.mini.mcap",
+      },
+    });
+    const buffered = new BufferedIterableSource(hybrid);
+    await buffered.initialize();
+
+    // Part A: Background producer stalls mid-chunk -> stopProducer() cancels its fetch immediately.
+    recordedFetches.length = 0;
+    stallPredicate = (_start, length) => length > 64 * 1024;
+    const producerIter = buffered.messageIterator({
+      topics: mockTopicSelection("/cam/front"),
+      start: fromNanoSec(25_000_000_000n),
+    });
+    for (let i = 0; i < 20 && !recordedFetches.some((f) => f.length > 64 * 1024); i++) {
+      await Promise.resolve();
+    }
+    const stalledProducerFetch = recordedFetches.find((f) => f.length > 64 * 1024);
+    expect(stalledProducerFetch).toBeDefined();
+    expect(stalledProducerFetch?.signal?.aborted).toBe(false);
+
+    // Every MessageIndex read before the stalled chunk MUST have been tiny (exact MessageIndex
+    // size, NEVER stretched to >1 MiB playback read-ahead!).
+    const indexFetchesBeforeProducer = recordedFetches.filter((f) => f !== stalledProducerFetch);
+    expect(indexFetchesBeforeProducer.length).toBeGreaterThan(0);
+    for (const idxFetch of indexFetchesBeforeProducer) {
+      expect(idxFetch.length).toBeLessThan(8 * 1024);
+      expect(idxFetch.signal?.aborted).toBe(false);
+    }
+
+    await buffered.stopProducer();
+    expect(stalledProducerFetch?.signal?.aborted).toBe(true);
+    await producerIter.return?.();
+
+    // Part B: Rapid consecutive seeks (25s -> 45s -> 70s -> 95s) where prior seeks stall on their
+    // chunk fetches; aborting each superseded seek immediately aborts its Range request and lets
+    // the final 95s seek resolve promptly without waiting on prior reads.
+    recordedFetches.length = 0;
+    const rapidSeekTimes = [25_000_000_000n, 45_000_000_000n, 70_000_000_000n];
+    const priorPromises: Promise<MessageEvent[]>[] = [];
+    for (const targetNs of rapidSeekTimes) {
+      const seekAbort = new AbortController();
+      stallPredicate = (_start, length) => length > 64 * 1024;
+      const beforeCount = recordedFetches.length;
+      const promise = hybrid.getBackfillMessages({
+        topics: mockTopicSelection("/cam/front"),
+        time: fromNanoSec(targetNs),
+        abortSignal: seekAbort.signal,
+      });
+      for (
+        let i = 0;
+        i < 20 && !recordedFetches.slice(beforeCount).some((f) => f.length > 64 * 1024);
+        i++
+      ) {
+        await Promise.resolve();
+      }
+      const chunkFetch = recordedFetches.slice(beforeCount).find((f) => f.length > 64 * 1024);
+      expect(chunkFetch).toBeDefined();
+      expect(chunkFetch?.signal?.aborted).toBe(false);
+      // Backfill chunk fetches must be exact chunk size (<400 KiB), NOT stretched to >1 MiB!
+      expect(chunkFetch!.length).toBeLessThan(400 * 1024);
+
+      seekAbort.abort();
+      priorPromises.push(promise);
+      await expect(promise).resolves.toEqual([]);
+      expect(chunkFetch?.signal?.aborted).toBe(true);
+    }
+    await Promise.all(priorPromises);
+
+    // Final 95s seek runs un-stalled and resolves cleanly with exact MessageIndex + exact Chunk.
+    const beforeFinalCount = recordedFetches.length;
+    stallPredicate = undefined;
+    const finalBackfill = await hybrid.getBackfillMessages({
+      topics: mockTopicSelection("/cam/front"),
+      time: fromNanoSec(95_000_000_000n),
+    });
+    expect(finalBackfill).toHaveLength(1);
+    expect(finalBackfill[0]?.receiveTime).toEqual(fromNanoSec(95_000_000_000n));
+    expect((finalBackfill[0]?.message as { data: string }).data.startsWith("t95")).toBe(true);
+
+    const finalFetches = recordedFetches.slice(beforeFinalCount);
+    // Exactly 2 Range requests: 1 tiny MessageIndex (<8 KiB) + 1 exact Chunk (<400 KiB), 0 aborts!
+    expect(finalFetches).toHaveLength(2);
+    expect(finalFetches[0]!.length).toBeLessThan(8 * 1024);
+    expect(finalFetches[1]!.length).toBeLessThan(400 * 1024);
+    expect(finalFetches.every((f) => f.signal?.aborted === false)).toBe(true);
+
+    await buffered.terminate();
   });
 });

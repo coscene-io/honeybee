@@ -24,8 +24,28 @@ import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 
 const log = Logger.getLogger(__filename);
 
+export type McapIndexedReadOptions = {
+  abortSignal?: AbortSignal;
+  readAheadBytes?: number;
+};
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError") ||
+    (typeof error === "object" &&
+      error != undefined &&
+      "name" in error &&
+      error.name === "AbortError")
+  );
+}
+
 export class McapIndexedIterableSource implements ISerializedIterableSource {
-  #reader: McapIndexedReader;
+  #reader: McapIndexedReader<McapIndexedReadOptions>;
   #channelInfoById = new Map<
     number,
     {
@@ -34,12 +54,13 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
       schemaName: string | undefined;
     }
   >();
+  #channelIdsByTopic = new Map<string, number[]>();
   #start?: Time;
   #end?: Time;
 
   public readonly sourceType = "serialized";
 
-  public constructor(reader: McapIndexedReader) {
+  public constructor(reader: McapIndexedReader<McapIndexedReadOptions>) {
     this.#reader = reader;
   }
 
@@ -60,6 +81,9 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     const datatypes: RosDatatypes = new Map();
     const problems: PlayerProblem[] = [];
     const publishersByTopic = new Map<string, Set<string>>();
+
+    this.#channelInfoById.clear();
+    this.#channelIdsByTopic.clear();
 
     for (const channel of this.#reader.channelsById.values()) {
       const schema = this.#reader.schemasById.get(channel.schemaId);
@@ -87,6 +111,12 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
         parsedChannel,
         schemaName: schema?.name,
       });
+      let topicChannelIds = this.#channelIdsByTopic.get(channel.topic);
+      if (topicChannelIds == undefined) {
+        topicChannelIds = [];
+        this.#channelIdsByTopic.set(channel.topic, topicChannelIds);
+      }
+      topicChannelIds.push(channel.id);
 
       let topic = topicsByName.get(channel.topic);
       if (!topic) {
@@ -143,92 +173,197 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     const topics = args.topics;
     const start = args.start ?? this.#start;
     const end = args.end ?? this.#end;
+    const abortSignal = args.abortSignal;
 
-    if (topics.size === 0 || !start || !end) {
+    if (isAborted(abortSignal) || topics.size === 0 || !start || !end) {
       return;
     }
 
     const topicNames = Array.from(topics.keys());
+    const readOptions: McapIndexedReadOptions | undefined =
+      abortSignal != undefined ? { abortSignal } : undefined;
 
-    for await (const message of this.#reader.readMessages({
-      startTime: toNanoSec(start),
-      endTime: toNanoSec(end),
-      topics: topicNames,
-      validateCrcs: false,
-    })) {
-      const channelInfo = this.#channelInfoById.get(message.channelId);
-      if (!channelInfo) {
-        yield {
-          type: "problem",
-          connectionId: message.channelId,
-          problem: {
-            message: `Received message on channel ${message.channelId} without prior channel info`,
-            severity: "error",
-          },
-        };
-        continue;
+    try {
+      for await (const message of this.#reader.readMessages({
+        startTime: toNanoSec(start),
+        endTime: toNanoSec(end),
+        topics: topicNames,
+        validateCrcs: false,
+        readOptions,
+      })) {
+        if (isAborted(abortSignal)) {
+          return;
+        }
+        const channelInfo = this.#channelInfoById.get(message.channelId);
+        if (!channelInfo) {
+          yield {
+            type: "problem",
+            connectionId: message.channelId,
+            problem: {
+              message: `Received message on channel ${message.channelId} without prior channel info`,
+              severity: "error",
+            },
+          };
+          continue;
+        }
+        try {
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic: channelInfo.channel.topic,
+              receiveTime: fromNanoSec(message.logTime),
+              publishTime: fromNanoSec(message.publishTime),
+              message: message.data,
+              sizeInBytes: message.data.byteLength,
+              schemaName: channelInfo.schemaName ?? "",
+            },
+          };
+        } catch (error) {
+          yield {
+            type: "problem",
+            connectionId: message.channelId,
+            problem: {
+              message: `Error decoding message on ${channelInfo.channel.topic}`,
+              error,
+              severity: "error",
+            },
+          };
+        }
       }
-      try {
-        yield {
-          type: "message-event",
-          msgEvent: {
-            topic: channelInfo.channel.topic,
-            receiveTime: fromNanoSec(message.logTime),
-            publishTime: fromNanoSec(message.publishTime),
-            message: message.data,
-            sizeInBytes: message.data.byteLength,
-            schemaName: channelInfo.schemaName ?? "",
-          },
-        };
-      } catch (error) {
-        yield {
-          type: "problem",
-          connectionId: message.channelId,
-          problem: {
-            message: `Error decoding message on ${channelInfo.channel.topic}`,
-            error,
-            severity: "error",
-          },
-        };
+    } catch (error) {
+      if (isAborted(abortSignal) && isAbortError(error)) {
+        return;
       }
+      throw error;
     }
   }
 
   public async getBackfillMessages(
     args: GetBackfillMessagesArgs,
   ): Promise<MessageEvent<Uint8Array>[]> {
-    const { topics, time } = args;
+    const { topics, time, abortSignal } = args;
+    if (isAborted(abortSignal) || topics.size === 0) {
+      return [];
+    }
 
+    const targetTimeNs = toNanoSec(time);
+    const readOptions: McapIndexedReadOptions = {
+      abortSignal,
+      // Reverse backfill seeks only need the target chunk(s) and their message indexes; avoid
+      // stretching misses into multi-MiB forward read-ahead that gets discarded on seeks.
+      readAheadBytes: 0,
+    };
+
+    const orderedTopics = this.#orderBackfillTopics(topics.keys(), targetTimeNs);
     const messages: MessageEvent<Uint8Array>[] = [];
-    for (const topic of topics.keys()) {
-      // NOTE: An iterator is made for each topic to get the latest message on that topic.
-      // An single iterator for all the topics could result in iterating through many
-      // irrelevant messages to get to an older message on a topic.
-      for await (const message of this.#reader.readMessages({
-        endTime: toNanoSec(time),
-        topics: [topic],
-        reverse: true,
-        validateCrcs: false,
-      })) {
-        const channelInfo = this.#channelInfoById.get(message.channelId);
-        if (!channelInfo) {
-          log.error(`Missing channel info for channel: ${message.channelId} on topic: ${topic}`);
-          continue;
+    try {
+      for (const topic of orderedTopics) {
+        if (isAborted(abortSignal)) {
+          return [];
         }
+        // NOTE: An iterator is made for each topic to get the latest message on that topic.
+        // A single iterator for all the topics could result in iterating through many
+        // irrelevant messages to get to an older message on a topic.
+        for await (const message of this.#reader.readMessages({
+          endTime: targetTimeNs,
+          topics: [topic],
+          reverse: true,
+          validateCrcs: false,
+          readOptions,
+        })) {
+          if (isAborted(abortSignal)) {
+            return [];
+          }
+          const channelInfo = this.#channelInfoById.get(message.channelId);
+          if (!channelInfo) {
+            log.error(`Missing channel info for channel: ${message.channelId} on topic: ${topic}`);
+            continue;
+          }
 
-        messages.push({
-          topic: channelInfo.channel.topic,
-          receiveTime: fromNanoSec(message.logTime),
-          publishTime: fromNanoSec(message.publishTime),
-          message: message.data,
-          sizeInBytes: message.data.byteLength,
-          schemaName: channelInfo.schemaName ?? "",
-        });
+          messages.push({
+            topic: channelInfo.channel.topic,
+            receiveTime: fromNanoSec(message.logTime),
+            publishTime: fromNanoSec(message.publishTime),
+            message: message.data,
+            sizeInBytes: message.data.byteLength,
+            schemaName: channelInfo.schemaName ?? "",
+          });
 
-        break;
+          break;
+        }
       }
+    } catch (error) {
+      if (isAborted(abortSignal) && isAbortError(error)) {
+        return [];
+      }
+      throw error;
+    }
+
+    if (isAborted(abortSignal)) {
+      return [];
     }
     messages.sort((a, b) => compare(a.receiveTime, b.receiveTime));
     return messages;
+  }
+
+  /**
+   * Orders backfill topics so channels with earlier `messageIndexOffsets` in the latest chunk
+   * overlapping `targetTimeNs` run first. When multiple topics share that chunk, the first read
+   * covers the widest `[offset, messageIndexEnd)` suffix so later topics hit the cached window.
+   */
+  #orderBackfillTopics(topics: Iterable<string>, targetTimeNs: bigint): string[] {
+    const topicList = Array.from(topics);
+    if (topicList.length <= 1) {
+      return topicList;
+    }
+
+    let targetChunk: McapTypes.TypedMcapRecords["ChunkIndex"] | undefined;
+    for (let i = this.#reader.chunkIndexes.length - 1; i >= 0; i--) {
+      const chunk = this.#reader.chunkIndexes[i]!;
+      if (chunk.messageStartTime <= targetTimeNs) {
+        targetChunk = chunk;
+        break;
+      }
+    }
+    if (targetChunk == undefined) {
+      return topicList;
+    }
+
+    const offsetByTopic = new Map<string, bigint>();
+    for (const topic of topicList) {
+      const channelIds = this.#channelIdsByTopic.get(topic);
+      if (channelIds == undefined) {
+        continue;
+      }
+      let minOffset: bigint | undefined;
+      for (const channelId of channelIds) {
+        const offset = targetChunk.messageIndexOffsets.get(channelId);
+        if (offset != undefined && (minOffset == undefined || offset < minOffset)) {
+          minOffset = offset;
+        }
+      }
+      if (minOffset != undefined) {
+        offsetByTopic.set(topic, minOffset);
+      }
+    }
+    if (offsetByTopic.size <= 1) {
+      return topicList;
+    }
+
+    topicList.sort((a, b) => {
+      const offsetA = offsetByTopic.get(a);
+      const offsetB = offsetByTopic.get(b);
+      if (offsetA == undefined && offsetB == undefined) {
+        return 0;
+      }
+      if (offsetA == undefined) {
+        return 1;
+      }
+      if (offsetB == undefined) {
+        return -1;
+      }
+      return offsetA < offsetB ? -1 : offsetA > offsetB ? 1 : 0;
+    });
+    return topicList;
   }
 }
