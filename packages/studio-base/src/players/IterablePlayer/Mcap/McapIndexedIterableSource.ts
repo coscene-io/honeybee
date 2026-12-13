@@ -26,8 +26,8 @@ const log = Logger.getLogger(__filename);
 
 export type McapIndexedReadOptions = {
   abortSignal?: AbortSignal;
-  readAheadBytes?: number;
   maxReadAheadBytes?: number;
+  readAheadEndOffset?: bigint;
 };
 
 export type McapIndexedIterableSourceOptions = {
@@ -40,13 +40,11 @@ export type McapIndexedIterableSourceOptions = {
   exactBackfillReads?: boolean;
   /**
    * When true, bounded `messageIterator` calls (`consumptionType === "full"` with an explicit
-   * `end`, such as keyframe lookbacks) cap `maxReadAheadBytes` to avoid oversized forward
-   * read-ahead past the requested range or re-downloading chunks already cached in the LRU.
+   * `end`, such as keyframe lookbacks) pass `readAheadEndOffset` set to the exact end of the last
+   * matching chunk/index so cold multi-chunk ranges coalesce without overshooting past `end`.
    */
   exactBoundedRangeReads?: boolean;
 };
-
-const MAX_EXACT_BOUNDED_LOOKBACK_CHUNKS = 3;
 
 function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
@@ -200,13 +198,13 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     const topicNames = Array.from(topics.keys());
     const startNs = toNanoSec(start);
     const endNs = toNanoSec(end);
-    const maxReadAheadBytes =
+    const readAheadEndOffset =
       this.#exactBoundedRangeReads && args.consumptionType === "full" && args.end != undefined
-        ? this.#computeBoundedRangeMaxReadAheadBytes(startNs, endNs, topics)
+        ? this.#computeBoundedRangeEndOffset(startNs, endNs, topics)
         : undefined;
     const readOptions: McapIndexedReadOptions | undefined =
-      abortSignal != undefined || maxReadAheadBytes != undefined
-        ? { abortSignal, maxReadAheadBytes }
+      abortSignal != undefined || readAheadEndOffset != undefined
+        ? { abortSignal, readAheadEndOffset }
         : undefined;
 
     try {
@@ -335,11 +333,11 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     return messages;
   }
 
-  #computeBoundedRangeMaxReadAheadBytes(
+  #computeBoundedRangeEndOffset(
     startNs: bigint,
     endNs: bigint,
     topics: MessageIteratorArgs["topics"],
-  ): number {
+  ): bigint | undefined {
     const relevantChannels = new Set<number>();
     for (const channel of this.#reader.channelsById.values()) {
       if (topics.has(channel.topic)) {
@@ -347,8 +345,6 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
       }
     }
 
-    let matchingChunkCount = 0;
-    let minStartOffset: bigint | undefined;
     let maxEndOffset: bigint | undefined;
 
     for (const chunk of this.#reader.chunkIndexes) {
@@ -368,28 +364,27 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
         }
       }
 
-      matchingChunkCount += 1;
-      const chunkStart = chunk.chunkStartOffset;
-      const chunkEnd = chunk.chunkStartOffset + chunk.chunkLength + chunk.messageIndexLength;
-      if (minStartOffset == undefined || chunkStart < minStartOffset) {
-        minStartOffset = chunkStart;
+      let chunkEnd = chunk.chunkStartOffset + chunk.chunkLength;
+      if (chunk.messageIndexLength > 0n && chunk.messageIndexOffsets.size > 0) {
+        let minMsgIndexOffset: bigint | undefined;
+        for (const offset of chunk.messageIndexOffsets.values()) {
+          if (minMsgIndexOffset == undefined || offset < minMsgIndexOffset) {
+            minMsgIndexOffset = offset;
+          }
+        }
+        if (minMsgIndexOffset != undefined) {
+          const msgIndexEnd = minMsgIndexOffset + chunk.messageIndexLength;
+          if (msgIndexEnd > chunkEnd) {
+            chunkEnd = msgIndexEnd;
+          }
+        }
       }
+
       if (maxEndOffset == undefined || chunkEnd > maxEndOffset) {
         maxEndOffset = chunkEnd;
       }
     }
 
-    if (
-      matchingChunkCount <= MAX_EXACT_BOUNDED_LOOKBACK_CHUNKS ||
-      minStartOffset == undefined ||
-      maxEndOffset == undefined
-    ) {
-      return 0;
-    }
-
-    const spanBytes = maxEndOffset - minStartOffset;
-    return spanBytes >= BigInt(Number.MAX_SAFE_INTEGER)
-      ? Number.MAX_SAFE_INTEGER
-      : Number(spanBytes);
+    return maxEndOffset;
   }
 }

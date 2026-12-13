@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import * as Comlink from "@coscene-io/comlink";
-import { McapChunkBuilder, McapRecordBuilder, McapWriter } from "@mcap/core";
+import { McapChunkBuilder, McapIndexedReader, McapRecordBuilder, McapWriter } from "@mcap/core";
 
 import { TempBuffer } from "@foxglove/mcap-support";
 import { fromNanoSec } from "@foxglove/rostime";
@@ -3102,7 +3102,9 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       }),
     );
     const lookbackFetch = await waitForChunkFetchAfter(lookbackStart);
-    expect(lookbackFetch.length).toBeLessThan(400 * 1024);
+    // Bounded 2-chunk lookback (1s..25s) coalesces chunks 0..1 via readAheadEndOffset (<700 KiB),
+    // staying strictly bounded instead of reading ahead through the rest of the >1 MiB file.
+    expect(lookbackFetch.length).toBeLessThan(700 * 1024);
 
     const seek45Abort = new AbortController();
     const seek45Start = recordedFetches.length;
@@ -3245,5 +3247,135 @@ describe("HybridDirectMiniMcapIterableSource", () => {
     expect(recordedFetches[1]!.length).toBeLessThan(400 * 1024);
 
     await source.terminate();
+  });
+
+  it("coalesces cold 3-chunk bounded ranges and never overshoots past the bounded end offset on >3-chunk ranges", async () => {
+    // 6 chunks (~260 KiB each, total ~1.56 MiB > 1 MiB playback read-ahead).
+    const chunkPayloadSize = 260 * 1024;
+    const miniBytes = await buildIndexedMcap(
+      [
+        {
+          topic: "/cam/front",
+          messages: [
+            { timeNs: 1_000_000_000n, text: "t01".padEnd(chunkPayloadSize, "a") },
+            { timeNs: 15_000_000_000n, text: "t15".padEnd(chunkPayloadSize, "b") },
+            { timeNs: 30_000_000_000n, text: "t30".padEnd(chunkPayloadSize, "c") },
+            { timeNs: 45_000_000_000n, text: "t45".padEnd(chunkPayloadSize, "d") },
+            { timeNs: 60_000_000_000n, text: "t60".padEnd(chunkPayloadSize, "e") },
+            { timeNs: 75_000_000_000n, text: "t75".padEnd(chunkPayloadSize, "f") },
+          ],
+        },
+      ],
+      { chunkSize: 200 * 1024 },
+    );
+    expect(miniBytes.byteLength).toBeGreaterThan(1024 * 1024);
+
+    // Inspect exact chunk boundaries from the MCAP index so we can assert exact byte bounds.
+    const indexReader = await McapIndexedReader.Initialize({
+      readable: {
+        size: async () => BigInt(miniBytes.byteLength),
+        read: async (offset, size) =>
+          miniBytes.subarray(Number(offset), Number(offset) + Number(size)),
+      },
+    });
+    expect(indexReader.chunkIndexes).toHaveLength(6);
+    const chunkEndOffset = (chunkIdx: number): number => {
+      const chunk = indexReader.chunkIndexes[chunkIdx]!;
+      let minIdxOffset = chunk.chunkStartOffset + chunk.chunkLength;
+      for (const off of chunk.messageIndexOffsets.values()) {
+        if (off < minIdxOffset) {
+          minIdxOffset = off;
+        }
+      }
+      return Number(minIdxOffset + chunk.messageIndexLength);
+    };
+
+    const recordedFetches: Array<{ start: number; end: number; length: number }> = [];
+    global.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      recordedFetches.push({ start, end, length: end - start + 1 });
+      const slice = miniBytes.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${miniBytes.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      } as Response;
+    });
+
+    // Part 1: Cold 3-chunk bounded range (1s..30s = chunks 0..2) must coalesce into ONE chunk
+    // Range request (2 total requests: 1 tiny MessageIndex 0 + 1 coalesced 3-chunk window), NOT 6!
+    const sourceA = new HybridDirectMiniMcapIterableSource({
+      miniFile: {
+        url: miniUrl,
+        sizeBytes: miniBytes.byteLength,
+        displayName: "bounded-3chunks.mini.mcap",
+      },
+    });
+    await sourceA.initialize();
+
+    recordedFetches.length = 0;
+    const msgs3: MessageEvent[] = [];
+    for await (const item of sourceA.messageIterator({
+      topics: mockTopicSelection("/cam/front"),
+      start: fromNanoSec(1_000_000_000n),
+      end: fromNanoSec(30_000_000_000n),
+      consumptionType: "full",
+    })) {
+      if (item.type === "message-event") {
+        msgs3.push(item.msgEvent);
+      }
+    }
+    expect(msgs3.map((m) => (m.message as { data: string }).data.slice(0, 3))).toEqual([
+      "t01",
+      "t15",
+      "t30",
+    ]);
+    expect(recordedFetches).toHaveLength(2);
+    expect(recordedFetches[0]!.length).toBeLessThan(8 * 1024);
+    expect(recordedFetches[1]!.end).toBe(chunkEndOffset(2) - 1);
+    await sourceA.terminate();
+
+    // Part 2: Bounded >3-chunk range (1s..45s = 4 chunks out of 6) must NEVER overshoot past
+    // chunk 3's end offset (0 bytes read from chunks 4 or 5).
+    const sourceB = new HybridDirectMiniMcapIterableSource({
+      miniFile: {
+        url: miniUrl,
+        sizeBytes: miniBytes.byteLength,
+        displayName: "bounded-4chunks.mini.mcap",
+      },
+    });
+    await sourceB.initialize();
+
+    recordedFetches.length = 0;
+    const msgs4: MessageEvent[] = [];
+    for await (const item of sourceB.messageIterator({
+      topics: mockTopicSelection("/cam/front"),
+      start: fromNanoSec(1_000_000_000n),
+      end: fromNanoSec(45_000_000_000n),
+      consumptionType: "full",
+    })) {
+      if (item.type === "message-event") {
+        msgs4.push(item.msgEvent);
+      }
+    }
+    expect(msgs4.map((m) => (m.message as { data: string }).data.slice(0, 3))).toEqual([
+      "t01",
+      "t15",
+      "t30",
+      "t45",
+    ]);
+    const chunk3End = chunkEndOffset(3);
+    expect(recordedFetches.length).toBeGreaterThan(0);
+    for (const req of recordedFetches) {
+      expect(req.end).toBeLessThan(chunk3End);
+    }
+    await sourceB.terminate();
   });
 });

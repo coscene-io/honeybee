@@ -26,8 +26,9 @@ import race from "race-as-promised";
 //       an unwaited in-flight #active window; if #active still has active waiters, mark it as
 //       superseded so it stays alive only until its remaining waiters resolve/abort, then abort
 //       immediately. Start a new range request sized by exact ranges (setExactReadRanges) or
-//       max(size, effectiveReadAhead) clamped to file end, resolve as soon as `size` bytes arrive,
-//       and continue streaming the rest of the window in the background.
+//       max(size, effectiveReadAhead) clamped to file end, options.readAheadEndOffset, and any
+//       already-cached LRU windows ahead of the required bytes; resolve as soon as `size` bytes
+//       arrive, and continue streaming the rest of the window in the background.
 //
 // Memory cost is bounded by the active window (max(size, readAheadBytes)) plus maxCachedBytes
 // (default 0) plus any temporarily superseded fetches still serving active waiters.
@@ -102,15 +103,16 @@ export type CoalescingReadOptions = {
    */
   abortSignal?: AbortSignal;
   /**
-   * Optional per-read override for read-ahead bytes on a cache miss (e.g., `0` for exact-size
-   * reverse backfill reads).
-   */
-  readAheadBytes?: number;
-  /**
    * Optional upper bound on read-ahead bytes for this cache miss (never increases beyond the
-   * configured read-ahead window; e.g., `0` or the overlapping chunk span for bounded lookbacks).
+   * configured read-ahead window; e.g. `0` for exact-size reverse backfill reads).
    */
   maxReadAheadBytes?: number;
+  /**
+   * Optional exclusive file byte offset beyond which forward read-ahead should not extend
+   * (e.g. the end of the last chunk+MessageIndex overlapping a bounded range read). Never
+   * shrinks a fetch below the caller's requested `[offset, offset + size)`.
+   */
+  readAheadEndOffset?: bigint;
 };
 
 export type CoalescingRemoteReadableOptions = {
@@ -359,6 +361,11 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
     return offset + size <= range.end ? range : undefined;
   }
 
+  #isExactReadRange(offset: bigint, end: bigint): boolean {
+    const size = end - offset;
+    return size > 0n && this.#findExactReadRange(offset, size) != undefined;
+  }
+
   #computeFetchRange(
     offset: bigint,
     size: bigint,
@@ -374,20 +381,58 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       return { fetchOffset: offset, fetchSize: size };
     }
 
-    let effectiveReadAhead =
-      options?.readAheadBytes != undefined && Number.isFinite(options.readAheadBytes)
-        ? BigInt(Math.max(0, Math.floor(options.readAheadBytes)))
-        : this.#readAhead;
+    let effectiveReadAhead = this.#readAhead;
     if (options?.maxReadAheadBytes != undefined && Number.isFinite(options.maxReadAheadBytes)) {
       const cap = BigInt(Math.max(0, Math.floor(options.maxReadAheadBytes)));
       if (cap < effectiveReadAhead) {
         effectiveReadAhead = cap;
       }
     }
+
+    const requiredEnd = offset + size;
     const requested = size > effectiveReadAhead ? size : effectiveReadAhead;
-    const remaining = fileSize - offset;
-    const fetchSize = requested < remaining ? requested : remaining;
-    return { fetchOffset: offset, fetchSize };
+    let desiredEnd = offset + requested;
+    if (desiredEnd > fileSize) {
+      desiredEnd = fileSize;
+    }
+
+    // Clamp forward read-ahead to the caller's bounded range end (never below requiredEnd).
+    if (options?.readAheadEndOffset != undefined && options.readAheadEndOffset < desiredEnd) {
+      desiredEnd =
+        options.readAheadEndOffset > requiredEnd ? options.readAheadEndOffset : requiredEnd;
+    }
+
+    // Clamp forward read-ahead before any already-cached non-index window starting inside
+    // [requiredEnd, desiredEnd) so lookbacks/seeks never re-download cached chunks.
+    if (desiredEnd > requiredEnd && this.#completedWindows.length > 0) {
+      for (const win of this.#completedWindows) {
+        if (
+          win.offset >= requiredEnd &&
+          win.offset < desiredEnd &&
+          !this.#isExactReadRange(win.offset, win.end)
+        ) {
+          desiredEnd = win.offset;
+        }
+      }
+
+      // Trim any trailing suffix of [requiredEnd, desiredEnd) already present in the completed
+      // window LRU (such as a chunk's trailing MessageIndex right before a cached chunk).
+      let trimmed = true;
+      while (trimmed && desiredEnd > requiredEnd) {
+        trimmed = false;
+        for (const win of this.#completedWindows) {
+          if (win.offset < desiredEnd && win.end >= desiredEnd) {
+            const nextEnd = win.offset > requiredEnd ? win.offset : requiredEnd;
+            if (nextEnd < desiredEnd) {
+              desiredEnd = nextEnd;
+              trimmed = true;
+            }
+          }
+        }
+      }
+    }
+
+    return { fetchOffset: offset, fetchSize: desiredEnd - offset };
   }
 
   #findCompletedWindow(offset: bigint, size: bigint): CompletedWindow | undefined {

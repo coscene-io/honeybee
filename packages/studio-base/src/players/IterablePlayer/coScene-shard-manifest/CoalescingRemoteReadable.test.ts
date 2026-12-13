@@ -900,7 +900,7 @@ describe("CoalescingRemoteReadable", () => {
     }
   });
 
-  it("supports per-read readAheadBytes overrides, exact MessageIndex ranges, and bounded LRU window caching", async () => {
+  it("supports per-read maxReadAheadBytes caps, exact MessageIndex ranges, and bounded LRU window caching", async () => {
     const originalFetch = global.fetch;
     const fileData = new Uint8Array(4096);
     for (let i = 0; i < fileData.byteLength; i++) {
@@ -947,38 +947,38 @@ describe("CoalescingRemoteReadable", () => {
       expect(idxSuffix).toEqual(fileData.subarray(544, 576));
       expect(requestedRanges).toEqual(["bytes=512-575"]);
 
-      // 2. Immediately reading Chunk 0 ([0..512)) with readAheadBytes: 0 (backfill) fetches only
+      // 2. Immediately reading Chunk 0 ([0..512)) with maxReadAheadBytes: 0 (backfill) fetches only
       //    Chunk 0 and retains MessageIndex 0 in the completed LRU cache.
-      const chunk0 = await readable.read(0n, 512n, { readAheadBytes: 0 });
+      const chunk0 = await readable.read(0n, 512n, { maxReadAheadBytes: 0 });
       expect(chunk0).toEqual(fileData.subarray(0, 512));
       expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511"]);
 
       // 3. Another topic reading the full MessageIndex 0 ([512..576)) and Chunk 0 ([0..512)) hits
       //    the cache with 0 extra HTTP requests.
-      await expect(readable.read(512n, 64n, { readAheadBytes: 0 })).resolves.toEqual(
+      await expect(readable.read(512n, 64n, { maxReadAheadBytes: 0 })).resolves.toEqual(
         fileData.subarray(512, 576),
       );
-      await expect(readable.read(0n, 512n, { readAheadBytes: 0 })).resolves.toEqual(
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
         fileData.subarray(0, 512),
       );
       expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511"]);
 
-      // 4. Reading Chunk 1 ([576..1088)) with readAheadBytes: 0 fetches exact bytes and keeps
+      // 4. Reading Chunk 1 ([576..1088)) with maxReadAheadBytes: 0 fetches exact bytes and keeps
       //    Chunk 0 (512 B) + MessageIndex 0 (64 B) within the 1024 B budget.
-      await expect(readable.read(576n, 512n, { readAheadBytes: 0 })).resolves.toEqual(
+      await expect(readable.read(576n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
         fileData.subarray(576, 1088),
       );
       expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511", "bytes=576-1087"]);
 
       // Chunk 0 is still cached (0 extra requests).
-      await expect(readable.read(0n, 512n, { readAheadBytes: 0 })).resolves.toEqual(
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
         fileData.subarray(0, 512),
       );
       expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511", "bytes=576-1087"]);
 
       // 5. clearCache() drops cached windows so subsequent reads re-fetch.
       readable.clearCache();
-      await expect(readable.read(0n, 512n, { readAheadBytes: 0 })).resolves.toEqual(
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
         fileData.subarray(0, 512),
       );
       expect(requestedRanges).toHaveLength(4);
@@ -987,89 +987,101 @@ describe("CoalescingRemoteReadable", () => {
     }
   });
 
-  it("serves completed LRU hits immediately without waiting on an unfinished overlapping active window", async () => {
+  it("clamps forward read-ahead to readAheadEndOffset and before cached LRU windows, and serves LRU hits over unfinished overlapping active windows", async () => {
     const originalFetch = global.fetch;
     const fileData = new Uint8Array(512);
     for (let i = 0; i < fileData.byteLength; i++) {
       fileData[i] = i & 0xff;
     }
-    const secondChunkGate = deferred<Uint8Array>();
-    const fetchSignals: AbortSignal[] = [];
+    const overlapTailGate = deferred<Uint8Array>();
+    const requestedRanges: string[] = [];
 
     global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
       const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
       const match = /^bytes=(\d+)-(\d+)$/.exec(range);
       const start = Number(match?.[1] ?? 0);
       const end = Number(match?.[2] ?? 0);
-      const signal = init?.signal as AbortSignal | undefined;
-      if (signal != undefined) {
-        fetchSignals.push(signal);
-      }
 
-      // First fetch [100..199] completes immediately (gets cached into LRU on next miss).
-      if (start === 100 && end === 199) {
-        const slice = fileData.subarray(100, 200);
+      // Large explicit overlapping read [0..199] streams only [0..49] and stalls before byte 200.
+      if (start === 0 && end === 199) {
         return {
           ok: true,
           status: 206,
-          headers: new Headers({ "content-range": `bytes 100-199/${fileData.byteLength}` }),
-          arrayBuffer: async () =>
-            slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+          headers: new Headers({ "content-range": `bytes 0-199/${fileData.byteLength}` }),
+          body: {
+            getReader: () => {
+              let step = 0;
+              return {
+                cancel: jest.fn().mockResolvedValue(undefined),
+                read: async () => {
+                  if (step === 0) {
+                    step = 1;
+                    return { done: false, value: fileData.subarray(0, 50) };
+                  }
+                  if (step === 1) {
+                    step = 2;
+                    const value = await overlapTailGate.promise;
+                    return { done: false, value };
+                  }
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          },
         };
       }
 
-      // Second fetch [0..199] streams only [0..49] and then stalls before reaching byte 200.
+      const slice = fileData.subarray(start, end + 1);
       return {
         ok: true,
         status: 206,
         headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
-        body: {
-          getReader: () => {
-            let step = 0;
-            return {
-              cancel: jest.fn().mockResolvedValue(undefined),
-              read: async () => {
-                if (step === 0) {
-                  step = 1;
-                  return { done: false, value: fileData.subarray(0, 50) };
-                }
-                if (step === 1) {
-                  step = 2;
-                  const value = await secondChunkGate.promise;
-                  return { done: false, value };
-                }
-                return { done: true, value: undefined };
-              },
-            };
-          },
-        },
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
       };
     }) as jest.MockedFunction<typeof fetch>;
 
     try {
       const readable = new CoalescingRemoteReadable(
         "https://example.com/mini.mcap",
-        200,
+        256,
         fileData.byteLength,
         undefined,
         { maxCachedBytes: 256 },
       );
 
-      // 1. Cache [100..200) via exact backfill read.
+      // 1. readAheadEndOffset clamps forward read-ahead without shrinking below offset + size.
+      await expect(readable.read(300n, 40n, { readAheadEndOffset: 380n })).resolves.toEqual(
+        fileData.subarray(300, 340),
+      );
+      expect(requestedRanges).toEqual(["bytes=300-379"]);
+
+      // readAheadEndOffset below offset + size still fetches the caller's full required [400..450).
+      await expect(readable.read(400n, 50n, { readAheadEndOffset: 420n })).resolves.toEqual(
+        fileData.subarray(400, 450),
+      );
+      expect(requestedRanges).toEqual(["bytes=300-379", "bytes=400-449"]);
+
+      // 2. Cache [100..200) via exact backfill read, then read [0..50) with 256-byte read-ahead:
+      //    read-ahead MUST stop at offset 100 (right before cached [100..200))!
       await expect(readable.read(100n, 100n, { maxReadAheadBytes: 0 })).resolves.toEqual(
         fileData.subarray(100, 200),
       );
-
-      // 2. Read [0..50) with 200-byte read-ahead: moves [100..200) into completed LRU and leaves
-      //    [0..200) active & unfinished at bytesDownloaded=50.
       await expect(readable.read(0n, 50n)).resolves.toEqual(fileData.subarray(0, 50));
+      expect(requestedRanges.at(-1)).toBe("bytes=0-99");
 
-      // 3. Reading [100..200) MUST resolve immediately from the completed LRU instead of waiting on
-      //    the unfinished active fetch [0..200) (secondChunkGate is still unresolved!).
+      // 3. Even if an unfinished active fetch explicitly spans [0..200) (stalled at byte 50),
+      //    a concurrent read of [100..200) MUST still hit the completed LRU immediately!
+      const overlappingFullRead = readable.read(0n, 200n);
+      await Promise.resolve();
+      await Promise.resolve();
       await expect(readable.read(100n, 100n)).resolves.toEqual(fileData.subarray(100, 200));
-      expect(fetchSignals).toHaveLength(2);
+
+      overlapTailGate.resolve(fileData.subarray(50, 200));
+      await expect(overlappingFullRead).resolves.toEqual(fileData.subarray(0, 200));
     } finally {
-      secondChunkGate.resolve(fileData.subarray(50, 200));
+      overlapTailGate.resolve(fileData.subarray(50, 200));
       global.fetch = originalFetch;
     }
   });
