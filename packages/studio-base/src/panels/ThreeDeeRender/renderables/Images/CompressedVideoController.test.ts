@@ -972,10 +972,15 @@ describe("awaited video tick scheduling", () => {
     const { controller, renderer, display } = setup();
     renderer.stopped = true;
     const keyframe = frame(1_000_000_000, "key");
-    void controller.enqueueVideoFrames([keyframe]);
+    const observedEnd = frame(120_000_000_000);
+    // Observe the continuous GOP covering 1s..120s before payload eviction.
+    void controller.enqueueVideoFrames([keyframe, observedEnd]);
     await flush();
     // Simulate payload eviction while retaining the real cache's independently stored keyframe index.
     jest.spyOn(VideoGopCache.prototype, "framesForReceiveTime").mockReturnValue(undefined);
+    jest
+      .spyOn(VideoGopCache.prototype, "seekAndReturnFramesForReceiveTime")
+      .mockReturnValue(undefined);
     renderer.currentTime = 120_000_000_000n;
     const target = frame(Number(renderer.currentTime));
     const request = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
@@ -996,6 +1001,128 @@ describe("awaited video tick scheduling", () => {
       start: keyframe.receiveTime,
       end: target.receiveTime,
     });
+    expect(display.mock.calls[0]![0]).toEqual([keyframe, target]);
+    controller.dispose();
+  });
+
+  it("jumps directly to knownKeyframe in 1 range read when seek targetTime falls between frames after an evicted GOP", async () => {
+    const { controller, renderer, display } = setup();
+    renderer.stopped = true;
+    const keyframe = frame(1_000_000_000, "key");
+    const observedEnd = frame(120_000_000_000);
+    // Observe the continuous GOP covering 1s..120.000s before payload eviction.
+    void controller.enqueueVideoFrames([keyframe, observedEnd]);
+    await flush();
+    jest.spyOn(VideoGopCache.prototype, "framesForReceiveTime").mockReturnValue(undefined);
+    jest
+      .spyOn(VideoGopCache.prototype, "seekAndReturnFramesForReceiveTime")
+      .mockReturnValue(undefined);
+
+    // Seek to 120.015s (15ms after the last observed frame), while backfill delivers the 120.000s delta.
+    const seekTargetNs = 120_015_000_000n;
+    renderer.currentTime = seekTargetNs;
+    const request = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
+      (args) => {
+        void args.onNewRangeIterator(
+          (async function* () {
+            yield [keyframe, observedEnd];
+          })(),
+        );
+        return jest.fn();
+      },
+    );
+    renderer.subscribeMessageRange = request;
+    controller.handleSeek();
+    void controller.enqueueVideoFrames([observedEnd]);
+    await flush();
+    await flush();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0].timeRange).toEqual({
+      start: keyframe.receiveTime,
+      end: fromNanoSec(seekTargetNs),
+    });
+    expect(display.mock.calls[0]![0]).toEqual([keyframe, observedEnd]);
+    controller.dispose();
+  });
+
+  it("tries short lookback windows before a stale distant keyframe on unseen forward seeks (70s -> 95s)", async () => {
+    const { controller, renderer, display } = setup();
+    renderer.stopped = true;
+    // Visit 70s (keyframe at 69.5s, delta at 70s) so 69.5s is recorded with coverage ending at 70s.
+    void controller.enqueueVideoFrames([frame(69_500_000_000, "key"), frame(70_000_000_000)]);
+    await flush();
+
+    // Seek forward across an unseen 25s region to 95s.
+    renderer.currentTime = 95_000_000_000n;
+    const key93_5 = frame(93_500_000_000, "key");
+    const target95 = frame(95_000_000_000);
+    const request = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
+      (args) => {
+        // First 1s window [94s..95s] has only delta; second 2s window [93s..94s] has keyframe.
+        const slice = request.mock.calls.length === 1 ? [target95] : [key93_5];
+        void args.onNewRangeIterator(
+          (async function* () {
+            yield slice;
+          })(),
+        );
+        return jest.fn();
+      },
+    );
+    renderer.subscribeMessageRange = request;
+    controller.handleSeek();
+    await flush();
+    await flush();
+
+    // Must probe [94s..95s] then [93s..94s], NEVER downloading [69.5s..95s]!
+    expect(request.mock.calls.map(([args]) => args.timeRange)).toEqual([
+      { start: fromNanoSec(94_000_000_000n), end: fromNanoSec(95_000_000_000n) },
+      { start: fromNanoSec(93_000_000_000n), end: fromNanoSec(94_000_000_000n) },
+    ]);
+    expect(display).toHaveBeenCalledTimes(1);
+    expect(display.mock.calls[0]![0]).toEqual([key93_5, target95]);
+    controller.dispose();
+  });
+
+  it("still falls back to an unverified >60s knownKeyframe after shorter windows find no keyframe", async () => {
+    const { controller, renderer, display } = setup();
+    renderer.stopped = true;
+    const keyframe = frame(1_000_000_000, "key");
+    void controller.enqueueVideoFrames([keyframe]);
+    await flush();
+
+    renderer.currentTime = 120_000_000_000n;
+    const target = frame(120_000_000_000);
+    const request = jest.fn<ReturnType<SubscribeMessageRange>, Parameters<SubscribeMessageRange>>(
+      (args) => {
+        const startNs = toNanoSec(args.timeRange!.start);
+        const slice =
+          startNs === 1_000_000_000n ? [keyframe] : startNs === 119_000_000_000n ? [target] : [];
+        void args.onNewRangeIterator(
+          (async function* () {
+            yield slice;
+          })(),
+        );
+        return jest.fn();
+      },
+    );
+    renderer.subscribeMessageRange = request;
+    controller.handleSeek();
+    for (let i = 0; i < 12; i++) {
+      await flush();
+    }
+
+    // Short windows [119s..60s] run first, followed by fallback to knownKeyframe at 1s.
+    expect(request.mock.calls.map(([args]) => toNanoSec(args.timeRange!.start))).toEqual([
+      119_000_000_000n,
+      118_000_000_000n,
+      115_000_000_000n,
+      110_000_000_000n,
+      100_000_000_000n,
+      80_000_000_000n,
+      60_000_000_000n,
+      1_000_000_000n,
+    ]);
+    expect(display).toHaveBeenCalledTimes(1);
     expect(display.mock.calls[0]![0]).toEqual([keyframe, target]);
     controller.dispose();
   });
@@ -1038,8 +1165,14 @@ describe("awaited video tick scheduling", () => {
       const { controller, renderer, display } = setup();
       try {
         renderer.stopped = true;
-        void controller.enqueueVideoFrames([frame(1_000_000_000, "key")]);
+        // Observe the full 1s..600s GOP then simulate payload eviction so the wide known-keyframe
+        // read [1s..600s] is attempted first and its failure exercises fallback to [599s..600s].
+        void controller.enqueueVideoFrames([frame(1_000_000_000, "key"), frame(600_000_000_000)]);
         await flush();
+        jest.spyOn(VideoGopCache.prototype, "framesForReceiveTime").mockReturnValue(undefined);
+        jest
+          .spyOn(VideoGopCache.prototype, "seekAndReturnFramesForReceiveTime")
+          .mockReturnValue(undefined);
         renderer.currentTime = 600_000_000_000n;
         const frames = [frame(599_000_000_000, "key"), frame(600_000_000_000)];
         const request = jest.fn<

@@ -9,15 +9,7 @@
 
 import { NalFlags, scanNalFast } from "@foxglove/den/video";
 import Logger from "@foxglove/log";
-import {
-  type Time,
-  clampTime,
-  compare,
-  fromNanoSec,
-  fromSec,
-  subtract,
-  toNanoSec,
-} from "@foxglove/rostime";
+import { type Time, clampTime, compare, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import {
@@ -26,6 +18,7 @@ import {
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/WorkerImageDecoder";
 import {
   VideoGopCache,
+  buildVideoLookbackStarts,
   computeVideoGopCacheMaxBytes,
   parseVideoFrameInfo,
   sameVideoFrameMessage,
@@ -66,7 +59,6 @@ import {
 
 const log = Logger.getLogger(__filename);
 
-const LOOKBACK_WINDOWS_SEC = [1, 2, 5, 10, 20, 40, 60] as const;
 const LOOKBACK_RANGE_RETRY_DELAYS_MS = [50, 250, 1000] as const;
 const LOOKBACK_RANGE_READ_TIMEOUT_MS = 5_000;
 const MAX_KNOWN_FRAMES = 512;
@@ -2758,17 +2750,19 @@ export class TopicVideoTrack {
 
       let frames: MessageEvent[] | undefined;
       const targetBackfill = normalizedBackfill.at(-1);
-      if (
+      const validBackfillTarget =
         targetBackfill != undefined &&
         toNanoSec(targetBackfill.receiveTime) <= targetNs &&
         lookupFrameInfo(targetBackfill) != undefined
-      ) {
+          ? targetBackfill
+          : undefined;
+      if (validBackfillTarget != undefined) {
         const cached = this.cache.seekAndReturnFramesForReceiveTime(
           this.topic,
-          targetBackfill.receiveTime,
+          validBackfillTarget.receiveTime,
         );
         const cachedTarget = cached?.at(-1);
-        if (cachedTarget != undefined && sameVideoFrameMessage(cachedTarget, targetBackfill)) {
+        if (cachedTarget != undefined && sameVideoFrameMessage(cachedTarget, validBackfillTarget)) {
           playbackPerformanceMetrics.recordGopCacheLookup("hit");
           frames = cached;
           this.cache.addFrames(normalizedBackfill, lookupFrameInfo);
@@ -2798,7 +2792,11 @@ export class TopicVideoTrack {
         needsLookback &&
         (this.requestCoalescedRange != undefined || this.subscribeMessageRange != undefined)
       ) {
-        frames = await this.lookbackFrames(generation, targetTime);
+        frames = await this.lookbackFrames(
+          generation,
+          targetTime,
+          validBackfillTarget?.receiveTime,
+        );
       }
 
       if (
@@ -3130,6 +3128,7 @@ export class TopicVideoTrack {
   private async lookbackFrames(
     generation: number,
     targetTime: Time,
+    coverageTargetTime: Time = targetTime,
   ): Promise<MessageEvent[] | undefined> {
     const metricsSeekId = playbackPerformanceMetrics.captureActiveSeek();
     const finishMetricsTask = playbackPerformanceMetrics.beginVisualTask();
@@ -3138,10 +3137,14 @@ export class TopicVideoTrack {
     try {
       const startTime = fromNanoSec(this.startTimeNs?.() ?? 0n);
       const knownKeyframe = this.cache.nearestKeyframeReceiveTimeAtOrBefore(this.topic, targetTime);
-      const starts = [
-        ...(knownKeyframe != undefined ? [knownKeyframe] : []),
-        ...LOOKBACK_WINDOWS_SEC.map((seconds) => subtract(targetTime, fromSec(seconds))),
-      ];
+      const knownKeyframeCoversTarget =
+        knownKeyframe != undefined &&
+        this.cache.isKeyframeKnownToCover(this.topic, knownKeyframe, coverageTargetTime);
+      const starts = buildVideoLookbackStarts({
+        targetTime,
+        knownKeyframe,
+        knownKeyframeCoversTarget,
+      });
       let collected: MessageEvent[] = [];
       let coveredStart: Time | undefined;
       const parsedLookback = new Map<MessageEvent, PreParsedVideoFrameInfo>();
