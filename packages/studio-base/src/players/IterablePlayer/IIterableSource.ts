@@ -116,8 +116,6 @@ export type IteratorResult<MessageType = unknown> =
        * to display only a single problem from each connection to avoid overwhelming the user.
        */
       connectionId: number;
-      /** Optional topic name associated with this problem when known by the source. */
-      topic?: string;
       problem: PlayerProblem;
     }
   | {
@@ -194,7 +192,7 @@ export interface IIterableSource<MessageType = unknown> {
   /**
    * Initialize the source.
    */
-  initialize(abortSignal?: AbortSignal): Promise<Initalization>;
+  initialize(): Promise<Initalization>;
 
   /**
    * Instantiate an IMessageIterator for the source.
@@ -260,25 +258,12 @@ export type PersistentCacheSourceInitializeArgs = {
   maxCacheSize?: number;
 };
 
-export type HybridDirectMiniMcapFileArg = {
-  url: string;
-  sizeBytes: number;
-  displayName: string;
-};
-
-export type HybridDirectMiniMcapInitializeArgs = {
-  miniFile: HybridDirectMiniMcapFileArg;
-  pairedRawFile?: HybridDirectMiniMcapFileArg;
-  rawSummaryTimeoutMs?: number;
-};
-
 export type IterableSourceInitializeArgs = {
   file?: File;
   url?: string;
   files?: File[];
   params?: Record<string, string | undefined>;
   requestWindow?: Time;
-  hybridDirectMiniMcap?: HybridDirectMiniMcapInitializeArgs;
 
   api?: {
     baseUrl: string;

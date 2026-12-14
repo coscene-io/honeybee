@@ -166,8 +166,6 @@ export type PlayerProblem = {
   message: string;
   // Serializable translation metadata is resolved by the UI, including for worker problems.
   messageKey?: keyof typeof import("@foxglove/studio-base/i18n/en/error").error;
-  /** Optional topic name associated with this problem when known by the source. */
-  topic?: string;
   error?: Error;
   tip?: React.ReactNode;
   tipKey?: keyof typeof import("@foxglove/studio-base/i18n/en/error").error;

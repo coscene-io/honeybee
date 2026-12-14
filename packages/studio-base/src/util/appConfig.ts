@@ -59,7 +59,6 @@ declare global {
       COORDINATOR_URL?: string;
       S3_REGION?: string;
       OBJECT_STORAGE_BASE_URL?: string;
-      DIRECT_MINI_MCAP_ENABLED?: boolean;
     };
     buildTime?: string;
     cosConfigRemoteHostname?: string;
@@ -128,8 +127,6 @@ export function getAppConfig(): NonNullable<Window["cosConfig"]> {
     OBJECT_STORAGE_BASE_URL:
       cosConfig.OBJECT_STORAGE_BASE_URL ??
       (process.env.NODE_ENV === "development" ? DEFAULT_DEV_OBJECT_STORAGE_BASE_URL : undefined),
-
-    DIRECT_MINI_MCAP_ENABLED: cosConfig.DIRECT_MINI_MCAP_ENABLED ?? false,
   };
 
   if (

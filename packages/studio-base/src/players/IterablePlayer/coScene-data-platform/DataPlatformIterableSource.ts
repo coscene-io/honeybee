@@ -55,22 +55,10 @@ type DataPlatformIterableSourceOptions = {
   api: DataPlatformInterableSourceConsoleApi;
   params: DataPlatformSourceParameters;
   requestWindow?: Time;
-  onBackfillProblem?: (
-    problem: PlayerProblem,
-    topic: string | undefined,
-    requestedTopics: readonly string[],
-    abortSignal?: AbortSignal,
-  ) => void;
 };
 
 export class DataPlatformIterableSource implements IIterableSource {
   readonly #consoleApi: DataPlatformInterableSourceConsoleApi;
-  readonly #onBackfillProblem?: (
-    problem: PlayerProblem,
-    topic: string | undefined,
-    requestedTopics: readonly string[],
-    abortSignal?: AbortSignal,
-  ) => void;
 
   #knownTopicNames: string[] = [];
   #params: DataPlatformSourceParameters;
@@ -90,18 +78,14 @@ export class DataPlatformIterableSource implements IIterableSource {
 
   public constructor(options: DataPlatformIterableSourceOptions) {
     this.#consoleApi = options.api;
-    this.#onBackfillProblem = options.onBackfillProblem;
     this.#params = options.params;
 
     this.#requestWindow = options.requestWindow ?? getRequestWindowDefaultTime();
   }
 
-  public async initialize(abortSignal?: AbortSignal): Promise<Initalization> {
+  public async initialize(): Promise<Initalization> {
     // get topics
-    const originalTopics =
-      abortSignal != undefined
-        ? await this.#consoleApi.topics(this.#params.key, { abortSignal })
-        : await this.#consoleApi.topics(this.#params.key);
+    const originalTopics = await this.#consoleApi.topics(this.#params.key);
 
     const rawTopics = originalTopics.metaData;
 
@@ -135,7 +119,7 @@ export class DataPlatformIterableSource implements IIterableSource {
         messageFrequency,
       } = rawTopic;
       if (schema == undefined) {
-        problems.push({ message: `Missing schema for ${topic}`, severity: "error", topic });
+        problems.push({ message: `Missing schema for ${topic}`, severity: "error" });
         continue;
       }
 
@@ -172,7 +156,6 @@ export class DataPlatformIterableSource implements IIterableSource {
         problems.push({
           message: `Failed to parse schema for topic ${topic}`,
           severity: "error",
-          topic,
           error: err,
         });
       }
@@ -416,15 +399,12 @@ export class DataPlatformIterableSource implements IIterableSource {
         }
 
         if (message.type === "problem") {
-          const requestedTopics = Array.from(topics.keys());
           log.warn(`Problem during backfill: ${message.problem.message}`, {
             severity: message.problem.severity,
             tip: message.problem.tip,
-            topic: message.topic,
-            topics: requestedTopics,
+            topics: Array.from(topics.keys()),
             time,
           });
-          this.#onBackfillProblem?.(message.problem, message.topic, requestedTopics, abortSignal);
         }
       }
     }

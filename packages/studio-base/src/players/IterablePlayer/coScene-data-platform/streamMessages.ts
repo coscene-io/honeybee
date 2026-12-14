@@ -246,7 +246,6 @@ export async function* streamMessages({
             results.push({
               type: "problem",
               connectionId,
-              topic: info.channel.topic,
               problem: {
                 severity: "error",
                 message: `Failed to deserialize message on topic ${

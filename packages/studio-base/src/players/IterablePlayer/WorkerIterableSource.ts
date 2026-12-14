@@ -29,12 +29,9 @@ Comlink.transferHandlers.set("abortsignal", abortSignalTransferHandler);
 
 const PREINITIALIZE_TIMEOUT_MS = 15_000;
 
-type WorkerInitCallbacks = Record<string, (...args: never[]) => unknown>;
-
 type ConstructorArgs = {
   initWorker: () => Worker;
   initArgs: IterableSourceInitializeArgs;
-  initCallbacks?: WorkerInitCallbacks;
 };
 
 export class WorkerIterableSource implements IDeserializedIterableSource {
@@ -56,8 +53,8 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
   }
 
   /** Initialize the worker now and reuse that exact source when its player installs a listener. */
-  public async preinitialize(timeoutMs = PREINITIALIZE_TIMEOUT_MS): Promise<Initalization> {
-    this.#preinitialized ??= this.#initialize(timeoutMs);
+  public async preinitialize(): Promise<Initalization> {
+    this.#preinitialized ??= this.#initialize(PREINITIALIZE_TIMEOUT_MS);
     return await this.#preinitialized;
   }
 
@@ -72,25 +69,14 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
 
     const { remote: initializeWorker, dispose } =
       ComlinkWrap<
-        (
-          args: IterableSourceInitializeArgs,
-          callbacks?: Comlink.Remote<WorkerInitCallbacks>,
-        ) => Comlink.Remote<WorkerIterableSourceWorker>
+        (args: IterableSourceInitializeArgs) => Comlink.Remote<WorkerIterableSourceWorker>
       >(worker);
 
     this.#disposeRemote = dispose;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const initializing = (async () => {
-        const sourceWorkerRemote =
-          this.#args.initCallbacks != undefined
-            ? await initializeWorker(
-                this.#args.initArgs,
-                Comlink.proxy(
-                  this.#args.initCallbacks,
-                ) as unknown as Comlink.Remote<WorkerInitCallbacks>,
-              )
-            : await initializeWorker(this.#args.initArgs);
+        const sourceWorkerRemote = await initializeWorker(this.#args.initArgs);
         if (lifecycleGeneration !== this.#lifecycleGeneration || this.#disposeRemote !== dispose) {
           throw new Error("WorkerIterableSource initialization was cancelled");
         }
