@@ -113,15 +113,18 @@ describe("stream responsiveness", () => {
     let produced = 0;
     let cutoff = 0;
     const emitted: (PropagationResult & { kind: "polygons" })[] = [];
+    const stopSoon = () => {
+      setTimeout(() => {
+        store.getState().stopPropagation();
+        // STOP writes every result accepted before it; nothing after.
+        cutoff = store.getState().stagedOperations.length;
+      }, 0);
+    };
     service.propagate = async function* (submitted) {
       for (let index = 1; index <= 100; index++) {
         if (index === 2) {
           // Asked for a second result: the first was accepted. A timer STOPs the hot stream.
-          setTimeout(() => {
-            store.getState().stopPropagation();
-            // STOP writes every result accepted before it; nothing after.
-            cutoff = store.getState().stagedOperations.length;
-          }, 0);
+          stopSoon();
         }
         produced++;
         const result = {
