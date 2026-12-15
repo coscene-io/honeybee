@@ -118,7 +118,7 @@ function ActiveLock({
               <Typography variant="caption" color="text.secondary">
                 {!stopping && propagation.processedFrames === 0
                   ? t("lockPreparing")
-                  : t("lockFollowing")}
+                  : t("lockHoldsStart")}
               </Typography>
               {stopping && propagation.error && (
                 <Typography variant="caption" color="error" role="alert">

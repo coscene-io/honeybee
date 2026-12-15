@@ -9,11 +9,9 @@ import * as _ from "lodash-es";
 import { v4 as uuidv4 } from "uuid";
 
 import { SegmentationError, segmentationText, segmentationErrorText } from "./errors";
-import { mergeFrameWindow } from "./frameWindows";
 import { maskObservation, maskOf, polygonObservation, polygonsOf } from "./maskGeometry";
-import { segmentationWindow } from "./segmentationWindow";
 import {
-  applySegmentationPatch,
+  applySegmentationPatches,
   cloneSegmentation,
   frameInstanceKey,
   propagationTargets,
@@ -28,9 +26,13 @@ import type {
   StagedOperation,
 } from "./types";
 
+/** Propagated results are written to the store at most this often (the rest wait, batched). */
+export const PUBLISH_INTERVAL_MS = 300;
+
 /**
- * Propagation runs for the store: streams inferred frames into staging (one undo step per run),
- * moves playback along with them, and stops on request or when the context changes.
+ * Propagation runs for the store: streams inferred frames into staging (one undo step per run)
+ * in batches, while the current frame stays on the seed, and stops on request or when the
+ * context changes.
  */
 export function createPropagationRunner(shared: StoreInternals): Pick<
   SegmentationStore,
@@ -39,7 +41,7 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
   /** After the store is disposed: cancel a running run on the server, abort its stream. */
   dispose: () => void;
 } {
-  const { service, get, set, isDisposed, rebuild, assertEditable, loadedFrames, document } = shared;
+  const { service, get, set, isDisposed, assertEditable, document } = shared;
   let propagationController: AbortController | undefined;
   type PropagationSession = {
     context: PropagationContext;
@@ -47,6 +49,8 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
     iteratorDone: boolean;
     stopRequested: boolean;
     cancelPending: boolean;
+    /** Writes the results received so far; they are kept when the run stops. */
+    publish?: () => void;
   };
   let propagationSession: PropagationSession | undefined;
   function acknowledgeStop(session: PropagationSession): void {
@@ -79,6 +83,8 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
     }
     session.stopRequested = true;
     session.cancelPending = true;
+    // What arrived before STOP stays, as it would have had each result been written at once.
+    session.publish?.();
     session.controller.abort();
     set({
       propagation: {
@@ -141,7 +147,7 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
       if (!sourceFrame || (!request.seeds && !source)) {
         throw new SegmentationError("errorSourceAnnotationNotLoaded");
       }
-      // Forward or backward from the seed, in the order results arrive and playback follows.
+      // Forward or backward from the seed, in the order results arrive.
       const targets = propagationTargets(initial.frames, sourceFrame, request.endTimeNs);
       const seeds = resolvePropagationSeeds(request, source);
       for (const seed of seeds) {
@@ -186,7 +192,6 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
       const targetIds = new Set(targets.map((frame) => frame.id));
       const received = new Set<string>();
       const receivedFrames = new Map<string, Set<string>>();
-      let playbackIndex = 0;
       const controller = new AbortController();
       propagationController = controller;
       const session: PropagationSession = {
@@ -211,88 +216,56 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
           )
         );
       };
-      // Staging is keyed by frame ID; playback waits for missing earlier frames instead of reversing.
-      const advancePlayback = async (mode: "contiguous" | "terminal" = "contiguous") => {
-        while (playbackIndex < targets.length) {
-          const frame = targets[playbackIndex]!;
-          if (
-            (receivedFrames.get(frame.id)?.size ?? 0) < instanceIds.length &&
-            mode !== "terminal"
-          ) {
-            break;
-          }
-          if (receivedFrames.has(frame.id)) {
-            if (!loadedFrames.has(frame.id)) {
-              const duration = initial.videos.find(
-                (video) => video.id === context.videoId,
-              )!.durationSec;
-              const { startSec, endSec } = segmentationWindow(frame.timestampSec, duration);
-              const readStart = shared.saveSeq();
-              try {
-                const geometryWindow = await service.loadFrameWindow(
-                  context.videoId,
-                  startSec,
-                  endSec,
-                  controller.signal,
-                );
-                const base = shared.base();
-                if (!currentContext() || !base) {
-                  return;
-                }
-                const frameIds = new Set(
-                  initial.frames
-                    .filter(
-                      (item) =>
-                        item.videoId === context.videoId &&
-                        item.timestampSec >= startSec &&
-                        item.timestampSec <= endSec,
-                    )
-                    .map((item) => item.id),
-                );
-                if (
-                  geometryWindow.videoId !== context.videoId ||
-                  geometryWindow.startSec !== startSec ||
-                  geometryWindow.endSec !== endSec ||
-                  Object.entries(geometryWindow.annotations).some(
-                    ([key, annotation]) =>
-                      !frameIds.has(annotation.frameId) ||
-                      key !== frameInstanceKey(annotation.frameId, annotation.instanceId),
-                  )
-                ) {
-                  throw new SegmentationError("errorWindowContextMismatch");
-                }
-                // This complete adapter window, not one inferred instance, establishes readiness.
-                shared.setBase(
-                  mergeFrameWindow(base, geometryWindow, frameIds, shared.savedAfter(readStart)),
-                );
-                for (const id of frameIds) {
-                  loadedFrames.add(id);
-                }
-                rebuild();
-              } catch (error) {
-                if (currentContext()) {
-                  set({
-                    frameWindowError: {
-                      videoId: context.videoId,
-                      startSec,
-                      endSec,
-                      message: segmentationErrorText(error),
-                    },
-                  });
-                }
-                throw error;
-              }
-            }
-            if (!currentContext()) {
-              return;
-            }
-            set({ currentFrameId: frame.id });
-            if (!currentContext()) {
-              return;
-            }
-          }
-          ++playbackIndex;
+      /** Writes go to the store only while the run's record context is the same. */
+      const canWrite = () =>
+        !isDisposed() &&
+        propagationController === controller &&
+        shared.documentEpoch() === epoch &&
+        get().document?.record.id === context.recordId;
+      // Accepted results wait here and are published together, once per time slice: a store
+      // write republishes the document, and every subscriber (tree, canvases, mask layers)
+      // works out its view again. One write per result made the UI the bottleneck of a run.
+      let pending: StagedOperation[] = [];
+      let publishedAt = performance.now();
+      let publishTimer: ReturnType<typeof setTimeout> | undefined;
+      const publish = () => {
+        if (publishTimer != undefined) {
+          clearTimeout(publishTimer);
+          publishTimer = undefined;
         }
+        publishedAt = performance.now();
+        if (pending.length === 0 || !canWrite()) {
+          return;
+        }
+        const operations = pending;
+        pending = [];
+        // The current document already includes every surviving queued/staged operation.
+        // Rebase, complete window reads and undo still rebuild from the authoritative base.
+        const next = applySegmentationPatches(
+          document(),
+          operations.map((operation) => operation.patch),
+        );
+        // Publish the accepted results atomically: a subscriber may synchronously STOP or
+        // change context. Nothing from these results may be written after that callback.
+        shared.clearRedo();
+        set({
+          canRedo: false,
+          stagedOperations: [...get().stagedOperations, ...operations],
+          document: next,
+          ...shared.prunedRefs(next),
+          propagation: { ...get().propagation, processedFrames: receivedFrames.size },
+          error: undefined,
+        });
+      };
+      session.publish = publish;
+      /** A slow stream still shows its results within one slice. */
+      const schedulePublish = () => {
+        publishTimer ??= setTimeout(() => {
+          publishTimer = undefined;
+          if (currentContext()) {
+            publish();
+          }
+        }, PUBLISH_INTERVAL_MS);
       };
       set({
         propagation: { status: "running", processedFrames: 0 },
@@ -348,46 +321,35 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
           // Keep a full inference replacement before the target's old geometry is loaded.
           // A delta against an unloaded frame would retain hidden old components on re-read.
           // One run is one undo step, however many frames it filled.
-          const operation: StagedOperation = {
+          pending.push({
             id: uuidv4(),
             labelKey: "opLabelPropagateFrame",
             groupId: context.requestId,
             patch: { annotations: { [key]: annotation } },
-          };
-          // The current document already includes every surviving queued/staged operation.
-          // Rebase, complete window reads and undo still rebuild from the authoritative base.
-          const next = applySegmentationPatch(document(), operation.patch);
-          received.add(frameInstanceKey(result.frameId, result.instanceId));
+          });
+          received.add(key);
           const instances = receivedFrames.get(result.frameId) ?? new Set<string>();
           instances.add(result.instanceId);
           receivedFrames.set(result.frameId, instances);
-          // Publish the accepted result atomically: a subscriber may synchronously STOP or
-          // change context. Nothing from this result may be written after that callback.
-          shared.clearRedo();
-          set({
-            canRedo: false,
-            stagedOperations: [...get().stagedOperations, operation],
-            document: next,
-            ...shared.prunedRefs(next),
-            propagation: { status: "running", processedFrames: receivedFrames.size },
-            error: undefined,
-          });
-          if (!currentContext()) {
-            if (!session.stopRequested) {
-              requestStop(session);
+          if (performance.now() - publishedAt >= PUBLISH_INTERVAL_MS) {
+            publish();
+            if (!currentContext()) {
+              if (!session.stopRequested) {
+                requestStop(session);
+              }
+              break;
             }
-            break;
+          } else {
+            schedulePublish();
           }
-          await advancePlayback();
         }
+        // Results received before the run ended, was stopped or its frame was left are kept.
+        publish();
         if (!isDisposed() && propagationController === controller) {
           if (!currentContext()) {
             if (!session.stopRequested) {
               requestStop(session);
             }
-          }
-          if (!controller.signal.aborted) {
-            await advancePlayback("terminal");
           }
           if (!controller.signal.aborted) {
             set({
@@ -402,6 +364,8 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
           }
         }
       } catch (error) {
+        // What arrived before the failure stays staged, under the failure notice.
+        publish();
         if (!isDisposed() && propagationController === controller && !controller.signal.aborted) {
           const failure = segmentationText("errorPropagationRequestFailed", {
             requestId: context.requestId,
@@ -417,6 +381,7 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
           });
         }
       } finally {
+        publish();
         detachContext();
         session.iteratorDone = true;
         if (session.stopRequested && !service.cancelPropagation) {

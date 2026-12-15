@@ -10,7 +10,7 @@
 import { polygonsOf } from "./maskGeometry";
 import { createSegmentationRuntime } from "./runtime";
 import { createSegmentationHost } from "./segmentationHost";
-import { frameInstanceKey } from "./service";
+import { frameInstanceKey, tableKeysChangedSince } from "./service";
 import { createMockSegmentationRuntime } from "./testing/mockRuntime";
 import {
   createMockSegmentationService,
@@ -107,11 +107,10 @@ it("ignores a re-registered source that adds nothing, so a rendered frame does n
 });
 
 it.each(["forward", "backward"] as const)(
-  "seeks to the last %s result as soon as a burst of results ends",
+  "keeps the current frame on the seed while a %s run fills other frames",
   async (direction) => {
     const document = createSeedDocument();
-    const seek = jest.fn();
-    const runtime = createMockSegmentationRuntime(document, { seek });
+    const runtime = createMockSegmentationRuntime(document);
     setMockControls(runtime.service, { delayMs: 0, streamDelayMs: 0 });
     await runtime.initialize();
     try {
@@ -119,16 +118,21 @@ it.each(["forward", "backward"] as const)(
       store.getState().setCurrentFrame("frame-20");
       const frames = store.getState().document!.frames;
       const last = direction === "forward" ? "frame-25" : "frame-15";
+      const current: (string | undefined)[] = [];
+      const unsubscribe = store.subscribe((state) => {
+        current.push(state.currentFrameId);
+      });
       await store.getState().startPropagation({
         instanceId: "instance-1",
         fromFrameId: "frame-20",
         endTimeNs: frames.find((frame) => frame.id === last)!.logTimeNs,
       });
+      unsubscribe();
       expect(store.getState().propagation.status).toBe("completed");
-      // No timer has run: the final seek must not wait for the one-per-second throttle.
-      expect(seek).toHaveBeenLastCalledWith(
-        BigInt(frames.find((frame) => frame.id === last)!.logTimeNs),
-      );
+      expect(new Set(current)).toEqual(new Set(["frame-20"]));
+      expect(
+        store.getState().document!.annotations[frameInstanceKey(last, "instance-1")],
+      ).toBeDefined();
     } finally {
       runtime.dispose();
     }
@@ -397,5 +401,58 @@ it("takes a camera's topic from a panel that binds it later", async () => {
   expect(
     runtime.store.getState().document!.videos.find((video) => video.id === late.id)?.topic,
   ).toBe("/camera/late");
+  runtime.dispose();
+});
+
+it("projects timeline presence incrementally, equal to projecting the whole table", async () => {
+  const document = createSeedDocument();
+  const inner = createMockSegmentationService({
+    document,
+    controls: { delayMs: 0, streamDelayMs: 0 },
+  });
+  // Timeline presence for loaded frames (the loaded summary wins) and unloaded ones.
+  const timeline = Object.fromEntries(
+    ["frame-2", "frame-3", "frame-90"].map((frameId) => [
+      frameInstanceKey(frameId, "instance-1"),
+      { polygonCount: 0, pointCount: 0, fromTimeline: true as const },
+    ]),
+  );
+  const service = Object.assign(inner, { timelineSummaries: () => timeline });
+  const runtime = createSegmentationRuntime(service, document);
+  await runtime.initialize();
+  const { store } = runtime;
+  const whole = (summaries: Record<string, { fromTimeline?: true }>) => ({
+    ...timeline,
+    ...Object.fromEntries(
+      Object.entries(summaries).filter(([, summary]) => summary.fromTimeline !== true),
+    ),
+  });
+  const check = () => {
+    const summaries = store.getState().document!.annotationSummaries;
+    expect(summaries).toEqual(whole(summaries));
+  };
+  check();
+  const key = frameInstanceKey("frame-2", "instance-1");
+  expect(store.getState().document!.annotationSummaries[key]?.fromTimeline).toBeUndefined();
+  // Clearing a loaded observation shows the timeline's presence again.
+  store.getState().setCurrentFrame("frame-2");
+  for (const polygon of polygonsOf(store.getState().document!.annotations[key])) {
+    store.getState().deletePolygon(polygon.id);
+  }
+  check();
+  expect(store.getState().document!.annotationSummaries[key]).toEqual(timeline[key]);
+  // A run of results on other frames publishes summaries without a whole-table projection: the
+  // published table is the one the results were applied to, so its lineage is still known.
+  const before = store.getState().document!.annotationSummaries;
+  await store.getState().startPropagation({
+    instanceId: "instance-1",
+    fromFrameId: "frame-0",
+    endTimeNs: store.getState().document!.frames.find((f) => f.id === "frame-1")!.logTimeNs,
+  });
+  expect(store.getState().propagation.status).toBe("completed");
+  expect(tableKeysChangedSince(before, store.getState().document!.annotationSummaries)).toEqual(
+    new Set([frameInstanceKey("frame-1", "instance-1")]),
+  );
+  check();
   runtime.dispose();
 });

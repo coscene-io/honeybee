@@ -242,7 +242,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   loading: "加载中…",
   loadingAnnotations: "正在加载标注…",
   loadingCapabilities: "正在读取模型传播能力…",
-  lockFollowing: "画面跟随最新结果；其他操作已锁定，停止后可继续编辑。",
+  lockHoldsStart: "画面停在开始传播的帧，完成后从头播放结果；其他操作已锁定，停止后可继续编辑。",
   lockPreparing: "正在准备视频和模型，第一帧通常要等 10–20 秒…",
   lockRunning_other: "在线传播中 · 已接收 {{count}} 帧",
   lockStopping_other: "正在停止传播，等待服务确认 · 已接收 {{count}} 帧",

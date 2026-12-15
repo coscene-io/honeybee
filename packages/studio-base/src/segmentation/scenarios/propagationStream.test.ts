@@ -77,7 +77,7 @@ async function acknowledgedStop(store: ReturnType<typeof createSegmentationStore
 
 describe("propagation stream", () => {
   it.each([["frame-7", "frame-6", ["frame-6", "frame-7"]]] as const)(
-    "stages out-of-order frames once and plays in timeline direction",
+    "stages out-of-order frames once and keeps the current frame on the seed",
     async (late, early, expected) => {
       const { service, store } = await fixture();
       const playback: string[] = [];
@@ -95,7 +95,8 @@ describe("propagation stream", () => {
       };
       await store.getState().startPropagation(request());
       expect(afterFirstArrival).toBe("frame-5");
-      expect(playback).toEqual(expected);
+      // The timeline stays where the run started; the player plays the result afterwards.
+      expect(playback).toEqual([]);
       expect(store.getState().propagation.processedFrames).toBe(2);
       expect(store.getState().stagedOperations).toHaveLength(2);
       for (const frameId of expected) {
@@ -209,7 +210,7 @@ describe("propagation stream", () => {
       }
     });
     await store.getState().startPropagation({ ...request(), seeds });
-    expect(playback).toEqual(["frame-6", "frame-7"]);
+    expect(playback).toEqual([]);
     expect(store.getState().propagation.processedFrames).toBe(2);
     expect(store.getState().stagedOperations).toHaveLength(4);
     detach();
@@ -234,8 +235,16 @@ describe("propagation stream", () => {
     };
     const running = store.getState().startPropagation(request());
     await accepted;
+    // A quiet stream still publishes what it received within one time slice.
+    await new Promise<void>((resolve) => {
+      const detach = store.subscribe((state) => {
+        if (state.stagedOperations.length === 1) {
+          detach();
+          resolve();
+        }
+      });
+    });
     expect(store.getState().currentFrameId).toBe("frame-5");
-    expect(store.getState().stagedOperations).toHaveLength(1);
     store.getState().stopPropagation();
     await acknowledgedStop(store);
     store.getState().setCurrentFrame("frame-7");
@@ -355,23 +364,17 @@ describe("propagation stream", () => {
     release();
     await old;
     expect(store.getState().document).toEqual(before);
-    expect(store.getState().currentFrameId).toBe("frame-7");
+    expect(store.getState().currentFrameId).toBe("frame-5");
     expect(store.getState().stagedOperations).toHaveLength(2);
     expect(store.getState().propagation).toMatchObject({ status: "completed", processedFrames: 1 });
     store.getState().dispose();
   });
 
-  it("keeps playback geometry ready when streamed targets cross the initial ten-second window", async () => {
+  it("reads no geometry window during a run; a target read later keeps its streamed result", async () => {
     const { service, store } = await fixture();
     store.getState().setCurrentFrame("frame-49");
     const manualClass = store.getState().addClass("Keep manual work across streamed window reads");
     const reads = jest.spyOn(service, "loadFrameWindow");
-    const readiness: boolean[] = [];
-    const detach = store.subscribe((state, previous) => {
-      if (state.currentFrameId !== previous.currentFrameId && state.currentFrameId) {
-        readiness.push(state.isFrameReady(state.currentFrameId));
-      }
-    });
     service.propagate = async function* (submitted) {
       yield result("frame-50", submitted.context);
       yield result("frame-51", submitted.context);
@@ -381,10 +384,14 @@ describe("propagation stream", () => {
       fromFrameId: "frame-49",
       endTimeNs: "1700000010200000000",
     });
-    expect(readiness).toEqual([true, true]);
-    expect(store.getState().propagation.processedFrames).toBe(2);
-    expect(reads).toHaveBeenCalledTimes(1);
-    expect(reads.mock.calls[0]?.slice(0, 3)).toEqual(["video-1", 10, 20]);
+    expect(store.getState().propagation).toMatchObject({ status: "completed", processedFrames: 2 });
+    expect(store.getState().currentFrameId).toBe("frame-49");
+    expect(reads).not.toHaveBeenCalled();
+    expect(store.getState().isFrameReady("frame-51")).toBe(false);
+    // Going there reads the window under the staged result.
+    store.getState().setCurrentFrame("frame-51");
+    await store.getState().loadFrameWindow("video-1", 10, 20);
+    expect(store.getState().isFrameReady("frame-51")).toBe(true);
     expect(
       polygonsOf(
         store.getState().document?.annotations[frameInstanceKey("frame-51", "instance-2")],
@@ -407,86 +414,32 @@ describe("propagation stream", () => {
     expect(polygonsOf(saved.annotations[frameInstanceKey("frame-51", "instance-2")])[0]?.id).toBe(
       "instance-2-polygon-51",
     );
-    detach();
     store.getState().dispose();
   });
 
-  it("ignores a complete window that resolves after STOP without overwriting retained drafts", async () => {
+  it("submits a streamed target whose window was never read without dropping its other instances", async () => {
     const { service, store } = await fixture();
     store.getState().setCurrentFrame("frame-49");
-    const geometryWindow = await service.loadFrameWindow("video-1", 10, 20);
-    let release!: (value: typeof geometryWindow) => void;
-    let began!: () => void;
-    const gate = new Promise<typeof geometryWindow>((resolve) => {
-      release = resolve;
-    });
-    const reading = new Promise<void>((resolve) => {
-      began = resolve;
-    });
-    jest.spyOn(service, "loadFrameWindow").mockImplementation(async () => {
-      began();
-      return await gate;
-    });
     service.propagate = async function* (submitted) {
       yield result("frame-51", submitted.context);
     };
-    const running = store.getState().startPropagation({
+    await store.getState().startPropagation({
       ...request(),
       fromFrameId: "frame-49",
       endTimeNs: "1700000010200000000",
     });
-    await reading;
-    expect(store.getState().stagedOperations).toHaveLength(1);
     expect(store.getState().isFrameReady("frame-51")).toBe(false);
-    store.getState().stopPropagation();
-    await acknowledgedStop(store);
-    const manual = store.getState().addClass("Manual work after STOP");
-    release(geometryWindow);
-    await running;
-    expect(store.getState().currentFrameId).toBe("frame-49");
-    expect(store.getState().isFrameReady("frame-51")).toBe(false);
-    expect(
-      store.getState().document?.annotations[frameInstanceKey("frame-51", "instance-2")],
-    ).toBeUndefined();
-    expect(store.getState().document?.classes.some((category) => category.id === manual)).toBe(
-      true,
+    store.getState().submit("Commit without visiting the target");
+    await store.getState().waitForSubmissions();
+    const saved = await service.loadFrameWindow("video-1", 10, 20);
+    expect(polygonsOf(saved.annotations[frameInstanceKey("frame-51", "instance-1")])[0]?.id).toBe(
+      "stream-frame-51",
     );
-    expect(store.getState().propagation.status).toBe("cancelled");
+    expect(polygonsOf(saved.annotations[frameInstanceKey("frame-51", "instance-2")])[0]?.id).toBe(
+      "instance-2-polygon-51",
+    );
     store.getState().dispose();
   });
-
-  it.each(["read-failed", "foreign-scope"] as const)(
-    "unlocks after a %s geometry window without falsely marking inference geometry complete",
-    async (failure) => {
-      const { service, store } = await fixture();
-      store.getState().setCurrentFrame("frame-49");
-      const geometryWindow = await service.loadFrameWindow("video-1", 10, 20);
-      const read = jest.spyOn(service, "loadFrameWindow");
-      if (failure === "read-failed") {
-        read.mockRejectedValueOnce(new Error("Mock window unavailable"));
-      } else {
-        read.mockResolvedValueOnce({ ...geometryWindow, videoId: "other-video" });
-      }
-      service.propagate = async function* (submitted) {
-        yield result("frame-51", submitted.context);
-      };
-      await store.getState().startPropagation({
-        ...request(),
-        fromFrameId: "frame-49",
-        endTimeNs: "1700000010200000000",
-      });
-      expect(store.getState().propagation.status).toBe("failed");
-      expect(store.getState().isFrameReady("frame-51")).toBe(false);
-      expect(store.getState().frameWindowError).toMatchObject({
-        videoId: "video-1",
-        startSec: 10,
-        endSec: 20,
-      });
-      expect(store.getState().stagedOperations).toHaveLength(1);
-      expect(() => store.getState().addClass("Still editable after failed window")).not.toThrow();
-      store.getState().dispose();
-    },
-  );
 });
 
 it("rejects polygon seeds whose points changed after they were captured", async () => {

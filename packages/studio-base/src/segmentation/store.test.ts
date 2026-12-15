@@ -128,6 +128,22 @@ describe("loaded frame geometry", () => {
     expect(geometryOf(store, "frame-0")).toBeGreaterThan(0);
   });
 
+  it("reads the whole window again for a frame it evicted, not a stretched span", async () => {
+    const service = createMockSegmentationService({ controls: { delayMs: 0, streamDelayMs: 0 } });
+    const store = createSegmentationStore(service, { maxLoadedFrames: 30 });
+    await store.getState().initialize();
+    // [0, 10] holds 51 frames: the ones farthest from frame-0 were evicted.
+    expect(store.getState().isFrameReady("frame-1")).toBe(true);
+    expect(store.getState().isFrameReady("frame-45")).toBe(false);
+    const read = jest.spyOn(service, "loadFrameWindow");
+    store.getState().setCurrentFrame("frame-45");
+    expect(read.mock.calls.map((call) => call.slice(0, 3))).toEqual([["video-1", 0, 10]]);
+    await read.mock.results[0]!.value;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.getState().isFrameReady("frame-45")).toBe(true);
+    expect(geometryOf(store, "frame-45")).toBeGreaterThan(0);
+  });
+
   it("keeps frames with unsaved edits and everything under the limit", async () => {
     const store = await limited(30);
     store.getState().addPolygon("instance-2", triangle);
@@ -347,6 +363,18 @@ describe("segmentation state", () => {
     ).toBeDefined();
   });
 
+  it("prefetches only the frames of a window that are not loaded yet", async () => {
+    const { service, store } = await setup();
+    expect(store.getState().isFrameReady("frame-50")).toBe(true);
+    const read = jest.spyOn(service, "loadFrameWindow");
+    await store.getState().prefetchFrameWindow("video-1", 10, 20);
+    // frame-50 (10 s) closed the first window; the read starts at the next frame.
+    expect(read.mock.calls.map((call) => call.slice(0, 3))).toEqual([["video-1", 10.2, 20]]);
+    expect(store.getState().isFrameReady("frame-51")).toBe(true);
+    expect(store.getState().isFrameReady("frame-100")).toBe(true);
+    store.getState().dispose();
+  });
+
   it("prefetches playback windows in the background without aborting the foreground load", async () => {
     const { service, store } = await setup();
     const load = service.loadFrameWindow.bind(service);
@@ -354,7 +382,8 @@ describe("segmentation state", () => {
     const calls: number[] = [];
     service.loadFrameWindow = async (videoId, startSec, endSec, signal) => {
       calls.push(startSec);
-      if (startSec === 10) {
+      // The [10, 20] window minus its first frame, which the [0, 10] window loaded.
+      if (endSec === 20) {
         await gate.promise;
       }
       return await load(videoId, startSec, endSec, signal);
@@ -442,7 +471,7 @@ describe("segmentation state", () => {
       fromFrameId: "frame-0",
       endTimeNs: "1700000000400000000",
     });
-    expect(store.getState().currentFrameId).toBe("frame-2");
+    expect(store.getState().currentFrameId).toBe("frame-0");
     expect(
       polygonsOf(
         store.getState().document!.annotations[frameInstanceKey("frame-2", "instance-1")],

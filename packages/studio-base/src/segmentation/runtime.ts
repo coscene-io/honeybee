@@ -13,7 +13,13 @@ import { SegmentationError } from "./errors";
 import type { SegmentationViewControls } from "./imageSource";
 import type { LiveSegmentationService } from "./liveService";
 import type { NativeImageView } from "./nativeImageTransform";
-import { mergeSourceMetadata, sourceMetadataChanges, type SegmentationService } from "./service";
+import {
+  mergeSourceMetadata,
+  noteTableDerivation,
+  sourceMetadataChanges,
+  tableKeysChangedSince,
+  type SegmentationService,
+} from "./service";
 import { createSegmentationStore, type SegmentationStoreOptions } from "./store";
 import type { SegmentationDocument, SubmitRequest } from "./types";
 
@@ -25,10 +31,7 @@ export type SegmentationRuntime = {
   dispose: () => void;
 };
 
-export type SegmentationRuntimeOptions = Pick<SegmentationStoreOptions, "creationToolSetting"> & {
-  /** Moves the player clock to an exact log time (the session's mounted image panels). */
-  seek?: (logTimeNs: bigint) => void;
-};
+export type SegmentationRuntimeOptions = Pick<SegmentationStoreOptions, "creationToolSetting">;
 
 /** One runtime is shared by the canvas, Space sidebar, workflows and Moment references. */
 export function createSegmentationRuntime(
@@ -51,6 +54,37 @@ export function createSegmentationRuntime(
       }
     | undefined;
   /**
+   * The timeline's presence under the loaded and staged summaries. A table derived from the last
+   * projection (an edit or propagated results on top of the published document) differs from it
+   * only at its changed keys: only those are looked at again, not the whole table.
+   */
+  const projectSummaries = (
+    summaries: SegmentationDocument["annotationSummaries"],
+    timeline: SegmentationDocument["annotationSummaries"],
+  ): SegmentationDocument["annotationSummaries"] => {
+    const changed =
+      projected?.timeline === timeline
+        ? tableKeysChangedSince(projected.summaries, summaries)
+        : undefined;
+    if (changed) {
+      // A removed loaded summary shows the timeline's presence again; everything else stands.
+      const restored = [...changed].filter((key) => !(key in summaries) && key in timeline);
+      if (restored.length === 0) {
+        return summaries;
+      }
+      const next = { ...summaries };
+      for (const key of restored) {
+        next[key] = timeline[key]!;
+      }
+      noteTableDerivation(summaries, next, new Set(restored));
+      return next;
+    }
+    const loaded = Object.fromEntries(
+      Object.entries(summaries).filter(([, summary]) => summary.fromTimeline !== true),
+    );
+    return { ...timeline, ...loaded };
+  };
+  /**
    * Rebuilds and submission responses may carry an older metadata snapshot: project the source
    * tables, and the timeline's presence for unloaded frames (loaded geometry wins). Staged
    * geometry is untouched. Returns the same document when it is already projected.
@@ -67,10 +101,7 @@ export function createSegmentationRuntime(
     }
     let annotationSummaries = doc.annotationSummaries;
     if (summariesStale) {
-      const loaded = Object.fromEntries(
-        Object.entries(annotationSummaries).filter(([, summary]) => summary.fromTimeline !== true),
-      );
-      annotationSummaries = { ...timeline, ...loaded };
+      annotationSummaries = projectSummaries(annotationSummaries, timeline);
       projected = { summaries: annotationSummaries, timeline };
     }
     return { ...doc, ...metadata, annotationSummaries };
@@ -107,9 +138,8 @@ export function createSegmentationRuntime(
       return metadata ? { ...result, document: { ...result.document, ...metadata } } : result;
     },
   };
-  const { seek: _seek, ...storeOptions } = options;
   const store = createSegmentationStore(storeService, {
-    ...storeOptions,
+    ...options,
     projectDocument: project,
   });
   const reproject = () => {
@@ -123,42 +153,6 @@ export function createSegmentationRuntime(
   const detachTimeline = (service as Partial<LiveSegmentationService>).subscribeTimeline?.(
     reproject,
   );
-  // While propagating, the store moves its current frame to each result; move the player too,
-  // so every camera shows the frame being filled in. At most one seek per second: results arrive
-  // in bursts, and an H.264 seek needs time to find a keyframe and decode before it shows a mask.
-  let followTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastFollowAt = 0;
-  const followPropagation = () => {
-    followTimer = undefined;
-    lastFollowAt = performance.now();
-    const state = store.getState();
-    const frame = state.document?.frames.find((item) => item.id === state.currentFrameId);
-    if (frame) {
-      options.seek?.(BigInt(frame.logTimeNs));
-    }
-  };
-  const detachFollow = store.subscribe((state, previous) => {
-    const running = state.propagation.status === "running";
-    const justEnded = previous.propagation.status === "running" && !running;
-    if (justEnded) {
-      // Seek to the last result now. A throttled seek still waiting would fire after the
-      // unlocked image panel has already pulled the current frame back to the picture it shows,
-      // so a run whose results arrive in one burst would end a frame from its seed.
-      if (followTimer != undefined) {
-        clearTimeout(followTimer);
-      }
-      followPropagation();
-      return;
-    }
-    if (!running || state.currentFrameId === previous.currentFrameId) {
-      return;
-    }
-    if (followTimer != undefined) {
-      return;
-    }
-    const wait = Math.max(0, 1000 - (performance.now() - lastFollowAt));
-    followTimer = setTimeout(followPropagation, wait);
-  });
   let initialized: Promise<void> | undefined;
   return {
     store,
@@ -219,10 +213,6 @@ export function createSegmentationRuntime(
       reproject();
     },
     dispose: () => {
-      detachFollow();
-      if (followTimer != undefined) {
-        clearTimeout(followTimer);
-      }
       detachTimeline?.();
       store.getState().dispose();
       service.dispose?.();
@@ -277,6 +267,17 @@ export type SegmentationSessionState = {
   workflow: { open: boolean; target?: string; nonce: number };
   /** Moves the player clock to an exact log time. Set by mounted image panels. */
   seek?: (logTimeNs: bigint) => void;
+  /** Starts playback. Set with `seek`. */
+  play?: () => void;
+  /** The player clock now, to tell whether the user moved it. Set with `seek`. */
+  playback?: () => PlaybackSnapshot | undefined;
+};
+
+/** What the player is doing: a seek, a moved clock or playing all tell of a user's action. */
+export type PlaybackSnapshot = {
+  clockNs: bigint;
+  lastSeekTime: number;
+  isPlaying: boolean;
 };
 
 export type SegmentationSession = StoreApi<SegmentationSessionState>;

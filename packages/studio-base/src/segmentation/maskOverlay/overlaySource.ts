@@ -8,6 +8,7 @@
 import { createStore } from "zustand/vanilla";
 
 import { type TopicFrames, topicFrameIndex } from "../frameIndex";
+import { frameOfKey } from "../frameWindows";
 import {
   type MaskOverlayControls,
   type MaskOverlayDisplay,
@@ -19,8 +20,13 @@ import {
 import { clearMaskGeometryCaches, maskOf } from "../maskGeometry";
 import { OVERLAY_COLORS } from "../overlayColors";
 import type { SegmentationRuntime, SegmentationSession } from "../runtime";
-import { frameInstanceKey } from "../service";
-import type { SegmentationDocument, SegmentationFrame, SegmentationStore } from "../types";
+import { tableKeysChangedSince, frameInstanceKey } from "../service";
+import type {
+  FrameInstance,
+  SegmentationDocument,
+  SegmentationFrame,
+  SegmentationStore,
+} from "../types";
 import { MAX_MASK_SLOTS } from "./maskPlanes";
 
 /** Read-only overlay opacity (no session open); the editor's own slider drives it otherwise. */
@@ -59,6 +65,32 @@ function hexColor(hex: string | undefined): [number, number, number] {
   return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
 }
 
+type CachedGeometry = {
+  doc: SegmentationDocument;
+  frameId: string;
+  instances: SegmentationDocument["instances"];
+  /** The observation key of each instance on this frame, in `instances` order. */
+  keys: string[];
+  /** What each key held when the geometry was built, by identity (observations are immutable). */
+  observations: (FrameInstance | undefined)[];
+  geometry?: SegmentationMaskGeometry;
+};
+
+/** Same instance ids in the same order: the observation keys of a frame are unchanged. */
+function sameInstanceIds(
+  left: SegmentationDocument["instances"],
+  right: SegmentationDocument["instances"],
+): boolean {
+  return (
+    left === right ||
+    (left.length === right.length &&
+      left.every((instance, slot) => instance.id === right[slot]!.id))
+  );
+}
+
+/** `upcoming` answers kept for reuse (a few per Image panel); past this the oldest is dropped. */
+const SCAN_LIMIT = 64;
+
 /** Frames whose geometry id survives document changes; past this the oldest-used is dropped. */
 const LAST_GEOMETRY_LIMIT = 2048;
 
@@ -67,6 +99,8 @@ export type MaskOverlaySourceStats = {
   sizeMismatches: number;
   /** Geometry ids handed out; a steady document should stop growing this. */
   idsIssued: number;
+  /** Frames whose geometry was rebuilt from the document; a new document rebuilds only its changes. */
+  framesBuilt: number;
 };
 
 /**
@@ -82,10 +116,12 @@ export function createMaskOverlaySource({
 } {
   let nextId = 1;
   let topics: Map<string, TopicFrames> | undefined;
-  const geometries = new Map<
-    string,
-    { doc: SegmentationDocument; geometry?: SegmentationMaskGeometry }
-  >();
+  /**
+   * Geometry per topic + log time and what it was built from. A new document (one per propagated
+   * result) only invalidates the frames whose observations it replaced: the others are checked
+   * by identity, one lookup per instance, instead of being rebuilt.
+   */
+  const geometries = new Map<string, CachedGeometry>();
   /**
    * Last geometry per topic + log time. It outlives document changes, so registering frames during
    * playback (a new frame list every frame) keeps ids, and so the built bit planes, of unchanged
@@ -97,6 +133,7 @@ export function createMaskOverlaySource({
     truncatedFrames: 0,
     sizeMismatches: 0,
     idsIssued: 0,
+    framesBuilt: 0,
   };
 
   function state(): SegmentationStore | undefined {
@@ -105,6 +142,61 @@ export function createMaskOverlaySource({
       ? session.runtime
       : session.previewRuntime;
     return runtime?.store.getState();
+  }
+
+  /** Frames changed between two annotation tables, per older table, for the newest table asked. */
+  let changes:
+    | {
+        to: SegmentationDocument["annotations"];
+        byFrom: Map<SegmentationDocument["annotations"], ReadonlySet<string> | undefined>;
+      }
+    | undefined;
+  function changedFrames(
+    from: SegmentationDocument["annotations"],
+    to: SegmentationDocument["annotations"],
+  ): ReadonlySet<string> | undefined {
+    if (changes?.to !== to) {
+      changes = { to, byFrom: new Map() };
+    }
+    if (!changes.byFrom.has(from)) {
+      const keys = tableKeysChangedSince(from, to);
+      changes.byFrom.set(from, keys && new Set([...keys].map(frameOfKey)));
+    }
+    return changes.byFrom.get(from);
+  }
+  /**
+   * Last `upcoming` answer per query. An Image panel asks on every document change, and one
+   * without masks asks for its whole topic; while the changed frames are on other topics (a run
+   * propagating on another camera) the answer stands without visiting a frame.
+   */
+  const scans = new Map<
+    string,
+    { doc: SegmentationDocument; entry: TopicFrames; result: SegmentationMaskGeometry[] }
+  >();
+  const topicFrameIds = new WeakMap<TopicFrames, Set<string>>();
+  function scanStillValid(
+    scan: { doc: SegmentationDocument; entry: TopicFrames },
+    doc: SegmentationDocument,
+    entry: TopicFrames,
+  ): boolean {
+    if (scan.entry !== entry || !sameInstanceIds(scan.doc.instances, doc.instances)) {
+      return false;
+    }
+    const changed = changedFrames(scan.doc.annotations, doc.annotations);
+    if (!changed) {
+      return false;
+    }
+    let ids = topicFrameIds.get(entry);
+    if (!ids) {
+      ids = new Set(entry.frames.map((frame) => frame.id));
+      topicFrameIds.set(entry, ids);
+    }
+    for (const id of changed) {
+      if (ids.has(id)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** The shared frame index; geometry cached for an older index is dropped with it. */
@@ -127,12 +219,32 @@ export function createMaskOverlaySource({
     if (cached?.doc === doc) {
       return cached.geometry;
     }
+    const sameKeys =
+      cached?.frameId === frame.id && sameInstanceIds(cached.instances, doc.instances);
+    // Usually the document is one patch newer: its lineage names the frames it changed. Otherwise
+    // compare this frame's observations by identity.
+    const changed = sameKeys ? changedFrames(cached.doc.annotations, doc.annotations) : undefined;
+    if (
+      sameKeys &&
+      (changed
+        ? !changed.has(frame.id)
+        : cached.keys.every((key, slot) => doc.annotations[key] === cached.observations[slot]))
+    ) {
+      cached.doc = doc;
+      cached.instances = doc.instances;
+      return cached.geometry;
+    }
+    const keys = sameKeys
+      ? cached.keys
+      : doc.instances.map((instance) => frameInstanceKey(frame.id, instance.id));
+    const observations = keys.map((key) => doc.annotations[key]);
+    stats.framesBuilt++;
     const instanceIds: string[] = [];
     const counts: string[] = [];
     let width = 0;
     let height = 0;
-    for (const instance of doc.instances) {
-      const mask = maskOf(doc.annotations[frameInstanceKey(frame.id, instance.id)]);
+    for (const [slot, instance] of doc.instances.entries()) {
+      const mask = maskOf(observations[slot]);
       if (!mask) {
         continue;
       }
@@ -168,7 +280,14 @@ export function createMaskOverlaySource({
         ? previous
         : { id: nextId++, topic, logTimeNs: frame.logTimeNs, width, height, instanceIds, counts };
     }
-    geometries.set(cacheKey, { doc, geometry });
+    geometries.set(cacheKey, {
+      doc,
+      frameId: frame.id,
+      instances: doc.instances,
+      keys,
+      observations,
+      geometry,
+    });
     lastGeometry.delete(cacheKey);
     if (geometry) {
       lastGeometry.set(cacheKey, geometry);
@@ -283,6 +402,12 @@ export function createMaskOverlaySource({
       if (!entry) {
         return [];
       }
+      const scanKey = `${topic}\u0000${logTimeNs}\u0000${minFrames}\u0000${maxFrames}\u0000${horizonNs}`;
+      const scan = scans.get(scanKey);
+      if (scan && (scan.doc === doc || scanStillValid(scan, doc, entry))) {
+        scan.doc = doc;
+        return scan.result;
+      }
       const time = BigInt(logTimeNs);
       // The displayed frame, or (between registered frames) the slot before the next later one.
       const start = entry.byLogTime.get(logTimeNs) ?? firstAfter(entry.times, time) - 1;
@@ -296,6 +421,11 @@ export function createMaskOverlaySource({
         if (geometry) {
           out.push(geometry);
         }
+      }
+      scans.delete(scanKey);
+      scans.set(scanKey, { doc, entry, result: out });
+      if (scans.size > SCAN_LIMIT) {
+        scans.delete(scans.keys().next().value!);
       }
       return out;
     },

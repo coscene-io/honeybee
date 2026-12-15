@@ -51,6 +51,7 @@ import {
   frameInstanceKey,
   mergeSourceMetadata,
   patchAnnotationKeys,
+  patchRemovesInstances,
   resolvePropagationSeeds,
   type SegmentationService,
   validateFrameWindow,
@@ -64,6 +65,7 @@ import type {
   SegmentationClass,
   SegmentationDocument,
   SegmentationInstance,
+  SegmentationPatch,
   SegmentationPolygon,
   SegmentationVideo,
   SubmitResult,
@@ -196,6 +198,23 @@ function throwIfAborted(signal?: AbortSignal): void {
       ? signal.reason
       : new DOMException("Aborted", "AbortError");
   }
+}
+
+/**
+ * A document the caller may keep: new containers for everything the adapter edits in place, the
+ * same (immutable) observation, catalog and source values. A deep copy of every loaded mask
+ * would cost a full document walk per save.
+ */
+function snapshotOfDocument(document: SegmentationDocument): SegmentationDocument {
+  const { unreadableObservations, ...rest } = document;
+  return {
+    ...rest,
+    classes: [...document.classes],
+    instances: [...document.instances],
+    annotations: { ...document.annotations },
+    annotationSummaries: { ...document.annotationSummaries },
+    ...(unreadableObservations ? { unreadableObservations: { ...unreadableObservations } } : {}),
+  };
 }
 
 /**
@@ -807,6 +826,16 @@ export function createSegmentationServiceForClient(options: {
         byFrame.set(annotation.frameId, list);
       }
     }
+    // What the editor could not read is still on the server: keep it, untouched.
+    const opaqueByFrame = new Map<string, WireFrame[]>();
+    for (const [key, unreadable] of Object.entries(candidate.unreadableObservations ?? {})) {
+      const wire = opaqueWires.get(key);
+      if (frameIds.has(unreadable.frameId) && wire && !(key in candidate.annotations)) {
+        const list = opaqueByFrame.get(unreadable.frameId) ?? [];
+        list.push(wire);
+        opaqueByFrame.set(unreadable.frameId, list);
+      }
+    }
     const framesById = new Map(candidate.frames.map((frame) => [frame.id, frame]));
     const snapshots = new Map<
       string,
@@ -822,13 +851,7 @@ export function createSegmentationServiceForClient(options: {
       const observations: WireFrameInit[] = (byFrame.get(frameId) ?? [])
         .sort((left, right) => left.instanceId.localeCompare(right.instanceId))
         .map((annotation) => wireObservation(annotation, video.topic, sizeOf(video), frameTime));
-      // What the editor could not read is still on the server: keep it, untouched.
-      for (const [key, unreadable] of Object.entries(candidate.unreadableObservations ?? {})) {
-        const wire = opaqueWires.get(key);
-        if (unreadable.frameId === frameId && wire && !(key in candidate.annotations)) {
-          observations.push(wire);
-        }
-      }
+      observations.push(...(opaqueByFrame.get(frameId) ?? []));
       snapshots.set(frameId, {
         video,
         snapshot: { topic: video.topic, frameTime, annotations: observations },
@@ -1111,15 +1134,29 @@ export function createSegmentationServiceForClient(options: {
         throw new SegmentationError("errorMergeUnsupportedLive");
       }
       // 1. Every frame we send is a complete snapshot, so its server state must be loaded first.
+      // Only an instance removal reads the document for its keys (the removed observations); the
+      // patches before it are applied in one pass then, never one document copy per operation.
       let staged = doc;
+      let pending: SegmentationPatch[] = [];
       const touchedKeys = new Set<string>();
-      for (const operation of request.operations) {
-        for (const key of patchAnnotationKeys(staged, operation.patch)) {
+      const surviving = new Set(doc.instances.map((item) => item.id));
+      for (const { patch } of request.operations) {
+        if (patchRemovesInstances(patch)) {
+          staged = applySegmentationPatches(staged, pending);
+          pending = [];
+        }
+        for (const key of patchAnnotationKeys(staged, patch)) {
           touchedKeys.add(key);
         }
-        staged = applySegmentationPatches(staged, [operation.patch]);
+        pending.push(patch);
+        for (const [id, value] of Object.entries(patch.instances ?? {})) {
+          if (value) {
+            surviving.add(id);
+          } else {
+            surviving.delete(id);
+          }
+        }
       }
-      const surviving = new Set(staged.instances.map((item) => item.id));
       const touchedFrames = new Set<string>();
       for (const key of touchedKeys) {
         const [frameId, instanceId] = JSON.parse(key) as [string, string];
@@ -1267,12 +1304,9 @@ export function createSegmentationServiceForClient(options: {
         }
       }
       rebuildSummaries();
-      return {
-        document: {
-          ...cloneSegmentation(doc),
-          annotationSummaries: { ...doc.annotationSummaries },
-        },
-      };
+      // Observations are replaced, never changed in place, so the caller can share them. Only the
+      // containers this adapter edits in place (reads and releases) are copied.
+      return { document: snapshotOfDocument(doc) };
     },
     async *propagate(request, signal): AsyncIterable<PropagationResult> {
       const source = doc.frames.find((frame) => frame.id === request.fromFrameId);

@@ -6,6 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { polygonInstance } from "./editorTree";
+import { observationsOnFrame } from "./frameIndex";
 import { polygonsOf } from "./maskGeometry";
 import type { SegmentationStore } from "./types";
 
@@ -20,10 +21,8 @@ export function focusContains(
     return false;
   }
   if (focus.type === "polygon") {
-    const inFrame = Object.values(doc?.annotations ?? {}).some(
-      (annotation) =>
-        annotation.frameId === frameId &&
-        polygonsOf(annotation).some((polygon) => polygon.id === focus.id),
+    const inFrame = observationsOnFrame(doc, frameId).some((annotation) =>
+      polygonsOf(annotation).some((polygon) => polygon.id === focus.id),
     );
     return inFrame
       ? focus.id === polygonId
@@ -42,10 +41,7 @@ export function findPolygonOwner(
   frameId: string | undefined,
   polygonId: string,
 ): { instanceId: string; pointCount: number } | undefined {
-  for (const annotation of Object.values(doc?.annotations ?? {})) {
-    if (annotation.frameId !== frameId) {
-      continue;
-    }
+  for (const annotation of observationsOnFrame(doc, frameId)) {
     const polygon = polygonsOf(annotation).find((item) => item.id === polygonId);
     if (polygon) {
       return { instanceId: annotation.instanceId, pointCount: polygon.points.length };

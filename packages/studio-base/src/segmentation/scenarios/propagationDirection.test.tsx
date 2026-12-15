@@ -64,7 +64,25 @@ async function setup() {
   act(() => {
     runtime.store.getState().setCurrentFrame(SEED_FRAME);
   });
+  // The player the session drives: a seek moves its clock and counts as a seek.
+  const player = {
+    clockNs: BigInt(
+      runtime.store.getState().document!.frames.find((f) => f.id === SEED_FRAME)!.logTimeNs,
+    ),
+    lastSeekTime: 1,
+    isPlaying: false,
+  };
+  const seek = jest.fn((logTimeNs: bigint) => {
+    player.clockNs = logTimeNs;
+    player.lastSeekTime++;
+  });
+  const play = jest.fn(() => {
+    player.isPlaying = true;
+  });
   testHost().session.setState({
+    seek,
+    play,
+    playback: () => ({ ...player }),
     runtime,
     open: true,
     panelId: "canvas-a",
@@ -76,10 +94,11 @@ async function setup() {
       <SegmentationPropagateButton panelId="canvas-a" />
     </ThemeProvider>,
   );
+  const original = runtime.service.propagate.bind(runtime.service);
   const propagate = jest.spyOn(runtime.service, "propagate");
   fireEvent.click(screen.getByRole("button", { name: "Propagate" }));
   fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
-  return { runtime, propagate };
+  return { runtime, propagate, original, player, seek, play };
 }
 
 async function start(runtime: Awaited<ReturnType<typeof setup>>["runtime"]) {
@@ -202,8 +221,73 @@ describe("propagation direction", () => {
         ),
       ),
     );
-    // Playback follows the results back to the earliest frame.
-    expect(runtime.store.getState().currentFrameId).toBe("frame-15");
+    // The timeline stayed on the seed during the run.
+    expect(runtime.store.getState().currentFrameId).toBe(SEED_FRAME);
+  });
+
+  const logTimeOf = (runtime: Awaited<ReturnType<typeof setup>>["runtime"], frameId: string) =>
+    BigInt(runtime.store.getState().document!.frames.find((f) => f.id === frameId)!.logTimeNs);
+
+  it.each([
+    ["Forward", SEED_FRAME],
+    ["Backward", "frame-15"],
+    ["Both ways", "frame-15"],
+  ] as const)("plays a completed %s run once from its earliest frame", async (direction, from) => {
+    const { runtime, seek, play, propagate } = await setup();
+    fireEvent.click(screen.getByRole("radio", { name: direction }));
+    await start(runtime);
+    await waitFor(() => {
+      expect(play).toHaveBeenCalledTimes(1);
+    });
+    expect(propagate).toHaveBeenCalledTimes(direction === "Both ways" ? 2 : 1);
+    expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
+    expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+  });
+
+  it.each(["seek", "play"] as const)(
+    "does not take the player back after the user's %s during the run",
+    async (action) => {
+      const { runtime, seek, play, propagate, original, player } = await setup();
+      propagate.mockImplementation(async function* (request, signal) {
+        if (action === "seek") {
+          player.clockNs += 1_000_000n;
+          player.lastSeekTime++;
+        } else {
+          player.isPlaying = true;
+        }
+        yield* original(request, signal);
+      });
+      await start(runtime);
+      // Give a late autoplay every chance to show up.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(seek).not.toHaveBeenCalled();
+      expect(play).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not play a stopped run", async () => {
+    const { runtime, seek, play, propagate, original } = await setup();
+    propagate.mockImplementation(async function* (request, signal) {
+      runtime.store.getState().stopPropagation();
+      yield* original(request, signal);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    await waitFor(() => {
+      expect(runtime.store.getState().propagation.status).toBe("cancelled");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(seek).not.toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
   });
 
   it("both directions run forward, then backward", async () => {

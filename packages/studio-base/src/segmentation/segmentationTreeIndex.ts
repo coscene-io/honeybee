@@ -7,7 +7,7 @@
 
 import { cameraFrameStrip, sortCameraFrames, type CameraStripCell } from "./cameraFrames";
 import { summaryHasGeometry } from "./maskGeometry";
-import { frameInstanceKey } from "./service";
+import { frameInstanceKey, tableKeysChangedSince } from "./service";
 import type { SourceFrameLoaders } from "./sourceFrames";
 import type {
   SegmentationDocument,
@@ -132,8 +132,43 @@ type StripCacheEntry = {
   cells: Map<string, CameraStripCell[]>;
 };
 
-/** Per summary table: cells by instance and shown frame. A new summary table starts over. */
+/** Per summary table: cells by instance and shown frame. */
 const stripCaches = new WeakMap<SegmentationDocument["annotationSummaries"], StripCacheEntry>();
+/** The summary table of the newest entry, so the next table can start from its cells. */
+let latestStripSummaries: WeakRef<SegmentationDocument["annotationSummaries"]> | undefined;
+
+/**
+ * The cells of `previous` that a new summary table leaves as they were: those whose frames hold
+ * none of the changed keys of their instance. Undefined when the change is not known.
+ */
+function carriedCells(
+  previous: StripCacheEntry,
+  from: SegmentationDocument["annotationSummaries"],
+  to: SegmentationDocument["annotationSummaries"],
+): Map<string, CameraStripCell[]> | undefined {
+  const changed = tableKeysChangedSince(from, to);
+  if (!changed) {
+    return undefined;
+  }
+  const framesByInstance = new Map<string, Set<string>>();
+  for (const key of changed) {
+    const [frameId, instanceId] = JSON.parse(key) as [string, string];
+    let frames = framesByInstance.get(instanceId);
+    if (!frames) {
+      frames = new Set();
+      framesByInstance.set(instanceId, frames);
+    }
+    frames.add(frameId);
+  }
+  const cells = new Map<string, CameraStripCell[]>();
+  for (const [key, list] of previous.cells) {
+    const frames = framesByInstance.get(key.slice(0, key.indexOf("\u0000")));
+    if (!frames || !list.some((cell) => cell.frameId != undefined && frames.has(cell.frameId))) {
+      cells.set(key, list);
+    }
+  }
+  return cells;
+}
 
 /**
  * One camera's ±20 cells for an instance around the frame it shows, from the frame index.
@@ -147,20 +182,28 @@ export function cameraStripCells(
 ): CameraStripCell[] {
   let entry = stripCaches.get(document.annotationSummaries);
   const version = sourceFrames.version();
-  if (
-    entry?.frames !== document.frames ||
-    entry.length !== document.frames.length ||
-    entry.sourceFrames !== sourceFrames ||
-    entry.version !== version
-  ) {
+  const reusable = (candidate: StripCacheEntry | undefined): candidate is StripCacheEntry =>
+    candidate?.frames === document.frames &&
+    candidate.length === document.frames.length &&
+    candidate.sourceFrames === sourceFrames &&
+    candidate.version === version;
+  if (!reusable(entry)) {
+    // A table derived from the last one (an edit, propagated results) keeps the cells of the
+    // frames it did not change, instead of every row's strip being worked out again.
+    const previousSummaries = latestStripSummaries?.deref();
+    const previous = previousSummaries ? stripCaches.get(previousSummaries) : undefined;
     entry = {
       frames: document.frames,
       length: document.frames.length,
       sourceFrames,
       version,
-      cells: new Map(),
+      cells:
+        (reusable(previous)
+          ? carriedCells(previous, previousSummaries!, document.annotationSummaries)
+          : undefined) ?? new Map(),
     };
     stripCaches.set(document.annotationSummaries, entry);
+    latestStripSummaries = new WeakRef(document.annotationSummaries);
   }
   const key = `${instanceId}\u0000${frameId}`;
   const cached = entry.cells.get(key);

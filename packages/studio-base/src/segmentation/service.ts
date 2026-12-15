@@ -226,6 +226,77 @@ export function applySegmentationPatch(
   return applySegmentationPatches(document, [patch]);
 }
 
+/** Lineage entries kept; a reader further behind than this compares values instead. */
+const TABLE_LINEAGE_LIMIT = 4096;
+/** A derivation that rewrites more keys than this is not recorded (a rebuild, a removal). */
+const TABLE_LINEAGE_MAX_KEYS = 1024;
+let nextTableId = 1;
+const tableIds = new WeakMap<object, number>();
+/**
+ * Per keyed table (`annotations`, `annotationSummaries`) derived by `noteTableDerivation`: the
+ * table it came from and the keys it wrote or removed. Tables are identified by number so a recent
+ * table does not keep every older one alive.
+ */
+const tableLineage = new Map<number, { from: number; keys: ReadonlySet<string> }>();
+
+function tableId(table: object): number {
+  let id = tableIds.get(table);
+  if (id == undefined) {
+    id = nextTableId++;
+    tableIds.set(table, id);
+  }
+  return id;
+}
+
+/**
+ * Records that table `to` is `from` with only `keys` written or removed. `to` must be new and
+ * never changed in place afterwards. A larger change is not recorded: readers compare values.
+ */
+export function noteTableDerivation(from: object, to: object, keys: ReadonlySet<string>): void {
+  if (from === to || keys.size > TABLE_LINEAGE_MAX_KEYS) {
+    return;
+  }
+  tableLineage.set(tableId(to), { from: tableId(from), keys });
+  if (tableLineage.size > TABLE_LINEAGE_LIMIT) {
+    tableLineage.delete(tableLineage.keys().next().value!);
+  }
+}
+
+/**
+ * The keys written or removed on the way from table `from` to table `to` (an annotation or summary
+ * table), when `to` was derived from `from` in at most `maxSteps` recorded steps (an empty set
+ * when they are the same table). Undefined when the lineage is not known (a window read, an
+ * eviction, a rebuild from the base): the caller compares values instead. A superset is possible;
+ * every key whose value differs is named. Tables are never changed in place.
+ */
+export function tableKeysChangedSince(
+  from: Readonly<Record<string, unknown>>,
+  to: Readonly<Record<string, unknown>>,
+  maxSteps = 64,
+): ReadonlySet<string> | undefined {
+  if (from === to) {
+    return new Set();
+  }
+  const target = tableIds.get(from);
+  let current = tableIds.get(to);
+  if (target == undefined || current == undefined) {
+    return undefined;
+  }
+  const keys = new Set<string>();
+  for (let step = 0; step < maxSteps && current !== target; step++) {
+    const entry: { from: number; keys: ReadonlySet<string> } | undefined =
+      tableLineage.get(current);
+    if (!entry) {
+      return undefined;
+    }
+    for (const key of entry.keys) {
+      keys.add(key);
+    }
+    current = entry.from;
+  }
+  return current === target ? keys : undefined;
+}
+
 /**
  * Replay an immutable overlay in order. The result shares every entity the patches leave alone
  * with `document` (structural sharing); only the changed containers and values are new. Callers
@@ -246,9 +317,13 @@ export function applySegmentationPatches(
       ? { unreadableObservations: { ...document.unreadableObservations } }
       : {}),
   };
+  const changed = new Set<string>();
   for (const patch of patches) {
-    applyPatchToCopy(next, patch);
+    applyPatchToCopy(next, patch, changed);
   }
+  // Both tables change only at these keys (summaries follow their observations).
+  noteTableDerivation(document.annotations, next.annotations, changed);
+  noteTableDerivation(document.annotationSummaries, next.annotationSummaries, changed);
   return next;
 }
 
@@ -256,7 +331,12 @@ export function applySegmentationPatches(
  * Only receives a private copy of the document's containers; patch payloads remain independently
  * owned. Summaries are recomputed for the keys the patch touches only: a mask summary decodes it.
  */
-function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch): void {
+function applyPatchToCopy(
+  next: SegmentationDocument,
+  patch: SegmentationPatch,
+  /** Receives every annotation or summary key written or removed. */
+  changed: Set<string>,
+): void {
   next.classes = patchCollection(next.classes, patch.classes);
   next.instances = patchCollection(next.instances, patch.instances);
   const touched = new Set<string>();
@@ -307,6 +387,8 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
                 ...(summary.fromTimeline || target.fromTimeline ? { fromTimeline: true } : {}),
               };
       delete next.annotationSummaries[key];
+      changed.add(key);
+      changed.add(targetKey);
     }
     for (const [key, annotation] of Object.entries(next.annotations)) {
       if (annotation.instanceId !== sourceId) {
@@ -317,6 +399,7 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
       const target = next.annotations[targetKey];
       next.annotations[targetKey] = mergeObservations(target, annotation, targetId);
       delete next.annotations[key];
+      changed.add(key);
     }
   }
   const validInstanceIds = new Set(next.instances.map((instance) => instance.id));
@@ -329,11 +412,13 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
     const annotation = next.annotations[key];
     if (annotation && !validInstanceIds.has(annotation.instanceId)) {
       delete next.annotations[key];
+      changed.add(key);
     }
   }
   for (const key of removesInstances ? Object.keys(next.annotationSummaries) : touched) {
     if (key in next.annotationSummaries && !validInstanceIds.has(instanceOf(key))) {
       delete next.annotationSummaries[key];
+      changed.add(key);
     }
   }
   if (next.unreadableObservations) {
@@ -350,6 +435,7 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
     }
   }
   for (const key of touched) {
+    changed.add(key);
     const annotation = next.annotations[key];
     if (annotation) {
       next.annotationSummaries[key] = summarizeObservation(annotation);
@@ -359,7 +445,21 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
   }
 }
 
-/** Includes unloaded geometry affected by record-wide instance operations. */
+/**
+ * True when the patch removes an instance or merges one into another: only then can it affect
+ * observations it does not name, so only then does it depend on the document.
+ */
+export function patchRemovesInstances(patch: SegmentationPatch): boolean {
+  return (
+    Object.values(patch.instances ?? {}).some((value) => !value) ||
+    Object.values(patch.instanceMerges ?? {}).some(Boolean)
+  );
+}
+
+/**
+ * Includes unloaded geometry affected by record-wide instance operations. A patch that removes
+ * no instance names all of its keys itself, so the document is not scanned for it.
+ */
 export function patchAnnotationKeys(
   document: SegmentationDocument,
   patch: SegmentationPatch,
@@ -368,6 +468,9 @@ export function patchAnnotationKeys(
     ...Object.keys(patch.annotations ?? {}),
     ...Object.keys(patch.polygonChanges ?? {}),
   ]);
+  if (!patchRemovesInstances(patch)) {
+    return [...keys];
+  }
   for (const key of new Set([
     ...Object.keys(document.annotationSummaries),
     ...Object.keys(document.annotations),

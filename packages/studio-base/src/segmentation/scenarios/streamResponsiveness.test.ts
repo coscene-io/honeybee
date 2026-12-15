@@ -113,12 +113,19 @@ describe("stream responsiveness", () => {
     let produced = 0;
     let cutoff = 0;
     const emitted: (PropagationResult & { kind: "polygons" })[] = [];
-    service.propagate = async function* (submitted) {
+    const stopSoon = () => {
       setTimeout(() => {
-        cutoff = store.getState().stagedOperations.length;
         store.getState().stopPropagation();
+        // STOP writes every result accepted before it; nothing after.
+        cutoff = store.getState().stagedOperations.length;
       }, 0);
+    };
+    service.propagate = async function* (submitted) {
       for (let index = 1; index <= 100; index++) {
+        if (index === 2) {
+          // Asked for a second result: the first was accepted. A timer STOPs the hot stream.
+          stopSoon();
+        }
         produced++;
         const result = {
           frameId: `submission-frame-${index}`,
@@ -204,9 +211,15 @@ describe("stream responsiveness", () => {
     expect(
       polygonsOf(store.getState().document!.annotations[key(0, "instance-2")]).map((p) => p.id),
     ).toEqual(["unselected-0", manual]);
+    // The run read no window: frame 60's other instance arrives with its window, under the result.
+    expect(store.getState().isFrameReady("submission-frame-60")).toBe(false);
+    await store.getState().loadFrameWindow("video-1", 10, 20);
     expect(polygonsOf(store.getState().document!.annotations[key(60, "instance-2")])[0]!.id).toBe(
       "unselected-60",
     );
+    expect(polygonsOf(store.getState().document!.annotations[key(60)])).toEqual([
+      { id: "stream-60", points },
+    ]);
     expect(store.getState().document!.annotationSummaries[key(900)]).toEqual({
       polygonCount: 1,
       pointCount: 4,
@@ -256,8 +269,11 @@ describe("stream responsiveness", () => {
     store.getState().dispose();
   });
 
-  it("publishes each accepted result atomically and respects a subscriber STOP before any further write", async () => {
+  it("publishes accepted results atomically per time slice and respects a subscriber STOP before any further write", async () => {
     const { service, store } = await fixture("preloaded");
+    // Each result arrives a full time slice after the previous one, so each is published alone.
+    let clock = 0;
+    const now = jest.spyOn(performance, "now").mockImplementation(() => (clock += 400));
     let acknowledge!: (value: PropagationCancellation) => void;
     let requestId: string | undefined;
     service.cancelPropagation = async (context) => {
@@ -293,6 +309,42 @@ describe("stream responsiveness", () => {
     expect(store.getState().currentFrameId).toBe("submission-frame-0");
     acknowledge({ requestId: requestId!, status: "cancelled" });
     detach();
+    now.mockRestore();
+    store.getState().dispose();
+  });
+
+  it("publishes a fast stream in batches: far fewer documents than results, every result staged", async () => {
+    const { service, store } = await fixture("preloaded");
+    let published = 0;
+    const detach = store.subscribe((state, previous) => {
+      if (state.document !== previous.document) {
+        published++;
+      }
+    });
+    service.propagate = async function* (submitted) {
+      for (let index = 1; index <= 100; index++) {
+        yield {
+          frameId: `submission-frame-${index}`,
+          instanceId: "instance-1",
+          context: submitted.context,
+          kind: "polygons" as const,
+          polygons: [{ id: `stream-${index}`, points }],
+        };
+      }
+    };
+    await store.getState().startPropagation(request);
+    detach();
+    expect(published).toBeLessThan(10);
+    expect(store.getState().stagedOperations).toHaveLength(100);
+    expect(store.getState().propagation).toMatchObject({
+      status: "completed",
+      processedFrames: 100,
+    });
+    for (let index = 1; index <= 100; index++) {
+      expect(polygonsOf(store.getState().document!.annotations[key(index)])[0]!.id).toBe(
+        `stream-${index}`,
+      );
+    }
     store.getState().dispose();
   });
 

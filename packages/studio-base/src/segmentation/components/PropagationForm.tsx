@@ -23,6 +23,7 @@ import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
 
 import { segmentationErrorText } from "../errors";
+import { armPropagationAutoplay } from "../propagationAutoplay";
 import type { CanvasPropagationScope } from "../propagationSeeds";
 import { useSegmentationHost } from "../segmentationHostContext";
 import type { PropagationRequest, SegmentationFrame, SegmentationStore } from "../types";
@@ -274,6 +275,14 @@ export function PropagationForm({
         );
       }
       setBusy("starting");
+      // The player stays on the seed while the runs go; afterwards it plays the result from the
+      // earliest propagated frame, unless the user took the clock meanwhile.
+      const startNs = runs.reduce(
+        (earliest, run) => (BigInt(run.endTimeNs) < earliest ? BigInt(run.endTimeNs) : earliest),
+        seedNs,
+      );
+      const autoplay = armPropagationAutoplay(host.session, startNs);
+      let completed = 0;
       for (const [index, run] of runs.entries()) {
         // A stopped or failed run ends the sequence; its received frames stay as drafts.
         if (isCancelled() || (index > 0 && store.getState().propagation.status !== "completed")) {
@@ -293,7 +302,11 @@ export function PropagationForm({
           onStarted?.();
         }
         await running;
+        if (store.getState().propagation.status === "completed") {
+          completed++;
+        }
       }
+      autoplay.finish(!isCancelled() && completed === runs.length ? "completed" : "ended");
     })()
       .catch((error: unknown) => {
         if (!isCancelled()) {

@@ -151,6 +151,8 @@ export function createSegmentationStore(
   let disposed = false;
   const isDisposed = () => disposed;
   const loadedFrames = new Set<string>();
+  /** Frames that were loaded and then evicted or invalidated; see `unreadSpan`. */
+  const droppedFrames = new Set<string>();
   let transaction: { id: string; labelKey: OperationLabelKey } | undefined;
   // Each entry is one immutable command (possibly several grouped operations).
   let redoStack: StagedOperation[][] = [];
@@ -265,8 +267,43 @@ export function createSegmentationStore(
       base = evictFrames(base, evicted);
       for (const id of evicted) {
         loadedFrames.delete(id);
+        droppedFrames.add(id);
       }
       service.releaseFrames?.(evicted);
+    }
+    /**
+     * What a read of this window still has to cover. Once some of its frames are loaded and the
+     * others are frames registered after it was read (decoded or listed later), only their span is
+     * read, not the whole window again. Undefined (the whole window) when nothing or everything is
+     * loaded, or when a frame that was loaded has been dropped since (evicted or invalidated): a
+     * dropped frame far from the current one would stretch the span and be dropped again.
+     */
+    function unreadSpan(
+      videoId: string,
+      startSec: number,
+      endSec: number,
+    ): { startSec: number; endSec: number } | undefined {
+      let loaded = false;
+      let from = Number.POSITIVE_INFINITY;
+      let to = Number.NEGATIVE_INFINITY;
+      for (const frame of sourceFrames()) {
+        if (
+          frame.videoId !== videoId ||
+          frame.timestampSec < startSec ||
+          frame.timestampSec > endSec
+        ) {
+          continue;
+        }
+        if (loadedFrames.has(frame.id)) {
+          loaded = true;
+        } else if (droppedFrames.has(frame.id)) {
+          return undefined;
+        } else {
+          from = Math.min(from, frame.timestampSec);
+          to = Math.max(to, frame.timestampSec);
+        }
+      }
+      return loaded && from <= to ? { startSec: from, endSec: to } : undefined;
     }
     function rebuild() {
       if (!base) {
@@ -503,6 +540,7 @@ export function createSegmentationStore(
         };
         const sameBase = base != undefined && _.isEqual(metadata(base), metadata(loaded));
         loadedFrames.clear();
+        droppedFrames.clear();
         if (!sameBase) {
           redoStack = [];
           ++documentEpoch;
@@ -651,6 +689,7 @@ export function createSegmentationStore(
         base = { ...base, annotationSummaries };
         for (const id of ids) {
           loadedFrames.delete(id);
+          droppedFrames.add(id);
         }
         service.releaseFrames?.(ids, { forgetSummaries: true });
         const current = get().currentFrameId;
@@ -688,26 +727,35 @@ export function createSegmentationStore(
           : segmentationWindow(frame.timestampSec, duration);
         await get().loadFrameWindow(frame.videoId, startSec, endSec);
       },
-      async prefetchFrameWindow(videoId, startSec, endSec) {
-        validateFrameWindow(startSec, endSec);
+      async prefetchFrameWindow(videoId, windowStartSec, windowEndSec) {
+        validateFrameWindow(windowStartSec, windowEndSec);
         // Not narrowed: `base` is reassigned across the await below.
         const current: SegmentationDocument | undefined = base;
         if (isDisposed() || !current) {
           return;
         }
-        const inWindow = (frame: { videoId: string; timestampSec: number }) =>
+        const inRequested = (frame: { videoId: string; timestampSec: number }) =>
           frame.videoId === videoId &&
-          frame.timestampSec >= startSec &&
-          frame.timestampSec <= endSec;
-        if (sourceFrames().every((frame) => !inWindow(frame) || loadedFrames.has(frame.id))) {
+          frame.timestampSec >= windowStartSec &&
+          frame.timestampSec <= windowEndSec;
+        if (sourceFrames().every((frame) => !inRequested(frame) || loadedFrames.has(frame.id))) {
           return;
         }
-        const key = JSON.stringify([videoId, startSec, endSec])!;
+        const key = JSON.stringify([videoId, windowStartSec, windowEndSec])!;
         const running = prefetches.get(key);
         if (running) {
           await running.done;
           return;
         }
+        // Frames registered since the window was read: read just their span.
+        const { startSec, endSec } = unreadSpan(videoId, windowStartSec, windowEndSec) ?? {
+          startSec: windowStartSec,
+          endSec: windowEndSec,
+        };
+        const inWindow = (frame: { videoId: string; timestampSec: number }) =>
+          frame.videoId === videoId &&
+          frame.timestampSec >= startSec &&
+          frame.timestampSec <= endSec;
         const controller = new AbortController();
         const epoch = documentEpoch;
         const readStart = saveSeq;
@@ -745,9 +793,14 @@ export function createSegmentationStore(
         prefetches.set(key, { controller, done });
         await done;
       },
-      async loadFrameWindow(videoId, startSec, endSec) {
+      async loadFrameWindow(videoId, windowStartSec, windowEndSec) {
         assertNavigation();
-        validateFrameWindow(startSec, endSec);
+        validateFrameWindow(windowStartSec, windowEndSec);
+        // Frames registered since the window was read: read just their span, the rest is loaded.
+        const { startSec, endSec } = unreadSpan(videoId, windowStartSec, windowEndSec) ?? {
+          startSec: windowStartSec,
+          endSec: windowEndSec,
+        };
         windowController?.abort();
         const controller = new AbortController();
         const epoch = documentEpoch;
@@ -788,8 +841,9 @@ export function createSegmentationStore(
               error: segmentationErrorText(error),
               frameWindowError: {
                 videoId,
-                startSec,
-                endSec,
+                // A retry asks for the window; what it still has to read is worked out again.
+                startSec: windowStartSec,
+                endSec: windowEndSec,
                 message: segmentationErrorText(error),
               },
             });
