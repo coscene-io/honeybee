@@ -14,6 +14,7 @@ import {
   DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES,
   MIN_VIDEO_GOP_CACHE_MAX_BYTES,
   VideoGopCache,
+  buildVideoLookbackStarts,
   computeVideoGopCacheMaxBytes,
 } from "./videoGopCache";
 
@@ -814,9 +815,80 @@ describe("VideoGopCache", () => {
 
     // The old GOP's frame data has been evicted by the byte budget...
     expect(cache.framesForReceiveTime(TOPIC, t(2))).toBeUndefined();
-    // ...but its keyframe location survives, so a later seek can read exactly that GOP.
+    // ...but its keyframe location and observed coverage survive, so a later seek can read that GOP.
     expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(2))).toEqual(t(1));
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(1), t(2))).toBe(true);
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(1), t(3))).toBe(false);
     expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(4))).toEqual(t(3));
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(3), t(4))).toBe(true);
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(3), t(25))).toBe(false);
+  });
+
+  it("does not extend stale keyframe coverage across a seek discontinuity and clamps coverage when a newer keyframe is indexed", () => {
+    const cache = new VideoGopCache();
+    cache.addFrames([h264Frame(69, 69, "key"), h264Frame(70, 70, "delta")]);
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(69), t(70))).toBe(true);
+
+    // Seeking forward to 95s and receiving a delta frame at 95s must NOT claim 69s covers 95s!
+    cache.handleSeek(t(95));
+    cache.addFrame(h264Frame(95, 95, "delta"));
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(69), t(95))).toBe(false);
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(69), t(70))).toBe(true);
+
+    // Discovering a newer keyframe inside a previously observed span clamps the older keyframe.
+    cache.handleSeek(t(10));
+    cache.addFrames([h264Frame(10, 10, "key"), h264Frame(20, 20, "delta")]);
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(10), t(20))).toBe(true);
+    cache.addKnownKeyframeReceiveTime(TOPIC, t(15));
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(10), t(15))).toBe(false);
+    expect(cache.isKeyframeKnownToCover(TOPIC, t(10), t(14))).toBe(true);
+  });
+
+  it("orders lookback starts so distant unverified keyframes never preempt short windows", () => {
+    // 1. Unseen forward jump (70s -> 95s, stale keyframe 69.5s): short windows first, 69.5s in order.
+    expect(
+      buildVideoLookbackStarts({
+        targetTime: { sec: 95, nsec: 0 },
+        knownKeyframe: { sec: 69, nsec: 500_000_000 },
+        knownKeyframeCoversTarget: false,
+      }),
+    ).toEqual([
+      { sec: 94, nsec: 0 },
+      { sec: 93, nsec: 0 },
+      { sec: 90, nsec: 0 },
+      { sec: 85, nsec: 0 },
+      { sec: 75, nsec: 0 },
+      { sec: 69, nsec: 500_000_000 },
+      { sec: 55, nsec: 0 },
+      { sec: 35, nsec: 0 },
+    ]);
+
+    // 2. Verified evicted GOP (1s covers 120s): knownKeyframe prioritized first.
+    expect(
+      buildVideoLookbackStarts({
+        targetTime: { sec: 120, nsec: 0 },
+        knownKeyframe: { sec: 1, nsec: 0 },
+        knownKeyframeCoversTarget: true,
+      })[0],
+    ).toEqual({ sec: 1, nsec: 0 });
+
+    // 3. Unverified nearby keyframe (<= 2s): knownKeyframe prioritized first.
+    expect(
+      buildVideoLookbackStarts({
+        targetTime: { sec: 10, nsec: 0 },
+        knownKeyframe: { sec: 8, nsec: 0 },
+        knownKeyframeCoversTarget: false,
+      })[0],
+    ).toEqual({ sec: 8, nsec: 0 });
+
+    // 4. Unverified >60s keyframe: appended after 60s window as final fallback.
+    expect(
+      buildVideoLookbackStarts({
+        targetTime: { sec: 120, nsec: 0 },
+        knownKeyframe: { sec: 1, nsec: 0 },
+        knownKeyframeCoversTarget: false,
+      }).at(-1),
+    ).toEqual({ sec: 1, nsec: 0 });
   });
 
   it("reuses pre-parsed frameInfo across addFrame, addFrames, and addFrameRange and exposes getFrameInfo", () => {

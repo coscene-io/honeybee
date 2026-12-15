@@ -8,7 +8,7 @@
 /* eslint-disable @coscene-io/prefer-hash-private -- SWC lowers #private to WeakMap lookups; TS private compiles to direct V8 IC slots on the 60Hz/16x video hot path. */
 
 import { H264, H265 } from "@foxglove/den/video";
-import { Time, compare, fromNanoSec, toNanoSec } from "@foxglove/rostime";
+import { Time, compare, fromNanoSec, fromSec, subtract, toNanoSec } from "@foxglove/rostime";
 import { MessageEvent } from "@foxglove/studio";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { KeyframeTimeIndex } from "@foxglove/studio-base/services/videoSync/KeyframeTimeIndex";
@@ -18,6 +18,64 @@ const VIDEO_FORMATS = new Set(["h264", "h265"]);
 export const DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const MIN_VIDEO_GOP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC = 20_000;
+export const VIDEO_LOOKBACK_WINDOWS_SEC = [1, 2, 5, 10, 20, 40, 60] as const;
+/**
+ * Maximum gap between an unverified `knownKeyframe` (whose continuously observed GOP coverage did
+ * not reach `targetTime`) and `targetTime` for which we still try `knownKeyframe` ahead of short
+ * lookback windows. Beyond this threshold, unseen forward jumps (e.g. 70s -> 95s) try short
+ * windows [1s, 2s, ...] first and place `knownKeyframe` in descending chronological order.
+ */
+export const MAX_PRIORITIZED_UNVERIFIED_KEYFRAME_GAP_NS = 2_000_000_000n;
+
+/**
+ * Build ordered start timestamps for video keyframe lookback ending at `targetTime`.
+ *
+ * - If `knownKeyframe` was continuously observed covering `targetTime` (e.g. an evicted GOP) or is
+ *   already within `<= 2s` of `targetTime`, try `knownKeyframe` first (1 request).
+ * - Otherwise (an unseen forward jump with a stale distant `knownKeyframe`), insert `knownKeyframe`
+ *   in descending start-time order among `windowsSec` so short windows `[1s, 2s, 5s, ...]` run
+ *   first while still preserving fallback to `knownKeyframe` (including >60s GOPs).
+ */
+export function buildVideoLookbackStarts(args: {
+  targetTime: Time;
+  knownKeyframe?: Time;
+  knownKeyframeCoversTarget: boolean;
+  windowsSec?: readonly number[];
+}): Time[] {
+  const {
+    targetTime,
+    knownKeyframe,
+    knownKeyframeCoversTarget,
+    windowsSec = VIDEO_LOOKBACK_WINDOWS_SEC,
+  } = args;
+
+  const windowStarts = windowsSec.map((seconds) => subtract(targetTime, fromSec(seconds)));
+  if (knownKeyframe == undefined) {
+    return windowStarts;
+  }
+
+  const gapNs = toNanoSec(targetTime) - toNanoSec(knownKeyframe);
+  const shouldPrioritizeKnownKeyframe =
+    knownKeyframeCoversTarget ||
+    (gapNs >= 0n && gapNs <= MAX_PRIORITIZED_UNVERIFIED_KEYFRAME_GAP_NS);
+  if (shouldPrioritizeKnownKeyframe) {
+    return [knownKeyframe, ...windowStarts];
+  }
+
+  const starts: Time[] = [];
+  let inserted = false;
+  for (const windowStart of windowStarts) {
+    if (!inserted && compare(knownKeyframe, windowStart) >= 0) {
+      starts.push(knownKeyframe);
+      inserted = true;
+    }
+    starts.push(windowStart);
+  }
+  if (!inserted) {
+    starts.push(knownKeyframe);
+  }
+  return starts;
+}
 
 type PerformanceWithMemory = Performance & {
   memory?: {
@@ -266,6 +324,12 @@ export class VideoGopCache {
     ) {
       this.totalByteSize += range.addFrame(cachedFrame);
     }
+    if (!cachedFrame.isKeyframe) {
+      const coveringKeyframeNs = range.latestKeyframeAtOrBefore(cachedFrame.receiveTimeNs);
+      if (coveringKeyframeNs != undefined) {
+        this.extendKeyframeCoverage(msg.topic, coveringKeyframeNs, cachedFrame.receiveTimeNs);
+      }
+    }
     this.activeRangeByTopic.set(msg.topic, range);
     this.mergeOverlappingRanges(msg.topic);
     this.pruneToBudget();
@@ -330,6 +394,7 @@ export class VideoGopCache {
       for (const frame of frames) {
         this.totalByteSize += range.addFrame(frame);
       }
+      this.recordRangeKeyframeCoverage(topic, range);
       ranges.push(range);
       this.activeRangeByTopic.set(topic, range);
       this.targetReceiveTimeNs = range.lastReceiveTime();
@@ -481,6 +546,20 @@ export class VideoGopCache {
     return found != undefined ? fromNanoSec(found) : undefined;
   }
 
+  /**
+   * Returns true if `keyframeTime` was continuously observed covering up to at least `target`
+   * (with no newer keyframe observed in between). Distinguishes verified evicted GOPs from stale
+   * keyframes before an unseen forward seek jump.
+   */
+  public isKeyframeKnownToCover(topic: string, keyframeTime: Time, target: Time): boolean {
+    const index = this.keyframeReceiveTimesByTopic.get(topic);
+    if (index == undefined || index.size() === 0) {
+      return false;
+    }
+    const coverageEnd = index.coverageEndFor(toNanoSec(keyframeTime));
+    return coverageEnd != undefined && coverageEnd >= toNanoSec(target);
+  }
+
   public clear(): void {
     this.changed();
     this.rangesByTopic.clear();
@@ -522,6 +601,27 @@ export class VideoGopCache {
     index.add(receiveTimeNs);
   }
 
+  private extendKeyframeCoverage(
+    topic: string,
+    keyframeReceiveTimeNs: bigint,
+    observedEndNs: bigint,
+  ): void {
+    this.keyframeReceiveTimesByTopic
+      .get(topic)
+      ?.extendCoverage(keyframeReceiveTimeNs, observedEndNs);
+  }
+
+  private recordRangeKeyframeCoverage(topic: string, range: CachedVideoRange): void {
+    let currentKeyframeNs: bigint | undefined;
+    for (const frame of range.frames) {
+      if (frame.isKeyframe) {
+        currentKeyframeNs = frame.receiveTimeNs;
+      } else if (currentKeyframeNs != undefined && frame.receiveTimeNs >= currentKeyframeNs) {
+        this.extendKeyframeCoverage(topic, currentKeyframeNs, frame.receiveTimeNs);
+      }
+    }
+  }
+
   public byteSize(): number {
     return this.totalByteSize;
   }
@@ -540,6 +640,7 @@ export class VideoGopCache {
       const next = ranges[i + 1]!;
       if (current.overlapsRange(next)) {
         current.merge(next);
+        this.recordRangeKeyframeCoverage(topic, current);
         ranges.splice(i + 1, 1);
         if (this.activeRangeByTopic.get(topic) === next) {
           this.activeRangeByTopic.set(topic, current);
@@ -626,6 +727,7 @@ export class VideoGopCache {
 class CachedVideoRange {
   public readonly frames: CachedVideoFrame[] = [];
   public size = 0;
+  public lastKeyframeReceiveTimeNs: bigint | undefined;
   private minPublishTimeNs: bigint | undefined;
   private maxPublishTimeNs: bigint | undefined;
   private minReceiveTimeNs: bigint | undefined;
@@ -864,11 +966,34 @@ class CachedVideoRange {
     return this.maxReceiveTimeNs ?? 0n;
   }
 
+  public latestKeyframeAtOrBefore(receiveTimeNs: bigint): bigint | undefined {
+    const lastKf = this.lastKeyframeReceiveTimeNs;
+    if (lastKf == undefined) {
+      return undefined;
+    }
+    if (receiveTimeNs >= lastKf) {
+      return lastKf;
+    }
+    for (let i = this.frames.length - 1; i >= 0; i--) {
+      const frame = this.frames[i]!;
+      if (frame.isKeyframe && frame.receiveTimeNs <= receiveTimeNs) {
+        return frame.receiveTimeNs;
+      }
+    }
+    return undefined;
+  }
+
   private includeInBounds(frame: CachedVideoFrame): void {
     this.minPublishTimeNs = minDefinedBigInt(this.minPublishTimeNs, frame.publishTimeNs);
     this.maxPublishTimeNs = maxDefinedBigInt(this.maxPublishTimeNs, frame.publishTimeNs);
     this.minReceiveTimeNs = minDefinedBigInt(this.minReceiveTimeNs, frame.receiveTimeNs);
     this.maxReceiveTimeNs = maxDefinedBigInt(this.maxReceiveTimeNs, frame.receiveTimeNs);
+    if (frame.isKeyframe) {
+      this.lastKeyframeReceiveTimeNs = maxDefinedBigInt(
+        this.lastKeyframeReceiveTimeNs,
+        frame.receiveTimeNs,
+      );
+    }
   }
 
   private recomputeSizeAndBounds(): void {
@@ -881,6 +1006,7 @@ class CachedVideoRange {
     this.maxPublishTimeNs = undefined;
     this.minReceiveTimeNs = undefined;
     this.maxReceiveTimeNs = undefined;
+    this.lastKeyframeReceiveTimeNs = undefined;
     for (const frame of this.frames) {
       this.includeInBounds(frame);
     }

@@ -27,7 +27,11 @@ import {
   TopicWithDecodingInfo,
 } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
 import { McapIndexedIterableSource } from "@foxglove/studio-base/players/IterablePlayer/Mcap/McapIndexedIterableSource";
-import { CoalescingRemoteReadable } from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/CoalescingRemoteReadable";
+import {
+  CoalescingReadOptions,
+  CoalescingRemoteReadable,
+  ExactByteRange,
+} from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/CoalescingRemoteReadable";
 import { mergeShards } from "@foxglove/studio-base/players/IterablePlayer/coScene-shard-manifest/mergeShards";
 import { PlayerProblem, TopicSelection, TopicStats } from "@foxglove/studio-base/players/types";
 import ConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
@@ -42,6 +46,36 @@ const log = Logger.getLogger(__filename);
 const INIT_READ_AHEAD_BYTES = 4 * 1024;
 const PLAYBACK_READ_AHEAD_MIN_BYTES = 1 * 1024 * 1024; // 1 MiB
 const PLAYBACK_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
+// Bounded LRU budget (in addition to the active streaming window) for recently completed Range
+// windows (~4-5 exact chunks or ~2 full 8 MiB forward read-ahead windows on typical 3 MiB/chunk
+// .mini.mcap files). Paired with exact MessageIndex ranges and exact backfill/bounded-lookback
+// reads so multi-topic backfills, cross-chunk keyframe lookbacks, and nearby seeks reuse completed
+// bytes without redundant Range fetches.
+const MINI_READABLE_MAX_CACHED_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+function collectMessageIndexRanges(
+  chunkIndexes: readonly McapTypes.TypedMcapRecords["ChunkIndex"][],
+): ExactByteRange[] {
+  const ranges: ExactByteRange[] = [];
+  for (const chunk of chunkIndexes) {
+    if (chunk.messageIndexLength <= 0n || chunk.messageIndexOffsets.size === 0) {
+      continue;
+    }
+    let minOffset: bigint | undefined;
+    for (const offset of chunk.messageIndexOffsets.values()) {
+      if (minOffset == undefined || offset < minOffset) {
+        minOffset = offset;
+      }
+    }
+    if (minOffset != undefined) {
+      ranges.push({
+        start: minOffset,
+        end: minOffset + chunk.messageIndexLength,
+      });
+    }
+  }
+  return ranges;
+}
 
 export const DEFAULT_RAW_SUMMARY_TIMEOUT_MS = 1_800;
 export const DEFAULT_RAW_INIT_TIMEOUT_MS = 5_000;
@@ -173,7 +207,7 @@ function channelDefinitionsEqual(a: ChannelDefinition, b: ChannelDefinition): bo
 }
 
 function collectChannelDefinitionsByTopic(
-  reader: McapIndexedReader,
+  reader: McapIndexedReader<CoalescingReadOptions>,
   label: string,
 ): Map<string, ChannelDefinition[]> {
   const byTopic = new Map<string, ChannelDefinition[]>();
@@ -201,7 +235,7 @@ function collectChannelDefinitionsByTopic(
 }
 
 function collectTopicChunkIndexes(
-  reader: McapIndexedReader,
+  reader: McapIndexedReader<CoalescingReadOptions>,
   label: string,
 ): {
   chunksByTopic: Map<string, McapTypes.TypedMcapRecords["ChunkIndex"][]>;
@@ -244,7 +278,7 @@ function collectTopicChunkIndexes(
 }
 
 function collectSharedTopicMessageCounts(
-  reader: McapIndexedReader,
+  reader: McapIndexedReader<CoalescingReadOptions>,
   sharedTopicNames: ReadonlySet<string>,
   chunksByTopic: ReadonlyMap<string, McapTypes.TypedMcapRecords["ChunkIndex"][]>,
   channelsSeenInChunks: ReadonlySet<number>,
@@ -320,8 +354,8 @@ function collectSharedTopicMessageCounts(
  *    `DataPlatformIterableSource` (`getStreams`).
  */
 function validateSharedTopicCoverage(
-  miniReader: McapIndexedReader,
-  rawReader: McapIndexedReader,
+  miniReader: McapIndexedReader<CoalescingReadOptions>,
+  rawReader: McapIndexedReader<CoalescingReadOptions>,
   sharedTopicNames: ReadonlySet<string>,
 ): void {
   if (sharedTopicNames.size === 0) {
@@ -490,6 +524,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
   readonly #onTerminate?: () => void | Promise<void>;
 
   #miniSource?: DeserializingIterableSource;
+  #miniReadable?: CoalescingRemoteReadable;
   #miniAbortController?: AbortController;
   #miniTopicNames = new Set<string>();
   #rawOnlyTopicNames = new Set<string>();
@@ -549,11 +584,12 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         : Promise.resolve(undefined);
 
     let miniResult: {
-      reader: McapIndexedReader;
+      reader: McapIndexedReader<CoalescingReadOptions>;
       readable: CoalescingRemoteReadable;
       init: Initalization;
     };
-    let rawSummary: { reader: McapIndexedReader; init: Initalization } | undefined;
+    let rawSummary:
+      { reader: McapIndexedReader<CoalescingReadOptions>; init: Initalization } | undefined;
     try {
       // Fail fast if either primary mini.mcap OR paired raw.mcap summary discovery fails:
       // never silently drop raw-only topics on a paired record.
@@ -694,9 +730,12 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         );
       }
 
+      miniReadable.setExactReadRanges(collectMessageIndexRanges(miniReader.chunkIndexes));
       miniReadable.setReadAheadBytes(computePlaybackReadAheadBytes(this.#miniFile.sizeBytes));
+      this.#miniReadable = miniReadable;
     } catch (error) {
       miniInitAbortController.abort();
+      miniReadable.clearCache();
       if (rawTimeoutState.timedOut && this.#pairedRawFile != undefined) {
         throw new Error(
           `Paired raw MCAP summary discovery timed out after ${this.#rawSummaryTimeoutMs}ms for ${this.#pairedRawFile.displayName}`,
@@ -710,7 +749,9 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       rawAbortController.abort();
     }
 
-    const readerHasCompressedVideoTopic = (reader: McapIndexedReader): boolean => {
+    const readerHasCompressedVideoTopic = (
+      reader: McapIndexedReader<CoalescingReadOptions>,
+    ): boolean => {
       for (const channel of reader.channelsById.values()) {
         const schema = reader.schemasById.get(channel.schemaId);
         if (schema != undefined && COMPRESSED_VIDEO_DATATYPES.has(schema.name)) {
@@ -746,7 +787,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     decompressHandlers: McapTypes.DecompressHandlers,
     initAbortSignal: AbortSignal,
   ): Promise<{
-    reader: McapIndexedReader;
+    reader: McapIndexedReader<CoalescingReadOptions>;
     readable: CoalescingRemoteReadable;
     init: Initalization;
   }> {
@@ -758,6 +799,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       {
         refreshUrl: this.#refreshMiniUrl,
         contentRangeValidation: "strict",
+        maxCachedBytes: MINI_READABLE_MAX_CACHED_BYTES,
       },
     );
     await miniReadable.open();
@@ -772,7 +814,10 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
       );
     }
 
-    const miniMcapSource = new McapIndexedIterableSource(miniReader);
+    const miniMcapSource = new McapIndexedIterableSource(miniReader, {
+      exactBackfillReads: true,
+      exactBoundedRangeReads: true,
+    });
     const miniSource = new DeserializingIterableSource(miniMcapSource);
     const miniInit = await miniSource.initialize();
     this.#miniSource = miniSource;
@@ -784,7 +829,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     decompressHandlers: McapTypes.DecompressHandlers,
     abortSignal: AbortSignal,
     timeoutState: { timedOut: boolean },
-  ): Promise<{ reader: McapIndexedReader; init: Initalization }> {
+  ): Promise<{ reader: McapIndexedReader<CoalescingReadOptions>; init: Initalization }> {
     try {
       const rawReadable = new CoalescingRemoteReadable(
         rawFile.url,
@@ -1300,18 +1345,32 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     }
 
     if (rawOnlyTopics.size === 0) {
-      return await miniSource.getBackfillMessages({
-        ...args,
-        topics: miniTopics,
-      });
+      try {
+        return await miniSource.getBackfillMessages({
+          ...args,
+          topics: miniTopics,
+        });
+      } catch (error) {
+        if (isAborted(args.abortSignal) && isAbortError(error)) {
+          return [];
+        }
+        throw error;
+      }
     }
 
     const miniPromise =
       miniTopics.size > 0
-        ? miniSource.getBackfillMessages({
-            ...args,
-            topics: miniTopics,
-          })
+        ? miniSource
+            .getBackfillMessages({
+              ...args,
+              topics: miniTopics,
+            })
+            .catch((error: unknown) => {
+              if (isAborted(args.abortSignal) && isAbortError(error)) {
+                return [] as MessageEvent[];
+              }
+              throw error;
+            })
         : Promise.resolve<MessageEvent[]>([]);
 
     const requestedRawTopicNames = Array.from(rawOnlyTopics.keys());
@@ -1416,6 +1475,9 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     })();
 
     const [miniMessages, rawMessages] = await Promise.all([miniPromise, rawPromise]);
+    if (isAborted(args.abortSignal)) {
+      return [];
+    }
     if (rawMessages.length === 0) {
       return miniMessages;
     }
@@ -1432,6 +1494,8 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
     this.#terminated = true;
     this.#miniAbortController?.abort();
     this.#miniAbortController = undefined;
+    this.#miniReadable?.clearCache();
+    this.#miniReadable = undefined;
     this.#rawFallbackGeneration++;
     this.#rawFallbackPromise = undefined;
     const inFlightAttempts = Array.from(this.#inFlightInitAttempts);
