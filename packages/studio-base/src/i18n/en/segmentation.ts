@@ -491,8 +491,10 @@ export const segmentation = {
   submitCount: "Submit {{count}}",
   submitFailedHint_one: "{{count}} change failed to submit. Open the submission queue to retry.",
   submitFailedHint_other: "{{count}} changes failed to submit. Open the submission queue to retry.",
-  submitFailedToast:
-    "Submit failed: {{error}} The changes stay in the submission queue; retry them from there.",
+  submitFailedToast_one:
+    "{{count}} change failed to submit. It stays in the submission queue; retry it from there.",
+  submitFailedToast_other:
+    "{{count}} changes failed to submit. They stay in the submission queue; retry them from there.",
   submitInBackground: "Submissions run in a background queue; you can keep editing.",
   submitInFlightHint_one:
     "Saving {{count}} change. Do not refresh or leave the page until it finishes.",

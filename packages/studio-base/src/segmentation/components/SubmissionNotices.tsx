@@ -44,7 +44,8 @@ export function SubmissionNotices(): ReactNull {
             key: `segmentation-submit-${batch.id}`,
           });
         } else if (batch.status === "failed") {
-          enqueueSnackbar(t("submitFailedToast", { error: batch.error ?? "" }), {
+          // The error itself shows on the canvas and in the queue; this says what to do next.
+          enqueueSnackbar(t("submitFailedToast", { count: batch.operations.length }), {
             variant: "error",
             key: `segmentation-submit-${batch.id}`,
           });

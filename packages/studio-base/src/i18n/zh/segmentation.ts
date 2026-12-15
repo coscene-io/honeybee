@@ -449,7 +449,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   submitAndEnd: "提交 {{count}} 项并结束",
   submitCount: "提交 {{count}}",
   submitFailedHint_other: "{{count}} 项修改提交失败，可在提交队列中重试",
-  submitFailedToast: "提交失败：{{error}} 修改仍在提交队列中，可以在那里重试。",
+  submitFailedToast_other: "{{count}} 项修改提交失败，仍在提交队列中，可以在那里重试。",
   submitInBackground: "提交进入后台队列，期间可以继续编辑。",
   submitInFlightHint_other: "正在保存 {{count}} 项修改，完成前请勿刷新或离开页面",
   submitInFlightWarning: "正在保存标注，现在刷新或离开页面会丢失尚未保存的标注。",

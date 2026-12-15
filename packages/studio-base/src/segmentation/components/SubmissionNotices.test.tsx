@@ -82,7 +82,7 @@ describe("SubmissionNotices", () => {
     });
     expect(
       await screen.findByText(
-        /^Submit failed: .*Simulated service failure.* The changes stay in the submission queue; retry them from there\.$/,
+        "1 change failed to submit. It stays in the submission queue; retry it from there.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/^Saved/)).toBeNull();
