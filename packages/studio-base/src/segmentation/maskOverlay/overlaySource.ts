@@ -8,6 +8,7 @@
 import { createStore } from "zustand/vanilla";
 
 import { type TopicFrames, topicFrameIndex } from "../frameIndex";
+import { frameOfKey } from "../frameWindows";
 import {
   type MaskOverlayControls,
   type MaskOverlayDisplay,
@@ -19,7 +20,6 @@ import {
 import { clearMaskGeometryCaches, maskOf } from "../maskGeometry";
 import { OVERLAY_COLORS } from "../overlayColors";
 import type { SegmentationRuntime, SegmentationSession } from "../runtime";
-import { frameOfKey } from "../frameWindows";
 import { annotationKeysChangedSince, frameInstanceKey } from "../service";
 import type {
   FrameInstance,

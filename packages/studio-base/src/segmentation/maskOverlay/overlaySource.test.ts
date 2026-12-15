@@ -275,7 +275,7 @@ describe("mask overlay source", () => {
   it("answers a whole-topic scan again without visiting frames while other topics change", () => {
     const seed = createSeedDocument();
     const side = seed.videos.find((item) => item.id === "video-side")!;
-    const other = seed.videos.find((item) => item.id !== "video-side" && item.topic)!;
+    const other = seed.videos.find((item) => item.id !== "video-side" && item.topic != undefined)!;
     const sideFrames = seed.frames.filter((item) => item.videoId === side.id);
     const otherFrame = seed.frames.find((item) => item.videoId === other.id)!;
     const runtime = createMockSegmentationRuntime(seed);
