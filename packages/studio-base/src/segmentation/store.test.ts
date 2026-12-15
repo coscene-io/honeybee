@@ -128,6 +128,22 @@ describe("loaded frame geometry", () => {
     expect(geometryOf(store, "frame-0")).toBeGreaterThan(0);
   });
 
+  it("reads the whole window again for a frame it evicted, not a stretched span", async () => {
+    const service = createMockSegmentationService({ controls: { delayMs: 0, streamDelayMs: 0 } });
+    const store = createSegmentationStore(service, { maxLoadedFrames: 30 });
+    await store.getState().initialize();
+    // [0, 10] holds 51 frames: the ones farthest from frame-0 were evicted.
+    expect(store.getState().isFrameReady("frame-1")).toBe(true);
+    expect(store.getState().isFrameReady("frame-45")).toBe(false);
+    const read = jest.spyOn(service, "loadFrameWindow");
+    store.getState().setCurrentFrame("frame-45");
+    expect(read.mock.calls.map((call) => call.slice(0, 3))).toEqual([["video-1", 0, 10]]);
+    await read.mock.results[0]!.value;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.getState().isFrameReady("frame-45")).toBe(true);
+    expect(geometryOf(store, "frame-45")).toBeGreaterThan(0);
+  });
+
   it("keeps frames with unsaved edits and everything under the limit", async () => {
     const store = await limited(30);
     store.getState().addPolygon("instance-2", triangle);

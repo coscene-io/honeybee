@@ -151,6 +151,8 @@ export function createSegmentationStore(
   let disposed = false;
   const isDisposed = () => disposed;
   const loadedFrames = new Set<string>();
+  /** Frames that were loaded and then evicted or invalidated; see `unreadSpan`. */
+  const droppedFrames = new Set<string>();
   let transaction: { id: string; labelKey: OperationLabelKey } | undefined;
   // Each entry is one immutable command (possibly several grouped operations).
   let redoStack: StagedOperation[][] = [];
@@ -265,13 +267,16 @@ export function createSegmentationStore(
       base = evictFrames(base, evicted);
       for (const id of evicted) {
         loadedFrames.delete(id);
+        droppedFrames.add(id);
       }
       service.releaseFrames?.(evicted);
     }
     /**
-     * What a read of this window still has to cover. Once some of its frames are loaded, the
-     * others are frames registered after it was read (decoded or listed later): only their span is
-     * read, not the whole window again. Undefined when nothing or everything is loaded.
+     * What a read of this window still has to cover. Once some of its frames are loaded and the
+     * others are frames registered after it was read (decoded or listed later), only their span is
+     * read, not the whole window again. Undefined (the whole window) when nothing or everything is
+     * loaded, or when a frame that was loaded has been dropped since (evicted or invalidated): a
+     * dropped frame far from the current one would stretch the span and be dropped again.
      */
     function unreadSpan(
       videoId: string,
@@ -291,6 +296,8 @@ export function createSegmentationStore(
         }
         if (loadedFrames.has(frame.id)) {
           loaded = true;
+        } else if (droppedFrames.has(frame.id)) {
+          return undefined;
         } else {
           from = Math.min(from, frame.timestampSec);
           to = Math.max(to, frame.timestampSec);
@@ -533,6 +540,7 @@ export function createSegmentationStore(
         };
         const sameBase = base != undefined && _.isEqual(metadata(base), metadata(loaded));
         loadedFrames.clear();
+        droppedFrames.clear();
         if (!sameBase) {
           redoStack = [];
           ++documentEpoch;
@@ -681,6 +689,7 @@ export function createSegmentationStore(
         base = { ...base, annotationSummaries };
         for (const id of ids) {
           loadedFrames.delete(id);
+          droppedFrames.add(id);
         }
         service.releaseFrames?.(ids, { forgetSummaries: true });
         const current = get().currentFrameId;
