@@ -226,6 +226,62 @@ export function applySegmentationPatch(
   return applySegmentationPatches(document, [patch]);
 }
 
+/** Lineage entries kept; a reader further behind than this compares values instead. */
+const ANNOTATION_LINEAGE_LIMIT = 4096;
+/** A patch that rewrites more keys than this is not recorded (a rebuild, a removal): too large. */
+const ANNOTATION_LINEAGE_MAX_KEYS = 1024;
+let nextAnnotationTableId = 1;
+const annotationTableIds = new WeakMap<object, number>();
+/**
+ * Per annotation table that applySegmentationPatches produced: the table it was derived from and
+ * the keys it wrote or removed. Tables are identified by number so a recent table does not keep
+ * every older one alive.
+ */
+const annotationLineage = new Map<number, { from: number; keys: ReadonlySet<string> }>();
+
+function annotationTableId(table: object): number {
+  let id = annotationTableIds.get(table);
+  if (id == undefined) {
+    id = nextAnnotationTableId++;
+    annotationTableIds.set(table, id);
+  }
+  return id;
+}
+
+/**
+ * The annotation keys written or removed on the way from table `from` to table `to`, when `to`
+ * was derived from `from` by at most `maxSteps` applySegmentationPatches calls (an empty set when
+ * they are the same table). Undefined when the lineage is not known (a window read, an eviction, a
+ * rebuild from the base): the caller compares values instead. Tables are never changed in place.
+ */
+export function annotationKeysChangedSince(
+  from: SegmentationDocument["annotations"],
+  to: SegmentationDocument["annotations"],
+  maxSteps = 64,
+): ReadonlySet<string> | undefined {
+  if (from === to) {
+    return new Set();
+  }
+  const target = annotationTableIds.get(from);
+  let current = annotationTableIds.get(to);
+  if (target == undefined || current == undefined) {
+    return undefined;
+  }
+  const keys = new Set<string>();
+  for (let step = 0; step < maxSteps && current !== target; step++) {
+    const entry: { from: number; keys: ReadonlySet<string> } | undefined =
+      annotationLineage.get(current);
+    if (!entry) {
+      return undefined;
+    }
+    for (const key of entry.keys) {
+      keys.add(key);
+    }
+    current = entry.from;
+  }
+  return current === target ? keys : undefined;
+}
+
 /**
  * Replay an immutable overlay in order. The result shares every entity the patches leave alone
  * with `document` (structural sharing); only the changed containers and values are new. Callers
@@ -246,8 +302,18 @@ export function applySegmentationPatches(
       ? { unreadableObservations: { ...document.unreadableObservations } }
       : {}),
   };
+  const changed = new Set<string>();
   for (const patch of patches) {
-    applyPatchToCopy(next, patch);
+    applyPatchToCopy(next, patch, changed);
+  }
+  if (changed.size <= ANNOTATION_LINEAGE_MAX_KEYS) {
+    annotationLineage.set(annotationTableId(next.annotations), {
+      from: annotationTableId(document.annotations),
+      keys: changed,
+    });
+    if (annotationLineage.size > ANNOTATION_LINEAGE_LIMIT) {
+      annotationLineage.delete(annotationLineage.keys().next().value!);
+    }
   }
   return next;
 }
@@ -256,7 +322,12 @@ export function applySegmentationPatches(
  * Only receives a private copy of the document's containers; patch payloads remain independently
  * owned. Summaries are recomputed for the keys the patch touches only: a mask summary decodes it.
  */
-function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch): void {
+function applyPatchToCopy(
+  next: SegmentationDocument,
+  patch: SegmentationPatch,
+  /** Receives every annotation key written or removed. */
+  changed: Set<string>,
+): void {
   next.classes = patchCollection(next.classes, patch.classes);
   next.instances = patchCollection(next.instances, patch.instances);
   const touched = new Set<string>();
@@ -317,6 +388,7 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
       const target = next.annotations[targetKey];
       next.annotations[targetKey] = mergeObservations(target, annotation, targetId);
       delete next.annotations[key];
+      changed.add(key);
     }
   }
   const validInstanceIds = new Set(next.instances.map((instance) => instance.id));
@@ -329,6 +401,7 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
     const annotation = next.annotations[key];
     if (annotation && !validInstanceIds.has(annotation.instanceId)) {
       delete next.annotations[key];
+      changed.add(key);
     }
   }
   for (const key of removesInstances ? Object.keys(next.annotationSummaries) : touched) {
@@ -350,6 +423,7 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
     }
   }
   for (const key of touched) {
+    changed.add(key);
     const annotation = next.annotations[key];
     if (annotation) {
       next.annotationSummaries[key] = summarizeObservation(annotation);

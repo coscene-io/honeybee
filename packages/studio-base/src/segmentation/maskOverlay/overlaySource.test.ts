@@ -8,7 +8,7 @@
 import { createSegmentationMaskOverlay } from "../imageSource";
 import { createSegmentationSession } from "../runtime";
 import { createSegmentationHost } from "../segmentationHost";
-import { frameInstanceKey } from "../service";
+import { applySegmentationPatch, frameInstanceKey } from "../service";
 import {
   createMaskOverlayControls,
   createMaskOverlaySource,
@@ -269,6 +269,47 @@ describe("mask overlay source", () => {
     expect(source.upcoming(topic, at, range).map(strip)).toEqual(
       fresh.upcoming(topic, at, range).map(strip),
     );
+    runtime.dispose();
+  });
+
+  it("answers a whole-topic scan again without visiting frames while other topics change", () => {
+    const seed = createSeedDocument();
+    const side = seed.videos.find((item) => item.id === "video-side")!;
+    const other = seed.videos.find((item) => item.id !== "video-side" && item.topic)!;
+    const sideFrames = seed.frames.filter((item) => item.videoId === side.id);
+    const otherFrame = seed.frames.find((item) => item.videoId === other.id)!;
+    const runtime = createMockSegmentationRuntime(seed);
+    runtime.store.setState({ document: seed });
+    host.session.setState({ previewRuntime: runtime, open: false });
+    const source = createMaskOverlaySource({ session: host.session });
+    const everything = { minFrames: 1_000_000, maxFrames: 1_000_000, horizonNs: 0n };
+    const first = source.upcoming(side.topic!, "-1", everything);
+    const built = source.stats.framesBuilt;
+    expect(built).toBeGreaterThan(0);
+    const write = (frameId: string) => {
+      const current = runtime.store.getState().document!;
+      runtime.store.setState({
+        document: applySegmentationPatch(current, {
+          annotations: {
+            [frameInstanceKey(frameId, "instance-side")]: {
+              frameId,
+              instanceId: "instance-side",
+              kind: "mask",
+              mask: synthesizeMockMask(DEFAULT_MOCK_MASK_PROFILE, 0, 0, 3, 1280, 720),
+            },
+          },
+        }),
+      });
+    };
+    // A result on another camera: the side camera's answer stands, nothing is rebuilt.
+    write(otherFrame.id);
+    expect(source.upcoming(side.topic!, "-1", everything)).toBe(first);
+    expect(source.stats.framesBuilt).toBe(built);
+    // A result on this camera rebuilds that one frame only.
+    write(sideFrames[1]!.id);
+    const next = source.upcoming(side.topic!, "-1", everything);
+    expect(source.stats.framesBuilt).toBe(built + 1);
+    expect(next.map((item) => item.logTimeNs)).toContain(sideFrames[1]!.logTimeNs);
     runtime.dispose();
   });
 });
