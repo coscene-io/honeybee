@@ -8,7 +8,7 @@
 import { v4 as uuidv4 } from "uuid";
 
 import { SegmentationError, segmentationErrorText } from "./errors";
-import { cloneSegmentation, patchAnnotationKeys } from "./service";
+import { patchAnnotationKeys } from "./service";
 import type { StoreInternals } from "./storeInternals";
 import type { SegmentationStore, SubmissionBatch } from "./types";
 
@@ -76,7 +76,8 @@ export function createSubmissionQueue(
         context.recordSave(
           batch.operations.flatMap((operation) => patchAnnotationKeys(before, operation.patch)),
         );
-        context.setBase(cloneSegmentation(result.document));
+        // The service hands over a document of its own; values in it are never changed in place.
+        context.setBase(result.document);
         updateBatch(batch.id, { status: "succeeded", error: undefined });
         set({ submissionQueue: withoutOldSuccesses(get().submissionQueue) });
         if (result.warning) {

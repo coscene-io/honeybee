@@ -359,7 +359,21 @@ function applyPatchToCopy(next: SegmentationDocument, patch: SegmentationPatch):
   }
 }
 
-/** Includes unloaded geometry affected by record-wide instance operations. */
+/**
+ * True when the patch removes an instance or merges one into another: only then can it affect
+ * observations it does not name, so only then does it depend on the document.
+ */
+export function patchRemovesInstances(patch: SegmentationPatch): boolean {
+  return (
+    Object.values(patch.instances ?? {}).some((value) => !value) ||
+    Object.values(patch.instanceMerges ?? {}).some(Boolean)
+  );
+}
+
+/**
+ * Includes unloaded geometry affected by record-wide instance operations. A patch that removes
+ * no instance names all of its keys itself, so the document is not scanned for it.
+ */
 export function patchAnnotationKeys(
   document: SegmentationDocument,
   patch: SegmentationPatch,
@@ -368,6 +382,9 @@ export function patchAnnotationKeys(
     ...Object.keys(patch.annotations ?? {}),
     ...Object.keys(patch.polygonChanges ?? {}),
   ]);
+  if (!patchRemovesInstances(patch)) {
+    return [...keys];
+  }
   for (const key of new Set([
     ...Object.keys(document.annotationSummaries),
     ...Object.keys(document.annotations),

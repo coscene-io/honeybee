@@ -20,7 +20,12 @@ import { clearMaskGeometryCaches, maskOf } from "../maskGeometry";
 import { OVERLAY_COLORS } from "../overlayColors";
 import type { SegmentationRuntime, SegmentationSession } from "../runtime";
 import { frameInstanceKey } from "../service";
-import type { SegmentationDocument, SegmentationFrame, SegmentationStore } from "../types";
+import type {
+  FrameInstance,
+  SegmentationDocument,
+  SegmentationFrame,
+  SegmentationStore,
+} from "../types";
 import { MAX_MASK_SLOTS } from "./maskPlanes";
 
 /** Read-only overlay opacity (no session open); the editor's own slider drives it otherwise. */
@@ -59,6 +64,29 @@ function hexColor(hex: string | undefined): [number, number, number] {
   return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
 }
 
+type CachedGeometry = {
+  doc: SegmentationDocument;
+  frameId: string;
+  instances: SegmentationDocument["instances"];
+  /** The observation key of each instance on this frame, in `instances` order. */
+  keys: string[];
+  /** What each key held when the geometry was built, by identity (observations are immutable). */
+  observations: (FrameInstance | undefined)[];
+  geometry?: SegmentationMaskGeometry;
+};
+
+/** Same instance ids in the same order: the observation keys of a frame are unchanged. */
+function sameInstanceIds(
+  left: SegmentationDocument["instances"],
+  right: SegmentationDocument["instances"],
+): boolean {
+  return (
+    left === right ||
+    (left.length === right.length &&
+      left.every((instance, slot) => instance.id === right[slot]!.id))
+  );
+}
+
 /** Frames whose geometry id survives document changes; past this the oldest-used is dropped. */
 const LAST_GEOMETRY_LIMIT = 2048;
 
@@ -67,6 +95,8 @@ export type MaskOverlaySourceStats = {
   sizeMismatches: number;
   /** Geometry ids handed out; a steady document should stop growing this. */
   idsIssued: number;
+  /** Frames whose geometry was rebuilt from the document; a new document rebuilds only its changes. */
+  framesBuilt: number;
 };
 
 /**
@@ -82,10 +112,12 @@ export function createMaskOverlaySource({
 } {
   let nextId = 1;
   let topics: Map<string, TopicFrames> | undefined;
-  const geometries = new Map<
-    string,
-    { doc: SegmentationDocument; geometry?: SegmentationMaskGeometry }
-  >();
+  /**
+   * Geometry per topic + log time and what it was built from. A new document (one per propagated
+   * result) only invalidates the frames whose observations it replaced: the others are checked
+   * by identity, one lookup per instance, instead of being rebuilt.
+   */
+  const geometries = new Map<string, CachedGeometry>();
   /**
    * Last geometry per topic + log time. It outlives document changes, so registering frames during
    * playback (a new frame list every frame) keeps ids, and so the built bit planes, of unchanged
@@ -97,6 +129,7 @@ export function createMaskOverlaySource({
     truncatedFrames: 0,
     sizeMismatches: 0,
     idsIssued: 0,
+    framesBuilt: 0,
   };
 
   function state(): SegmentationStore | undefined {
@@ -127,12 +160,27 @@ export function createMaskOverlaySource({
     if (cached?.doc === doc) {
       return cached.geometry;
     }
+    const sameKeys =
+      cached?.frameId === frame.id && sameInstanceIds(cached.instances, doc.instances);
+    if (
+      sameKeys &&
+      cached.keys.every((key, slot) => doc.annotations[key] === cached.observations[slot])
+    ) {
+      cached.doc = doc;
+      cached.instances = doc.instances;
+      return cached.geometry;
+    }
+    const keys = sameKeys
+      ? cached.keys
+      : doc.instances.map((instance) => frameInstanceKey(frame.id, instance.id));
+    const observations = keys.map((key) => doc.annotations[key]);
+    stats.framesBuilt++;
     const instanceIds: string[] = [];
     const counts: string[] = [];
     let width = 0;
     let height = 0;
-    for (const instance of doc.instances) {
-      const mask = maskOf(doc.annotations[frameInstanceKey(frame.id, instance.id)]);
+    for (const [slot, instance] of doc.instances.entries()) {
+      const mask = maskOf(observations[slot]);
       if (!mask) {
         continue;
       }
@@ -168,7 +216,14 @@ export function createMaskOverlaySource({
         ? previous
         : { id: nextId++, topic, logTimeNs: frame.logTimeNs, width, height, instanceIds, counts };
     }
-    geometries.set(cacheKey, { doc, geometry });
+    geometries.set(cacheKey, {
+      doc,
+      frameId: frame.id,
+      instances: doc.instances,
+      keys,
+      observations,
+      geometry,
+    });
     lastGeometry.delete(cacheKey);
     if (geometry) {
       lastGeometry.set(cacheKey, geometry);

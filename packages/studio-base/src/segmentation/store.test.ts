@@ -347,6 +347,18 @@ describe("segmentation state", () => {
     ).toBeDefined();
   });
 
+  it("prefetches only the frames of a window that are not loaded yet", async () => {
+    const { service, store } = await setup();
+    expect(store.getState().isFrameReady("frame-50")).toBe(true);
+    const read = jest.spyOn(service, "loadFrameWindow");
+    await store.getState().prefetchFrameWindow("video-1", 10, 20);
+    // frame-50 (10 s) closed the first window; the read starts at the next frame.
+    expect(read.mock.calls.map((call) => call.slice(0, 3))).toEqual([["video-1", 10.2, 20]]);
+    expect(store.getState().isFrameReady("frame-51")).toBe(true);
+    expect(store.getState().isFrameReady("frame-100")).toBe(true);
+    store.getState().dispose();
+  });
+
   it("prefetches playback windows in the background without aborting the foreground load", async () => {
     const { service, store } = await setup();
     const load = service.loadFrameWindow.bind(service);
@@ -354,7 +366,8 @@ describe("segmentation state", () => {
     const calls: number[] = [];
     service.loadFrameWindow = async (videoId, startSec, endSec, signal) => {
       calls.push(startSec);
-      if (startSec === 10) {
+      // The [10, 20] window minus its first frame, which the [0, 10] window loaded.
+      if (endSec === 20) {
         await gate.promise;
       }
       return await load(videoId, startSec, endSec, signal);

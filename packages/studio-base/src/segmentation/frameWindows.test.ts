@@ -46,7 +46,8 @@ describe("frameWindows", () => {
       endSec: 20,
     });
     await store.getState().retryCurrentFrameWindow();
-    expect(read.mock.calls.at(-1)?.slice(0, 3)).toEqual(["video-1", 10, 20]);
+    // The frame at 10 s closes the first window and is loaded: the rest of the window is read.
+    expect(read.mock.calls.at(-1)?.slice(0, 3)).toEqual(["video-1", 10.2, 20]);
     expect(store.getState().isFrameReady("frame-55")).toBe(true);
     expect(store.getState().frameWindowError).toBeUndefined();
     expect(store.getState().submissionQueue[0]?.id).toBe(queued);
@@ -69,7 +70,7 @@ describe("frameWindows", () => {
     const originalRead = service.loadFrameWindow.bind(service);
     let finishOld!: (value: FrameWindow) => void;
     service.loadFrameWindow = async (videoId, startSec, endSec, signal) =>
-      startSec === 10
+      endSec === 20
         ? await new Promise<FrameWindow>((resolve) => {
             finishOld = resolve;
           })

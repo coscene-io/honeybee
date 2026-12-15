@@ -29,9 +29,9 @@ import {
 } from "./frameTime";
 import { createSegmentationServiceForClient, createLiveSegmentationService } from "./liveService";
 import { encodeCounts } from "./maskCodec";
-import { maskOf, polygonsOf } from "./maskGeometry";
+import { maskObservation, maskOf, polygonsOf } from "./maskGeometry";
 import { createSegmentationRuntime } from "./runtime";
-import { frameInstanceKey } from "./service";
+import { applySegmentationPatches, frameInstanceKey } from "./service";
 import { createSegmentationStore } from "./store";
 import type { PropagationResult, SegmentationDocument, StagedOperation } from "./types";
 
@@ -1090,6 +1090,85 @@ describe("live annotation service", () => {
     expect(document.classes).toHaveLength(1);
   });
 
+  it("saves a long batch with a removal in it as applying its operations one by one would", async () => {
+    const { server, service, document } = setup();
+    seedServer(server);
+    const loaded = await service.loadDocument();
+    const frameWindow = await service.loadFrameWindow("video", 0, 5);
+    const instanceId = uuidv4();
+    const frames = document.frames;
+    const observation = (frame: number): StagedOperation => {
+      const frameId = frames[frame]!.id;
+      return {
+        id: uuidv4(),
+        labelKey: "opLabelPropagateFrame",
+        patch: {
+          annotations: {
+            [frameInstanceKey(frameId, instanceId)]: maskObservation(frameId, instanceId, {
+              counts: encodeCounts([1000 + frame, 10, 640 * 480 - 1010 - frame]),
+              width: 640,
+              height: 480,
+            }),
+          },
+        },
+      };
+    };
+    const operations: StagedOperation[] = [
+      {
+        id: uuidv4(),
+        labelKey: "opLabelCreateInstance",
+        patch: { instances: { [instanceId]: { id: instanceId, classId: CLASS_ID, name: "#2" } } },
+      },
+      observation(0),
+      observation(2),
+      // The seeded instance's only observation is on frame 1: it goes with it, unsent.
+      {
+        id: uuidv4(),
+        labelKey: "opLabelDeleteInstance",
+        patch: { instances: { [OTHER_ID]: undefined } },
+      },
+      observation(3),
+      observation(0),
+    ];
+    const result = await service.submit({ id: uuidv4(), message: "", operations });
+    expect(server.calls).toEqual([
+      `createInstance:${instanceId}`,
+      "saveAnnotation",
+      `deleteInstance:${R}/instances/${OTHER_ID}`,
+    ]);
+    expect(
+      server.saves[0]!.frames.map((snapshot) => timestampToMicros(snapshot.frameTime!)).sort(),
+    ).toEqual([0, 2, 3].map((index) => truncateToMicros(LOG_TIMES[index]!)).sort());
+    const stepwise = operations.reduce(
+      (current, operation) => applySegmentationPatches(current, [operation.patch]),
+      { ...loaded, annotations: frameWindow.annotations },
+    );
+    expect(result.document.annotations).toEqual(stepwise.annotations);
+    expect(result.document.instances).toEqual(stepwise.instances);
+  });
+
+  it("hands over a saved document that later reads and releases do not change", async () => {
+    const { server, service, document } = setup();
+    seedServer(server);
+    await service.loadDocument();
+    await service.loadFrameWindow("video", 0, 5);
+    const result = await service.submit({
+      id: uuidv4(),
+      message: "",
+      operations: [
+        {
+          id: uuidv4(),
+          labelKey: "opLabelRenameClass",
+          patch: { classes: { [CLASS_ID]: { id: CLASS_ID, name: "mug", color: "#ff0000" } } },
+        },
+      ],
+    });
+    const before = structuredClone(result.document);
+    service.releaseFrames!(new Set(document.frames.map((frame) => frame.id)));
+    await service.loadFrameWindow("video", 0, 5);
+    expect(result.document).toEqual(before);
+  });
+
   it("deletes a class and all its instances atomically", async () => {
     const { server, service } = setup();
     seedServer(server);
@@ -1655,6 +1734,59 @@ describe("live annotation service edge cases", () => {
     await retry.mock.results[0]!.value;
     expect(runtime.store.getState().isFrameReady(frame.id)).toBe(true);
     expect(runtime.store.getState().document!.unreadableObservations?.[key]).toBeDefined();
+    runtime.dispose();
+  });
+
+  it("reads only frames registered after their window, and keeps what it already loaded", async () => {
+    const full = sourceDocument();
+    // The camera has listed its first two frames; the others register as they decode.
+    const { server, service } = setup({ ...full, frames: full.frames.slice(0, 2) });
+    seedServer(server);
+    for (const ns of LOG_TIMES) {
+      server.frames.push(
+        wireFrame({
+          instance: `${R}/instances/${OTHER_ID}`,
+          frameTime: frameTimeOf(ns),
+          geometry: { case: "mask", value: { counts: encodeCounts([1000, 10, 640 * 480 - 1010]) } },
+        }),
+      );
+    }
+    server.frames = server.frames.filter((frame) => frame.geometry.case === "mask");
+    const runtime = createSegmentationRuntime(service, {
+      ...full,
+      frames: full.frames.slice(0, 2),
+    });
+    await runtime.initialize();
+    const store = runtime.store;
+    const keyOf = (index: number) => frameInstanceKey(full.frames[index]!.id, OTHER_ID);
+    const initialReads = server.listFrames.length;
+    const loaded = store.getState().document!.annotations[keyOf(0)];
+    expect(loaded).toBeDefined();
+
+    for (const index of [2, 3]) {
+      const frame = full.frames[index]!;
+      runtime.registerSource({ videos: [], frames: [frame] });
+      store.getState().setCurrentFrame(frame.id);
+      await store.getState().waitForSubmissions();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(store.getState().isFrameReady(frame.id)).toBe(true);
+      // One read of just the new frame, not the whole ten-second window again.
+      expect(server.listFrames).toHaveLength(initialReads + index - 1);
+      const request = server.listFrames.at(-1)!;
+      expect(timestampToMicros(request.startTime!)).toBe(truncateToMicros(LOG_TIMES[index]!));
+      expect(timestampToMicros(request.endTime!)).toBe(truncateToMicros(LOG_TIMES[index]!) + 1n);
+      expect(maskOf(store.getState().document!.annotations[keyOf(index)])).toBeDefined();
+    }
+    // Frames read before keep what was read, by identity.
+    expect(store.getState().document!.annotations[keyOf(0)]).toBe(loaded);
+    expect(store.getState().isFrameReady(full.frames[1]!.id)).toBe(true);
+    // A window with nothing loaded is still read whole.
+    store.getState().invalidateVideoGeometry(new Set(["video"]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const [whole] = server.listFrames.slice(initialReads + 2);
+    expect(timestampToMicros(whole!.endTime!) - timestampToMicros(whole!.startTime!)).toBe(
+      10_000_000n,
+    );
     runtime.dispose();
   });
 
