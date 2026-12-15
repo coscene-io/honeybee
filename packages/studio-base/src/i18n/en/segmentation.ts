@@ -489,11 +489,24 @@ export const segmentation = {
   submit: "Submit",
   submitAndEnd: "Submit {{count}} and end",
   submitCount: "Submit {{count}}",
+  submitFailedHint_one: "{{count}} change failed to submit. Open the submission queue to retry.",
+  submitFailedHint_other: "{{count}} changes failed to submit. Open the submission queue to retry.",
+  submitFailedToast:
+    "Submit failed: {{error}} The changes stay in the submission queue; retry them from there.",
   submitInBackground: "Submissions run in a background queue; you can keep editing.",
+  submitInFlightHint_one:
+    "Saving {{count}} change. Do not refresh or leave the page until it finishes.",
+  submitInFlightHint_other:
+    "Saving {{count}} changes. Do not refresh or leave the page until they finish.",
+  submitInFlightWarning:
+    "Saving annotations. Refreshing or leaving the page now loses the annotations that are not saved yet.",
   submitMessage: "Submit message",
   submitMessagePlaceholder: "Submit message (optional)",
   submitPendingHint_one: "{{count}} staged change not saved yet. Click to submit.",
   submitPendingHint_other: "{{count}} staged changes not saved yet. Click to submit.",
+  submitSucceededToast_one: "Saved {{count}} change.",
+  submitSucceededToast_other: "Saved {{count}} changes.",
+  submitting: "Submitting…",
   targetClass: "Target class",
   targetInstance: "Target instance",
   timelineWarning:
@@ -512,6 +525,8 @@ export const segmentation = {
   unreadableMaskSize:
     "The mask does not match the {{width}}×{{height}} source size of {{topic}} ({{error}})",
   unreadableNoGeometry: "The observation has no geometry",
+  unsavedCount_one: "{{count}} unsaved change",
+  unsavedCount_other: "{{count}} unsaved changes",
   vertexCount: "{{pointsCount}} vertices",
   vertexLabel: "Vertex {{vertex}} of polygon {{polygon}}",
   verticesZeroArea: "Vertices must enclose a nonzero area.",

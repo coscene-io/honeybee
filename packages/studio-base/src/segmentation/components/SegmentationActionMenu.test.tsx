@@ -166,6 +166,57 @@ describe("SegmentationActionMenu", () => {
     runtime.dispose();
   });
 
+  it("shows Submitting with the in-flight count until the save returns", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    const submitButton = () => screen.getByRole("button", { name: /^Submit/ });
+    setMockControls(runtime.service, { delayMs: 50 });
+    act(() => {
+      runtime.store.getState().addClass("One");
+      runtime.store.getState().addClass("Two");
+      runtime.store.getState().submit();
+      // Staged after the submit: still counted, next to the batch in flight.
+      runtime.store.getState().addClass("Three");
+    });
+    expect(runtime.store.getState().stagedOperations).toHaveLength(1);
+    expect(submitButton().textContent).toContain("Submitting…");
+    expect(submitButton().getAttribute("aria-busy")).toBe("true");
+    expect(within(submitButton()).getByRole("progressbar")).toBeTruthy();
+    expect(screen.getByLabelText("3 unsaved changes").textContent).toBe("3");
+    expect(submitButton().title).toBe(
+      "Saving 2 changes. Do not refresh or leave the page until they finish.",
+    );
+
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(submitButton().textContent).not.toContain("Submitting");
+    expect(submitButton().getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByLabelText("1 staged change").textContent).toBe("1");
+    runtime.dispose();
+  });
+
+  it("keeps a failed batch counted and points to the queue to retry it", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    const submitButton = () => screen.getByRole("button", { name: /^Submit/ });
+    act(() => {
+      runtime.store.getState().addClass("One");
+      setMockControls(runtime.service, { failNext: true });
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(runtime.store.getState().submissionQueue[0]?.status).toBe("failed");
+    expect(submitButton().className).toContain("MuiButton-colorError");
+    expect(screen.getByLabelText("1 unsaved change").textContent).toBe("1");
+    expect(submitButton().title).toBe(
+      "1 change failed to submit. Open the submission queue to retry.",
+    );
+    runtime.dispose();
+  });
+
   it("disables undo and redo while propagation is running", async () => {
     const runtime = await open();
     render(<SegmentationActionMenu />);
