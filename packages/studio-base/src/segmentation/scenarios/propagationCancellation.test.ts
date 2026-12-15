@@ -86,7 +86,8 @@ describe("propagation cancellation", () => {
     await running;
     expect(store.getState().propagation.status).toBe("stopping");
     expect(store.getState().stagedOperations).toHaveLength(1);
-    expect(store.getState().currentFrameId).toBe("frame-1");
+    // The current frame stays on the seed while a run fills other frames.
+    expect(store.getState().currentFrameId).toBe("frame-0");
     const stopped = until(store, (state) => state.propagation.status === "cancelled");
     acknowledgement.resolve({ requestId: context!.requestId, status: "cancelled" });
     await stopped;

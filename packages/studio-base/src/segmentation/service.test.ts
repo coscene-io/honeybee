@@ -9,7 +9,7 @@ import { mergeFrameWindow } from "./frameWindows";
 import { encodeCounts } from "./maskCodec";
 import { maskObservation } from "./maskGeometry";
 import {
-  annotationKeysChangedSince,
+  tableKeysChangedSince,
   applySegmentationPatches,
   frameInstanceKey,
   patchAnnotationKeys,
@@ -132,7 +132,7 @@ describe("applySegmentationPatches", () => {
   });
 });
 
-describe("annotationKeysChangedSince", () => {
+describe("tableKeysChangedSince", () => {
   it("names every key whose observation differs along a chain of patches", () => {
     const tables = [documentWithObservations()];
     for (const patch of Object.values(PATCHES)) {
@@ -142,7 +142,7 @@ describe("annotationKeysChangedSince", () => {
       for (let to = from; to < tables.length; to++) {
         const before = tables[from]!.annotations;
         const after = tables[to]!.annotations;
-        const changed = annotationKeysChangedSince(before, after);
+        const changed = tableKeysChangedSince(before, after);
         expect(changed).toBeDefined();
         for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
           if (before[key] !== after[key]) {
@@ -153,26 +153,24 @@ describe("annotationKeysChangedSince", () => {
     }
     // One step names only what that patch wrote.
     const last = tables.length - 1;
-    expect(annotationKeysChangedSince(tables[1]!.annotations, tables[2]!.annotations)).toEqual(
+    expect(tableKeysChangedSince(tables[1]!.annotations, tables[2]!.annotations)).toEqual(
       new Set([frameInstanceKey("f3", "b")]),
     );
     expect(
-      annotationKeysChangedSince(tables[last]!.annotations, tables[0]!.annotations),
+      tableKeysChangedSince(tables[last]!.annotations, tables[0]!.annotations),
     ).toBeUndefined();
   });
 
   it("does not know tables made another way, or too far back", () => {
     const document = documentWithObservations();
     const read = mergeFrameWindow(document, { annotations: {} }, new Set(["f0"]));
-    expect(annotationKeysChangedSince(document.annotations, read.annotations)).toBeUndefined();
+    expect(tableKeysChangedSince(document.annotations, read.annotations)).toBeUndefined();
     let current = document;
     for (let index = 0; index < 5; index++) {
       current = applySegmentationPatches(current, [PATCHES.propagatedFrame!]);
     }
-    expect(
-      annotationKeysChangedSince(document.annotations, current.annotations, 4),
-    ).toBeUndefined();
-    expect(annotationKeysChangedSince(document.annotations, current.annotations, 5)).toEqual(
+    expect(tableKeysChangedSince(document.annotations, current.annotations, 4)).toBeUndefined();
+    expect(tableKeysChangedSince(document.annotations, current.annotations, 5)).toEqual(
       new Set([frameInstanceKey("f40", "a")]),
     );
   });

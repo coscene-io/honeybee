@@ -114,6 +114,27 @@ export function frameAt(
 }
 
 /**
+ * The observations on one frame, in instance order, read by observation key per instance: the
+ * cost follows the number of instances, not the number of loaded observations.
+ */
+export function observationsOnFrame(
+  doc: Pick<SegmentationDocument, "instances" | "annotations"> | undefined,
+  frameId: string | undefined,
+): SegmentationDocument["annotations"][string][] {
+  if (!doc || frameId == undefined) {
+    return [];
+  }
+  const out: SegmentationDocument["annotations"][string][] = [];
+  for (const instance of doc.instances) {
+    const observation = doc.annotations[frameInstanceKey(frameId, instance.id)];
+    if (observation) {
+      out.push(observation);
+    }
+  }
+  return out;
+}
+
+/**
  * The polygons on one frame, read by observation key per instance: the cost follows the number
  * of instances, not the number of loaded observations.
  */

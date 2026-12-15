@@ -20,7 +20,7 @@ import {
 import { clearMaskGeometryCaches, maskOf } from "../maskGeometry";
 import { OVERLAY_COLORS } from "../overlayColors";
 import type { SegmentationRuntime, SegmentationSession } from "../runtime";
-import { annotationKeysChangedSince, frameInstanceKey } from "../service";
+import { tableKeysChangedSince, frameInstanceKey } from "../service";
 import type {
   FrameInstance,
   SegmentationDocument,
@@ -159,7 +159,7 @@ export function createMaskOverlaySource({
       changes = { to, byFrom: new Map() };
     }
     if (!changes.byFrom.has(from)) {
-      const keys = annotationKeysChangedSince(from, to);
+      const keys = tableKeysChangedSince(from, to);
       changes.byFrom.set(from, keys && new Set([...keys].map(frameOfKey)));
     }
     return changes.byFrom.get(from);

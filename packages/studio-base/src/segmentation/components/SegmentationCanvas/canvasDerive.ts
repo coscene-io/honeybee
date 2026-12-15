@@ -7,6 +7,7 @@
 
 import type { CanvasState } from "./canvasState";
 import type { EditableVertex, VertexRef } from "./canvasTypes";
+import { observationsOnFrame } from "../../frameIndex";
 import { polygonsOf } from "../../maskGeometry";
 import { findPolygonOwner, focusContains } from "../../polygonEdit";
 import type { DecodedSegmentationFrame } from "../../runtime";
@@ -85,13 +86,11 @@ function scopePolygonsOf(
   if (frameId == undefined) {
     return [];
   }
-  return Object.values(document?.annotations ?? {})
-    .filter((annotation) => annotation.frameId === frameId)
-    .flatMap((annotation) =>
-      polygonsOf(annotation)
-        .filter((polygon) => inFocus(annotation.instanceId, polygon.id))
-        .map((polygon) => polygon.id),
-    );
+  return observationsOnFrame(document, frameId).flatMap((annotation) =>
+    polygonsOf(annotation)
+      .filter((polygon) => inFocus(annotation.instanceId, polygon.id))
+      .map((polygon) => polygon.id),
+  );
 }
 
 /**
@@ -122,21 +121,19 @@ function editableVerticesOf(
   frameId: string | undefined,
   editsVertices: (instanceId: string, polygonId: string) => boolean,
 ): EditableVertex[] {
-  return Object.values(document?.annotations ?? {})
-    .filter((a) => a.frameId === frameId)
-    .flatMap((a) =>
-      polygonsOf(a)
-        .filter((p) => editsVertices(a.instanceId, p.id))
-        .flatMap((p) =>
-          p.points.map((point, vertex) => ({
-            instanceId: a.instanceId,
-            polygonId: p.id,
-            vertex,
-            point,
-            points: p.points,
-          })),
-        ),
-    );
+  return observationsOnFrame(document, frameId).flatMap((a) =>
+    polygonsOf(a)
+      .filter((p) => editsVertices(a.instanceId, p.id))
+      .flatMap((p) =>
+        p.points.map((point, vertex) => ({
+          instanceId: a.instanceId,
+          polygonId: p.id,
+          vertex,
+          point,
+          points: p.points,
+        })),
+      ),
+  );
 }
 
 /** Everything the canvas works out from the store, its props and its local view state. */
@@ -218,5 +215,57 @@ export function deriveCanvas(input: CanvasDeriveInput): CanvasDerived {
     selectedEditable: selectedVertices.filter((ref) =>
       vertices.some((v) => v.polygonId === ref.polygonId && v.vertex === ref.vertex),
     ),
+  };
+}
+
+/** Everything `deriveCanvas` reads, with the document narrowed to what concerns the shown frame. */
+function deriveInputs(input: CanvasDeriveInput): unknown[] | undefined {
+  const { document: doc, stagedOperations: _staged, ...rest } = input.state;
+  // A focused polygon may live on another frame: then the whole document matters.
+  if (rest.focus?.type === "polygon") {
+    return undefined;
+  }
+  const frameId = input.shownFrameId ?? rest.currentFrameId;
+  return [
+    ...Object.values(rest),
+    input.shownFrameId,
+    input.imageUrl,
+    input.decodedFrame,
+    input.disabled,
+    input.panTool,
+    input.selectedVertices,
+    input.strokeFrameId,
+    doc?.record,
+    doc?.frames,
+    doc?.frames.length,
+    doc?.videos,
+    doc?.instances,
+    doc?.classes,
+    doc?.unreadableObservations,
+    ...(doc && frameId != undefined
+      ? doc.instances.map((instance) => doc.annotations[frameInstanceKey(frameId, instance.id)])
+      : []),
+  ];
+}
+
+/**
+ * `deriveCanvas` for one canvas, reusing its last result while nothing it reads has changed. A new
+ * document that only changed other frames (propagated results, edits on another camera) leaves
+ * this canvas's view as it was: the shown frame's observations are compared by identity.
+ */
+export function createCanvasDeriver(): (input: CanvasDeriveInput) => CanvasDerived {
+  let last: { inputs: unknown[]; derived: CanvasDerived } | undefined;
+  return (input) => {
+    const inputs = deriveInputs(input);
+    if (
+      inputs &&
+      last?.inputs.length === inputs.length &&
+      last.inputs.every((value, index) => value === inputs[index])
+    ) {
+      return last.derived;
+    }
+    const derived = deriveCanvas(input);
+    last = inputs ? { inputs, derived } : undefined;
+    return derived;
   };
 }

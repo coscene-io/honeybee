@@ -227,50 +227,65 @@ export function applySegmentationPatch(
 }
 
 /** Lineage entries kept; a reader further behind than this compares values instead. */
-const ANNOTATION_LINEAGE_LIMIT = 4096;
-/** A patch that rewrites more keys than this is not recorded (a rebuild, a removal): too large. */
-const ANNOTATION_LINEAGE_MAX_KEYS = 1024;
-let nextAnnotationTableId = 1;
-const annotationTableIds = new WeakMap<object, number>();
+const TABLE_LINEAGE_LIMIT = 4096;
+/** A derivation that rewrites more keys than this is not recorded (a rebuild, a removal). */
+const TABLE_LINEAGE_MAX_KEYS = 1024;
+let nextTableId = 1;
+const tableIds = new WeakMap<object, number>();
 /**
- * Per annotation table that applySegmentationPatches produced: the table it was derived from and
- * the keys it wrote or removed. Tables are identified by number so a recent table does not keep
- * every older one alive.
+ * Per keyed table (`annotations`, `annotationSummaries`) derived by `noteTableDerivation`: the
+ * table it came from and the keys it wrote or removed. Tables are identified by number so a recent
+ * table does not keep every older one alive.
  */
-const annotationLineage = new Map<number, { from: number; keys: ReadonlySet<string> }>();
+const tableLineage = new Map<number, { from: number; keys: ReadonlySet<string> }>();
 
-function annotationTableId(table: object): number {
-  let id = annotationTableIds.get(table);
+function tableId(table: object): number {
+  let id = tableIds.get(table);
   if (id == undefined) {
-    id = nextAnnotationTableId++;
-    annotationTableIds.set(table, id);
+    id = nextTableId++;
+    tableIds.set(table, id);
   }
   return id;
 }
 
 /**
- * The annotation keys written or removed on the way from table `from` to table `to`, when `to`
- * was derived from `from` by at most `maxSteps` applySegmentationPatches calls (an empty set when
- * they are the same table). Undefined when the lineage is not known (a window read, an eviction, a
- * rebuild from the base): the caller compares values instead. Tables are never changed in place.
+ * Records that table `to` is `from` with only `keys` written or removed. `to` must be new and
+ * never changed in place afterwards. A larger change is not recorded: readers compare values.
  */
-export function annotationKeysChangedSince(
-  from: SegmentationDocument["annotations"],
-  to: SegmentationDocument["annotations"],
+export function noteTableDerivation(from: object, to: object, keys: ReadonlySet<string>): void {
+  if (from === to || keys.size > TABLE_LINEAGE_MAX_KEYS) {
+    return;
+  }
+  tableLineage.set(tableId(to), { from: tableId(from), keys });
+  if (tableLineage.size > TABLE_LINEAGE_LIMIT) {
+    tableLineage.delete(tableLineage.keys().next().value!);
+  }
+}
+
+/**
+ * The keys written or removed on the way from table `from` to table `to` (an annotation or summary
+ * table), when `to` was derived from `from` in at most `maxSteps` recorded steps (an empty set
+ * when they are the same table). Undefined when the lineage is not known (a window read, an
+ * eviction, a rebuild from the base): the caller compares values instead. A superset is possible;
+ * every key whose value differs is named. Tables are never changed in place.
+ */
+export function tableKeysChangedSince(
+  from: Readonly<Record<string, unknown>>,
+  to: Readonly<Record<string, unknown>>,
   maxSteps = 64,
 ): ReadonlySet<string> | undefined {
   if (from === to) {
     return new Set();
   }
-  const target = annotationTableIds.get(from);
-  let current = annotationTableIds.get(to);
+  const target = tableIds.get(from);
+  let current = tableIds.get(to);
   if (target == undefined || current == undefined) {
     return undefined;
   }
   const keys = new Set<string>();
   for (let step = 0; step < maxSteps && current !== target; step++) {
     const entry: { from: number; keys: ReadonlySet<string> } | undefined =
-      annotationLineage.get(current);
+      tableLineage.get(current);
     if (!entry) {
       return undefined;
     }
@@ -306,15 +321,9 @@ export function applySegmentationPatches(
   for (const patch of patches) {
     applyPatchToCopy(next, patch, changed);
   }
-  if (changed.size <= ANNOTATION_LINEAGE_MAX_KEYS) {
-    annotationLineage.set(annotationTableId(next.annotations), {
-      from: annotationTableId(document.annotations),
-      keys: changed,
-    });
-    if (annotationLineage.size > ANNOTATION_LINEAGE_LIMIT) {
-      annotationLineage.delete(annotationLineage.keys().next().value!);
-    }
-  }
+  // Both tables change only at these keys (summaries follow their observations).
+  noteTableDerivation(document.annotations, next.annotations, changed);
+  noteTableDerivation(document.annotationSummaries, next.annotationSummaries, changed);
   return next;
 }
 
@@ -325,7 +334,7 @@ export function applySegmentationPatches(
 function applyPatchToCopy(
   next: SegmentationDocument,
   patch: SegmentationPatch,
-  /** Receives every annotation key written or removed. */
+  /** Receives every annotation or summary key written or removed. */
   changed: Set<string>,
 ): void {
   next.classes = patchCollection(next.classes, patch.classes);
@@ -378,6 +387,8 @@ function applyPatchToCopy(
                 ...(summary.fromTimeline || target.fromTimeline ? { fromTimeline: true } : {}),
               };
       delete next.annotationSummaries[key];
+      changed.add(key);
+      changed.add(targetKey);
     }
     for (const [key, annotation] of Object.entries(next.annotations)) {
       if (annotation.instanceId !== sourceId) {
@@ -407,6 +418,7 @@ function applyPatchToCopy(
   for (const key of removesInstances ? Object.keys(next.annotationSummaries) : touched) {
     if (key in next.annotationSummaries && !validInstanceIds.has(instanceOf(key))) {
       delete next.annotationSummaries[key];
+      changed.add(key);
     }
   }
   if (next.unreadableObservations) {

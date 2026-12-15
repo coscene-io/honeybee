@@ -236,9 +236,6 @@ export function SegmentationImageEntry({
         throw new SegmentationError("errorNeedsCloudRecord");
       }
       return createSegmentationRuntime(service, document, {
-        seek: (logTimeNs) => {
-          host.session.getState().seek?.(logTimeNs);
-        },
         ...(appConfiguration
           ? {
               creationToolSetting: {
@@ -251,7 +248,7 @@ export function SegmentationImageEntry({
           : {}),
       });
     },
-    [appConfiguration, createService, host],
+    [appConfiguration, createService],
   );
   // The panel holds the runtime of the record it shows; unmounting lets the registry dispose it.
   useEffect(
@@ -337,10 +334,23 @@ export function SegmentationImageEntry({
     const seek = (logTimeNs: bigint) => {
       getPipeline().seekPlayback?.(fromNanoSec(logTimeNs));
     };
-    host.session.setState({ seek });
+    const play = () => {
+      getPipeline().startPlayback?.();
+    };
+    const playback = () => {
+      const data = getPipeline().playerState.activeData;
+      return data
+        ? {
+            clockNs: toNanoSec(data.currentTime),
+            lastSeekTime: data.lastSeekTime,
+            isPlaying: data.isPlaying,
+          }
+        : undefined;
+    };
+    host.session.setState({ seek, play, playback });
     return () => {
       if (host.session.getState().seek === seek) {
-        host.session.setState({ seek: undefined });
+        host.session.setState({ seek: undefined, play: undefined, playback: undefined });
       }
     };
   }, [getPipeline, host]);

@@ -13,7 +13,6 @@ import { fromNanoSec, toNanoSec, type Time } from "@foxglove/rostime";
 
 import { SegmentationImageEntry } from "../components/SegmentationImageEntry";
 import { SegmentationPanelOverlay } from "../components/SegmentationPanelOverlay";
-import { type SegmentationRuntime } from "../runtime";
 import { frameInstanceKey } from "../service";
 import { enterSegmentation, recordEntryActions } from "../testing/entryActions";
 import {
@@ -243,21 +242,6 @@ afterEach(() => {
   runtime?.dispose();
 });
 
-/** Log times of the frames whose propagation results were staged. */
-function resultLogTimes(runtime: SegmentationRuntime): Set<string> {
-  const document = runtime.store.getState().document!;
-  return new Set(
-    runtime.store
-      .getState()
-      .stagedOperations.flatMap((operation) =>
-        Object.values(operation.patch.annotations ?? {}).flatMap((annotation) =>
-          annotation ? [annotation.frameId] : [],
-        ),
-      )
-      .map((frameId) => document.frames.find((frame) => frame.id === frameId)!.logTimeNs),
-  );
-}
-
 function seekedLogTimes(): string[] {
   return (jest.mocked(pipeline.seekPlayback).mock.calls as [Time][]).map(([time]) =>
     toNanoSec(time).toString(),
@@ -265,17 +249,15 @@ function seekedLogTimes(): string[] {
 }
 
 describe("native stream presentation", () => {
-  it("streams propagation results, lets the player follow them and never replaces native pixels", async () => {
+  it("streams propagation results, keeps the player on the seed and never replaces native pixels", async () => {
     const f = await fixture();
     const shown = focusedSurface(testHost().session)?.decodedFrame?.frameId;
     await act(async () => {
       await f.start();
     });
     expect(f.runtime.store.getState().propagation.status).toBe("completed");
-    // The player follows the results (throttled seeks), never pauses, and only to result frames.
-    const results = resultLogTimes(f.runtime);
-    expect(seekedLogTimes().length).toBeGreaterThan(0);
-    expect(seekedLogTimes().every((time) => results.has(time))).toBe(true);
+    // The player stays where the run started: no seek, no pause.
+    expect(seekedLogTimes()).toEqual([]);
     expect(pipeline.pausePlayback).not.toHaveBeenCalled();
     expect(focusedSurface(testHost().session)?.decodedFrame?.frameId).toBe(shown);
     expect(f.container.querySelector("svg image")).toBeNull();
@@ -311,9 +293,8 @@ describe("native stream presentation", () => {
       release();
       await running;
     });
-    // Following the results seeks only to result frames; the seed stays the frame it started on.
-    const results = resultLogTimes(f.runtime);
-    expect(seekedLogTimes().every((time) => results.has(time))).toBe(true);
+    // The run never moves the player; the seed stays the frame it started on.
+    expect(seekedLogTimes()).toEqual([]);
     expect(capturedSeed).toBe(f.frames[4]!.id);
   });
 
@@ -340,10 +321,12 @@ describe("native stream presentation", () => {
       running = f.start();
     });
     await flush();
-    const accepted = f.runtime.store.getState().stagedOperations;
     act(() => {
       f.runtime.store.getState().stopPropagation();
     });
+    // STOP writes what arrived before it, and nothing after.
+    const accepted = f.runtime.store.getState().stagedOperations;
+    expect(accepted.filter((item) => item.labelKey === "opLabelPropagateFrame")).toHaveLength(1);
     expect(f.runtime.store.getState().propagation.status).toBe("stopping");
     expect(() => f.runtime.store.getState().addClass("locked")).toThrow("Stop propagation");
     await act(async () => {
@@ -352,11 +335,7 @@ describe("native stream presentation", () => {
     });
     expect(f.runtime.store.getState().propagation.status).toBe("cancelled");
     expect(f.runtime.store.getState().stagedOperations).toBe(accepted);
-    // The player follows propagation only to frames accepted before STOP (or stays on the seed),
-    // never to a late result.
-    const allowed = resultLogTimes(f.runtime);
-    allowed.add(f.frames[4]!.logTimeNs);
-    expect(seekedLogTimes().every((time) => allowed.has(time))).toBe(true);
+    expect(seekedLogTimes()).toEqual([]);
   });
 
   it("accepts a fresh decode before React observes the native seek and hides stale geometry", async () => {

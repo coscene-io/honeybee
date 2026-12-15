@@ -6,6 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Stack } from "@mui/material";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
@@ -15,7 +16,7 @@ import { CanvasContextMenu } from "./CanvasContextMenu";
 import { CanvasToolsPanel } from "./CanvasToolsPanel";
 import { CanvasViewport } from "./CanvasViewport";
 import { MaskConversionDialog } from "./MaskConversionDialog";
-import { deriveCanvas } from "./canvasDerive";
+import { createCanvasDeriver } from "./canvasDerive";
 import { useCanvasState } from "./canvasState";
 import type { SegmentationCanvasProps } from "./canvasTypes";
 import { useCanvasUi } from "./canvasUi";
@@ -51,7 +52,8 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
   const host = useSegmentationHost();
   const openShortcuts = useWorkspaceActions().dialogActions.keyboardShortcuts.open;
   const strokeFrameId = useSegmentationSession((session) => session.strokeFrameId);
-  const d = deriveCanvas({
+  const [derive] = useState(createCanvasDeriver);
+  const d = derive({
     state,
     shownFrameId: props.frameId,
     imageUrl: props.imageUrl,

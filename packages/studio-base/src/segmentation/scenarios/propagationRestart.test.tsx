@@ -48,12 +48,16 @@ describe("propagation restart", () => {
       endTimeNs: "1700000000400000000",
     });
     await entered.promise;
-    expect(store.getState().currentFrameId).toBe("frame-1");
-    expect(store.getState().stagedOperations).toHaveLength(1);
+    // Received results are published within one time slice; the current frame stays on the seed.
+    await waitFor(() => {
+      expect(store.getState().stagedOperations).toHaveLength(1);
+    });
+    expect(store.getState().currentFrameId).toBe("frame-0");
     store.getState().stopPropagation();
     await waitFor(() => {
       expect(store.getState().propagation.status).toBe("cancelled");
     });
+    store.getState().setCurrentFrame("frame-1");
     store.getState().setPolygonPoints("result-frame-1", triangle);
     const corrected = cloneSegmentation(polygon(store, "instance-1", "frame-1"));
     await store.getState().startPropagation({

@@ -5,10 +5,10 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { activePolygonOf, deriveCanvas } from "./canvasDerive";
+import { activePolygonOf, createCanvasDeriver, deriveCanvas } from "./canvasDerive";
 import type { CanvasDeriveInput } from "./canvasDerive";
 import type { CanvasState } from "./canvasState";
-import { frameInstanceKey } from "../../service";
+import { applySegmentationPatch, frameInstanceKey } from "../../service";
 import { createSeedDocument } from "../../testing/mockService";
 import type { SegmentationDocument } from "../../types";
 
@@ -18,6 +18,11 @@ const polygonId = (instanceId: string) =>
   (document.annotations[frameInstanceKey(frame.id, instanceId)] as { polygons: { id: string }[] })
     .polygons[0]!.id;
 
+// Shared so that inputs built twice compare equal, as a store's unchanged fields do.
+const NO_SELECTION: [] = [];
+const NO_VERTICES: [] = [];
+const DECODED = { nativeView: {} } as CanvasDeriveInput["decodedFrame"];
+
 function input(overrides: Partial<CanvasState> = {}, rest: Partial<CanvasDeriveInput> = {}) {
   const state = {
     document,
@@ -25,7 +30,7 @@ function input(overrides: Partial<CanvasState> = {}, rest: Partial<CanvasDeriveI
     drawing: undefined,
     editing: false,
     focus: undefined,
-    selection: [],
+    selection: NO_SELECTION,
     creationTool: "polygon",
     propagationStatus: "idle",
     viewMode: "all",
@@ -35,10 +40,10 @@ function input(overrides: Partial<CanvasState> = {}, rest: Partial<CanvasDeriveI
     state,
     shownFrameId: undefined,
     imageUrl: "blob:image",
-    decodedFrame: { nativeView: {} } as CanvasDeriveInput["decodedFrame"],
+    decodedFrame: DECODED,
     disabled: false,
     panTool: false,
-    selectedVertices: [],
+    selectedVertices: NO_VERTICES,
     strokeFrameId: undefined,
     ...rest,
   } satisfies CanvasDeriveInput;
@@ -152,5 +157,51 @@ describe("activePolygonOf", () => {
       ),
     ).toBeUndefined();
     expect(activePolygonOf({ type: "polygon", id: "z" }, [], ["a"])).toBe("a");
+  });
+});
+
+describe("createCanvasDeriver", () => {
+  const triangle = [
+    { x: 0.1, y: 0.1 },
+    { x: 0.3, y: 0.1 },
+    { x: 0.1, y: 0.3 },
+  ];
+  const write = (doc: SegmentationDocument, frameId: string) =>
+    applySegmentationPatch(doc, {
+      polygonChanges: {
+        [frameInstanceKey(frameId, "instance-1")]: {
+          frameId,
+          instanceId: "instance-1",
+          polygons: { added: { id: "added", points: triangle } },
+        },
+      },
+    });
+
+  it("reuses its view while only other frames change, and works it out again for this frame", () => {
+    const derive = createCanvasDeriver();
+    const focus = { type: "instance" as const, id: "instance-1" };
+    const first = derive(input({ editing: true, focus }));
+    // Propagated results land on other frames: a new document, the same view.
+    const elsewhere = write(document, document.frames[3]!.id);
+    expect(derive(input({ editing: true, focus, document: elsewhere }))).toBe(first);
+    // A change on the shown frame is seen at once, as deriveCanvas sees it.
+    const here = write(elsewhere, frame.id);
+    const changed = derive(input({ editing: true, focus, document: here }));
+    expect(changed).not.toBe(first);
+    expect(changed.scopePolygons).toContain("added");
+    expect(changed.vertices).toEqual(
+      deriveCanvas(input({ editing: true, focus, document: here })).vertices,
+    );
+    // Any other input still counts.
+    expect(derive(input({ editing: false, focus, document: here }))).not.toBe(changed);
+  });
+
+  it("does not reuse a view while a polygon is focused (it may live on another frame)", () => {
+    const derive = createCanvasDeriver();
+    const focus = { type: "polygon" as const, id: polygonId("instance-1") };
+    const first = derive(input({ focus }));
+    expect(derive(input({ focus, document: write(document, document.frames[3]!.id) }))).not.toBe(
+      first,
+    );
   });
 });

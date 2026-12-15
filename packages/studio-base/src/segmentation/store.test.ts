@@ -471,7 +471,7 @@ describe("segmentation state", () => {
       fromFrameId: "frame-0",
       endTimeNs: "1700000000400000000",
     });
-    expect(store.getState().currentFrameId).toBe("frame-2");
+    expect(store.getState().currentFrameId).toBe("frame-0");
     expect(
       polygonsOf(
         store.getState().document!.annotations[frameInstanceKey("frame-2", "instance-1")],
