@@ -55,7 +55,7 @@ export function removeSegmentationSurface(
     frameId == undefined ||
     store.currentFrameId === frameId ||
     store.document?.frames.some((frame) => frame.id === frameId) !== true ||
-    // A running propagation moves the frame itself; the successor follows it.
+    // A running propagation holds the frame (setCurrentFrame refuses it); the successor waits.
     store.propagation.status === "running" ||
     store.propagation.status === "stopping"
   ) {
