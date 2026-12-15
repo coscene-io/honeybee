@@ -712,4 +712,702 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("aborts only the cancelled waiter when sharing a window and aborts the fetch once the last waiter cancels", async () => {
+    const originalFetch = global.fetch;
+    const chunk = deferred<Uint8Array>();
+    const abortSignals: AbortSignal[] = [];
+    const readerCancels: jest.Mock[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const signal = init?.signal as AbortSignal | undefined;
+      if (signal != undefined) {
+        abortSignals.push(signal);
+      }
+      const cancel = jest.fn().mockResolvedValue(undefined);
+      readerCancels.push(cancel);
+
+      return {
+        ok: true,
+        status: 206,
+        body: {
+          getReader: () => {
+            let sent = false;
+            return {
+              cancel,
+              read: async () => {
+                if (signal?.aborted === true) {
+                  throw new DOMException("signal is aborted without reason", "AbortError");
+                }
+                if (sent) {
+                  return { done: true, value: undefined };
+                }
+                sent = true;
+                const value = await chunk.promise;
+                return { done: false, value };
+              },
+            };
+          },
+        },
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable("https://example.com/shard.mcap", 8, 32);
+
+      // Two concurrent callers share one active fetch [0..8).
+      const controllerA = new AbortController();
+      const controllerB = new AbortController();
+      const readA = readable.read(0n, 4n, { abortSignal: controllerA.signal });
+      const readB = readable.read(4n, 4n, { abortSignal: controllerB.signal });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(abortSignals).toHaveLength(1);
+      expect(abortSignals[0]?.aborted).toBe(false);
+
+      // Aborting caller A rejects A immediately WITHOUT aborting the shared fetch or caller B.
+      controllerA.abort();
+      await expect(readA).rejects.toMatchObject({ name: "AbortError" });
+      expect(abortSignals[0]?.aborted).toBe(false);
+
+      // Delivering bytes completes caller B cleanly.
+      chunk.resolve(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+      await expect(readB).resolves.toEqual(new Uint8Array([4, 5, 6, 7]));
+
+      // Now start a second window [16..24) where BOTH waiters abort before completion.
+      const hungChunk = deferred<Uint8Array>();
+      (global.fetch as jest.Mock).mockImplementationOnce(
+        async (_url: string, init?: RequestInit) => {
+          const signal = init?.signal as AbortSignal | undefined;
+          if (signal != undefined) {
+            abortSignals.push(signal);
+          }
+          const cancel = jest.fn().mockResolvedValue(undefined);
+          readerCancels.push(cancel);
+          return {
+            ok: true,
+            status: 206,
+            body: {
+              getReader: () => ({
+                cancel,
+                read: async () => {
+                  const value = await hungChunk.promise;
+                  return { done: false, value };
+                },
+              }),
+            },
+          };
+        },
+      );
+
+      const controllerC = new AbortController();
+      const controllerD = new AbortController();
+      const readC = readable.read(16n, 4n, { abortSignal: controllerC.signal });
+      const readD = readable.read(20n, 4n, { abortSignal: controllerD.signal });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      controllerC.abort();
+      await expect(readC).rejects.toMatchObject({ name: "AbortError" });
+      expect(abortSignals[1]?.aborted).toBe(false);
+
+      // Aborting the last remaining waiter immediately aborts the underlying fetch & cancels reader.
+      controllerD.abort();
+      await expect(readD).rejects.toMatchObject({ name: "AbortError" });
+      expect(abortSignals[1]?.aborted).toBe(true);
+      expect(readerCancels[1]).toHaveBeenCalledTimes(1);
+
+      // Subsequent read at the same offset recovers cleanly with a fresh fetch.
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 16-23/32" }),
+        arrayBuffer: async () => new Uint8Array([16, 17, 18, 19, 20, 21, 22, 23]).buffer,
+      });
+      await expect(readable.read(16n, 4n)).resolves.toEqual(new Uint8Array([16, 17, 18, 19]));
+    } finally {
+      chunk.resolve(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("aborts an in-flight refreshUrl when the sole per-read AbortSignal cancels and cleans up listeners", async () => {
+    const originalFetch = global.fetch;
+    const hungRefresh = deferred<string>();
+    let capturedRefreshSignal: AbortSignal | undefined;
+
+    const perReadAbort = new AbortController();
+    const activeListeners = new Set<EventListenerOrEventListenerObject>();
+    const addSpy = jest
+      .spyOn(perReadAbort.signal, "addEventListener")
+      .mockImplementation((type, listener, options) => {
+        if (type === "abort") {
+          activeListeners.add(listener);
+        }
+        EventTarget.prototype.addEventListener.call(perReadAbort.signal, type, listener, options);
+      });
+    const removeSpy = jest
+      .spyOn(perReadAbort.signal, "removeEventListener")
+      .mockImplementation((type, listener, options) => {
+        if (type === "abort") {
+          activeListeners.delete(listener);
+        }
+        EventTarget.prototype.removeEventListener.call(
+          perReadAbort.signal,
+          type,
+          listener,
+          options,
+        );
+      });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/file.mcap?sig=expired",
+        4,
+        16,
+        undefined,
+        {
+          refreshUrl: async (signal: AbortSignal) => {
+            capturedRefreshSignal = signal;
+            return await hungRefresh.promise;
+          },
+        },
+      );
+
+      const readPromise = readable.read(0n, 4n, { abortSignal: perReadAbort.signal });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedRefreshSignal?.aborted).toBe(false);
+
+      perReadAbort.abort();
+      await expect(readPromise).rejects.toMatchObject({ name: "AbortError" });
+      await Promise.resolve();
+      expect(capturedRefreshSignal?.aborted).toBe(true);
+      expect(activeListeners.size).toBe(0);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+      hungRefresh.resolve("https://example.com/file.mcap?sig=late");
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("supports per-read maxReadAheadBytes caps, exact MessageIndex ranges, and bounded LRU window caching", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(4096);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+    const requestedRanges: string[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      // Playback readAhead = 2048, bounded completed-window cache = 1024 bytes.
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/mini.mcap",
+        2048,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 1024 },
+      );
+      // Register two MessageIndex regions placed immediately after chunks [0..512) and [576..1088).
+      readable.setExactReadRanges([
+        { start: 512n, end: 576n },
+        { start: 1088n, end: 1152n },
+      ]);
+
+      // 1. Reading a suffix of MessageIndex 0 ([544..576)) expands to the exact [512..576) range
+      //    instead of launching a 2048-byte read-ahead.
+      const idxSuffix = await readable.read(544n, 32n);
+      expect(idxSuffix).toEqual(fileData.subarray(544, 576));
+      expect(requestedRanges).toEqual(["bytes=512-575"]);
+
+      // 2. Immediately reading Chunk 0 ([0..512)) with maxReadAheadBytes: 0 (backfill) fetches only
+      //    Chunk 0 and retains MessageIndex 0 in the completed LRU cache.
+      const chunk0 = await readable.read(0n, 512n, { maxReadAheadBytes: 0 });
+      expect(chunk0).toEqual(fileData.subarray(0, 512));
+      expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511"]);
+
+      // 3. Another topic reading the full MessageIndex 0 ([512..576)) and Chunk 0 ([0..512)) hits
+      //    the cache with 0 extra HTTP requests.
+      await expect(readable.read(512n, 64n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(512, 576),
+      );
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511"]);
+
+      // 4. Reading Chunk 1 ([576..1088)) with maxReadAheadBytes: 0 fetches exact bytes and keeps
+      //    Chunk 0 (512 B) + MessageIndex 0 (64 B) within the 1024 B budget.
+      await expect(readable.read(576n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(576, 1088),
+      );
+      expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511", "bytes=576-1087"]);
+
+      // Chunk 0 is still cached (0 extra requests).
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511", "bytes=576-1087"]);
+
+      // 5. clearCache() drops cached windows so subsequent reads re-fetch.
+      readable.clearCache();
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      expect(requestedRanges).toHaveLength(4);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("clamps forward read-ahead to readAheadEndOffset and before cached LRU windows, and serves LRU hits over unfinished overlapping active windows", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(512);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+    const overlapTailGate = deferred<Uint8Array>();
+    const requestedRanges: string[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+
+      // Large explicit overlapping read [0..199] streams only [0..49] and stalls before byte 200.
+      if (start === 0 && end === 199) {
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes 0-199/${fileData.byteLength}` }),
+          body: {
+            getReader: () => {
+              let step = 0;
+              return {
+                cancel: jest.fn().mockResolvedValue(undefined),
+                read: async () => {
+                  if (step === 0) {
+                    step = 1;
+                    return { done: false, value: fileData.subarray(0, 50) };
+                  }
+                  if (step === 1) {
+                    step = 2;
+                    const value = await overlapTailGate.promise;
+                    return { done: false, value };
+                  }
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          },
+        };
+      }
+
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/mini.mcap",
+        256,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 256 },
+      );
+
+      // 1. readAheadEndOffset clamps forward read-ahead without shrinking below offset + size.
+      await expect(readable.read(300n, 40n, { readAheadEndOffset: 380n })).resolves.toEqual(
+        fileData.subarray(300, 340),
+      );
+      expect(requestedRanges).toEqual(["bytes=300-379"]);
+
+      // readAheadEndOffset below offset + size still fetches the caller's full required [400..450).
+      await expect(readable.read(400n, 50n, { readAheadEndOffset: 420n })).resolves.toEqual(
+        fileData.subarray(400, 450),
+      );
+      expect(requestedRanges).toEqual(["bytes=300-379", "bytes=400-449"]);
+
+      // 2. Cache [100..200) via exact backfill read, then read [0..50) with 256-byte read-ahead:
+      //    read-ahead MUST stop at offset 100 (right before cached [100..200))!
+      await expect(readable.read(100n, 100n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(100, 200),
+      );
+      await expect(readable.read(0n, 50n)).resolves.toEqual(fileData.subarray(0, 50));
+      expect(requestedRanges.at(-1)).toBe("bytes=0-99");
+
+      // 3. Even if an unfinished active fetch explicitly spans [0..200) (stalled at byte 50),
+      //    a concurrent read of [100..200) MUST still hit the completed LRU immediately!
+      const overlappingFullRead = readable.read(0n, 200n);
+      await Promise.resolve();
+      await Promise.resolve();
+      await expect(readable.read(100n, 100n)).resolves.toEqual(fileData.subarray(100, 200));
+
+      overlapTailGate.resolve(fileData.subarray(50, 200));
+      await expect(overlappingFullRead).resolves.toEqual(fileData.subarray(0, 200));
+    } finally {
+      overlapTailGate.resolve(fileData.subarray(50, 200));
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("aborts superseded in-flight fetches as soon as their last waiter resolves and on clearCache()", async () => {
+    const originalFetch = global.fetch;
+    const firstPrefix = deferred<Uint8Array>();
+    const firstTail = deferred<Uint8Array>();
+    const secondChunk = deferred<Uint8Array>();
+    const fetchSignals: AbortSignal[] = [];
+    const readerCancels: jest.Mock[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const signal = init?.signal as AbortSignal | undefined;
+      if (signal != undefined) {
+        fetchSignals.push(signal);
+      }
+      const cancel = jest.fn().mockResolvedValue(undefined);
+      readerCancels.push(cancel);
+
+      if (fetchSignals.length === 1) {
+        return {
+          ok: true,
+          status: 206,
+          body: {
+            getReader: () => {
+              let step = 0;
+              return {
+                cancel,
+                read: async () => {
+                  if (signal?.aborted === true) {
+                    throw new DOMException("signal is aborted without reason", "AbortError");
+                  }
+                  if (step === 0) {
+                    step = 1;
+                    return { done: false, value: await firstPrefix.promise };
+                  }
+                  if (step === 1) {
+                    step = 2;
+                    return { done: false, value: await firstTail.promise };
+                  }
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        status: 206,
+        body: {
+          getReader: () => {
+            let sent = false;
+            return {
+              cancel,
+              read: async () => {
+                if (signal?.aborted === true) {
+                  throw new DOMException("signal is aborted without reason", "AbortError");
+                }
+                if (sent) {
+                  return { done: true, value: undefined };
+                }
+                sent = true;
+                return { done: false, value: await secondChunk.promise };
+              },
+            };
+          },
+        },
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable("https://example.com/shard.mcap", 8, 64);
+
+      // Reader A starts an 8-byte fetch [0..8) needing 4 bytes; Reader B misses at [16..24) and
+      // supersedes Fetch 1 while Reader A is still waiting.
+      const readA = readable.read(0n, 4n);
+      await Promise.resolve();
+      const readB = readable.read(16n, 4n);
+      await Promise.resolve();
+
+      expect(fetchSignals).toHaveLength(2);
+      expect(fetchSignals[0]?.aborted).toBe(false);
+
+      // Delivering only Reader A's 4-byte prefix resolves A and IMMEDIATELY aborts superseded
+      // Fetch 1 without downloading its remaining 4-byte read-ahead tail.
+      firstPrefix.resolve(new Uint8Array([0, 1, 2, 3]));
+      await expect(readA).resolves.toEqual(new Uint8Array([0, 1, 2, 3]));
+      expect(fetchSignals[0]?.aborted).toBe(true);
+      expect(readerCancels[0]).toHaveBeenCalledTimes(1);
+
+      secondChunk.resolve(new Uint8Array([16, 17, 18, 19, 20, 21, 22, 23]));
+      await expect(readB).resolves.toEqual(new Uint8Array([16, 17, 18, 19]));
+
+      // Now test clearCache() aborting a superseded fetch that still has a waiting reader.
+      const hungA = deferred<Uint8Array>();
+      const hungB = deferred<Uint8Array>();
+      (global.fetch as jest.Mock)
+        .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+          const signal = init?.signal as AbortSignal | undefined;
+          if (signal != undefined) {
+            fetchSignals.push(signal);
+          }
+          const cancel = jest.fn().mockResolvedValue(undefined);
+          readerCancels.push(cancel);
+          return {
+            ok: true,
+            status: 206,
+            body: {
+              getReader: () => ({
+                cancel,
+                read: async () => ({ done: false, value: await hungA.promise }),
+              }),
+            },
+          };
+        })
+        .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+          const signal = init?.signal as AbortSignal | undefined;
+          if (signal != undefined) {
+            fetchSignals.push(signal);
+          }
+          const cancel = jest.fn().mockResolvedValue(undefined);
+          readerCancels.push(cancel);
+          return {
+            ok: true,
+            status: 206,
+            body: {
+              getReader: () => ({
+                cancel,
+                read: async () => ({ done: false, value: await hungB.promise }),
+              }),
+            },
+          };
+        });
+
+      const readC = readable.read(32n, 4n);
+      await Promise.resolve();
+      const controllerD = new AbortController();
+      const readD = readable.read(48n, 4n, { abortSignal: controllerD.signal });
+      await Promise.resolve();
+
+      expect(fetchSignals).toHaveLength(4);
+      expect(fetchSignals[2]?.aborted).toBe(false);
+
+      readable.clearCache();
+      expect(fetchSignals[2]?.aborted).toBe(true);
+      await expect(readC).rejects.toMatchObject({ name: "AbortError" });
+
+      controllerD.abort();
+      await expect(readD).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      firstPrefix.resolve(new Uint8Array([0, 1, 2, 3]));
+      firstTail.resolve(new Uint8Array([4, 5, 6, 7]));
+      secondChunk.resolve(new Uint8Array([16, 17, 18, 19, 20, 21, 22, 23]));
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("evicts least-recently-used completed windows when exceeding maxCachedBytes", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(4096);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+    const requestedRanges: string[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      // LRU budget = 1024 B (fits exactly two 512 B completed windows in addition to #active).
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/lru.mcap",
+        2048,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 1024 },
+      );
+
+      // Load W0 [0..512), W1 [512..1024), W2 [1024..1536) -> #active = W2, LRU = [W0, W1] (1024 B).
+      await readable.read(0n, 512n, { maxReadAheadBytes: 0 });
+      await readable.read(512n, 512n, { maxReadAheadBytes: 0 });
+      await readable.read(1024n, 512n, { maxReadAheadBytes: 0 });
+      expect(requestedRanges).toEqual(["bytes=0-511", "bytes=512-1023", "bytes=1024-1535"]);
+
+      // Touch W0 to promote it to MRU: LRU order is now [W1 (oldest), W0 (newest)].
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      expect(requestedRanges).toHaveLength(3);
+
+      // Load W3 [1536..2048): W2 enters LRU (1536 B > 1024 B), evicting W1 (LRU) while keeping W0 & W2!
+      await readable.read(1536n, 512n, { maxReadAheadBytes: 0 });
+      expect(requestedRanges).toHaveLength(4);
+
+      // W0 and W2 must still be cached (0 extra fetches).
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      await expect(readable.read(1024n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(1024, 1536),
+      );
+      expect(requestedRanges).toHaveLength(4);
+
+      // W1 was evicted and must trigger a fresh Range fetch.
+      await expect(readable.read(512n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(512, 1024),
+      );
+      expect(requestedRanges).toEqual([
+        "bytes=0-511",
+        "bytes=512-1023",
+        "bytes=1024-1535",
+        "bytes=1536-2047",
+        "bytes=512-1023",
+      ]);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("caches an exact-size streaming fetch in the LRU as soon as all bytes arrive before the trailing stream EOF tick", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(1024);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+
+    const eofGate = deferred<void>();
+    const requestedRanges: string[] = [];
+    const fetchSignals: AbortSignal[] = [];
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const signal = init?.signal as AbortSignal | undefined;
+      if (signal != undefined) {
+        fetchSignals.push(signal);
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const slice = fileData.subarray(start, end + 1);
+
+      // Stream the first fetch (MessageIndex [512..575]) with all bytes in chunk 1, but hold
+      // the trailing { done: true } EOF tick on eofGate to simulate browser ReadableStream timing.
+      if (start === 512 && end === 575) {
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({
+            "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+          }),
+          body: {
+            getReader: () => {
+              let sent = false;
+              return {
+                cancel: jest.fn().mockResolvedValue(undefined),
+                read: async () => {
+                  if (!sent) {
+                    sent = true;
+                    return { done: false, value: slice };
+                  }
+                  await eofGate.promise;
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://example.com/mini.mcap",
+        512,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 1024 },
+      );
+      readable.setExactReadRanges([{ start: 512n, end: 576n }]);
+
+      // 1. Read MessageIndex [512..576): resolves as soon as all 64 bytes arrive (while eofGate
+      //    is STILL pending!).
+      await expect(readable.read(512n, 64n)).resolves.toEqual(fileData.subarray(512, 576));
+
+      // 2. Immediately issue the following Chunk read [0..512) BEFORE eofGate resolves:
+      //    MessageIndex fetch MUST NOT be aborted and MUST be retained in the completed LRU!
+      await expect(readable.read(0n, 512n, { maxReadAheadBytes: 0 })).resolves.toEqual(
+        fileData.subarray(0, 512),
+      );
+      expect(fetchSignals[0]?.aborted).toBe(false);
+
+      // 3. Re-reading MessageIndex [512..576) hits the LRU cache with 0 extra HTTP requests.
+      await expect(readable.read(512n, 64n)).resolves.toEqual(fileData.subarray(512, 576));
+      expect(requestedRanges).toEqual(["bytes=512-575", "bytes=0-511"]);
+    } finally {
+      eofGate.resolve();
+      global.fetch = originalFetch;
+    }
+  });
 });
