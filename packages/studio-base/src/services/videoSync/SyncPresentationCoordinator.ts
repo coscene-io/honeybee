@@ -68,6 +68,7 @@ const DEFAULT_VIEWPORT: ParticipantViewportState = Object.freeze({
 
 type PanelParticipantRecord = {
   panelId: string;
+  diagnosticsPanelId: string;
   mode: "imperative" | "three-dee";
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
@@ -358,6 +359,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     const existing = this.participants.get(panelId);
     const record: PanelParticipantRecord = {
       panelId,
+      diagnosticsPanelId: options?.diagnosticsPanelId ?? existing?.diagnosticsPanelId ?? panelId,
       mode: options?.mode ?? existing?.mode ?? "three-dee",
       onImperativeCommit: options?.onImperativeCommit ?? existing?.onImperativeCommit,
       onDirectCommit: options?.onDirectCommit ?? existing?.onDirectCommit,
@@ -448,6 +450,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     } else {
       this.participants.set(panelId, {
         panelId,
+        diagnosticsPanelId: panelId,
         mode: "imperative",
         viewport: state,
       });
@@ -1759,10 +1762,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     let maxMediaNs: bigint | undefined;
 
     const recordSlotDiagnostics = (
-      panelId: string,
+      participantId: string,
       topic: string,
       slot: TopicPresentationSlot,
     ): void => {
+      const panelId = this.participants.get(participantId)?.diagnosticsPanelId ?? participantId;
       if (slot.status === "ready" || slot.status === "stale_source") {
         const causalViolation = slot.receiveTimeNs > targetTimeNs;
         const isStale = slot.status === "stale_source";

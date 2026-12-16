@@ -107,6 +107,9 @@ function getSelectedTopicMessageFrequency({
   return frequency != undefined && frequency > 0 ? frequency : undefined;
 }
 
+/** Makes each renderer's participant id in the SyncPresentationCoordinator unique. */
+let syncParticipantCount = 0;
+
 /** Detach a panel tick from PanelExtensionAdapter's mutable top-level RenderState builder object. */
 export function snapshotRenderState(renderState: Immutable<RenderState>): Immutable<RenderState> {
   return { ...renderState };
@@ -235,7 +238,13 @@ export function ThreeDeeRender(props: {
   useEffect(() => {
     const pendingRenders = pendingRendersRef.current;
     const syncCoordinator = syncCoordinatorRef.current;
-    const panelId = syncPanelIdRef.current;
+    // One id per renderer, not per panel. This renderer's React root unmounts after its replacement
+    // has mounted (a 3D renderer, or `FastImagePanel` once the last mask is gone), so with a shared
+    // id its cleanup would unregister the replacement and leave that panel without a picture.
+    const panelId =
+      syncPanelIdRef.current != undefined
+        ? `${syncPanelIdRef.current}:three-dee:${++syncParticipantCount}`
+        : undefined;
     const newRenderer = canvas
       ? new Renderer({
           canvas,
@@ -531,7 +540,7 @@ export function ThreeDeeRender(props: {
           return;
         }
         const syncCoordinator = syncCoordinatorRef.current;
-        const panelId = syncPanelIdRef.current;
+        const panelId = currentRenderer.syncPanelId;
         const pendingCommitId =
           syncCoordinator != undefined && panelId != undefined
             ? syncCoordinator.getPendingCommitIdForPanel(panelId)
@@ -614,7 +623,7 @@ export function ThreeDeeRender(props: {
         finish();
       }
     };
-  }, [context, syncCoordinatorRef, syncPanelIdRef]);
+  }, [context, syncCoordinatorRef]);
 
   // Build a list of topics to subscribe to
   const [topicsToSubscribe, setTopicsToSubscribe] = useState<Subscription[] | undefined>(undefined);

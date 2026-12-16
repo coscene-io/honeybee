@@ -321,7 +321,7 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
   diagnostics?: PanelDiagnostics;
   /** Shared multi-camera lookahead presentation coordinator (internal, not on public RenderState). */
   syncCoordinator?: SyncPresentationCoordinator;
-  /** Stable panel identifier used to participate in SyncPresentationCoordinator commit barriers. */
+  /** This renderer's own participant id in SyncPresentationCoordinator commit barriers. */
   syncPanelId?: string;
   /** Commit token currently being staged during processMessageEvents(). */
   activePresentationCommitId?: number;

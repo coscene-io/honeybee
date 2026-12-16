@@ -70,6 +70,8 @@ export type ImperativeCommitPayload = Readonly<{
 export type ParticipantRegistrationOptions = {
   /** Default "three-dee" (100% backward-compatible for Tier-3 / 3D panels & existing tests). */
   mode?: "imperative" | "three-dee";
+  /** The panel to report diagnostics under. Default: the participant id. */
+  diagnosticsPanelId?: string;
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   initialViewport?: ParticipantViewportState;

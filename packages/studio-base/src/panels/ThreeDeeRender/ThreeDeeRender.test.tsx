@@ -158,7 +158,11 @@ jest.mock("./Renderer", () => ({
 
 function mountPanel(
   beforeRenderer?: (context: BuiltinPanelExtensionContext) => void,
-  options: { interfaceMode?: "3d" | "image"; segmentation?: SegmentationPanelBridge } = {},
+  options: {
+    interfaceMode?: "3d" | "image";
+    segmentation?: SegmentationPanelBridge;
+    panelId?: string;
+  } = {},
 ) {
   const context = {
     initialState: {},
@@ -183,6 +187,7 @@ function mountPanel(
       interfaceMode={options.interfaceMode ?? "3d"}
       testOptions={{}}
       segmentation={options.segmentation}
+      panelId={options.panelId}
     />,
   );
   return { context, view };
@@ -216,6 +221,23 @@ describe("onRender awaited presentation", () => {
 
     expect(renderer.acquireKeyframeSearchLock?.()).toBe(release);
     expect(acquire).toHaveBeenCalledWith();
+    view.unmount();
+  });
+
+  it("gives each renderer of a panel its own sync participant id", () => {
+    // A replaced renderer is cleaned up after its replacement registered for the same panel.
+    const { context, view } = mountPanel(undefined, { panelId: "panel-a" });
+    view.rerender(
+      <ThreeDeeRender
+        context={context}
+        interfaceMode="3d"
+        testOptions={{ debugPicking: true }}
+        panelId="panel-a"
+      />,
+    );
+    const ids = jest.mocked(Renderer).mock.calls.map(([args]) => args.syncPanelId);
+    expect(ids).toHaveLength(2);
+    expect(new Set([...ids, "panel-a"]).size).toBe(3);
     view.unmount();
   });
 

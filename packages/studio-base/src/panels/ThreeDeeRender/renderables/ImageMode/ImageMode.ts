@@ -599,6 +599,7 @@ export class ImageMode
       this.#compressedVideoController = undefined;
       this.#syncRegisteredTopic = desired;
       this.renderer.syncCoordinator!.registerParticipant(this.renderer.syncPanelId!, desired, {
+        diagnosticsPanelId: this.renderer.diagnostics?.panelId,
         onDirectCommit: this.#handleDirectSyncCommit,
       });
     }

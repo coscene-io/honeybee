@@ -537,6 +537,7 @@ export class Images extends SceneExtension<ImageRenderable> {
         }
         this.#syncRegisteredTopics.add(topic);
         coordinator!.registerParticipant(panelId!, topic, {
+          diagnosticsPanelId: this.renderer.diagnostics?.panelId,
           onDirectCommit: this.#handleDirectSyncCommit,
         });
       }
