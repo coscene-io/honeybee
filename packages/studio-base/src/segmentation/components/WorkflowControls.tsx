@@ -107,11 +107,14 @@ export function SubmissionControls({
   store,
   disabled = false,
   menu = false,
+  onSubmit,
 }: {
   store: StoreApi<SegmentationStore>;
   disabled?: boolean;
   /** Inside the app-bar submit menu, where undo and redo are app-bar buttons already. */
   menu?: boolean;
+  /** Runs once the staged work is queued, before the save returns. */
+  onSubmit?: () => void;
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
@@ -178,6 +181,7 @@ export function SubmissionControls({
         onClick={() => {
           store.getState().submit(message || undefined);
           setMessage("");
+          onSubmit?.();
         }}
       >
         {dirty ? t("submitCount", { count: staged }) : t("submit")}

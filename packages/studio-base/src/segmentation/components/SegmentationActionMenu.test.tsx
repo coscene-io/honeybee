@@ -280,6 +280,37 @@ describe("SegmentationActionMenu", () => {
     runtime.dispose();
   });
 
+  it("closes the menu on Submit while the save is still in flight", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    const trigger = screen.getByRole("button", { name: "Submit" });
+    setMockControls(runtime.service, { delayMs: 50 });
+    act(() => {
+      runtime.store.getState().addClass("One");
+    });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("dialog", { name: "Submit" });
+    fireEvent.change(within(menu).getByLabelText("Submit message"), {
+      target: { value: "first pass" },
+    });
+    fireEvent.click(within(menu).getByRole("button", { name: "Submit 1" }));
+
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Submit" })).toBeNull();
+    });
+    expect(runtime.store.getState().submissionQueue[0]?.message).toBe("first pass");
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(runtime.store.getState().submissionQueue[0]?.status).toBe("succeeded");
+
+    // The message is cleared on submit, as before.
+    fireEvent.click(trigger);
+    expect(screen.getByLabelText("Submit message")).toHaveProperty("value", "");
+    runtime.dispose();
+  });
+
   it("submits and ends while the picture is not ready", async () => {
     const runtime = await open();
     render(<SegmentationActionMenu />);
