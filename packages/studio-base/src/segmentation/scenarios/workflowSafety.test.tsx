@@ -122,9 +122,7 @@ describe("workflow safety", () => {
     rerender(<MomentReferencePicker store={runtime.store} value="unchanged" onChange={onChange} />);
     fireEvent.click(screen.getByRole("button", { name: "Reference a spatial class or instance" }));
     expect(
-      screen.getByText(
-        "No saved targets yet. Create and save a class or instance in the Space sidebar first.",
-      ),
+      screen.getByText("No targets yet. Create a class or instance in the Space sidebar first."),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Insert reference" })).toHaveProperty(
       "disabled",

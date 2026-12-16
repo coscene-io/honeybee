@@ -12,17 +12,26 @@ import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
 
 import { useSegmentationSession } from "../segmentationHostContext";
+import type { SegmentationService } from "../service";
 import type { SegmentationStore } from "../types";
-import { SegmentationTree } from "./SegmentationTree/SegmentationTree";
+import { SegmentationTree, type TimelineSource } from "./SegmentationTree/SegmentationTree";
+
+/** Only the live service has a record-wide timeline; mocks and other backends do not. */
+function timelineSourceOf(service: SegmentationService): TimelineSource | undefined {
+  const live = service as SegmentationService & Partial<TimelineSource>;
+  return live.recordTimeline && live.subscribeTimeline ? (live as TimelineSource) : undefined;
+}
 
 function BoundTree({
   store,
   sourceReady,
   open,
+  timelineSource,
 }: {
   store: StoreApi<SegmentationStore>;
   sourceReady: boolean;
   open: boolean;
+  timelineSource: TimelineSource | undefined;
 }): React.JSX.Element {
   const unavailable = useStore(
     store,
@@ -31,7 +40,12 @@ function BoundTree({
   // Waiting for the edited camera's image only holds back frame-dependent edits. Navigation,
   // exiting edit mode, and record-wide metadata actions stay available.
   return (
-    <SegmentationTree store={store} disabled={!open || unavailable} editLocked={!sourceReady} />
+    <SegmentationTree
+      store={store}
+      disabled={!open || unavailable}
+      editLocked={!sourceReady}
+      timelineSource={timelineSource}
+    />
   );
 }
 
@@ -88,7 +102,12 @@ export function SegmentationSidebar(): React.JSX.Element {
     <>
       <div className={classes.caption}>{open ? t("sidebarOpen") : t("sidebarPreview")}</div>
       <UnsavedStagedNotice store={runtime.store} />
-      <BoundTree store={runtime.store} sourceReady={sourceReady} open={open} />
+      <BoundTree
+        store={runtime.store}
+        sourceReady={sourceReady}
+        open={open}
+        timelineSource={timelineSourceOf(runtime.service)}
+      />
     </>
   ) : (
     <div className={classes.empty}>{t("sidebarEmpty")}</div>

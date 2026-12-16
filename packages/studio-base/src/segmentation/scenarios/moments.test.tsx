@@ -43,7 +43,7 @@ function ReferenceField({ recordName }: { recordName: string }): React.JSX.Eleme
 }
 
 describe("moments", () => {
-  it("offers classes and instances only after their annotation save is acknowledged", async () => {
+  it("lists unsubmitted classes and instances, marked until their annotation save is acknowledged", async () => {
     const runtime = createMockSegmentationRuntime(fixture());
     setMockControls(runtime.service, { delayMs: 0 });
     await runtime.initialize();
@@ -56,8 +56,21 @@ describe("moments", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reference a spatial class or instance" }));
     const choices = within(screen.getByRole("combobox", { name: "Choose a class or instance" }));
     expect(choices.getByRole("option", { name: "Person" })).toBeTruthy();
-    expect(choices.queryByRole("option", { name: "New class" })).toBeNull();
-    expect(choices.queryByRole("option", { name: "New class New instance" })).toBeNull();
+    const marked = ["New class (not submitted)", "New class New instance (not submitted)"];
+    const expectMarked = () => {
+      for (const name of marked) {
+        expect(choices.getByRole("option", { name })).toBeTruthy();
+      }
+    };
+    expectMarked();
+    act(() => {
+      const discarded = store.addClass("Discarded");
+      store.deleteClass(discarded);
+      store.deleteInstance("instance-1", "all");
+    });
+    expect(choices.queryByRole("option", { name: /Discarded/ })).toBeNull();
+    const ids = choices.getAllByRole<HTMLOptionElement>("option").map(({ value }) => value);
+    expect(ids).not.toContain("instance/instance-1");
 
     setMockControls(runtime.service, { failNext: true });
     await act(async () => {
@@ -70,7 +83,7 @@ describe("moments", () => {
     if (!failed) {
       throw new Error("Expected the first annotation save to fail");
     }
-    expect(choices.queryByRole("option", { name: "New class" })).toBeNull();
+    expectMarked();
 
     await act(async () => {
       store.retrySubmission(failed.id);

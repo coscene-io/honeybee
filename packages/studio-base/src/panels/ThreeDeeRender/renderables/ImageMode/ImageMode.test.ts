@@ -473,14 +473,14 @@ describe("ImageMode compressed video seek replay", () => {
       timestamp: { sec: 0, nsec: 0 },
       receiveTime: { sec: 0, nsec: 0 },
       topic: "/camera",
-      decodedIdentity: pixels,
+      decodedIdentity: renderable.userData.displayedFrameState,
     });
     expect(encode).not.toHaveBeenCalled();
     expect(imageMode.captureSegmentationImage()).toMatchObject({
       timestamp: { sec: 0, nsec: 0 },
       receiveTime: { sec: 0, nsec: 0 },
       topic: "/camera",
-      decodedIdentity: pixels,
+      decodedIdentity: renderable.userData.displayedFrameState,
     });
     expect(imageMode.captureSegmentationImage()!.encodeImageUrl()).toBe(
       "data:image/png;base64,original-decoded-frame",
@@ -544,7 +544,9 @@ describe("ImageMode compressed video seek replay", () => {
     // Keep the old frame available in the test double to observe capture blocking directly.
     jest.spyOn(renderable, "invalidateImage").mockImplementation(() => {});
     renderable.userData.displayedFrameState = { image: frame.message, receiveTime: 0n };
-    expect(imageMode.captureSegmentationImageMetadata()?.decodedIdentity).toBe(pixels);
+    expect(imageMode.captureSegmentationImageMetadata()?.decodedIdentity).toBe(
+      renderable.userData.displayedFrameState,
+    );
 
     imageMode.handleSeek();
     expect(imageMode.captureSegmentationImageMetadata()).toBeUndefined();
@@ -552,7 +554,9 @@ describe("ImageMode compressed video seek replay", () => {
     decoded.mockClear();
     imageMode.handleSeek();
     expect(decoded).not.toHaveBeenCalled();
-    expect(imageMode.captureSegmentationImageMetadata()?.decodedIdentity).toBe(pixels);
+    expect(imageMode.captureSegmentationImageMetadata()?.decodedIdentity).toBe(
+      renderable.userData.displayedFrameState,
+    );
     imageMode.dispose();
   });
 
@@ -587,6 +591,61 @@ describe("ImageMode compressed video seek replay", () => {
     imageMode.dispose();
     encode.mockRestore();
     context.mockRestore();
+  });
+
+  it("captures the paused frame although playback closed its pixels, and fetches them back", async () => {
+    const event = makeVideoMessage(50n, "key");
+    const frame = { close: jest.fn() } as unknown as VideoFrame;
+    const requestFullResSnapshot = jest.fn(async () => ({ frame, event }));
+    const renderer = makeRenderer();
+    let stopped = false;
+    renderer.isPlaybackStopped = () => stopped;
+    const imageMode = new TestImageMode(renderer);
+    void compressedVideoSubscription(imageMode).processQueue?.([event], PLAYBACK_CONTEXT);
+    await flushAsyncWork();
+    renderer.syncPanelId = "panel";
+    renderer.syncCoordinator = {
+      isTopicManaged: () => true,
+      unregisterParticipant: jest.fn(),
+      requestFullResSnapshot,
+    } as unknown as IRenderer["syncCoordinator"];
+    const renderable = imageMode.currentImageRenderable()!;
+    // What playback leaves behind: a texture on screen, no pixels.
+    const pixels = jest.spyOn(renderable, "getDecodedImage").mockReturnValue(undefined);
+    jest.spyOn(renderable, "getDisplayedImageSize").mockReturnValue({ width: 8, height: 4 });
+    const restore = jest
+      .spyOn(renderable, "restoreDisplayedVideoFrame")
+      .mockImplementation(() => pixels.mockReturnValue(new ImageData(8, 4)));
+    renderable.userData.displayedFrameState = { image: event.message, receiveTime: 50n };
+
+    expect(imageMode.captureSegmentationImageMetadata()).toMatchObject({
+      receiveTime: { sec: 0, nsec: 50 },
+      imageWidth: 8,
+      imageHeight: 4,
+    });
+    imageMode.captureSegmentationImage();
+    expect(requestFullResSnapshot).not.toHaveBeenCalled();
+
+    stopped = true;
+    const captured = imageMode.captureSegmentationImage()!;
+    expect(captured.encodeImageUrl()).toBe("");
+    imageMode.captureSegmentationImage();
+    await flushAsyncWork();
+    expect(requestFullResSnapshot).toHaveBeenCalledTimes(1);
+    expect(requestFullResSnapshot).toHaveBeenCalledWith("/camera", 50n);
+    expect(restore).toHaveBeenCalledWith(frame, undefined);
+    const encode = jest
+      .spyOn(HTMLCanvasElement.prototype, "toDataURL")
+      .mockReturnValue("data:image/png;base64,paused");
+    const context = jest
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue({ putImageData: jest.fn() } as unknown as CanvasRenderingContext2D);
+    const again = imageMode.captureSegmentationImage()!;
+    expect(again.decodedIdentity).toBe(captured.decodedIdentity);
+    expect(again.encodeImageUrl()).toBe("data:image/png;base64,paused");
+    encode.mockRestore();
+    context.mockRestore();
+    imageMode.dispose();
   });
 
   it("builds no mask layer without a bridge, or until the bridge has a mask source", () => {

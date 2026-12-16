@@ -70,6 +70,17 @@ export type MomentValueAdornment = React.ComponentType<{
   onChange: (value: string) => void;
 }>;
 
+/**
+ * Runs before a moment is created or updated, once its form is valid. "cancel" keeps the form
+ * open and saves nothing; the guard tells the user why.
+ */
+export type MomentSaveGuard = (props: {
+  /** The moment's metadata values, as they will be saved. */
+  values: readonly string[];
+  /** The values the moment already has on the server. Empty for a new moment. */
+  previousValues: readonly string[];
+}) => Promise<"save" | "cancel">;
+
 /** A left sidebar tab, shown after the built-in Moment tab. */
 export type LeftSidebarSlotItem = { key: LeftSidebarItemKey; item: SidebarItem };
 
@@ -82,6 +93,7 @@ export type Slots = {
   /** Adds the display label of a feature-owned metadata value to Moment search. */
   momentValueSearchLabels: Readonly<Record<string, (value: string) => string | undefined>>;
   momentValueAdornments: Readonly<Record<string, MomentValueAdornment>>;
+  momentSaveGuards: Readonly<Record<string, MomentSaveGuard>>;
 };
 
 export type WorkspaceSlotName = keyof Slots;
@@ -95,6 +107,7 @@ export function createWorkspaceSlotsStore(): StoreApi<Slots> {
     momentValueRenderers: {},
     momentValueSearchLabels: {},
     momentValueAdornments: {},
+    momentSaveGuards: {},
   }));
 }
 

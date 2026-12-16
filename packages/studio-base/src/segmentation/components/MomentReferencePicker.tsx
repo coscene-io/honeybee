@@ -117,25 +117,29 @@ export function MomentReferencePicker({
   useEffect(() => {
     setOpenedRecordId(undefined);
   }, [recordId, disabled, unavailable]);
+  // The document is what the user sees: discarded and deleted targets are already gone from it.
+  // Those the server does not have yet are marked; saving the moment submits them first.
   const savedClassIds = new Set(persistedTargets?.classes.map((item) => item.id));
   const savedInstanceIds = new Set(persistedTargets?.instances.map((item) => item.id));
+  const optionLabel = (id: string, label: string, saved: ReadonlySet<string>) =>
+    saved.has(id) ? label : t("referenceUnsubmitted", { name: label });
   const classOf = (classId: string) => document?.classes.find((item) => item.id === classId);
-  const classOptions = (document?.classes ?? [])
-    .filter((item) => savedClassIds.has(item.id))
-    .map((item) => ({
-      key: `class/${item.id}`,
-      type: "class" as const,
-      id: item.id,
-      label: item.name || t("unnamed"),
-    }));
-  const instanceOptions = (document?.instances ?? [])
-    .filter((item) => savedInstanceIds.has(item.id))
-    .map((item) => ({
-      key: `instance/${item.id}`,
-      type: "instance" as const,
-      id: item.id,
-      label: `${classOf(item.classId)?.name ?? t("unclassified")} ${item.name || t("unnamed")}`,
-    }));
+  const classOptions = (document?.classes ?? []).map((item) => ({
+    key: `class/${item.id}`,
+    type: "class" as const,
+    id: item.id,
+    label: optionLabel(item.id, item.name || t("unnamed"), savedClassIds),
+  }));
+  const instanceOptions = (document?.instances ?? []).map((item) => ({
+    key: `instance/${item.id}`,
+    type: "instance" as const,
+    id: item.id,
+    label: optionLabel(
+      item.id,
+      `${classOf(item.classId)?.name ?? t("unclassified")} ${item.name || t("unnamed")}`,
+      savedInstanceIds,
+    ),
+  }));
   const options = [...classOptions, ...instanceOptions];
   const selected = options.find((item) => item.key === target);
   const display = resolveSpatialReference(value, document, t);

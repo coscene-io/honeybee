@@ -22,7 +22,7 @@ import {
 } from "./service";
 import { createSegmentationStore, type SegmentationStoreOptions } from "./store";
 import { submissionProgress } from "./submissionQueue";
-import type { SegmentationDocument, SubmitRequest } from "./types";
+import type { SegmentationDocument, SegmentationStore, SubmitRequest } from "./types";
 
 export type SegmentationRuntime = {
   store: ReturnType<typeof createSegmentationStore>;
@@ -264,6 +264,11 @@ export type SegmentationSessionState = {
   /** The points of the drawing in progress, set by the canvas that holds them (see editHistory). */
   draftHistory?: DraftHistory;
   presentation?: { id: number; signal: AbortSignal };
+  /**
+   * `spatial://` values put in a moment form while their target was not submitted. They stay
+   * suspect even after the runtime that knew the target is gone (see `momentReferences`).
+   */
+  unsubmittedReferences?: ReadonlySet<string>;
   /** The side workflow panel of the in-panel workbench, driven from the panel header menu. */
   workflow: { open: boolean; target?: string; nonce: number };
   /** Moves the player clock to an exact log time. Set by mounted image panels. */
@@ -336,6 +341,12 @@ type HeldRuntime = {
   awaitClean?: () => void;
 };
 
+export type SegmentationStoreListener = (
+  runtime: SegmentationRuntime,
+  state: SegmentationStore,
+  previous: SegmentationStore,
+) => void;
+
 /**
  * The runtimes of a session, shared between image panels. A runtime is keyed by user, recording and
  * backend; panels (holders) acquire and release it, and it is disposed once nobody holds it and it
@@ -372,6 +383,13 @@ export type SegmentationRegistry = {
    * returns the unsubscribe.
    */
   subscribe: (listener: () => void) => () => void;
+  /**
+   * Calls `listener` with every store change of every runtime held, not only the session's: a
+   * batch keeps saving after the user moves on to another recording. Returns the unsubscribe.
+   */
+  subscribeStores: (listener: SegmentationStoreListener) => () => void;
+  /** Every runtime held, also those whose recording is no longer on screen. */
+  runtimes: () => SegmentationRuntime[];
   /** Runtimes alive in the registry, for diagnostics and tests. */
   heldCount: () => number;
   /** Disposes every runtime, unsaved work included: the registry's owner is going away. */
@@ -382,6 +400,7 @@ export function createSegmentationRegistry(session: SegmentationSession): Segmen
   const heldRuntimes = new Map<string, HeldRuntime>();
   const holderKeys = new Map<string, string>();
   const listeners = new Set<() => void>();
+  const storeListeners = new Set<SegmentationStoreListener>();
   const notify = () => {
     for (const listener of listeners) {
       listener();
@@ -449,7 +468,13 @@ export function createSegmentationRegistry(session: SegmentationSession): Segmen
       const created = held == undefined;
       if (!held) {
         const runtime = create();
-        held = { runtime, holders: new Set(), unwatch: runtime.store.subscribe(notify) };
+        const unwatch = runtime.store.subscribe((state, previous) => {
+          notify();
+          for (const listener of storeListeners) {
+            listener(runtime, state, previous);
+          }
+        });
+        held = { runtime, holders: new Set(), unwatch };
         heldRuntimes.set(key, held);
         notify();
       }
@@ -470,6 +495,13 @@ export function createSegmentationRegistry(session: SegmentationSession): Segmen
         listeners.delete(listener);
       };
     },
+    subscribeStores(listener) {
+      storeListeners.add(listener);
+      return () => {
+        storeListeners.delete(listener);
+      };
+    },
+    runtimes: () => [...heldRuntimes.values()].map((held) => held.runtime),
     heldCount: () => heldRuntimes.size,
     dispose() {
       holderKeys.clear();

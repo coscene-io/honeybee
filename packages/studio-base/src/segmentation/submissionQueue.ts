@@ -23,6 +23,8 @@ export type SubmissionProgress = {
   inFlight: number;
   /** In failed batches, waiting for a retry or a discard. */
   failed: number;
+  /** In batches queued behind a failed one: nothing saves them until it is retried or discarded. */
+  blocked: number;
 };
 
 /** Compare with `shallow` when selecting it from the store: it is a new object each call. */
@@ -31,14 +33,18 @@ export function submissionProgress(
 ): SubmissionProgress {
   let inFlight = 0;
   let failed = 0;
+  let blocked = 0;
+  // In queue order: a failed batch holds every batch after it (see `createSubmissionQueue`).
   for (const batch of state.submissionQueue) {
-    if (batch.status === "queued" || batch.status === "submitting") {
+    if (batch.status === "queued" && failed > 0) {
+      blocked += batch.operations.length;
+    } else if (batch.status === "queued" || batch.status === "submitting") {
       inFlight += batch.operations.length;
     } else if (batch.status === "failed") {
       failed += batch.operations.length;
     }
   }
-  return { staged: state.stagedOperations.length, inFlight, failed };
+  return { staged: state.stagedOperations.length, inFlight, failed, blocked };
 }
 
 /**

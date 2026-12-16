@@ -1098,6 +1098,69 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
 
+    it("paints the panel that replaces a 3D renderer while paused, whose cleanup runs later", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const diagnostics = new PlaybackDiagnostics();
+      const commitSkews = jest.spyOn(diagnostics, "recordSyncCommit");
+      const rafCallbacks: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        diagnostics,
+        scheduleRaf: (cb) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        },
+        cancelRaf: () => {},
+        isDocumentHidden: () => false,
+      });
+      const flush = async () => {
+        await flushMicrotasks(12);
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()!();
+        }
+      };
+      coordinator.setAttachedToPlayer("attached");
+      const old = "panel:three-dee:1";
+      coordinator.registerParticipant(old, "/cam0", {
+        diagnosticsPanelId: "panel",
+        onDirectCommit: ({ commitId }) => {
+          const slot = coordinator.claimCommitSlot(commitId, old, "/cam0");
+          if (slot?.status === "ready") {
+            slot.frame?.close();
+            slot.onFrameClosed?.();
+          }
+        },
+      });
+      const epoch = coordinator.onDiscontinuity("seek", 33n * MS);
+      coordinator.onSeekBackfill(epoch, 33n * MS, [
+        makePacket("/cam0", 0, "key"),
+        makePacket("/cam0", 33, "ref-p"),
+      ]);
+      await flush();
+      // Diagnostics stay under the panel, not the renderer's own participant id.
+      expect(
+        commitSkews.mock.calls.flatMap(([commit]) => commit.panelSkews ?? []).map((s) => s.panelId),
+      ).toEqual(["panel"]);
+
+      let painted = 0;
+      coordinator.registerParticipant("panel", "/cam0", {
+        mode: "imperative",
+        onImperativeCommit: (payload) => {
+          const slot = payload.slots.get("/cam0");
+          if (slot?.status === "ready" && slot.frame != undefined) {
+            painted++;
+          }
+        },
+      });
+      // The replaced renderer lives in its own React root and is disposed after the swap.
+      coordinator.unregisterParticipant(old, "/cam0");
+      await flush();
+      expect(coordinator.getManagedVideoTopics()).toEqual(new Set(["/cam0"]));
+      expect(painted).toBeGreaterThan(0);
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
     it("bounds global peak live VideoFrames <= 24 across 18 concurrent imperative panels and hydrates late-joiners (Codex #12)", async () => {
       const pool = new MockDecodeWorkerPool();
       const rafCallbacks: Array<() => void> = [];

@@ -44,7 +44,7 @@ import MessageOrderTracker from "./MessageOrderTracker";
 import type { FramePromise } from "./pauseFrameForPromise";
 import { pauseFrameForPromises } from "./pauseFrameForPromise";
 import type { MessagePipelineInternalState } from "./store";
-import { createMessagePipelineStore, defaultPlayerState } from "./store";
+import { createMessagePipelineStore, defaultPlayerState, dropUnsubscribedMessages } from "./store";
 import type { MessagePipelineContext } from "./types";
 
 export type { MessagePipelineContext };
@@ -311,10 +311,13 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
   //
   // The delay of 0ms is intentional as we only want to give one timeout cycle to batch updates
   const debouncedPlayerSetSubscriptions = useMemo(() => {
+    let playerTopics: string[] = [];
     return _.debounce((subs: Immutable<SubscribePayload[]>) => {
+      dropUnsubscribedMessages(store.getState(), playerTopics);
+      playerTopics = subs.map(({ topic }) => topic);
       player?.setSubscriptions(subs);
     });
-  }, [player]);
+  }, [player, store]);
 
   // when unmounting or changing the debounce function cancel any pending debounce
   useEffect(() => {

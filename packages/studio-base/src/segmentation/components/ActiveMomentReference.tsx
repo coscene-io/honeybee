@@ -11,6 +11,7 @@ import type { StoreApi } from "zustand";
 
 import { HighlightedText } from "@foxglove/studio-base/components/HighlightedText";
 
+import { referenceStatus } from "../momentReferences";
 import type { SegmentationRuntime, SegmentationSessionState } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 import type { SegmentationStore } from "../types";
@@ -69,17 +70,20 @@ function ScopedMomentReference({
       onChange={(next) => {
         const session = host.session.getState();
         const reference = parseSpatialReference(next);
-        const { document, persistedTargets } = store.getState();
+        const state = store.getState();
+        const { document } = state;
         if (
           recordName != undefined &&
           selectMomentReferenceRuntime(session)?.store === store &&
           document?.record.id === recordName &&
           reference?.recordId === recordName &&
-          (reference.targetType === "class"
-            ? persistedTargets?.classes
-            : persistedTargets?.instances
-          )?.some((item) => item.id === reference.targetId) === true
+          referenceStatus(reference, state) !== "missing"
         ) {
+          if (referenceStatus(reference, state) === "unsubmitted") {
+            host.session.setState({
+              unsubmittedReferences: new Set([...(session.unsubmittedReferences ?? []), next]),
+            });
+          }
           onChange(next);
         }
       }}

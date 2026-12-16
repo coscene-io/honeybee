@@ -455,6 +455,26 @@ export function createMessagePipelineStore({
     };
   });
 }
+
+/**
+ * Forgets the last message of the topics the player was subscribed to and now is not. Call it when
+ * the player receives the current subscriptions, not when a panel unsubscribes. The player only
+ * backfills topics that are new to it: a panel replaced by another on the same topic, within one
+ * batched update, is no change to the player, so the stored message is all the new panel gets while
+ * paused. Once the player has dropped a topic, its stored message goes stale, and subscribing again
+ * backfills a current one.
+ */
+export function dropUnsubscribedMessages(
+  state: Pick<MessagePipelineInternalState, "lastMessageEventByTopic" | "subscriberIdsByTopic">,
+  previousPlayerTopics: readonly string[],
+): void {
+  for (const topic of previousPlayerTopics) {
+    if (!state.subscriberIdsByTopic.has(topic)) {
+      state.lastMessageEventByTopic.delete(topic);
+    }
+  }
+}
+
 /** Update subscriptions. New topics that have already emit messages previously we emit the last message on the topic to the subscriber */
 function updateSubscriberAction(
   prevState: MessagePipelineInternalState,
@@ -500,17 +520,9 @@ function updateSubscriberAction(
     }
   }
 
-  const lastMessageEventByTopic = new Map(prevState.lastMessageEventByTopic);
-
-  for (const topic of prevTopics) {
-    // if this topic has no other subscribers, we want to remove it from the lastMessageEventByTopic.
-    // This fixes the case where if a panel unsubscribes, triggers playback, and then resubscribes,
-    // they won't get this old stale message when they resubscribe again before getting the message
-    // at the current time frome seek-backfill.
-    if (!subscriberIdsByTopic.has(topic)) {
-      lastMessageEventByTopic.delete(topic);
-    }
-  }
+  // A topic that just lost its last subscriber keeps its last message until the player is told
+  // (`dropUnsubscribedMessages`): a panel that remounts may subscribe to it again before that.
+  const { lastMessageEventByTopic } = prevState;
 
   // Inject the last message on new topics for this subscriber
   const messagesForSubscriber = [];
@@ -542,7 +554,6 @@ function updateSubscriberAction(
 
   return {
     ...prevState,
-    lastMessageEventByTopic,
     subscriptionsById,
     subscriberIdsByTopic,
     public: newPublicState,

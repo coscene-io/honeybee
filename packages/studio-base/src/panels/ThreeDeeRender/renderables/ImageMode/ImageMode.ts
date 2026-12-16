@@ -72,6 +72,7 @@ import {
   ImageSetImageResult,
   ImageUserData,
   type SetCompressedVideoFramesOptions,
+  getDecodedImageDimensions,
 } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
 import {
   AnyImage,
@@ -599,6 +600,7 @@ export class ImageMode
       this.#compressedVideoController = undefined;
       this.#syncRegisteredTopic = desired;
       this.renderer.syncCoordinator!.registerParticipant(this.renderer.syncPanelId!, desired, {
+        diagnosticsPanelId: this.renderer.diagnostics?.panelId,
         onDirectCommit: this.#handleDirectSyncCommit,
       });
     }
@@ -1665,7 +1667,7 @@ export class ImageMode
    */
   #blockSegmentationCaptureOfCurrentImage(): void {
     if (this.#segmentationCaptureRequested || this.#segmentationBridge != undefined) {
-      this.#segmentationBlockedImage = this.imageRenderable?.getDecodedImage();
+      this.#segmentationBlockedImage = this.imageRenderable?.userData.displayedFrameState;
     }
   }
 
@@ -1687,17 +1689,19 @@ export class ImageMode
   public captureSegmentationImageMetadata(): SegmentationImageMetadata | undefined {
     this.#segmentationCaptureRequested = true;
     const renderable = this.imageRenderable;
-    const image = renderable?.getDecodedImage();
+    // The picture on screen is what counts. Its pixels may be gone (playback closes each frame
+    // once uploaded), so neither readiness nor identity may depend on them.
+    const size = renderable?.getDisplayedImageSize();
     const displayed = renderable?.userData.displayedFrameState;
     if (
-      !image ||
-      image === this.#segmentationBlockedImage ||
+      !size ||
       !displayed ||
+      displayed === this.#segmentationBlockedImage ||
       renderable.userData.topic !== this.getImageModeSettings().imageTopic
     ) {
       return undefined;
     }
-    const { width, height } = getDecodedImageDimensions(image);
+    const { width, height } = size;
     const mesh = renderable.userData.mesh;
     // Only a connected editor reads the projection; it supplies the code that computes it.
     const view =
@@ -1720,32 +1724,93 @@ export class ImageMode
       topic: renderable.userData.topic,
       timestamp: "header" in message ? message.header.stamp : message.timestamp,
       receiveTime: fromNanoSec(displayed.receiveTime),
-      decodedIdentity: image,
+      // A new object for every frame committed to the screen, also when a message shows twice.
+      decodedIdentity: displayed,
     };
   }
 
   /**
    * Capture pixels and their displayed message together; pending decodes never relabel old pixels.
    * `encodeImageUrl()` makes a PNG of the decoded frame on its first call and keeps it for that
-   * frame: callers that need only identity, size or projection never pay for the encode.
+   * frame: callers that need only identity, size or projection never pay for the encode. Right
+   * after a pause the pixels may still be on their way: it returns "" until the next frame event.
    */
   public captureSegmentationImage(): SegmentationImage | undefined {
     const metadata = this.captureSegmentationImageMetadata();
-    const image = this.imageRenderable?.getDecodedImage();
-    if (!metadata || !image) {
+    const renderable = this.imageRenderable;
+    if (!metadata || !renderable) {
       return undefined;
     }
+    void this.#restoreDisplayedPixels();
     const previous = this.#segmentationCapture;
-    if (previous?.image.decodedIdentity === image) {
+    if (previous?.image.decodedIdentity === metadata.decodedIdentity) {
       if (!nativeViewsEqual(previous.image.nativeView, metadata.nativeView)) {
         previous.image = { ...metadata, encodeImageUrl: previous.encode };
       }
       return previous.image;
     }
     this.#segmentationBlockedImage = undefined;
-    const encode = memoizedEncode(image);
+    const pixels = renderable.getDecodedImage();
+    let encodePixels = pixels && memoizedEncode(pixels);
+    const encode = () => {
+      if (!encodePixels) {
+        const restored =
+          renderable.userData.displayedFrameState === metadata.decodedIdentity
+            ? renderable.getDecodedImage()
+            : undefined;
+        encodePixels = restored && memoizedEncode(restored);
+      }
+      return encodePixels?.() ?? "";
+    };
     this.#segmentationCapture = { image: { ...metadata, encodeImageUrl: encode }, encode };
     return this.#segmentationCapture.image;
+  }
+
+  #pixelsRequestedFor: object | undefined;
+  /**
+   * Fetches the pixels of the paused video frame on screen when playback has closed them. Asks once
+   * per displayed frame; a frame event follows when they are back.
+   */
+  async #restoreDisplayedPixels(): Promise<void> {
+    const renderable = this.imageRenderable;
+    const displayed = renderable?.userData.displayedFrameState;
+    const topic = this.#compressedVideoTopic;
+    if (
+      !renderable ||
+      !displayed ||
+      topic == undefined ||
+      renderable.userData.topic !== topic ||
+      renderable.getDecodedImage() != undefined ||
+      this.#pixelsRequestedFor === displayed ||
+      !this.renderer.isPlaybackStopped() ||
+      !this.#isTopicManagedBySync(topic)
+    ) {
+      return;
+    }
+    this.#pixelsRequestedFor = displayed;
+    try {
+      const snapshot = await this.renderer.syncCoordinator?.requestFullResSnapshot(
+        topic,
+        displayed.receiveTime,
+      );
+      if (!snapshot) {
+        return;
+      }
+      if (
+        renderable !== this.imageRenderable ||
+        renderable.userData.displayedFrameState !== displayed ||
+        snapshot.event == undefined ||
+        toNanoSec(snapshot.event.receiveTime) !== displayed.receiveTime
+      ) {
+        closeVideoFrameSafe(snapshot.frame);
+        snapshot.onFrameClosed?.();
+        return;
+      }
+      renderable.restoreDisplayedVideoFrame(snapshot.frame, snapshot.onFrameClosed);
+      this.renderer.queueAnimationFrame();
+    } catch (error) {
+      log.warn(`Could not read the paused frame of ${topic}: ${String(error)}`);
+    }
   }
 
   #getDownloadImageCallback = (): (() => Promise<void>) => {
@@ -1753,6 +1818,7 @@ export class ImageMode
       if (!this.imageRenderable) {
         return;
       }
+      await this.#restoreDisplayedPixels();
       const currentImage = this.imageRenderable.getDecodedImage();
       if (!currentImage) {
         return;
@@ -1825,21 +1891,10 @@ export class ImageMode
         type: "item",
         label: t3D("downloadImage"),
         onclick: this.#getDownloadImageCallback(),
-        disabled: this.imageRenderable?.getDecodedImage() == undefined,
+        disabled: this.imageRenderable?.getDisplayedImageSize() == undefined,
       },
     ];
   }
-}
-
-function getDecodedImageDimensions(decodedImage: ImageBitmap | ImageData | VideoFrame): {
-  width: number;
-  height: number;
-} {
-  if (typeof VideoFrame !== "undefined" && decodedImage instanceof VideoFrame) {
-    return { width: decodedImage.displayWidth, height: decodedImage.displayHeight };
-  }
-  const bitmap = decodedImage as ImageBitmap | ImageData;
-  return { width: bitmap.width, height: bitmap.height };
 }
 
 const createFallbackCameraInfoForImage = (options: {

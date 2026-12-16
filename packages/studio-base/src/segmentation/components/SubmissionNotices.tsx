@@ -6,10 +6,11 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { useSnackbar } from "notistack";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
+import { v4 as uuidv4 } from "uuid";
 
-import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
+import { useSegmentationHost } from "../segmentationHostContext";
 
 const IN_FLIGHT_KEY = "segmentation-submit-in-flight";
 
@@ -23,36 +24,53 @@ export function SubmissionNotices(): ReactNull {
   const { enqueueSnackbar, closeSnackbar } = useSnackbar();
   const host = useSegmentationHost();
 
-  // Batches keep saving after the session ends, so follow the runtime, not the open session.
-  const runtime = useSegmentationSession((state) => state.runtime);
-  useEffect(() => {
-    if (!runtime) {
-      return;
-    }
-    return runtime.store.subscribe((state, previous) => {
-      if (state.submissionQueue === previous.submissionQueue) {
-        return;
-      }
-      const before = new Map(previous.submissionQueue.map((batch) => [batch.id, batch.status]));
-      for (const batch of state.submissionQueue) {
-        if (before.get(batch.id) !== "submitting") {
-          continue;
+  // Failure notices on screen, by batch. Every notice has its own key: the app's provider drops a
+  // notice whose key is still showing, and a retry keeps its batch id.
+  const failureKeys = useRef(new Map<string, string>());
+  // Batches keep saving after the session ends or moves to another recording, so follow every
+  // runtime the registry holds, not the session's current one.
+  useEffect(
+    () =>
+      host.registry.subscribeStores((runtime, state, previous) => {
+        if (state.submissionQueue === previous.submissionQueue) {
+          return;
         }
-        if (batch.status === "succeeded") {
-          enqueueSnackbar(t("submitSucceededToast", { count: batch.operations.length }), {
-            variant: "success",
-            key: `segmentation-submit-${batch.id}`,
-          });
-        } else if (batch.status === "failed") {
-          // The error itself shows on the canvas and in the queue; this says what to do next.
-          enqueueSnackbar(t("submitFailedToast", { count: batch.operations.length }), {
-            variant: "error",
-            key: `segmentation-submit-${batch.id}`,
-          });
+        const current = new Map(state.submissionQueue.map((batch) => [batch.id, batch]));
+        for (const before of previous.submissionQueue) {
+          const batch = current.get(before.id);
+          if (before.status === "failed" && batch?.status !== "failed") {
+            // Retried or discarded: the notice no longer says what is true.
+            const key = failureKeys.current.get(before.id);
+            failureKeys.current.delete(before.id);
+            if (key != undefined) {
+              closeSnackbar(key);
+            }
+          }
+          if (before.status !== "submitting" || !batch) {
+            continue;
+          }
+          const count = batch.operations.length;
+          if (batch.status === "succeeded") {
+            enqueueSnackbar(t("submitSucceededToast", { count }), {
+              variant: "success",
+              key: `segmentation-submit-${uuidv4()}`,
+            });
+          } else if (batch.status === "failed") {
+            const key = `segmentation-submit-${uuidv4()}`;
+            failureKeys.current.set(batch.id, key);
+            // The error itself shows on the canvas and in the queue; this says what to do next.
+            // Another recording's queue is not on screen, so its notice says where to find it.
+            enqueueSnackbar(
+              host.session.getState().runtime === runtime
+                ? t("submitFailedToast", { count })
+                : t("submitFailedElsewhereToast", { count }),
+              { variant: "error", key },
+            );
+          }
         }
-      }
-    });
-  }, [enqueueSnackbar, runtime, t]);
+      }),
+    [closeSnackbar, enqueueSnackbar, host, t],
+  );
 
   // The before-unload guard stays the backstop; this says what a reload now would cost.
   const inFlight = useSyncExternalStore(

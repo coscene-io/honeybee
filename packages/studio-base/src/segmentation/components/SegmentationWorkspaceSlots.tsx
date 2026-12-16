@@ -33,6 +33,7 @@ import {
 } from "./ActiveMomentReference";
 import { GlobalPropagationLock } from "./GlobalPropagationLock";
 import { resolveSpatialReference } from "./MomentReferencePicker";
+import { MomentReferenceSaveDialog } from "./MomentReferenceSaveDialog";
 import { SegmentationAppBarControls } from "./SegmentationAppBarControls";
 import { SegmentationSidebar } from "./SegmentationSidebar";
 import { SubmissionNotices } from "./SubmissionNotices";
@@ -195,6 +196,7 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
       {referenceRuntime && <MomentReferenceSearchLabels store={referenceRuntime.store} />}
       <GlobalPropagationLock />
       <SubmissionNotices />
+      <MomentReferenceSaveDialog slotId={SLOT_ID} />
     </>
   );
 }

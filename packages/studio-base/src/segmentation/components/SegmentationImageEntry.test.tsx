@@ -627,6 +627,31 @@ it("does not annotate a future native image before its timestamp or seek to make
   expect(focusedSurface(testHost().session)?.decodedFrame?.frameId).toContain("300000000");
 });
 
+it("becomes ready when a camera without focus finishes reading its annotations in the background", async () => {
+  const f = fixture();
+  const runtime = await open();
+  act(() => {
+    // The edit moves to another camera; this one stays on screen.
+    testHost().session.setState({ panelId: "other-panel" });
+  });
+  const time = fromNanoSec(650_000_000n);
+  pipeline.playerState.activeData.currentTime = time;
+  pipeline.playerState.activeData.messages = [
+    { topic: "/camera", receiveTime: time, message: { timestamp: time } },
+  ] as never;
+  f.setImage(650_000_000n);
+  f.event();
+  const surface = () => testHost().session.getState().surfaces["panel-1"];
+  const frameId = surface()!.frameId!;
+  expect(frameId).toContain("650000000");
+  expect(surface()!.sourceReady).toBe(false);
+  // No further frame is drawn while paused: the read itself must update readiness.
+  await waitFor(() => {
+    expect(runtime.store.getState().isFrameReady(frameId)).toBe(true);
+  });
+  expect(surface()!.sourceReady).toBe(true);
+});
+
 it("keeps native playback running while editing is gated", async () => {
   const f = fixture();
   pipeline.playerState.activeData.isPlaying = true;

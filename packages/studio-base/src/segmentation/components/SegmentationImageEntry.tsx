@@ -583,7 +583,10 @@ export function SegmentationImageEntry({
     }
   }, [sessionRuntime, close]);
 
+  /** The shown paused frame whose annotations are still being read; `sync` runs once they are. */
+  const awaitedFrame = useRef<string | undefined>(undefined);
   const sync = useCallback(() => {
+    awaitedFrame.current = undefined;
     const binding = active.current;
     const session = host.session.getState();
     if (!binding) {
@@ -787,6 +790,9 @@ export function SegmentationImageEntry({
             viewControls: bridge.sources()?.viewControls,
             presentation: session.presentation,
           };
+    if (!data.isPlaying && !binding.runtime.store.getState().isFrameReady(frame.id)) {
+      awaitedFrame.current = frame.id;
+    }
     publish({
       frameId: frame.id,
       imageUrl: data.isPlaying ? undefined : imageUrl,
@@ -814,7 +820,12 @@ export function SegmentationImageEntry({
       sessionRuntime?.store.subscribe((state, previous) => {
         if (
           state.loading !== previous.loading ||
-          state.propagation.status !== previous.propagation.status
+          state.propagation.status !== previous.propagation.status ||
+          // Background reads (a camera without focus) do not touch `loading`, and while paused no
+          // frame event follows them.
+          (state.document !== previous.document &&
+            awaitedFrame.current != undefined &&
+            state.isFrameReady(awaitedFrame.current))
         ) {
           sync();
         }

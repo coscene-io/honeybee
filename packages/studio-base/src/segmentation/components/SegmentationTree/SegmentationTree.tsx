@@ -25,6 +25,7 @@ import { useMenuActions, useRowActions, useToolbarActions } from "./useTreeActio
 import { useClassCreation, useTreeDialog, useTreeDrag } from "./useTreeDialog";
 import { useInteractionReset, useStripPreload } from "./useTreeIndex";
 import { useTreeShell } from "./useTreeShell";
+import type { LiveSegmentationService } from "../../liveService";
 import type { SegmentationStore } from "../../types";
 
 const useStyles = makeStyles()((theme) => ({
@@ -51,13 +52,21 @@ export type SegmentationTreeProps = {
    */
   editLocked?: boolean;
   onPointerActivate?: () => void;
+  /** Source of the record-wide annotation timeline, when the backend has one. */
+  timelineSource?: TimelineSource;
 };
+
+export type TimelineSource = Pick<LiveSegmentationService, "recordTimeline" | "subscribeTimeline">;
+
+const noTimeline = () => undefined;
+const noTimelineSubscription = () => () => {};
 
 export function SegmentationTree({
   store,
   disabled = false,
   editLocked = false,
   onPointerActivate,
+  timelineSource,
 }: SegmentationTreeProps): React.JSX.Element {
   const { classes } = useStyles();
   const shell = useTreeShell({ store, disabled, editLocked });
@@ -81,8 +90,13 @@ export function SegmentationTree({
   const menuActions = useMenuActions(deps);
   // Whether a camera strip has anything to show depends on what the frame loaders have read.
   useSyncExternalStore(env.host.sourceFrames.subscribe, env.host.sourceFrames.version);
+  const timeline = useSyncExternalStore(
+    timelineSource?.subscribeTimeline ?? noTimelineSubscription,
+    timelineSource?.recordTimeline ?? noTimeline,
+  );
   const rows = flatTreeRows({
     document,
+    timeline,
     sourceFrames: env.host.sourceFrames,
     index: shell.index,
     t,

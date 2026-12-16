@@ -19,6 +19,7 @@ import {
 } from "@foxglove/studio-base/services/api/spatial-annotation";
 import { expectingCodes } from "@foxglove/studio-base/util/coscene/rpcContext";
 
+import type { RecordTimeline, TimelineSpan } from "./annotationCoverage";
 import {
   AnnotationRpcError,
   SegmentationError,
@@ -116,6 +117,8 @@ export type LiveSegmentationService = SegmentationService & {
   timelineSummaries: () => Record<string, AnnotationSummary>;
   /** Called after timeline presence changes outside a document read (a camera registered later). */
   subscribeTimeline: (listener: () => void) => () => void;
+  /** Annotated times over the whole recording. Stable until `subscribeTimeline` fires. */
+  recordTimeline: () => RecordTimeline;
   diagnostics: () => LiveServiceDiagnostics;
   /**
    * Why some cameras show no annotation presence on frames whose geometry is not loaded yet, or
@@ -268,6 +271,30 @@ export function createSegmentationServiceForClient(options: {
   /** Aborts reads this service starts on its own (a camera registered later); see dispose(). */
   const background = new AbortController();
   let timelineWarning: string | undefined;
+  let recordTimeline: RecordTimeline | undefined;
+  /** `ranges` by instance. Rebuilt on demand after they change. */
+  function buildRecordTimeline(): RecordTimeline {
+    const byVideo = new Map<string, Map<string, TimelineSpan[]>>();
+    for (const [videoId, items] of ranges) {
+      const byInstance = new Map<string, TimelineSpan[]>();
+      for (const range of items) {
+        const fromMicros = wireFrameTimeMicros(range.startTime);
+        const toMicros = wireFrameTimeMicros(range.endTime);
+        if (fromMicros == undefined || toMicros == undefined || toMicros < fromMicros) {
+          continue;
+        }
+        const instanceId = idOf(range.instance);
+        const spans = byInstance.get(instanceId);
+        if (spans) {
+          spans.push({ fromMicros, toMicros });
+        } else {
+          byInstance.set(instanceId, [{ fromMicros, toMicros }]);
+        }
+      }
+      byVideo.set(videoId, byInstance);
+    }
+    return { startNs, byVideo };
+  }
   const notifyTimeline = () => {
     for (const listener of timelineListeners) {
       listener();
@@ -397,6 +424,7 @@ export function createSegmentationServiceForClient(options: {
       (items) => {
         if (timelineReads.get(videoId) === read) {
           ranges.set(videoId, items);
+          recordTimeline = undefined;
           delete diagnostics.timelineErrors[topic];
         }
       },
@@ -404,6 +432,7 @@ export function createSegmentationServiceForClient(options: {
         if (timelineReads.get(videoId) === read) {
           timelineReads.delete(videoId);
           ranges.delete(videoId);
+          recordTimeline = undefined;
           throwIfAborted(signal);
           diagnostics.timelineErrors[topic] = describeRpcError(error);
         }
@@ -978,6 +1007,7 @@ export function createSegmentationServiceForClient(options: {
     backend: "live",
     recordName,
     timelineSummaries: () => summaries,
+    recordTimeline: () => (recordTimeline ??= buildRecordTimeline()),
     timelineWarning: () => timelineWarning,
     diagnostics: () => cloneSegmentation(diagnostics),
     supportsPropagationContext: true,
@@ -1302,8 +1332,21 @@ export function createSegmentationServiceForClient(options: {
             videoRanges.filter((range) => kept.has(range.instance)),
           );
         }
+        recordTimeline = undefined;
       }
       rebuildSummaries();
+      // What was saved is missing from the ranges read before. Read them again now: later, with
+      // the clock elsewhere, they are all the tree knows about those frames.
+      const saved = doc.videos.filter(
+        (video) => ranges.has(video.id) && !timelineReads.has(video.id),
+      );
+      if (saved.length > 0) {
+        void refreshTimeline(background.signal, saved)
+          .then(notifyTimeline)
+          .catch(() => {
+            // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
+          });
+      }
       // Observations are replaced, never changed in place, so the caller can share them. Only the
       // containers this adapter edits in place (reads and releases) are copied.
       return { document: snapshotOfDocument(doc) };

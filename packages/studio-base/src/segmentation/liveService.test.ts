@@ -844,6 +844,61 @@ describe("live annotation service", () => {
     expect(replaced[0]!.occluded).toBe(true);
   });
 
+  it("reads the timeline again after a save, without waiting for a preview or a new frame", async () => {
+    const { server, service, document } = setup();
+    seedServer(server);
+    server.frames = [];
+    await service.loadDocument();
+    const spans = () => service.recordTimeline().byVideo.get("video")?.get(OTHER_ID) ?? [];
+    expect(spans()).toEqual([]);
+    const before = service.recordTimeline();
+    const changed = new Promise<void>((resolve) => {
+      service.subscribeTimeline(resolve);
+    });
+    const frameId = document.frames[1]!.id;
+    // The fake server answers reads from `frames`; it does not store what is saved.
+    server.frames = [
+      wireFrame({
+        instance: `${R}/instances/${OTHER_ID}`,
+        frameTime: frameTimeOf(LOG_TIMES[1]!),
+      }),
+    ];
+    await service.submit({
+      id: uuidv4(),
+      message: "",
+      operations: [
+        {
+          id: uuidv4(),
+          labelKey: "opLabelEditPolygon",
+          patch: {
+            annotations: {
+              [frameInstanceKey(frameId, OTHER_ID)]: {
+                frameId,
+                instanceId: OTHER_ID,
+                kind: "polygons",
+                polygons: [
+                  {
+                    id: "p1",
+                    points: [
+                      { x: 0.5, y: 0.5 },
+                      { x: 0.75, y: 0.5 },
+                      { x: 0.75, y: 0.75 },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    });
+    await changed;
+    const micros = truncateToMicros(LOG_TIMES[1]!);
+    expect(spans()).toEqual([{ fromMicros: micros, toMicros: micros }]);
+    expect(service.recordTimeline()).not.toBe(before);
+    expect(service.recordTimeline()).toBe(service.recordTimeline());
+  });
+
   it("refuses a mask whose counts do not cover the source frame before any write", async () => {
     const { server, service, document } = setup();
     seedServer(server);

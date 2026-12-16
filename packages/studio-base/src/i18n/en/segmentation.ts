@@ -75,6 +75,10 @@ export const segmentation = {
   convertMaskPolygons: "Convert the mask to polygons?",
   convertPolygons: "Convert to polygons…",
   convertedMaskPolygons: "Converted the mask to polygons.",
+  coverageFrames_one: "{{count}} frame",
+  coverageFrames_other: "{{count}} frames",
+  coverageLabel:
+    "{{camera}}: annotated frames in the whole recording. Click to go to the nearest one.",
   creationTool: "Creation tool",
   currentFrame: "Current frame",
   currentMedia: "Current media",
@@ -259,7 +263,6 @@ export const segmentation = {
   instanceViewNeedsSelection: "Select or create an instance before using Instance view.",
   instances: "Instances",
   keyboardShortcuts: "Keyboard shortcuts",
-  loading: "Loading…",
   loadingAnnotations: "Loading annotations…",
   loadingCapabilities: "Loading the model's propagation capabilities…",
   lockHoldsStart:
@@ -373,19 +376,31 @@ export const segmentation = {
   recordChanged: "The record changed. Cancel and start again.",
   redo: "Redo",
   redoAnnotation: "Redo annotation",
+  referenceBackToMoment: "Back to moment",
   referenceButton: "Reference a spatial class or instance",
   referenceClass: "Class · {{name}} · {{id}}",
   referenceClassClosed: "Spatial reference · class {{id}} (record not open)",
+  referenceClassName: "Class “{{name}}”",
   referenceDeleted: "Spatial reference · {{id}} (deleted)",
   referenceField: "Class or instance",
   referenceHint:
     "{{record}} · References keep a stable ID, so they still point at the same target after a rename",
   referenceInstance: "Instance · {{name}} · {{id}}",
   referenceInstanceClosed: "Spatial reference · instance {{id}} (record not open)",
-  referenceNoTargets:
-    "No saved targets yet. Create and save a class or instance in the Space sidebar first.",
+  referenceInstanceName: "Instance “{{name}}”",
+  referenceMissingHint:
+    "It was discarded or deleted before it was submitted, or is being deleted. Choose another class or instance, or clear the reference, then save again.",
+  referenceMissingTitle: "The referenced target no longer exists",
+  referenceNoTargets: "No targets yet. Create a class or instance in the Space sidebar first.",
   referenceSelect: "Choose a class or instance",
+  referenceSeparator: ", ",
+  referenceSubmitFailed: "Annotations were not submitted, so the moment was not saved: {{error}}",
+  referenceSubmitIncomplete: "The referenced target is still not submitted. Try again.",
   referenceTarget: "Reference an annotated class or instance",
+  referenceUnsubmitted: "{{name}} (not submitted)",
+  referenceUnsubmittedHint:
+    "Submit and save submits all staged annotation changes first, then saves the moment. If submitting fails, the moment is not saved and your form is kept.",
+  referenceUnsubmittedTitle: "The referenced target is not submitted yet",
   renameClass: "Rename class",
   renameInstance: "Rename instance",
   retryCapabilities: "Retry",
@@ -488,7 +503,12 @@ export const segmentation = {
   submissionQueueCount: "Submission queue · {{count}}",
   submit: "Submit",
   submitAndEnd: "Submit {{count}} and end",
+  submitAndSaveMoment: "Submit and save",
   submitCount: "Submit {{count}}",
+  submitFailedElsewhereToast_one:
+    "{{count}} change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+  submitFailedElsewhereToast_other:
+    "{{count}} changes to another recording failed to submit. Open that recording's annotations to retry them from the submission queue.",
   submitFailedHint_one: "{{count}} change failed to submit. Open the submission queue to retry.",
   submitFailedHint_other: "{{count}} changes failed to submit. Open the submission queue to retry.",
   submitFailedToast_one:
@@ -544,8 +564,6 @@ export const segmentation = {
   violationTooManyVertices: "more than {{max}} vertices",
   waitForDecode: "Wait for this source's image to finish decoding.",
   waitForStop: "Wait for propagation to confirm it stopped before annotating.",
-  waitingForFrame:
-    "Waiting for the current video frame and annotation data; you can keep editing once they arrive.",
   waitingForImage: "Waiting for the current frame image",
   workflowPanel: "Workflow",
   zoomIn: "Zoom in",

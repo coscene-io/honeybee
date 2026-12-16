@@ -12,6 +12,7 @@ import { TreeRow } from "./TreeRow";
 import { presenceCellsOf } from "./treeLogic";
 import type { TreeRowActions } from "./treeRowActions";
 import type { FlatTreeRow } from "./treeTypes";
+import { hasAnnotationCoverage, type RecordTimeline } from "../../annotationCoverage";
 import { segmentationCameraLabel } from "../../cameraLabels";
 import { nodeWithinFocus, selectionStatus } from "../../editorTree";
 import { polygonsOf, summaryHasGeometry } from "../../maskGeometry";
@@ -25,11 +26,14 @@ import type {
   SegmentationInstance,
   SegmentationNodeRef,
 } from "../../types";
+import { AnnotationCoverageRow } from "../AnnotationCoverageRow";
 import { CameraFrameStrip, cameraStripVisible } from "../CameraFrameStrip";
 
 /** Everything the flat row list reads. Only rows near the viewport actually render. */
 export type RowContext = {
   document: SegmentationDocument;
+  /** Undefined when the backend has no record-wide timeline. */
+  timeline: RecordTimeline | undefined;
   sourceFrames: SourceFrameLoaders;
   index: FrameIndex;
   t: TFunction<"segmentation">;
@@ -221,6 +225,47 @@ function pushFrameRows(
   }
 }
 
+/** Every annotated frame of the instance, per camera, also far from the current frame. */
+function pushCoverageRows(
+  ctx: RowContext,
+  rows: FlatTreeRow[],
+  category: SegmentationClass,
+  instance: SegmentationInstance,
+  owner: { classRow: number; instanceRow: number },
+): void {
+  const { document, index, timeline, treeFrameIds } = ctx;
+  if (!timeline) {
+    return;
+  }
+  const topics = document.videos.map((video) => video.topic ?? video.name);
+  document.videos.forEach((video, position) => {
+    const currentFrameId = treeFrameIds.find((id) => index.frameById.get(id)?.videoId === video.id);
+    if (!hasAnnotationCoverage(document, timeline, video.id, instance.id)) {
+      return;
+    }
+    const topic = topics[position];
+    rows.push({
+      key: `coverage:${instance.id}:${video.id}`,
+      kind: "strip",
+      level: 3,
+      ...owner,
+      render: () => (
+        <AnnotationCoverageRow
+          document={document}
+          timeline={timeline}
+          videoId={video.id}
+          instanceId={instance.id}
+          currentFrameId={currentFrameId}
+          camera={segmentationCameraLabel(topic, topics)}
+          topic={topic}
+          color={category.color}
+          disabled={ctx.disabled || ctx.drawing}
+        />
+      ),
+    });
+  });
+}
+
 function pushInstanceRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
@@ -242,6 +287,7 @@ function pushInstanceRows(
     return;
   }
   pushFrameRows(ctx, rows, category, instance, { classRow, instanceRow });
+  pushCoverageRows(ctx, rows, category, instance, { classRow, instanceRow });
   // A mask is presence too; only an instance with neither on any shown frame is absent.
   const camerasPresent = ctx.treeFrameIds.filter(
     (id) => ctx.document.annotations[frameInstanceKey(id, instance.id)] != undefined,
