@@ -37,7 +37,7 @@ The order of one submission (`submit`):
 1. The adapter rejects batches that merge instances. It groups changed, unloaded frames by camera and reads them with paginated `ListFrames` windows of at most 10 seconds. Each window starts at the first target frame and ends 1 µs after the last target. A single target uses a 1 µs window.
 2. All `FrameSnapshot`s are computed locally, and **nothing is written until all of them pass validation** (sizes, microsecond collisions, geometry).
 3. Catalog: create or update classes first, then instances.
-4. The prepared frame snapshots are sent in order, in `SaveAnnotation` requests of at most about 1 MiB (encoded) and 500 frames. A frame is never split, so a frame above the byte limit gets a request of its own. The adapter takes over each request's frames as soon as it succeeds, and stops at the first failure. Catalog-only submissions skip this step.
+4. The prepared frame snapshots are sent in order, in `SaveAnnotation` requests of at most 1000 KiB (encoded) and 500 frames. A frame is never split, so a frame above the byte limit gets a request of its own, after all the others. If the server refuses such a request as too large, the error names the camera and the time of the frame. The snapshots still contain the observations of instances this submission deletes, so a submission that fails before the deletions does not lose them. The adapter takes over each request's frames as soon as it succeeds, and stops at the first failure. Catalog-only submissions skip this step.
 5. Deletions, only after every frame is saved: `DeleteInstance`, then `DeleteClass`.
 
 The adapter's cache is updated after each successful catalog request, so a retry does not create anything twice. A create that returns `ALREADY_EXISTS` (the previous response was lost) converges by updating, as the contract prescribes.
@@ -98,7 +98,7 @@ The published `@coscene-io/cosceneapis-es-v2` has no `services/annotation_pb` ye
 ## Known limitations and open questions for the backend
 
 - Instances cannot be merged (see the table above).
-- The server accepts at most 1000 frames and 16 MiB in one `SaveAnnotation`. A proxy in front of it may accept less and answer HTTP 413, which the editor reports as a submission that is too large. The editor's own limits per request are lower (see `submit` above), but a single frame above a limit still fails.
+- The server accepts at most 1000 frames and 16 MiB in one `SaveAnnotation`. A proxy in front of it may accept less and answer HTTP 413, which the editor reports as a request that is too large. The editor's own limits per request are lower (see `submit` above), but a single frame above a limit still fails.
 - Timeline summaries cover only registered frames, so the tree does not show the distribution of annotations over the whole recording.
 - The backend validates neither mask pixel counts nor the upper bound of polygon coordinates. The editor does both for now; the server should too.
 - `ListTimelineRanges` returns one point range per observation instead of coalesced ranges, so the number of pages grows with the number of observations.

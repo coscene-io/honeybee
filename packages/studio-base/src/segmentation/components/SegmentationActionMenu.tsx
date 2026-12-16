@@ -174,7 +174,7 @@ function ActionButtons({
               store={store}
               disabled={submitBlocked}
               menu
-              onSubmit={closeSubmit}
+              onQueued={closeSubmit}
             />
           </div>
           <Divider />

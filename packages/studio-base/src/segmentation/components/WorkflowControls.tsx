@@ -34,6 +34,7 @@ import {
   undoSegmentationEdit,
 } from "../editHistory";
 import { useSegmentationHost } from "../segmentationHostContext";
+import { submissionProgress } from "../submissionQueue";
 import type { SegmentationStore, SubmissionBatch } from "../types";
 import { OperationList, OperationScope } from "./OperationScope";
 
@@ -113,14 +114,17 @@ export function SubmissionControls({
   store,
   disabled = false,
   menu = false,
-  onSubmit,
+  onQueued,
 }: {
   store: StoreApi<SegmentationStore>;
   disabled?: boolean;
   /** Inside the app-bar submit menu, where undo and redo are app-bar buttons already. */
   menu?: boolean;
-  /** Runs once the staged work is queued, before the save returns. */
-  onSubmit?: () => void;
+  /**
+   * Runs once a submit or a retry is on its way, before the save returns. Not when a failed batch
+   * holds the new one: nothing is sent then, and the controls say why.
+   */
+  onQueued?: () => void;
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
@@ -130,6 +134,7 @@ export function SubmissionControls({
   const failedBatch = useStore(store, (state) =>
     state.submissionQueue.find((batch) => batch.status === "failed"),
   );
+  const blocked = useStore(store, (state) => submissionProgress(state).blocked);
   const canUndo = useStore(store, canUndoSegmentationEdit);
   const canRedo = useStore(store, canRedoSegmentationEdit);
   const host = useSegmentationHost();
@@ -191,7 +196,9 @@ export function SubmissionControls({
         onClick={() => {
           store.getState().submit(message || undefined);
           setMessage("");
-          onSubmit?.();
+          if (!failedBatch) {
+            onQueued?.();
+          }
         }}
       >
         {dirty ? t("submitCount", { count: staged }) : t("submit")}
@@ -220,6 +227,11 @@ export function SubmissionControls({
               {t("failedQueue", { count: failedBatch.operations.length })}
             </Typography>
             <FrameProgress batch={failedBatch} />
+            {blocked > 0 && (
+              <Typography variant="caption" color="text.secondary" component="p">
+                {t("blockedQueue", { count: blocked })}
+              </Typography>
+            )}
           </div>
           <Button
             size="small"
@@ -227,6 +239,7 @@ export function SubmissionControls({
             disabled={disabled}
             onClick={() => {
               store.getState().retrySubmission(failedBatch.id);
+              onQueued?.();
             }}
           >
             {t("retrySubmit")}

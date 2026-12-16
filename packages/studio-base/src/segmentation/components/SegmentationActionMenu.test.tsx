@@ -311,6 +311,45 @@ describe("SegmentationActionMenu", () => {
     runtime.dispose();
   });
 
+  it("closes on a retry, but stays open for a submit that a failed batch holds", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    const trigger = screen.getByRole("button", { name: /^Submit/ });
+    act(() => {
+      setMockControls(runtime.service, { failNext: true });
+      runtime.store.getState().addClass("One");
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    act(() => {
+      runtime.store.getState().addClass("Two");
+    });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("dialog", { name: "Submit" });
+    expect(within(menu).queryByText(/more change/)).toBeNull();
+    fireEvent.click(within(menu).getByRole("button", { name: "Submit 1" }));
+    // Nothing is sent: the menu stays and says why.
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      within(menu).getByText(
+        "1 more change is waiting. Retry or discard the failed submission first.",
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(within(menu).getByRole("button", { name: "Retry submit" }));
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(runtime.store.getState().submissionQueue.map((batch) => batch.status)).toEqual([
+      "succeeded",
+      "succeeded",
+    ]);
+    runtime.dispose();
+  });
+
   it("submits and ends while the picture is not ready", async () => {
     const runtime = await open();
     render(<SegmentationActionMenu />);

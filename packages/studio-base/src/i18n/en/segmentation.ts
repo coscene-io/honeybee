@@ -38,6 +38,10 @@ export const segmentation = {
   batchQueued: "Queued",
   batchSubmitting: "Submitting",
   batchSucceeded: "Submitted",
+  blockedQueue_one:
+    "{{count}} more change is waiting. Retry or discard the failed submission first.",
+  blockedQueue_other:
+    "{{count}} more changes are waiting. Retry or discard the failed submission first.",
   brush: "Brush",
   brushSize: "Brush size",
   cameraPolygonLabel: "{{camera}} · Polygon {{positionNumber}}",
@@ -158,6 +162,8 @@ export const segmentation = {
   errorEmptySeedMask: "Propagation requires a nonempty seed mask",
   errorEmptySeedPolygon: "Propagation requires a nonempty seed polygon",
   errorFrameGeometryLoading: "Wait for frame geometry to load",
+  errorFrameTooLarge:
+    "The annotations on one frame ({{topic}}, {{time}} s) are too large for the server to accept, so a retry will not help. Discard this submission in the queue (saved frames are kept), reduce the annotations on that frame, then submit again.",
   errorInitializeFailed: "Unable to initialize source annotations",
   errorInstanceMergeUnsupported: "This annotation service does not support merging instances",
   errorInstanceNameLength: "Instance names must contain 1–100 characters",
@@ -419,7 +425,7 @@ export const segmentation = {
   rpcReasonInternal: "The annotation service had an internal error",
   rpcReasonInvalidArgument: "The annotation service rejected the data",
   rpcReasonNotFound: "Not found on the annotation service",
-  rpcReasonPayloadTooLarge: "This submission is too large for the server to accept",
+  rpcReasonPayloadTooLarge: "The request is too large for the server to accept",
   rpcReasonPermissionDenied: "You do not have permission",
   rpcReasonResourceExhausted: "The annotation service is over its limit",
   rpcReasonUnauthenticated: "Sign in again",

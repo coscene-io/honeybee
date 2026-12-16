@@ -43,14 +43,14 @@ describe("segmentation errors", () => {
     );
   });
 
-  it("says that a submission refused with HTTP 413 is too large", async () => {
+  it("says that a request refused with HTTP 413 is too large", async () => {
     const error = new AnnotationRpcError("PAYLOAD_TOO_LARGE", "x", { detail: "HTTP 413" });
     expect(segmentationErrorText(error)).toBe(
-      "This submission is too large for the server to accept (PAYLOAD_TOO_LARGE): HTTP 413",
+      "The request is too large for the server to accept (PAYLOAD_TOO_LARGE): HTTP 413",
     );
     await i18n.changeLanguage("zh");
     expect(segmentationErrorText(error)).toBe(
-      "本次提交过大，服务端拒绝接收（PAYLOAD_TOO_LARGE）：HTTP 413",
+      "请求过大，服务端拒绝接收（PAYLOAD_TOO_LARGE）：HTTP 413",
     );
   });
 

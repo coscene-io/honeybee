@@ -7,6 +7,7 @@
 
 import { create, type MessageInitShape, toBinary } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, createRouterTransport } from "@connectrpc/connect";
+import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { v4 as uuidv4 } from "uuid";
 
 import {
@@ -1739,7 +1740,8 @@ describe("live adapter with the store", () => {
     expect(store.getState().submissionQueue).toEqual([]);
     expect(polygonsOf(annotations[frameInstanceKey(first.id, A)])[0]?.points).toEqual(points);
     expect(instances.some(({ id }) => id === B)).toBe(true);
-    expect(annotations[frameInstanceKey(first.id, B)]).toBeUndefined();
+    // B is still on the server, and so is its geometry on the frame saved before the delete.
+    expect(annotations[frameInstanceKey(first.id, B)]).toBeDefined();
     store.getState().dispose();
   });
 
@@ -1840,7 +1842,8 @@ describe("saving frames in several requests", () => {
       [6, 7],
     ]);
     for (const save of server.saves) {
-      expect(toBinary(SaveAnnotationRequestSchema, save).byteLength).toBeLessThanOrEqual(1 << 20);
+      // The HTTP body is the message plus a 5-byte gRPC-Web frame header.
+      expect(toBinary(SaveAnnotationRequestSchema, save).byteLength + 5).toBeLessThan(1 << 20);
     }
     expect(progress).toEqual([0, 3, 6, 8].map((saved) => ({ saved, total: 8 })));
     expect(Object.keys(result.document.annotations)).toHaveLength(8);
@@ -1857,10 +1860,10 @@ describe("saving frames in several requests", () => {
     expect(server.saves.map((save) => save.frames.length)).toEqual([500, 1]);
   });
 
-  it("sends a frame above the limit in a request of its own", async () => {
+  it("sends a frame above the limit last, in a request of its own, and names it when refused", async () => {
     const { server, service, document, sentFrames } = await setupFrames(3);
     const ids = Array.from({ length: 4 }, () => uuidv4());
-    await service.submit({
+    const request = {
       id: uuidv4(),
       message: "",
       operations: [
@@ -1869,8 +1872,17 @@ describe("saving frames in several requests", () => {
         ...ids.map((id) => maskOperation(document.frames[1]!.id, id, LARGE_COUNTS)),
         maskOperation(document.frames[2]!.id, ids[0]!, SMALL_COUNTS),
       ],
+    };
+    server.failSaveAfter = { saves: 1, error: new ConnectError("HTTP 413", Code.Unknown) };
+    await expect(service.submit(request)).rejects.toMatchObject({
+      code: "errorFrameTooLarge",
+      params: { topic: TOPIC, time: document.frames[1]!.timestampSec.toFixed(3) },
     });
-    expect(sentFrames()).toEqual([[0], [1], [2]]);
+    // Everything the server does accept is saved by then.
+    expect(sentFrames()).toEqual([[0, 2]]);
+    expect(service.diagnostics().lastSave?.frames).toBe(2);
+    await service.submit(request);
+    expect(sentFrames()).toEqual([[0, 2], [1]]);
     expect(server.saves[1]!.frames[0]!.annotations).toHaveLength(4);
     expect(toBinary(SaveAnnotationRequestSchema, server.saves[1]!).byteLength).toBeGreaterThan(
       1 << 20,
@@ -1892,8 +1904,21 @@ describe("saving frames in several requests", () => {
     expect(sentFrames()).toEqual([[0, 1, 2]]);
     expect(progress).toEqual([0, 3].map((saved) => ({ saved, total: 8 })));
 
+    expect(service.diagnostics().lastSave?.frames).toBe(3);
+
+    // Someone else changes a saved frame before the retry.
+    const onFirstFrame = (frame: Frame) =>
+      timestampToMicros(frame.frameTime!) === truncateToMicros(document.frames[0]!.logTimeNs);
+    const theirs = wireFrame({
+      instance: `${R}/instances/${OTHER_ID}`,
+      frameTime: frameTimeOf(BigInt(document.frames[0]!.logTimeNs)),
+      geometry: { case: "mask", value: { counts: SMALL_COUNTS } },
+    });
+    server.frames = [...server.frames.filter((frame) => !onFirstFrame(frame)), theirs];
+
     progress.length = 0;
     const result = await service.submit(request, (item) => progress.push(item));
+    expect(server.frames.filter(onFirstFrame)).toEqual([theirs]);
     expect(sentFrames()).toEqual([
       [0, 1, 2],
       [3, 4, 5],
@@ -1936,6 +1961,138 @@ describe("saving frames in several requests", () => {
     await service.submit(request);
     expect(server.saves).toHaveLength(2);
     expect(server.calls.at(-1)).toBe(deleted);
+  });
+
+  it("keeps an instance to delete on the saved frames until it is deleted", async () => {
+    const { server, service, document } = await setupFrames(4);
+    const theirs = document.frames.map((frame) =>
+      wireFrame({
+        instance: `${R}/instances/${OTHER_ID}`,
+        frameTime: frameTimeOf(BigInt(frame.logTimeNs)),
+        occluded: true,
+        geometry: { case: "mask", value: { counts: SMALL_COUNTS } },
+      }),
+    );
+    server.frames = [...theirs];
+    const store = createSegmentationStore(service);
+    await store.getState().initialize();
+    const instanceId = uuidv4();
+    const operations: StagedOperation[] = [
+      createInstances([instanceId]),
+      {
+        id: uuidv4(),
+        labelKey: "opLabelDeleteInstance",
+        patch: { instances: { [OTHER_ID]: undefined } },
+      },
+      ...document.frames.map((frame) => maskOperation(frame.id, instanceId, LARGE_COUNTS)),
+    ];
+    const ofOther = () => server.frames.filter((frame) => frame.instance.endsWith(OTHER_ID));
+    const shown = (id: string) =>
+      document.frames.map(
+        (frame) => frameInstanceKey(frame.id, id) in store.getState().document!.annotations,
+      );
+
+    store.setState({ stagedOperations: operations });
+    server.failSaveAfter = { saves: 1, error: new ConnectError("busy", Code.Unavailable) };
+    const failed = store.getState().submit()!;
+    await store.getState().waitForSubmissions();
+    expect(server.saves).toHaveLength(1);
+    expect(ofOther()).toHaveLength(4);
+    expect(ofOther()).toEqual(expect.arrayContaining(theirs));
+    // The editor still shows it deleted while the batch waits.
+    expect(shown(OTHER_ID)).toEqual([false, false, false, false]);
+
+    store.getState().discardSubmission(failed);
+    await store.getState().waitForSubmissions();
+    expect(shown(OTHER_ID)).toEqual([true, true, true, true]);
+    expect(shown(instanceId)).toEqual([true, true, true, false]);
+
+    // Run to the end, the same edit does delete it, here and on the server.
+    store.setState({ stagedOperations: operations });
+    store.getState().submit();
+    await store.getState().waitForSubmissions();
+    expect(store.getState().submissionQueue.at(-1)?.status).toBe("succeeded");
+    expect(ofOther()).toEqual([]);
+    expect(shown(OTHER_ID)).toEqual([false, false, false, false]);
+    expect(shown(instanceId)).toEqual([true, true, true, true]);
+    store.getState().dispose();
+  });
+
+  it("saves edits made behind a partly saved batch after its retry", async () => {
+    const { server, service, document, sentFrames } = await setupFrames(4);
+    const store = createSegmentationStore(service);
+    await store.getState().initialize();
+    const countsOf = (frame: number) =>
+      maskOf(
+        store.getState().document!.annotations[
+          frameInstanceKey(document.frames[frame]!.id, OTHER_ID)
+        ],
+      )?.counts;
+    const stageMask = (frame: number, counts: string) => {
+      store.setState({
+        stagedOperations: [
+          ...store.getState().stagedOperations,
+          maskOperation(document.frames[frame]!.id, OTHER_ID, counts),
+        ],
+      });
+    };
+    for (const frame of [0, 1, 2, 3]) {
+      stageMask(frame, LARGE_COUNTS);
+    }
+    server.failSaveAfter = { saves: 1, error: new ConnectError("busy", Code.Unavailable) };
+    const failed = store.getState().submit()!;
+    await store.getState().waitForSubmissions();
+
+    // A queued edit of a frame that was saved, then one of the unsaved frame during the retry.
+    stageMask(0, SMALL_COUNTS);
+    store.getState().submit();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      server.beforeNextSave = async () => {
+        resolve();
+        await held;
+      };
+    });
+    store.getState().retrySubmission(failed);
+    await started;
+    const later = encodeCounts([2000, 10, 640 * 480 - 2010]);
+    stageMask(3, later);
+    release();
+    await store.getState().waitForSubmissions();
+
+    expect(store.getState().submissionQueue.map((batch) => batch.status)).toEqual([
+      "succeeded",
+      "succeeded",
+    ]);
+    expect(sentFrames()).toEqual([[0, 1, 2], [3], [0]]);
+    expect(countsOf(0)).toBe(SMALL_COUNTS);
+    expect(countsOf(1)).toBe(LARGE_COUNTS);
+    expect(store.getState().stagedOperations).toHaveLength(1);
+    store.getState().submit();
+    await store.getState().waitForSubmissions();
+    expect(sentFrames().at(-1)).toEqual([3]);
+    expect(countsOf(3)).toBe(later);
+    store.getState().dispose();
+  });
+
+  it("recognizes a bare HTTP 413 from the gRPC-Web transport", async () => {
+    const client = createClient(
+      AnnotationService,
+      createGrpcWebTransport({
+        baseUrl: "http://localhost",
+        fetch: async () => await Promise.resolve(new Response(undefined, { status: 413 })),
+      }),
+    );
+    const service = createSegmentationServiceForClient({
+      client,
+      recordName: R,
+      startNs: START_NS,
+      document: sourceDocument(),
+    });
+    await expect(service.loadDocument()).rejects.toMatchObject({ rpcCode: "PAYLOAD_TOO_LARGE" });
   });
 
   it("shows the saved frames on the failed batch, and discarding keeps them", async () => {
