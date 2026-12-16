@@ -56,9 +56,8 @@ describe("long recording windows", () => {
     expect(reads.mock.calls.at(-1)!.slice(0, 3)).toEqual(["video-1", 30, 40]);
     expect(runtime.store.getState().document!.record.id).toBe("record-1");
     expect(runtime.store.getState().loading).toBe(true);
-    expect(
-      await screen.findByTitle(/Waiting for the current video frame and annotation data/),
-    ).toBeDefined();
+    // The canvas is locked meanwhile, without a loading marker over the picture.
+    expect(screen.getByTestId("workbench-notices").childElementCount).toBe(0);
     // A real drawer control reacts while the geometry promise remains unresolved.
     act(() => {
       openWorkflowPanel(testHost().session);

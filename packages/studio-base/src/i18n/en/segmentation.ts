@@ -263,7 +263,6 @@ export const segmentation = {
   instanceViewNeedsSelection: "Select or create an instance before using Instance view.",
   instances: "Instances",
   keyboardShortcuts: "Keyboard shortcuts",
-  loading: "Loading…",
   loadingAnnotations: "Loading annotations…",
   loadingCapabilities: "Loading the model's propagation capabilities…",
   lockHoldsStart:
@@ -565,8 +564,6 @@ export const segmentation = {
   violationTooManyVertices: "more than {{max}} vertices",
   waitForDecode: "Wait for this source's image to finish decoding.",
   waitForStop: "Wait for propagation to confirm it stopped before annotating.",
-  waitingForFrame:
-    "Waiting for the current video frame and annotation data; you can keep editing once they arrive.",
   waitingForImage: "Waiting for the current frame image",
   workflowPanel: "Workflow",
   zoomIn: "Zoom in",

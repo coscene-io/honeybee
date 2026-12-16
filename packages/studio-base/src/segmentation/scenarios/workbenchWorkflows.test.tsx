@@ -243,13 +243,13 @@ describe("workbench workflow integration", () => {
     render(<SegmentationWorkbench runtime={runtime} sourceReady={false} />);
     expect(screen.queryByRole("slider", { name: "视频帧时间轴" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "空间理解标注工作台" })).toBeNull();
-    // A lasting wait shows a small marker, not a banner.
-    expect(
-      await screen.findByTitle(
-        /Waiting for the current video frame and annotation data/,
-        undefined,
-      ),
-    ).toBeTruthy();
+    // However long the wait, the picture carries no loading marker: the disabled buttons say why.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    });
+    const notices = screen.getByTestId("workbench-notices");
+    expect(notices.childElementCount).toBe(0);
+    expect(screen.queryByRole("status")).toBeNull();
     act(() => {
       openWorkflowPanel(testHost().session);
     });

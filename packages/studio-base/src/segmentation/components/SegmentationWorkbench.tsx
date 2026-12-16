@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Alert, Button, alpha } from "@mui/material";
+import { Alert, Button } from "@mui/material";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -44,15 +44,6 @@ const useStyles = makeStyles()((theme) => ({
     pointerEvents: "none",
   },
   notice: { pointerEvents: "auto", maxWidth: 480 },
-  // A quiet marker instead of a banner: the frame or its annotations are still loading.
-  loading: {
-    padding: theme.spacing(0.25, 1),
-    borderRadius: theme.shape.borderRadius,
-    backgroundColor: alpha(theme.palette.common.black, 0.67),
-    color: theme.palette.common.white,
-    fontSize: theme.typography.caption.fontSize,
-    pointerEvents: "none",
-  },
   lockable: {
     flex: 1,
     minWidth: 0,
@@ -143,21 +134,6 @@ export function SegmentationWorkbench({
   );
   // Only the canvas holding the edit reports errors; the others share the same store.
   const active = focused !== false;
-  // A short wait (a frame step, playback, a streamed propagation frame) shows nothing; only a
-  // load that lasts gets a small marker.
-  const [slowLoad, setSlowLoad] = useState(false);
-  useEffect(() => {
-    if (frameReady) {
-      setSlowLoad(false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setSlowLoad(true);
-    }, 600);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [frameReady, shownFrameId]);
   const generalError =
     (storeError !== frameWindowError?.message ? storeError : undefined) ?? initializationError;
   useEffect(() => {
@@ -241,11 +217,6 @@ export function SegmentationWorkbench({
           >
             {generalError}
           </Alert>
-        )}
-        {!frameReady && slowLoad && (
-          <div className={classes.loading} role="status" title={t("waitingForFrame")}>
-            {t("loading")}
-          </div>
         )}
       </div>
       <fieldset className={classes.lockable} disabled={locked} {...(locked ? { inert: true } : {})}>
