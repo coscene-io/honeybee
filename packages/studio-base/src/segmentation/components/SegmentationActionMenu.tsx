@@ -79,7 +79,7 @@ function ActionButtons({
   const loading = useStore(store, (state) => state.loading);
   const canUndo = useStore(store, canUndoSegmentationEdit);
   const canRedo = useStore(store, canRedoSegmentationEdit);
-  const { staged, inFlight, failed } = useStore(store, useShallow(submissionProgress));
+  const { staged, inFlight, failed, blocked } = useStore(store, useShallow(submissionProgress));
   const host = useSegmentationHost();
   const fallbackEnd = useEndAnnotationControl();
   const requestEnd = onEndAnnotation ?? fallbackEnd.requestEnd;
@@ -90,7 +90,7 @@ function ActionButtons({
   const busy = !frameReady || submitBlocked;
   // Everything the server does not have yet: staged edits and batches not saved. A batch leaves
   // staging the moment it is submitted, so counting staged edits alone reads clean too early.
-  const unsaved = staged + inFlight + failed;
+  const unsaved = staged + inFlight + failed + blocked;
   const dirty = unsaved > 0;
   const submitting = inFlight > 0;
   const color = submitting ? "primary" : failed > 0 ? "error" : dirty ? "warning" : "inherit";

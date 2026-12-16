@@ -489,6 +489,10 @@ export const segmentation = {
   submit: "Submit",
   submitAndEnd: "Submit {{count}} and end",
   submitCount: "Submit {{count}}",
+  submitFailedElsewhereToast_one:
+    "{{count}} change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+  submitFailedElsewhereToast_other:
+    "{{count}} changes to another recording failed to submit. Open that recording's annotations to retry them from the submission queue.",
   submitFailedHint_one: "{{count}} change failed to submit. Open the submission queue to retry.",
   submitFailedHint_other: "{{count}} changes failed to submit. Open the submission queue to retry.",
   submitFailedToast_one:

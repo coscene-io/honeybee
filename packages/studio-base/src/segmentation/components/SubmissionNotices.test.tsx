@@ -22,11 +22,11 @@ installSegmentationTestHost();
 const IN_FLIGHT =
   "Saving annotations. Refreshing or leaving the page now loses the annotations that are not saved yet.";
 
-async function hold(key: string) {
+async function hold(key: string, holder = "panel-1") {
   const document = createSeedDocument();
   const runtime = createMockSegmentationRuntime(document);
   setMockControls(runtime.service, { delayMs: 0 });
-  testHost().registry.acquire(key, "panel-1", () => runtime);
+  testHost().registry.acquire(key, holder, () => runtime);
   await runtime.initialize();
   // Not open: batches keep saving after the session ends, and their feedback with them.
   testHost().session.setState({ runtime, open: false });
@@ -36,6 +36,7 @@ async function hold(key: string) {
 afterEach(async () => {
   testHost().session.setState({ runtime: undefined, open: false });
   testHost().registry.release("panel-1");
+  testHost().registry.release("panel-2");
   await act(async () => {
     await Promise.resolve();
   });
@@ -43,7 +44,7 @@ afterEach(async () => {
 
 function renderNotices() {
   return render(
-    <SnackbarProvider maxSnack={5}>
+    <SnackbarProvider maxSnack={5} preventDuplicate>
       <SubmissionNotices />
     </SnackbarProvider>,
   );
@@ -99,5 +100,74 @@ describe("SubmissionNotices", () => {
     });
     expect(screen.queryByText(IN_FLIGHT)).toBeNull();
     expect(screen.queryByText(/^Saved/)).toBeNull();
+  });
+
+  it.each([
+    [false, "Saved 1 change."],
+    [
+      true,
+      "1 change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+    ],
+  ])(
+    "reports the outcome after the session moved to another recording (fails: %s)",
+    async (failNext, message) => {
+      const first = await hold(`record-notices-left-${failNext}`);
+      renderNotices();
+      setMockControls(first.service, { delayMs: 20, failNext });
+      act(() => {
+        first.store.getState().addClass("One");
+        first.store.getState().submit();
+      });
+      // The panel now shows another recording; nobody holds the first but its unsaved work.
+      await act(async () => {
+        await hold(`record-notices-next-${failNext}`);
+      });
+      expect(testHost().session.getState().runtime).not.toBe(first);
+      await act(async () => {
+        await first.store.getState().waitForSubmissions();
+      });
+      expect(await screen.findByText(message)).toBeTruthy();
+      if (failNext) {
+        // Nothing unsaved may outlive the test in the shared host.
+        await act(async () => {
+          first.store.getState().retrySubmission(first.store.getState().submissionQueue[0]!.id);
+          await first.store.getState().waitForSubmissions();
+        });
+      }
+    },
+  );
+
+  it("confirms a retry that succeeds while the failure notice is still up", async () => {
+    const failure =
+      "1 change failed to submit. It stays in the submission queue; retry it from there.";
+    const runtime = await hold("record-notices-retry");
+    renderNotices();
+    act(() => {
+      runtime.store.getState().addClass("One");
+      setMockControls(runtime.service, { failNext: true });
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(await screen.findByText(failure)).toBeTruthy();
+    const id = runtime.store.getState().submissionQueue[0]!.id;
+    // A second failure is announced too, not dropped as a duplicate of the first.
+    act(() => {
+      setMockControls(runtime.service, { failNext: true });
+      runtime.store.getState().retrySubmission(id);
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect((await screen.findAllByText(failure)).length).toBeGreaterThan(0);
+    await act(async () => {
+      runtime.store.getState().retrySubmission(id);
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(await screen.findByText("Saved 1 change.")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByText(failure)).toBeNull();
+    });
   });
 });

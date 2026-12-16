@@ -448,6 +448,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   submit: "提交",
   submitAndEnd: "提交 {{count}} 项并结束",
   submitCount: "提交 {{count}}",
+  submitFailedElsewhereToast_other:
+    "另一条记录有 {{count}} 项修改提交失败，打开该记录的标注后可在提交队列中重试。",
   submitFailedHint_other: "{{count}} 项修改提交失败，可在提交队列中重试",
   submitFailedToast_other: "{{count}} 项修改提交失败，仍在提交队列中，可以在那里重试。",
   submitInBackground: "提交进入后台队列，期间可以继续编辑。",

@@ -217,6 +217,40 @@ describe("SegmentationActionMenu", () => {
     runtime.dispose();
   });
 
+  it("shows the failure, not a save in progress, while a failed batch holds later ones", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    const submitButton = () => screen.getByRole("button", { name: /^Submit/ });
+    act(() => {
+      setMockControls(runtime.service, { failNext: true });
+      runtime.store.getState().addClass("One");
+      runtime.store.getState().submit();
+      runtime.store.getState().addClass("Two");
+      runtime.store.getState().addClass("Three");
+      runtime.store.getState().submit();
+    });
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    const queue = runtime.store.getState().submissionQueue;
+    expect(queue.map((batch) => batch.status)).toEqual(["failed", "queued"]);
+    expect(submitButton().className).toContain("MuiButton-colorError");
+    expect(submitButton().textContent).not.toContain("Submitting");
+    expect(submitButton().getAttribute("aria-busy")).toBe("false");
+    expect(submitButton().title).toBe(
+      "1 change failed to submit. Open the submission queue to retry.",
+    );
+    // The held batch is still unsaved and still counted.
+    expect(screen.getByLabelText("3 unsaved changes").textContent).toBe("3");
+    await act(async () => {
+      runtime.store.getState().retrySubmission(queue[0]!.id);
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(submitButton().className).not.toContain("MuiButton-colorError");
+    expect(screen.queryByLabelText(/unsaved change/)).toBeNull();
+    runtime.dispose();
+  });
+
   it("submits staged deletes while the picture is not ready, as during playback", async () => {
     const runtime = await open();
     render(<SegmentationActionMenu />);
