@@ -113,7 +113,17 @@ describe("SubmissionNotices", () => {
     async (failNext, message) => {
       const first = await hold(`record-notices-left-${failNext}`);
       renderNotices();
-      setMockControls(first.service, { delayMs: 20, failNext });
+      setMockControls(first.service, { failNext });
+      // The save returns only once the session has moved, however slow the runner is.
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const save = first.service.submit.bind(first.service);
+      jest.spyOn(first.service, "submit").mockImplementationOnce(async (request, report) => {
+        await held;
+        return await save(request, report);
+      });
       act(() => {
         first.store.getState().addClass("One");
         first.store.getState().submit();
@@ -123,7 +133,9 @@ describe("SubmissionNotices", () => {
         await hold(`record-notices-next-${failNext}`);
       });
       expect(testHost().session.getState().runtime).not.toBe(first);
+      expect(first.store.getState().submissionQueue[0]?.status).toBe("submitting");
       await act(async () => {
+        release();
         await first.store.getState().waitForSubmissions();
       });
       expect(await screen.findByText(message)).toBeTruthy();
