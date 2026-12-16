@@ -20,9 +20,19 @@ import type {
   DecoderPriority,
   IDecodeWorkerPool,
 } from "@foxglove/studio-base/services/videoDecode";
+import delay from "@foxglove/studio-base/util/delay";
 
 import { PresentationScheduler } from "./PresentationScheduler";
-import { TopicVideoTrack, type CoalescedRangeRequestFn } from "./TopicVideoTrack";
+import {
+  TopicVideoTrack,
+  type CoalescedRangeRequestFn,
+  type CoalescedRangeResult,
+} from "./TopicVideoTrack";
+import {
+  LOOKBACK_RANGE_READ_TIMEOUT_MS,
+  LOOKBACK_RANGE_RETRY_DELAYS_MS,
+  readWithSeekTimeout,
+} from "./seekRead";
 import {
   DEFAULT_SYNC_COORDINATOR_CONFIG,
   LiveVideoFrameTracker,
@@ -112,7 +122,7 @@ type CoalescedRangeWaiter = {
   topic: string;
   start: Time;
   end: Time;
-  resolve: (messages: MessageEvent[] | undefined) => void;
+  resolve: (messages: CoalescedRangeResult) => void;
 };
 
 type CoalescedRangeBatch = {
@@ -1259,7 +1269,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return undefined;
     }
 
-    return await new Promise<MessageEvent[] | undefined>((resolve) => {
+    return await new Promise<CoalescedRangeResult>((resolve) => {
       if (
         this.pendingCoalescedBatch != undefined &&
         this.pendingCoalescedBatch.epoch !== coordinatorEpoch
@@ -1308,19 +1318,20 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       }
     }
 
-    const abortController = new AbortController();
-    this.activeCoalescedAborts.add(abortController);
-    void reader({
+    void this.readCoalescedRange(reader, {
       topics: Array.from(topicsSet),
       start: minStart,
       end: maxEnd,
-      abortSignal: abortController.signal,
     })
       .then((messages) => {
-        this.activeCoalescedAborts.delete(abortController);
-        if (messages == undefined || this.disposed || batch.epoch !== this.epoch) {
+        if (
+          messages == undefined ||
+          messages === "timeout" ||
+          this.disposed ||
+          batch.epoch !== this.epoch
+        ) {
           for (const waiter of batch.waiters) {
-            waiter.resolve(undefined);
+            waiter.resolve(messages === "timeout" ? "timeout" : undefined);
           }
           return;
         }
@@ -1348,11 +1359,49 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         }
       })
       .catch(() => {
-        this.activeCoalescedAborts.delete(abortController);
         for (const waiter of batch.waiters) {
           waiter.resolve(undefined);
         }
       });
+  }
+
+  // Retry the entire batch on one timer. Independent track timers would split the
+  // retry across event-loop turns and defeat the microtask-based coalescing.
+  private async readCoalescedRange(
+    reader: MultiTopicRangeReaderFn,
+    range: Omit<Parameters<MultiTopicRangeReaderFn>[0], "abortSignal">,
+  ): Promise<CoalescedRangeResult> {
+    const metricsSeekId = playbackPerformanceMetrics.captureActiveSeek();
+    const controller = new AbortController();
+    this.activeCoalescedAborts.add(controller);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const result = await readWithSeekTimeout(
+          async (abortSignal) => await reader({ ...range, abortSignal }),
+          controller.signal,
+          LOOKBACK_RANGE_READ_TIMEOUT_MS,
+        );
+        if (result !== "timeout") {
+          return result === "cancelled" ? undefined : result;
+        }
+        const retryDelay = LOOKBACK_RANGE_RETRY_DELAYS_MS[attempt];
+        if (retryDelay == undefined) {
+          return "timeout";
+        }
+        playbackPerformanceMetrics.recordVideoRangeRead(metricsSeekId, "failure");
+        await delay(retryDelay);
+        if (
+          controller.signal.aborted ||
+          reader !== this.multiTopicRangeReader ||
+          !this.isActive()
+        ) {
+          return undefined;
+        }
+        playbackPerformanceMetrics.recordVideoRangeReadRetry(metricsSeekId);
+      }
+    } finally {
+      this.activeCoalescedAborts.delete(controller);
+    }
   }
 
   private abortActiveCoalescedRanges(): void {

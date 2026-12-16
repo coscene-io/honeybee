@@ -48,6 +48,10 @@ import {
   TopicStats,
 } from "@foxglove/studio-base/players/types";
 import { CircularQueue } from "@foxglove/studio-base/services/videoSync/CircularQueue";
+import {
+  LOOKBACK_RANGE_READ_TIMEOUT_MS,
+  readWithSeekTimeout,
+} from "@foxglove/studio-base/services/videoSync/seekRead";
 import type {
   MultiTopicRangeReaderFn,
   PlaybackSyncBridge,
@@ -75,6 +79,9 @@ const DEFAULT_CACHE_SIZE_BYTES = 1.0e9;
 // Amount to wait until panels have had the chance to subscribe to topics before
 // we start playback
 const START_DELAY_MS = 100;
+
+// A full snapshot can include large non-video messages. Give it more time than a GOP read.
+const SYNC_SEEK_SNAPSHOT_TIMEOUT_MS = 15_000;
 
 // Messages are laid out in blocks with a fixed number of milliseconds.
 const MIN_MEM_CACHE_BLOCK_SIZE_NS = 0.1e9;
@@ -126,7 +133,7 @@ type IterablePlayerState =
   | "reset-playback-iterator";
 
 type ActiveMessageRange = {
-  cancel: () => Promise<void>;
+  cancel: () => void | Promise<void>;
 };
 
 /**
@@ -353,7 +360,7 @@ export class IterablePlayer implements Player {
     return false;
   }
 
-  readonly #activeCoalescedRangePromises = new Set<Promise<unknown>>();
+  #activeCoalescedRangeCount = 0;
   #wakeSeekCoalescedWait?: () => void;
 
   readonly #multiTopicRangeReader: MultiTopicRangeReaderFn = async (args) => {
@@ -379,20 +386,6 @@ export class IterablePlayer implements Player {
       return undefined;
     }
 
-    const readPromise = this.#readMultiTopicRangeFromSource(source, topicSet, args);
-    this.#activeCoalescedRangePromises.add(readPromise);
-    try {
-      return await readPromise;
-    } finally {
-      this.#activeCoalescedRangePromises.delete(readPromise);
-    }
-  };
-
-  async #readMultiTopicRangeFromSource(
-    source: IDeserializedIterableSource,
-    topicSet: ReadonlySet<string>,
-    args: Parameters<MultiTopicRangeReaderFn>[0],
-  ): Promise<MessageEvent[] | undefined> {
     const topicSelection: TopicSelection = new Map();
     for (const topic of topicSet) {
       topicSelection.set(topic, { topic });
@@ -420,19 +413,26 @@ export class IterablePlayer implements Player {
     };
 
     const rangeAbort = new AbortController();
-    const onExternalAbort = () => {
+    const release = () => {
+      args.abortSignal.removeEventListener("abort", cancel);
+      if (this.#activeMessageRanges.delete(activeRange)) {
+        this.#activeCoalescedRangeCount--;
+        if (this.#activeCoalescedRangeCount === 0) {
+          this.#wakeSeekCoalescedWait?.();
+        }
+      }
+    };
+    const cancel = () => {
       rangeAbort.abort();
+      // An async generator queues return() behind any pending next(). Neither
+      // forward prefetch nor close should wait for a source that ignores abort.
+      release();
+      void returnIterator();
     };
-    args.abortSignal.addEventListener("abort", onExternalAbort, { once: true });
-
-    const activeRange: ActiveMessageRange = {
-      cancel: async () => {
-        rangeAbort.abort();
-        await returnIterator();
-        this.#activeMessageRanges.delete(activeRange);
-      },
-    };
+    const activeRange: ActiveMessageRange = { cancel };
     this.#activeMessageRanges.add(activeRange);
+    this.#activeCoalescedRangeCount++;
+    args.abortSignal.addEventListener("abort", cancel, { once: true });
 
     const isRangeAborted = () => rangeAbort.signal.aborted;
 
@@ -473,11 +473,10 @@ export class IterablePlayer implements Player {
       }
       return undefined;
     } finally {
-      args.abortSignal.removeEventListener("abort", onExternalAbort);
       await returnIterator();
-      this.#activeMessageRanges.delete(activeRange);
+      release();
     }
-  }
+  };
 
   public startPlayback(): void {
     this.#startPlayImpl();
@@ -1208,19 +1207,34 @@ export class IterablePlayer implements Player {
     try {
       this.#abort = new AbortController();
       const abortSignal = this.#abort.signal;
-      const messages = await this.#bufferedSource.getBackfillMessages({
-        topics: this.#allTopics,
-        time: targetTime,
-        abortSignal,
-      });
-
-      // We've successfully loaded the messages and will emit those, no longer need the ackTimeout
+      const readSnapshot = async (signal: AbortSignal) =>
+        await this.#bufferedSource.getBackfillMessages({
+          topics: this.#allTopics,
+          time: targetTime,
+          abortSignal: signal,
+        });
+      const snapshot =
+        this.#syncBridge?.isActive() === true
+          ? await readWithSeekTimeout(readSnapshot, abortSignal, SYNC_SEEK_SNAPSHOT_TIMEOUT_MS)
+          : await readSnapshot(abortSignal);
       clearTimeout(seekAckTimeout);
-
-      if (this.#nextState) {
+      const seekAborted = () => abortSignal.aborted;
+      if (this.#nextState || seekAborted() || snapshot === "cancelled") {
         return;
       }
 
+      // A stalled snapshot also holds all seek locks. Recover video from the
+      // lookback and request complete topic state on the first forward read.
+      const snapshotTimedOut = snapshot === "timeout";
+      if (snapshotTimedOut) {
+        this.#problemManager.addProblem("seek-snapshot-timeout", {
+          severity: "warn",
+          message: "Seek snapshot timed out. Some topics may be missing until playback resumes.",
+        });
+      } else {
+        this.#problemManager.removeProblem("seek-snapshot-timeout");
+      }
+      const messages = snapshotTimedOut ? [] : snapshot;
       this.#messages = messages;
       this.#currentTime = targetTime;
       this.#lastSeekEmitTime = Date.now();
@@ -1247,43 +1261,31 @@ export class IterablePlayer implements Player {
 
       this.#queueEmitState();
 
-      // Give coalesced cold keyframe lookbacks exclusive MCAP worker / HTTP Range bandwidth before
-      // launching the 10s forward read-ahead producer (eliminates 3s worker/cache thrashing!).
-      const shouldWaitForCoalesced = (): boolean =>
-        this.#activeCoalescedRangePromises.size > 0 &&
-        !this.#isPlaying &&
-        this.#nextState == undefined &&
-        this.#closePromise == undefined;
-      if (!this.#isPlaying && this.#syncBridge?.isActive() === true) {
+      // Give cold lookbacks first access to the source, but never block forward
+      // prefetch for longer than one attempt, even across consecutive windows.
+      const isPaused = () => !this.#isPlaying;
+      if (isPaused() && this.#syncBridge?.isActive() === true) {
         await Promise.resolve();
         await Promise.resolve();
-        while (shouldWaitForCoalesced()) {
-          const pendingRanges = [...this.#activeCoalescedRangePromises];
+        if (this.#activeCoalescedRangeCount > 0 && isPaused() && !seekAborted()) {
           await new Promise<void>((resolve) => {
-            let done = false;
             const finish = () => {
-              if (done) {
-                return;
-              }
-              done = true;
-              if (this.#wakeSeekCoalescedWait === finish) {
-                this.#wakeSeekCoalescedWait = undefined;
-              }
+              clearTimeout(timer);
+              this.#wakeSeekCoalescedWait = undefined;
               abortSignal.removeEventListener("abort", finish);
               resolve();
             };
+            const timer = setTimeout(finish, LOOKBACK_RANGE_READ_TIMEOUT_MS);
             this.#wakeSeekCoalescedWait = finish;
             abortSignal.addEventListener("abort", finish, { once: true });
-            void Promise.all(pendingRanges).then(finish, finish);
           });
         }
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, @typescript-eslint/strict-boolean-expressions
-        if (this.#nextState || this.#closePromise != undefined) {
-          return;
-        }
+      }
+      if (seekAborted()) {
+        return;
       }
 
-      await this.#resetPlaybackIterator();
+      await this.#resetPlaybackIterator(snapshotTimedOut ? "complete" : undefined);
       // Only transition to idle/play if no external action (e.g. setSubscriptions,
       // seekPlayback) has set a nextState during resetPlaybackIterator's async work.
       // The await above yields control, so #nextState may have been set externally.

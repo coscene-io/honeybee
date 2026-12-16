@@ -6,8 +6,9 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { signal } from "@foxglove/den/async";
 import { fromMillis, fromNanoSec, fromSec, toNanoSec } from "@foxglove/rostime";
-import type { MessageEvent } from "@foxglove/studio";
+import type { Immutable, MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import { VideoGopCache } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/videoGopCache";
 import { BufferedIterableSource } from "@foxglove/studio-base/players/IterablePlayer/BufferedIterableSource";
@@ -15,8 +16,11 @@ import type {
   IDeserializedIterableSource,
   Initalization,
   IteratorResult,
+  MessageIteratorArgs,
 } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
+import { IterablePlayer } from "@foxglove/studio-base/players/IterablePlayer/IterablePlayer";
 import type { PlaybackSpeed } from "@foxglove/studio-base/players/types";
+import { createPlaybackInteractionStateStore } from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
 import { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
 import {
   HardwareDecoderBroker,
@@ -720,6 +724,240 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(multiReads).toHaveLength(1);
       expect(multiReads[0]!.topics).toHaveLength(6);
       coordinator.dispose();
+    });
+
+    describe("bounded cold seek recovery", () => {
+      const topics = ["/cam0", "/cam1", "/cam2", "/cam3", "/cam4"];
+
+      beforeEach(() => {
+        jest.useFakeTimers({ doNotFake: ["queueMicrotask", "setImmediate"] });
+      });
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      function setupCameras() {
+        const locks = createPlaybackInteractionStateStore();
+        const pool = new MockDecodeWorkerPool();
+        const fallback = jest.fn(() => undefined);
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          startTimeNs: () => 0n,
+          acquireKeyframeSearchLock: locks.getState().acquireKeyframeSearchLock,
+          subscribeMessageRange: fallback,
+        });
+        coordinator.setAttachedToPlayer("attached");
+        const draws: string[] = [];
+        for (const topic of topics) {
+          coordinator.registerParticipant(topic, topic, {
+            mode: "imperative",
+            onImperativeCommit: ({ slots }) => {
+              const slot = slots.get(topic);
+              if (slot?.status === "ready" && slot.frame != undefined) {
+                draws.push(topic);
+              }
+            },
+          });
+        }
+        return {
+          coordinator,
+          draws,
+          fallback,
+          lockCount: () => locks.getState().keyframeSearchLockCount,
+        };
+      }
+
+      function startColdSeek(stall: "snapshot" | "lookback") {
+        const { coordinator, draws, fallback, lockCount } = setupCameras();
+        const stalled = signal();
+        const lookbacks: Immutable<MessageIteratorArgs>[] = [];
+        const forward: Immutable<MessageIteratorArgs>[] = [];
+        const snapshots: (AbortSignal | undefined)[] = [];
+        const source: IDeserializedIterableSource = {
+          sourceType: "deserialized",
+          async initialize() {
+            return {
+              start: fromSec(0),
+              end: fromSec(120),
+              topics: topics.map((name) => ({ name, schemaName: "foxglove.CompressedVideo" })),
+              topicStats: new Map(),
+              datatypes: new Map(),
+              publishersByTopic: new Map(),
+              profile: undefined,
+              problems: [],
+            };
+          },
+          async getBackfillMessages({ abortSignal }) {
+            snapshots.push(abortSignal);
+            if (stall === "snapshot") {
+              await stalled;
+            }
+            return topics.map((topic) => makePacket(topic, 60000, "ref-p"));
+          },
+          async *messageIterator(args): AsyncIterableIterator<Readonly<IteratorResult>> {
+            if (args.consumptionType !== "full") {
+              forward.push(args);
+              return;
+            }
+            lookbacks.push(args);
+            if (stall === "lookback" && lookbacks.length === 1) {
+              await stalled;
+            }
+            for (const topic of topics) {
+              yield { type: "message-event", msgEvent: makePacket(topic, 59900, "key") };
+              yield { type: "message-event", msgEvent: makePacket(topic, 60000, "ref-p") };
+            }
+          },
+        };
+        const player = new IterablePlayer({ source, sourceId: "test", enablePreload: false });
+        player.setPlaybackSyncBridge(coordinator);
+        player.setListener(async () => {});
+        player.setSubscriptions(topics.map((topic) => ({ topic })));
+        player.seekPlayback(fromSec(60));
+        const close = async () => {
+          stalled.resolve();
+          await player.close();
+          coordinator.dispose();
+        };
+        return {
+          player,
+          draws,
+          fallback,
+          lockCount,
+          snapshots,
+          lookbacks,
+          forward,
+          stalled,
+          close,
+        };
+      }
+
+      it("retries five cameras together and resumes prefetch even if the old iterator ignores abort", async () => {
+        const { draws, fallback, lockCount, lookbacks, forward, stalled, close } =
+          startColdSeek("lookback");
+        try {
+          await jest.advanceTimersByTimeAsync(100 + 4999);
+          expect(lookbacks).toHaveLength(1);
+          expect(lockCount()).toBe(5);
+          expect(forward).toHaveLength(0);
+          expect(lookbacks[0]?.abortSignal?.aborted).toBe(false);
+
+          await jest.advanceTimersByTimeAsync(1);
+          expect(lookbacks[0]?.abortSignal?.aborted).toBe(true);
+          await jest.advanceTimersByTimeAsync(150);
+          expect(lookbacks).toHaveLength(2);
+          for (const read of lookbacks) {
+            expect([...read.topics.keys()]).toEqual(topics);
+            expect(read.start).toEqual(fromSec(59));
+            expect(read.end).toEqual(fromSec(60));
+          }
+          expect(forward.length).toBeGreaterThan(0);
+          expect(lockCount()).toBe(0);
+          expect(draws).toEqual(topics);
+          expect(fallback).not.toHaveBeenCalled();
+          stalled.resolve();
+          await jest.advanceTimersByTimeAsync(100);
+          expect(draws).toEqual(topics);
+        } finally {
+          await close();
+        }
+      });
+
+      it("recovers video and requests complete forward state when the initial snapshot stalls", async () => {
+        const { snapshots, lookbacks, forward, draws, lockCount, stalled, close } =
+          startColdSeek("snapshot");
+        try {
+          await jest.advanceTimersByTimeAsync(100 + 14999);
+          expect(lockCount()).toBe(5);
+          expect(lookbacks).toHaveLength(0);
+          expect(snapshots[0]?.aborted).toBe(false);
+          await jest.advanceTimersByTimeAsync(101);
+          expect(console.warn).toHaveBeenCalledWith(
+            "Player problem",
+            "seek-snapshot-timeout",
+            expect.objectContaining({ severity: "warn" }),
+          );
+          jest.mocked(console.warn).mockClear();
+          expect(snapshots[0]?.aborted).toBe(true);
+          expect(lookbacks).toHaveLength(1);
+          expect(forward[0]?.fetchCompleteTopicState).toBe("complete");
+          expect(draws).toEqual(topics);
+          expect(lockCount()).toBe(0);
+          stalled.resolve();
+          await jest.advanceTimersByTimeAsync(100);
+          expect(draws).toEqual(topics);
+        } finally {
+          await close();
+        }
+      });
+
+      it("closes while an outstanding range iterator ignores cancellation", async () => {
+        const { player, lookbacks, lockCount, close } = startColdSeek("lookback");
+        try {
+          await jest.advanceTimersByTimeAsync(200);
+          expect(lockCount()).toBe(5);
+          await player.close();
+          expect(lookbacks[0]?.abortSignal?.aborted).toBe(true);
+          expect(lockCount()).toBe(0);
+          await jest.advanceTimersByTimeAsync(10000);
+          expect(lookbacks).toHaveLength(1);
+        } finally {
+          await close();
+        }
+      });
+
+      it("releases locks after a permanently stalled batch without per-camera retries", async () => {
+        const { coordinator, fallback, lockCount } = setupCameras();
+        const attempts: AbortSignal[] = [];
+        coordinator.setMultiTopicRangeReader(async (args) => {
+          attempts.push(args.abortSignal);
+          return await signal<MessageEvent[]>();
+        });
+        try {
+          const epoch = coordinator.onDiscontinuity("seek", 60000n * MS);
+          coordinator.onSeekBackfill(epoch, 60000n * MS, []);
+          await jest.advanceTimersByTimeAsync(21301);
+          expect(attempts).toHaveLength(4);
+          expect(attempts.every((attempt) => attempt.aborted)).toBe(true);
+          expect(lockCount()).toBe(0);
+          expect(fallback).not.toHaveBeenCalled();
+        } finally {
+          coordinator.dispose();
+        }
+      });
+
+      it.each([100, 5010])(
+        "does not retry a superseded seek at %i ms or present its late result",
+        async (ms) => {
+          const { coordinator, draws, fallback, lockCount } = setupCameras();
+          const stale = signal<MessageEvent[]>();
+          const attempts: AbortSignal[] = [];
+          coordinator.setMultiTopicRangeReader(async (args) => {
+            attempts.push(args.abortSignal);
+            return await stale;
+          });
+          try {
+            const first = coordinator.onDiscontinuity("seek", 60000n * MS);
+            coordinator.onSeekBackfill(first, 60000n * MS, []);
+            await jest.advanceTimersByTimeAsync(ms);
+            const next = coordinator.onDiscontinuity("seek", 90000n * MS);
+            coordinator.onSeekBackfill(
+              next,
+              90000n * MS,
+              topics.map((topic) => makePacket(topic, 90000, "key")),
+            );
+            expect(attempts[0]?.aborted).toBe(true);
+            stale.resolve(topics.map((topic) => makePacket(topic, 60000, "key")));
+            await jest.advanceTimersByTimeAsync(10000);
+            expect(attempts).toHaveLength(1);
+            expect(draws).toEqual(topics);
+            expect(lockCount()).toBe(0);
+            expect(fallback).not.toHaveBeenCalled();
+          } finally {
+            coordinator.dispose();
+          }
+        },
+      );
     });
 
     it("uses two-phase coalesced scrubbing (IDR preview -> 60ms delta settle with 0 resetStream)", async () => {
@@ -1428,11 +1666,14 @@ describe("Track 2 100x Video Sync Redesign", () => {
 
       // Single lookback resolves -> BOTH panels receive the decoded frame atomically!
       resolveRange([makePacket("/cam0", 500, "key")]);
-      await flushMicrotasks();
+      // Drain the entire promise chain before running the next frame, independent of
+      // how many microtasks the range reader and cancellation wrappers schedule.
+      await new Promise((resolve) => setTimeout(resolve, 0));
       while (rafQueue.length > 0) {
         rafQueue.shift()!();
       }
 
+      expect(rangeCalls).toBe(1);
       expect(p1Draws).toHaveLength(1);
       expect(p2Draws).toHaveLength(1);
       coordinator.dispose();

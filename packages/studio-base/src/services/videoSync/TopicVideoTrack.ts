@@ -42,6 +42,7 @@ import { hasIntegerTime } from "@foxglove/studio-base/util/time";
 import { CircularQueue, RollingNumberRing } from "./CircularQueue";
 import { DecodedSlotRing, type CheckedOutFrame } from "./DecodedSlotRing";
 import { computeEffectiveMaxSkewMs } from "./PresentationScheduler";
+import { LOOKBACK_RANGE_READ_TIMEOUT_MS, LOOKBACK_RANGE_RETRY_DELAYS_MS } from "./seekRead";
 import {
   closeVideoFrameSafe,
   type AcquireKeyframeSearchLockFn,
@@ -59,8 +60,6 @@ import {
 
 const log = Logger.getLogger(__filename);
 
-const LOOKBACK_RANGE_RETRY_DELAYS_MS = [50, 250, 1000] as const;
-const LOOKBACK_RANGE_READ_TIMEOUT_MS = 5_000;
 const MAX_KNOWN_FRAMES = 512;
 const MAX_FREQ_SAMPLES = 32;
 const MAX_THROUGHPUT_SAMPLES = 24;
@@ -111,12 +110,16 @@ type PausedRetainedFrame = {
   onFrameClosed: () => void;
 };
 
+// Only an unavailable reader falls back to a per-topic subscription. A timed-out batch
+// already spent its retry budget and must not fan out into another round of requests.
+export type CoalescedRangeResult = MessageEvent[] | "timeout" | undefined;
+
 export type CoalescedRangeRequestFn = (args: {
   topic: string;
   start: Time;
   end: Time;
   coordinatorEpoch: number;
-}) => Promise<MessageEvent[] | undefined>;
+}) => Promise<CoalescedRangeResult>;
 
 export type TrackTargetEvaluation =
   | {
@@ -3254,6 +3257,27 @@ export class TopicVideoTrack {
     endTime: Time,
     metricsSeekId: number | undefined,
   ): Promise<MessageEvent[] | undefined> {
+    if (this.requestCoalescedRange != undefined) {
+      const result = await this.requestCoalescedRange({
+        topic: this.topic,
+        start: startTime,
+        end: endTime,
+        coordinatorEpoch: this.coordinatorEpoch,
+      });
+      if (!this.isCurrentSeek(generation)) {
+        playbackPerformanceMetrics.recordVideoRangeRead(metricsSeekId, "cancelled");
+        return [];
+      }
+      if (result != undefined) {
+        const timedOut = result === "timeout";
+        playbackPerformanceMetrics.recordVideoRangeRead(
+          metricsSeekId,
+          timedOut ? "failure" : "success",
+        );
+        return timedOut ? undefined : result;
+      }
+    }
+
     let frames =
       metricsSeekId == undefined
         ? await this.readRange(generation, startTime, endTime)
@@ -3300,28 +3324,6 @@ export class TopicVideoTrack {
     endTime: Time,
     outcomeRef?: { outcome: RangeReadResolution },
   ): Promise<MessageEvent[] | undefined> {
-    // Coalesced multi-topic + cache-first fast path!
-    if (this.requestCoalescedRange != undefined) {
-      const coalesced = await this.requestCoalescedRange({
-        topic: this.topic,
-        start: startTime,
-        end: endTime,
-        coordinatorEpoch: this.coordinatorEpoch,
-      });
-      if (!this.isCurrentSeek(generation)) {
-        if (outcomeRef != undefined) {
-          outcomeRef.outcome = "cancelled";
-        }
-        return [];
-      }
-      if (coalesced != undefined) {
-        if (outcomeRef != undefined) {
-          outcomeRef.outcome = "success";
-        }
-        return coalesced;
-      }
-    }
-
     const subscribeMessageRange = this.subscribeMessageRange;
     if (subscribeMessageRange == undefined) {
       if (outcomeRef != undefined) {
