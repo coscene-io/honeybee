@@ -169,7 +169,7 @@ describe("persistence", () => {
     await store.getState().waitForSubmissions();
     render(<WorkflowControls store={store} />);
     expect(screen.getByText("Frames saved: 2 of 5")).toBeTruthy();
-    expect(screen.getByText(/Discard does not undo what is already saved/)).toBeTruthy();
+    expect(screen.getByText(/discarding does not undo them/)).toBeTruthy();
     store.getState().dispose();
   });
 });

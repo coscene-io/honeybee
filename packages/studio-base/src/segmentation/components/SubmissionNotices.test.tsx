@@ -83,7 +83,7 @@ describe("SubmissionNotices", () => {
     });
     expect(
       await screen.findByText(
-        "1 change failed to submit. It stays in the submission queue; retry it from there.",
+        "1 change failed to submit. It stays in the submission queue; resolve it there.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/^Saved/)).toBeNull();
@@ -106,7 +106,7 @@ describe("SubmissionNotices", () => {
     [false, "Saved 1 change."],
     [
       true,
-      "1 change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+      "1 change to another recording failed to submit. Open that recording's annotations to resolve it in the submission queue.",
     ],
   ])(
     "reports the outcome after the session moved to another recording (fails: %s)",
@@ -150,14 +150,14 @@ describe("SubmissionNotices", () => {
     });
     expect(
       await screen.findByText(
-        "The submission failed partway. Frames saved: 2 of 5. The rest stays in the submission queue; retry it from there.",
+        "The submission failed partway. Frames saved: 2 of 5. The rest stays in the submission queue; resolve it there.",
       ),
     ).toBeTruthy();
   });
 
   it("confirms a retry that succeeds while the failure notice is still up", async () => {
     const failure =
-      "1 change failed to submit. It stays in the submission queue; retry it from there.";
+      "1 change failed to submit. It stays in the submission queue; resolve it there.";
     const runtime = await hold("record-notices-retry");
     renderNotices();
     act(() => {

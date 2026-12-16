@@ -212,7 +212,7 @@ describe("SegmentationActionMenu", () => {
     expect(submitButton().className).toContain("MuiButton-colorError");
     expect(screen.getByLabelText("1 unsaved change").textContent).toBe("1");
     expect(submitButton().title).toBe(
-      "1 change failed to submit. Open the submission queue to retry.",
+      "1 change failed to submit. Open the submission queue to resolve it.",
     );
     runtime.dispose();
   });
@@ -238,7 +238,7 @@ describe("SegmentationActionMenu", () => {
     expect(submitButton().textContent).not.toContain("Submitting");
     expect(submitButton().getAttribute("aria-busy")).toBe("false");
     expect(submitButton().title).toBe(
-      "1 change failed to submit. Open the submission queue to retry.",
+      "1 change failed to submit. Open the submission queue to resolve it.",
     );
     // The held batch is still unsaved and still counted.
     expect(screen.getByLabelText("3 unsaved changes").textContent).toBe("3");
@@ -333,9 +333,7 @@ describe("SegmentationActionMenu", () => {
     // Nothing is sent: the menu stays and says why.
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     expect(
-      within(menu).getByText(
-        "1 more change is waiting. Retry or discard the failed submission first.",
-      ),
+      within(menu).getByText("1 more change is waiting. Resolve the failed submission first."),
     ).toBeTruthy();
 
     fireEvent.click(within(menu).getByRole("button", { name: "Retry submit" }));

@@ -102,6 +102,7 @@ type Server = {
   /** The SaveAnnotation after this many accepted ones fails, once. */
   failSaveAfter?: { saves: number; error: ConnectError };
   deleteInstanceError?: ConnectError;
+  deleteClassError?: ConnectError;
   beforeNextSave?: () => Promise<void>;
   listClassesError?: ConnectError;
   /** Sent with every ListFrames page / ListTimelineRanges response, unfiltered. */
@@ -199,6 +200,9 @@ function setup(document = sourceDocument()) {
         return item;
       },
       deleteClass: (request) => {
+        if (server.deleteClassError) {
+          throw server.deleteClassError;
+        }
         server.calls.push(`deleteClass:${request.force}`);
         server.classes.delete(request.name);
         return {};
@@ -239,6 +243,13 @@ function setup(document = sourceDocument()) {
           const { error } = server.failSaveAfter;
           server.failSaveAfter = undefined;
           throw error;
+        }
+        // As the server does: one unknown or deleted instance refuses the whole request.
+        for (const { instance } of request.frames.flatMap((frame) => frame.annotations)) {
+          if (!server.instances.has(instance)) {
+            server.calls.push("saveAnnotation:NOT_FOUND");
+            throw new ConnectError("Annotation resource not found", Code.NotFound);
+          }
         }
         server.calls.push("saveAnnotation");
         server.saves.push(request);
@@ -1961,6 +1972,163 @@ describe("saving frames in several requests", () => {
     await service.submit(request);
     expect(server.saves).toHaveLength(2);
     expect(server.calls.at(-1)).toBe(deleted);
+  });
+
+  const deleteInstances = (ids: string[]): StagedOperation => ({
+    id: uuidv4(),
+    labelKey: "opLabelDeleteInstance",
+    patch: { instances: Object.fromEntries(ids.map((id) => [id, undefined])) },
+  });
+
+  /** `ids` as instances on the server, each with `counts` on every frame. */
+  function seedInstances(
+    server: Server,
+    document: SegmentationDocument,
+    ids: string[],
+    counts: string,
+  ) {
+    for (const id of ids) {
+      const name = `${R}/instances/${id}`;
+      server.instances.set(name, { name, class: `${R}/classes/${CLASS_ID}`, displayName: id });
+      for (const frame of document.frames) {
+        server.frames.push(
+          wireFrame({
+            instance: name,
+            frameTime: frameTimeOf(BigInt(frame.logTimeNs)),
+            geometry: { case: "mask", value: { counts } },
+          }),
+        );
+      }
+    }
+  }
+  const instancesIn = (save: SaveAnnotationRequest) =>
+    save.frames.map((frame) => frame.annotations.map((item) => item.instance.split("/").pop()));
+
+  it("does not let the instances it deletes make a frame too large", async () => {
+    const { server, service, document, sentFrames } = await setupFrames(2);
+    const [kept, first, second, added] = Array.from({ length: 4 }, () => uuidv4()) as [
+      string,
+      string,
+      string,
+      string,
+    ];
+    seedInstances(server, document, [kept, first, second], LARGE_COUNTS);
+    // The second frame has room for what is deleted; the first does not.
+    server.frames = server.frames.filter(
+      (frame) =>
+        !frame.instance.endsWith(second) ||
+        timestampToMicros(frame.frameTime!) === truncateToMicros(document.frames[0]!.logTimeNs),
+    );
+    await service.loadDocument();
+    const result = await service.submit({
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances([added]),
+        deleteInstances([first, second]),
+        ...document.frames.map((frame) => maskOperation(frame.id, added, LARGE_COUNTS)),
+      ],
+    });
+    expect(sentFrames()).toEqual([[1], [0]]);
+    expect(instancesIn(server.saves[0]!)[0]).toHaveLength(3);
+    expect(instancesIn(server.saves[0]!)[0]).toContain(first);
+    expect(instancesIn(server.saves[1]!)[0]!.sort()).toEqual([kept, added].sort());
+    expect(toBinary(SaveAnnotationRequestSchema, server.saves[1]!).byteLength).toBeLessThan(
+      1000 * 1024,
+    );
+    expect(Object.keys(result.document.annotations)).toHaveLength(4);
+  });
+
+  it("saves when someone else already deleted an instance it deletes", async () => {
+    const { server, service, document } = await setupFrames(8);
+    const [gone, present, added] = Array.from({ length: 3 }, () => uuidv4()) as [
+      string,
+      string,
+      string,
+    ];
+    seedInstances(server, document, [gone, present], SMALL_COUNTS);
+    await service.loadDocument();
+    await service.loadFrameWindow("video", 0, 5);
+    server.instances.delete(`${R}/instances/${gone}`);
+    server.frames = server.frames.filter((frame) => !frame.instance.endsWith(gone));
+    const result = await service.submit({
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances([added]),
+        deleteInstances([gone, present]),
+        ...document.frames.map((frame) => maskOperation(frame.id, added, LARGE_COUNTS)),
+      ],
+    });
+    // Refused once; the requests after it leave the missing instance out from the start.
+    expect(server.calls.filter((call) => call.startsWith("saveAnnotation"))).toEqual([
+      "saveAnnotation:NOT_FOUND",
+      "saveAnnotation",
+      "saveAnnotation",
+      "saveAnnotation",
+    ]);
+    // The other one is still there, so it stays on the frames until its own delete.
+    for (const save of server.saves) {
+      for (const instances of instancesIn(save)) {
+        expect(instances.sort()).toEqual([present, added].sort());
+      }
+    }
+    expect(server.frames.map((frame) => frame.instance.split("/").pop())).toEqual(
+      document.frames.map(() => added),
+    );
+    expect(Object.keys(result.document.annotations)).toHaveLength(8);
+  });
+
+  it("still fails when an instance it keeps was deleted by someone else", async () => {
+    const { server, service, document } = await setupFrames(1);
+    const [kept, removed] = [uuidv4(), uuidv4()];
+    seedInstances(server, document, [kept, removed], SMALL_COUNTS);
+    await service.loadDocument();
+    await service.loadFrameWindow("video", 0, 5);
+    server.instances.delete(`${R}/instances/${kept}`);
+    await expect(
+      service.submit({
+        id: uuidv4(),
+        message: "",
+        operations: [
+          deleteInstances([removed]),
+          maskOperation(document.frames[0]!.id, OTHER_ID, SMALL_COUNTS),
+        ],
+      }),
+    ).rejects.toMatchObject({ rpcCode: "NOT_FOUND" });
+    expect(server.calls).toEqual(["saveAnnotation:NOT_FOUND"]);
+  });
+
+  it("forgets a deleted instance's observations when a later delete needed a retry", async () => {
+    const { server, service, document } = await setupFrames(2);
+    const instanceId = uuidv4();
+    seedInstances(server, document, [instanceId], SMALL_COUNTS);
+    const emptyClass = uuidv4();
+    const name = `${R}/classes/${emptyClass}`;
+    server.classes.set(name, { name, displayName: "empty", color: "#123456" });
+    await service.loadDocument();
+    await service.loadFrameWindow("video", 0, 5);
+    const request = {
+      id: uuidv4(),
+      message: "",
+      operations: [
+        deleteInstances([instanceId]),
+        {
+          id: uuidv4(),
+          labelKey: "opLabelDeleteClass" as const,
+          patch: { classes: { [emptyClass]: undefined } },
+        },
+      ],
+    };
+    server.deleteClassError = new ConnectError("busy", Code.Unavailable);
+    await expect(service.submit(request)).rejects.toMatchObject({ rpcCode: "UNAVAILABLE" });
+    expect(server.calls).toEqual([`deleteInstance:${R}/instances/${instanceId}`]);
+
+    server.deleteClassError = undefined;
+    const { document: saved } = await service.submit(request);
+    expect(saved.instances.map((item) => item.id)).not.toContain(instanceId);
+    expect(saved.annotations).toEqual({});
+    expect(saved.annotationSummaries).toEqual({});
   });
 
   it("keeps an instance to delete on the saved frames until it is deleted", async () => {

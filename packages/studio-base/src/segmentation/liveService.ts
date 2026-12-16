@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { create, type MessageInitShape, toBinary } from "@bufbuild/protobuf";
-import { Code, ConnectError, type Client } from "@connectrpc/connect";
+import { type CallOptions, Code, ConnectError, type Client } from "@connectrpc/connect";
 
 import type ConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 import {
@@ -214,41 +214,72 @@ function lowerBound(frames: readonly { micros: bigint }[], micros: bigint): numb
   return low;
 }
 
+/** `prepared` without the observations of `instanceIds`. */
+function withoutInstances(
+  prepared: PreparedSnapshot,
+  instanceIds: ReadonlySet<string>,
+): PreparedSnapshot {
+  const annotations = prepared.snapshot.annotations.filter(
+    (wire) => !instanceIds.has(idOf(wire.instance)),
+  );
+  return annotations.length === prepared.snapshot.annotations.length
+    ? prepared
+    : { ...prepared, snapshot: { ...prepared.snapshot, annotations } };
+}
+
 /**
  * Splits a save into requests within MAX_SAVE_BYTES and MAX_SAVE_FRAMES, in order. A frame is never
- * split (its snapshot replaces the whole frame), so one that is too large alone gets its own
- * request. Those go last: if the server refuses one, everything else is already saved.
+ * split, because its snapshot replaces the whole frame. One that is too large goes after the others,
+ * without the observations of `removed`, the instances this submission deletes next: they must not
+ * be what makes it too large. If it still is, it gets its own request at the very end, so that
+ * everything else is saved when the server refuses it.
  * Lazy: each request is measured just before it is sent.
  */
 function* saveRequests(
   record: string,
   snapshots: ReadonlyMap<string, PreparedSnapshot>,
+  removed: ReadonlySet<string>,
 ): Generator<Map<string, PreparedSnapshot>> {
   const encodedSize = (init: MessageInitShape<typeof SaveAnnotationRequestSchema>) =>
     toBinary(SaveAnnotationRequestSchema, create(SaveAnnotationRequestSchema, init)).byteLength;
   const emptySize = encodedSize({ record });
-  let frames = new Map<string, PreparedSnapshot>();
-  let size = emptySize;
-  const oversized: Map<string, PreparedSnapshot>[] = [];
-  for (const [frameId, prepared] of snapshots) {
-    // Repeated fields concatenate, so the sizes of one-frame requests add up exactly.
-    const frameSize = encodedSize({ frames: [prepared.snapshot] });
-    if (emptySize + frameSize > MAX_SAVE_BYTES) {
-      oversized.push(new Map([[frameId, prepared]]));
-      continue;
+  function* fill(
+    items: ReadonlyMap<string, PreparedSnapshot>,
+    onTooLarge: (frameId: string, prepared: PreparedSnapshot) => void,
+  ): Generator<Map<string, PreparedSnapshot>> {
+    let frames = new Map<string, PreparedSnapshot>();
+    let size = emptySize;
+    for (const [frameId, prepared] of items) {
+      // Repeated fields concatenate, so the sizes of one-frame requests add up exactly.
+      const frameSize = encodedSize({ frames: [prepared.snapshot] });
+      if (emptySize + frameSize > MAX_SAVE_BYTES) {
+        onTooLarge(frameId, prepared);
+        continue;
+      }
+      if (
+        frames.size > 0 &&
+        (frames.size >= MAX_SAVE_FRAMES || size + frameSize > MAX_SAVE_BYTES)
+      ) {
+        yield frames;
+        frames = new Map();
+        size = emptySize;
+      }
+      frames.set(frameId, prepared);
+      size += frameSize;
     }
-    if (frames.size > 0 && (frames.size >= MAX_SAVE_FRAMES || size + frameSize > MAX_SAVE_BYTES)) {
+    if (frames.size > 0) {
       yield frames;
-      frames = new Map();
-      size = emptySize;
     }
-    frames.set(frameId, prepared);
-    size += frameSize;
   }
-  if (frames.size > 0) {
-    yield frames;
-  }
-  yield* oversized;
+  const reduced = new Map<string, PreparedSnapshot>();
+  yield* fill(snapshots, (frameId, prepared) => {
+    reduced.set(frameId, withoutInstances(prepared, removed));
+  });
+  const alone: Map<string, PreparedSnapshot>[] = [];
+  yield* fill(reduced, (frameId, prepared) => {
+    alone.push(new Map([[frameId, prepared]]));
+  });
+  yield* alone;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -474,6 +505,15 @@ export function createSegmentationServiceForClient(options: {
     } while (token.length > 0);
     return items;
   }
+
+  const listInstances = async (signal?: AbortSignal) =>
+    await listAll(async (pageToken) => {
+      const response = await client.listInstances(
+        { parent: recordName, pageSize: PAGE_SIZE, pageToken },
+        { signal },
+      );
+      return { items: response.instances, next: response.nextPageToken };
+    });
 
   async function readTimeline(videoId: string, topic: string, signal?: AbortSignal): Promise<void> {
     const read: Promise<void> = listAll(async (pageToken) => {
@@ -953,19 +993,16 @@ export function createSegmentationServiceForClient(options: {
   }
 
   /**
-   * `candidate` with the observations, on `frameIds`, of the instances it removes. A snapshot
+   * `candidate` with the observations, on `frameIds`, of the `removed` instances. A snapshot
    * replaces the whole frame, so leaving them out would erase them before the instance itself is
    * deleted, and a submission that fails in between and is discarded would lose them for good.
    * DeleteInstance and DeleteClass remove them at the end.
    */
   function withRemovedInstances(
     candidate: SegmentationDocument,
+    removed: ReadonlySet<string>,
     frameIds: ReadonlySet<string>,
   ): SegmentationDocument {
-    const kept = new Set(candidate.instances.map((item) => item.id));
-    const removed = new Set(
-      doc.instances.filter((item) => !kept.has(item.id)).map((item) => item.id),
-    );
     if (removed.size === 0) {
       return candidate;
     }
@@ -1041,6 +1078,50 @@ export function createSegmentationServiceForClient(options: {
       if (!(key in (doc.unreadableObservations ?? {}))) {
         opaqueWires.delete(key);
       }
+    }
+  }
+
+  /**
+   * One SaveAnnotation of `frames`. Returns them as written. The server refuses a whole request that
+   * names an instance it does not have, and someone else may have deleted one of `removed` already:
+   * then the request is sent again without the instances that are `gone`, which this fills in.
+   */
+  async function saveFrames(
+    frames: Map<string, PreparedSnapshot>,
+    removed: ReadonlySet<string>,
+    gone: Set<string>,
+  ): Promise<Map<string, PreparedSnapshot>> {
+    const without = (ids: ReadonlySet<string>) =>
+      new Map([...frames].map(([id, prepared]) => [id, withoutInstances(prepared, ids)]));
+    const sent = without(gone);
+    const namesRemoved = [...sent.values()].some(({ snapshot }) =>
+      snapshot.annotations.some((wire) => removed.has(idOf(wire.instance))),
+    );
+    const save = async (items: Map<string, PreparedSnapshot>, options?: CallOptions) =>
+      await client.saveAnnotation(
+        { record: recordName, frames: [...items.values()].map(({ snapshot }) => snapshot) },
+        options,
+      );
+    try {
+      await save(sent, namesRemoved ? expectingCodes(Code.NotFound) : undefined);
+      return sent;
+    } catch (error) {
+      if (!namesRemoved || !(error instanceof ConnectError) || error.code !== Code.NotFound) {
+        throw error;
+      }
+      const live = new Set((await listInstances()).map((item) => idOf(item.name)));
+      const known = gone.size;
+      for (const id of removed) {
+        if (!live.has(id)) {
+          gone.add(id);
+        }
+      }
+      if (gone.size === known) {
+        throw error;
+      }
+      const rest = without(gone);
+      await save(rest);
+      return rest;
     }
   }
 
@@ -1244,13 +1325,7 @@ export function createSegmentationServiceForClient(options: {
           );
           return { items: response.classes, next: response.nextPageToken };
         }),
-        listAll(async (pageToken) => {
-          const response = await client.listInstances(
-            { parent: recordName, pageSize: PAGE_SIZE, pageToken },
-            { signal },
-          );
-          return { items: response.instances, next: response.nextPageToken };
-        }),
+        listInstances(signal),
       ]);
       doc.classes = classes.map((item) => ({
         id: idOf(item.name),
@@ -1320,7 +1395,8 @@ export function createSegmentationServiceForClient(options: {
      * failure stops there; what was written before it stays on the server, and this adapter's state
      * reflects exactly those writes, so a retry of the same request converges (creates fall back to
      * updates, saved frames are skipped, deletes ignore NotFound). Until the deletes run, the
-     * saved frames still hold the observations of the instances to delete.
+     * saved frames still hold the observations of the instances to delete (unless those make a
+     * frame too large, or someone else deleted the instance already).
      */
     async submit(request, onFramesSaved): Promise<SubmitResult> {
       // A merge must save the source's frames on every topic of the record before DeleteInstance
@@ -1383,7 +1459,9 @@ export function createSegmentationServiceForClient(options: {
         request.operations.map((operation) => operation.patch),
       );
       // Validate the whole save before the first write.
-      const toSave = withRemovedInstances(candidate, touchedFrames);
+      const kept = new Set(candidate.instances.map((item) => item.id));
+      const removed = new Set(doc.instances.map(({ id }) => id).filter((id) => !kept.has(id)));
+      const toSave = withRemovedInstances(candidate, removed, touchedFrames);
       const snapshots = snapshotsFor(toSave, touchedFrames);
       // 2. Catalog first: frames may only reference existing instances.
       const { removedClasses, removedInstances } = await syncCatalog(candidate);
@@ -1393,16 +1471,13 @@ export function createSegmentationServiceForClient(options: {
       if (totalFrames > 0) {
         onFramesSaved?.({ saved, total: totalFrames });
       }
-      for (const frames of saveRequests(recordName, snapshots)) {
+      const gone = new Set<string>();
+      for (const frames of saveRequests(recordName, snapshots, removed)) {
         try {
-          await client.saveAnnotation({
-            record: recordName,
-            frames: [...frames.values()].map(({ snapshot }) => snapshot),
-          });
+          acknowledgeFrames(toSave, await saveFrames(frames, removed, gone));
         } catch (error) {
           throw frames.size === 1 ? frameSaveError([...frames.keys()][0]!, error) : error;
         }
-        acknowledgeFrames(toSave, frames);
         for (const frameId of frames.keys()) {
           savedFrames.add(frameId);
         }
@@ -1472,11 +1547,11 @@ export function createSegmentationServiceForClient(options: {
       }
       // Keep the existing summaries for unloaded frames. Drop cascaded deletes immediately.
       if (deletedIds.size > 0 || removedClasses.length > 0) {
-        const kept = new Set(doc.instances.map((item) => instanceResource(item.id)));
+        const keptNames = new Set(doc.instances.map((item) => instanceResource(item.id)));
         for (const [videoId, videoRanges] of ranges) {
           ranges.set(
             videoId,
-            videoRanges.filter((range) => kept.has(range.instance)),
+            videoRanges.filter((range) => keptNames.has(range.instance)),
           );
         }
         recordTimeline = undefined;

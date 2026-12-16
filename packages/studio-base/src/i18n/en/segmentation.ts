@@ -33,15 +33,12 @@ export const segmentation = {
   batchFramesSaved: "Frames saved: {{saved}} of {{total}}",
   batchOperations_one: "{{count}} change",
   batchOperations_other: "{{count}} changes",
-  batchPartlySavedHint:
-    "Retry submits only the remaining frames. Discard does not undo what is already saved.",
+  batchPartlySavedHint: "Saved frames are not sent again, and discarding does not undo them.",
   batchQueued: "Queued",
   batchSubmitting: "Submitting",
   batchSucceeded: "Submitted",
-  blockedQueue_one:
-    "{{count}} more change is waiting. Retry or discard the failed submission first.",
-  blockedQueue_other:
-    "{{count}} more changes are waiting. Retry or discard the failed submission first.",
+  blockedQueue_one: "{{count}} more change is waiting. Resolve the failed submission first.",
+  blockedQueue_other: "{{count}} more changes are waiting. Resolve the failed submission first.",
   brush: "Brush",
   brushSize: "Brush size",
   cameraPolygonLabel: "{{camera}} · Polygon {{positionNumber}}",
@@ -163,7 +160,7 @@ export const segmentation = {
   errorEmptySeedPolygon: "Propagation requires a nonempty seed polygon",
   errorFrameGeometryLoading: "Wait for frame geometry to load",
   errorFrameTooLarge:
-    "The annotations on one frame ({{topic}}, {{time}} s) are too large for the server to accept, so a retry will not help. Discard this submission in the queue (saved frames are kept), reduce the annotations on that frame, then submit again.",
+    "The annotations on one frame ({{topic}}, {{time}} s) are too large for the server to accept. A retry fails again unless the server's limit is raised. Discard this submission in the queue (saved frames are kept), reduce the annotations on that frame, then submit again.",
   errorInitializeFailed: "Unable to initialize source annotations",
   errorInstanceMergeUnsupported: "This annotation service does not support merging instances",
   errorInstanceNameLength: "Instance names must contain 1–100 characters",
@@ -518,15 +515,17 @@ export const segmentation = {
   submitAndSaveMoment: "Submit and save",
   submitCount: "Submit {{count}}",
   submitFailedElsewhereToast_one:
-    "{{count}} change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+    "{{count}} change to another recording failed to submit. Open that recording's annotations to resolve it in the submission queue.",
   submitFailedElsewhereToast_other:
-    "{{count}} changes to another recording failed to submit. Open that recording's annotations to retry them from the submission queue.",
-  submitFailedHint_one: "{{count}} change failed to submit. Open the submission queue to retry.",
-  submitFailedHint_other: "{{count}} changes failed to submit. Open the submission queue to retry.",
+    "{{count}} changes to another recording failed to submit. Open that recording's annotations to resolve them in the submission queue.",
+  submitFailedHint_one:
+    "{{count}} change failed to submit. Open the submission queue to resolve it.",
+  submitFailedHint_other:
+    "{{count}} changes failed to submit. Open the submission queue to resolve them.",
   submitFailedToast_one:
-    "{{count}} change failed to submit. It stays in the submission queue; retry it from there.",
+    "{{count}} change failed to submit. It stays in the submission queue; resolve it there.",
   submitFailedToast_other:
-    "{{count}} changes failed to submit. They stay in the submission queue; retry them from there.",
+    "{{count}} changes failed to submit. They stay in the submission queue; resolve them there.",
   submitInBackground: "Submissions run in a background queue; you can keep editing.",
   submitInFlightHint_one:
     "Saving {{count}} change. Do not refresh or leave the page until it finishes.",
@@ -537,9 +536,9 @@ export const segmentation = {
   submitMessage: "Submit message",
   submitMessagePlaceholder: "Submit message (optional)",
   submitPartlySavedElsewhereToast:
-    "A submission to another recording failed partway. Frames saved: {{saved}} of {{total}}. Open that recording's annotations to retry the rest from the submission queue.",
+    "A submission to another recording failed partway. Frames saved: {{saved}} of {{total}}. Open that recording's annotations to resolve the rest in the submission queue.",
   submitPartlySavedToast:
-    "The submission failed partway. Frames saved: {{saved}} of {{total}}. The rest stays in the submission queue; retry it from there.",
+    "The submission failed partway. Frames saved: {{saved}} of {{total}}. The rest stays in the submission queue; resolve it there.",
   submitPendingHint_one: "{{count}} staged change not saved yet. Click to submit.",
   submitPendingHint_other: "{{count}} staged changes not saved yet. Click to submit.",
   submitSucceededToast_one: "Saved {{count}} change.",
