@@ -21,6 +21,7 @@ import {
   type SegmentationService,
 } from "./service";
 import { createSegmentationStore, type SegmentationStoreOptions } from "./store";
+import { submissionProgress } from "./submissionQueue";
 import type { SegmentationDocument, SubmitRequest } from "./types";
 
 export type SegmentationRuntime = {
@@ -361,7 +362,15 @@ export type SegmentationRegistry = {
    * succeeded, or a running propagation. A page unload would lose it.
    */
   hasUnsavedWork: () => boolean;
-  /** Calls `listener` whenever `hasUnsavedWork` may answer differently; returns the unsubscribe. */
+  /**
+   * Whether any runtime has a batch queued or being saved. Unlike staged edits, a page unload now
+   * may leave half of it written (catalog changes without their frames).
+   */
+  hasSubmissionsInFlight: () => boolean;
+  /**
+   * Calls `listener` whenever `hasUnsavedWork` or `hasSubmissionsInFlight` may answer differently;
+   * returns the unsubscribe.
+   */
   subscribe: (listener: () => void) => () => void;
   /** Runtimes alive in the registry, for diagnostics and tests. */
   heldCount: () => number;
@@ -451,6 +460,10 @@ export function createSegmentationRegistry(session: SegmentationSession): Segmen
     },
     release,
     hasUnsavedWork: () => [...heldRuntimes.values()].some((held) => holdsUnsavedWork(held.runtime)),
+    hasSubmissionsInFlight: () =>
+      [...heldRuntimes.values()].some(
+        (held) => submissionProgress(held.runtime.store.getState()).inFlight > 0,
+      ),
     subscribe(listener) {
       listeners.add(listener);
       return () => {

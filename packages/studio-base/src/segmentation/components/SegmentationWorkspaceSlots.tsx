@@ -35,6 +35,7 @@ import { GlobalPropagationLock } from "./GlobalPropagationLock";
 import { resolveSpatialReference } from "./MomentReferencePicker";
 import { SegmentationAppBarControls } from "./SegmentationAppBarControls";
 import { SegmentationSidebar } from "./SegmentationSidebar";
+import { SubmissionNotices } from "./SubmissionNotices";
 
 const SLOT_ID = "segmentation";
 
@@ -167,8 +168,9 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
     });
   }, [activeRuntime, enqueueSnackbar, t]);
 
-  // Staged edits, unsent batches, running propagation and unfinished drawing drafts live only in
-  // memory: ask before the page goes away with them.
+  // Staged edits, batches not saved yet (queued, submitting or failed), running propagation and
+  // unfinished drawing drafts live only in memory: ask before the page goes away with them.
+  // `SubmissionNotices` says in the app why, since the browser prompt cannot.
   const unsaved = useSyncExternalStore(host.registry.subscribe, host.registry.hasUnsavedWork);
   const hasDraft = useSegmentationSession((state) => state.open && state.draftHistory != undefined);
   const hasUnsaved = unsaved || hasDraft;
@@ -192,6 +194,7 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
     <>
       {referenceRuntime && <MomentReferenceSearchLabels store={referenceRuntime.store} />}
       <GlobalPropagationLock />
+      <SubmissionNotices />
     </>
   );
 }

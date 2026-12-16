@@ -301,6 +301,41 @@ describe("runtime registry", () => {
     await flush();
   });
 
+  it("guards unload through every state of a batch until the server has it", async () => {
+    const { runtime } = tracked();
+    host.registry.acquire("record-q", "panel-1", () => runtime);
+    await runtime.initialize();
+    const seen: string[] = [];
+    const unsubscribe = host.registry.subscribe(() => {
+      const status = runtime.store.getState().submissionQueue.at(-1)?.status ?? "none";
+      const entry = `${status}:${host.registry.hasUnsavedWork()}:${host.registry.hasSubmissionsInFlight()}`;
+      if (seen.at(-1) !== entry) {
+        seen.push(entry);
+      }
+    });
+    runtime.store.getState().addClass("Unsaved");
+    setMockControls(runtime.service, { failNext: true });
+    runtime.store.getState().submit();
+    await runtime.store.getState().waitForSubmissions();
+    const failed = runtime.store.getState().submissionQueue[0]!;
+    runtime.store.getState().retrySubmission(failed.id);
+    await runtime.store.getState().waitForSubmissions();
+    // Staged, then queued and submitting (in flight), then failed (unsaved, not in flight), then
+    // retried, then saved.
+    expect(seen).toEqual([
+      "none:true:false",
+      "queued:true:true",
+      "submitting:true:true",
+      "failed:true:false",
+      "queued:true:true",
+      "submitting:true:true",
+      "succeeded:false:false",
+    ]);
+    unsubscribe();
+    host.registry.release("panel-1");
+    await flush();
+  });
+
   it("tells subscribers when unsaved work appears, is saved, or goes away", async () => {
     const { runtime } = tracked();
     const seen: boolean[] = [];

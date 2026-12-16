@@ -15,6 +15,32 @@ import type { SegmentationStore, SubmissionBatch } from "./types";
 /** Acknowledged batches listed for feedback. */
 const KEPT_SUCCEEDED_BATCHES = 5;
 
+/** Changes the server does not have yet, counted in operations. */
+export type SubmissionProgress = {
+  /** Staged locally, not submitted. */
+  staged: number;
+  /** In batches queued or being saved: a page unload now drops them. */
+  inFlight: number;
+  /** In failed batches, waiting for a retry or a discard. */
+  failed: number;
+};
+
+/** Compare with `shallow` when selecting it from the store: it is a new object each call. */
+export function submissionProgress(
+  state: Pick<SegmentationStore, "stagedOperations" | "submissionQueue">,
+): SubmissionProgress {
+  let inFlight = 0;
+  let failed = 0;
+  for (const batch of state.submissionQueue) {
+    if (batch.status === "queued" || batch.status === "submitting") {
+      inFlight += batch.operations.length;
+    } else if (batch.status === "failed") {
+      failed += batch.operations.length;
+    }
+  }
+  return { staged: state.stagedOperations.length, inFlight, failed };
+}
+
 /**
  * The store's submission queue. Batches are saved one at a time, in order. A failed batch holds
  * every batch after it: they may build on it (an instance it creates), and saving them first

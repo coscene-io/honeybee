@@ -6,11 +6,12 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { ArrowRedo20Regular, ArrowUndo20Regular } from "@fluentui/react-icons";
-import { Button, Divider, MenuItem, MenuList, Popover } from "@mui/material";
+import { Button, CircularProgress, Divider, MenuItem, MenuList, Popover } from "@mui/material";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 
 import { AppBarIconButton } from "@foxglove/studio-base/components/AppBar/AppBarIconButton";
 
@@ -22,6 +23,7 @@ import {
 } from "../editHistory";
 import { openWorkflowPanel, type SegmentationRuntime } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
+import { submissionProgress } from "../submissionQueue";
 import { useEndAnnotationControl } from "./EndAnnotationConfirm";
 import { SubmissionControls } from "./WorkflowControls";
 
@@ -49,6 +51,8 @@ const useStyles = makeStyles()((theme) => ({
     lineHeight: "18px",
     textAlign: "center",
   },
+  countInFlight: { color: theme.palette.primary.main },
+  countFailed: { color: theme.palette.error.main },
   danger: { color: theme.palette.error.main },
 }));
 
@@ -75,13 +79,25 @@ function ActionButtons({
   const loading = useStore(store, (state) => state.loading);
   const canUndo = useStore(store, canUndoSegmentationEdit);
   const canRedo = useStore(store, canRedoSegmentationEdit);
-  const staged = useStore(store, (state) => state.stagedOperations.length);
+  const { staged, inFlight, failed } = useStore(store, useShallow(submissionProgress));
   const host = useSegmentationHost();
   const fallbackEnd = useEndAnnotationControl();
   const requestEnd = onEndAnnotation ?? fallbackEnd.requestEnd;
   const [submitAnchor, setSubmitAnchor] = useState<HTMLElement>();
   const busy = !frameReady || loading || locked;
-  const dirty = staged > 0;
+  // Everything the server does not have yet: staged edits and batches not saved. A batch leaves
+  // staging the moment it is submitted, so counting staged edits alone reads clean too early.
+  const unsaved = staged + inFlight + failed;
+  const dirty = unsaved > 0;
+  const submitting = inFlight > 0;
+  const color = submitting ? "primary" : failed > 0 ? "error" : dirty ? "warning" : "inherit";
+  const hint = submitting
+    ? t("submitInFlightHint", { count: inFlight })
+    : failed > 0
+      ? t("submitFailedHint", { count: failed })
+      : dirty
+        ? t("submitPendingHint", { count: staged })
+        : t("submit");
   const closeSubmit = () => {
     setSubmitAnchor(undefined);
   };
@@ -111,19 +127,32 @@ function ActionButtons({
         className={cx(classes.submit, !dirty && classes.submitClean)}
         variant={dirty ? "contained" : "outlined"}
         size="small"
-        color={dirty ? "warning" : "inherit"}
+        color={color}
         disableElevation
-        title={dirty ? t("submitPendingHint", { count: staged }) : t("submit")}
+        title={hint}
+        aria-busy={submitting}
         aria-haspopup="dialog"
         aria-expanded={submitAnchor != undefined}
         onClick={(event) => {
           setSubmitAnchor(event.currentTarget);
         }}
       >
-        {t("submit")}
+        {submitting && <CircularProgress size={12} color="inherit" />}
+        {submitting ? t("submitting") : t("submit")}
         {dirty && (
-          <span className={classes.count} aria-label={t("stagedCount", { count: staged })}>
-            {staged}
+          <span
+            className={cx(
+              classes.count,
+              submitting && classes.countInFlight,
+              !submitting && failed > 0 && classes.countFailed,
+            )}
+            aria-label={
+              unsaved === staged
+                ? t("stagedCount", { count: staged })
+                : t("unsavedCount", { count: unsaved })
+            }
+          >
+            {unsaved}
           </span>
         )}
       </Button>
