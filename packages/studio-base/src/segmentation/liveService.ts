@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { create, type MessageInitShape, toBinary } from "@bufbuild/protobuf";
-import { type CallOptions, Code, ConnectError, type Client } from "@connectrpc/connect";
+import { Code, ConnectError, type Client } from "@connectrpc/connect";
 
 import type ConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 import {
@@ -1097,13 +1097,13 @@ export function createSegmentationServiceForClient(options: {
     const namesRemoved = [...sent.values()].some(({ snapshot }) =>
       snapshot.annotations.some((wire) => removed.has(idOf(wire.instance))),
     );
-    const save = async (items: Map<string, PreparedSnapshot>, options?: CallOptions) =>
-      await client.saveAnnotation(
-        { record: recordName, frames: [...items.values()].map(({ snapshot }) => snapshot) },
-        options,
-      );
+    const save = async (items: Map<string, PreparedSnapshot>) =>
+      await client.saveAnnotation({
+        record: recordName,
+        frames: [...items.values()].map(({ snapshot }) => snapshot),
+      });
     try {
-      await save(sent, namesRemoved ? expectingCodes(Code.NotFound) : undefined);
+      await save(sent);
       return sent;
     } catch (error) {
       if (!namesRemoved || !(error instanceof ConnectError) || error.code !== Code.NotFound) {
