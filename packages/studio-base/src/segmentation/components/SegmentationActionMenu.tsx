@@ -84,7 +84,10 @@ function ActionButtons({
   const fallbackEnd = useEndAnnotationControl();
   const requestEnd = onEndAnnotation ?? fallbackEnd.requestEnd;
   const [submitAnchor, setSubmitAnchor] = useState<HTMLElement>();
-  const busy = !frameReady || loading || locked;
+  // Saving staged work needs no picture: only undo and redo wait for an editable frame. During
+  // playback, or while an image panel waits for its image, submit must stay available.
+  const submitBlocked = loading || locked;
+  const busy = !frameReady || submitBlocked;
   // Everything the server does not have yet: staged edits and batches not saved. A batch leaves
   // staging the moment it is submitted, so counting staged edits alone reads clean too early.
   const unsaved = staged + inFlight + failed;
@@ -167,7 +170,7 @@ function ActionButtons({
       >
         <div role="dialog" aria-label={t("submit")}>
           <div className={classes.content}>
-            <SubmissionControls store={store} disabled={busy} menu />
+            <SubmissionControls store={store} disabled={submitBlocked} menu />
           </div>
           <Divider />
           <MenuList dense>

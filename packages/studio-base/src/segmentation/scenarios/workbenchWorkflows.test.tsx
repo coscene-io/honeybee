@@ -100,11 +100,12 @@ describe("workbench workflow integration", () => {
       runtime.store.getState().setCurrentFrame("frame-80");
     });
     await screen.findByText(/Could not read this annotation window/);
-    // Submit lives in the app-bar menu; it stays disabled while the window is unavailable.
+    // Submit lives in the app-bar menu. The unreadable window blocks editing there, not saving
+    // what is already staged: the save reads every frame it writes itself.
     testHost().session.setState({ runtime, open: true, panelId: "menu-panel", sourceReady: true });
     render(<SegmentationActionMenu />);
     fireEvent.click(screen.getByRole("button", { name: /^Submit/ }));
-    expect(screen.getByRole("button", { name: /Submit 1/ })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: /Submit 1/ })).toHaveProperty("disabled", false);
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Submit" }), { key: "Escape" });
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "Submit" })).toBeNull();

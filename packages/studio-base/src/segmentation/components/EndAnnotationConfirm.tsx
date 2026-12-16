@@ -31,7 +31,6 @@ function EndAnnotationConfirmDialog({
   const { t } = useTranslation("segmentation");
   const host = useSegmentationHost();
   const { store } = runtime;
-  const sourceReady = useSegmentationSession((state) => state.sourceReady);
   const hasDraft = useSegmentationSession((state) => state.draftHistory != undefined);
   const staged = useStore(store, (state) => state.stagedOperations.length);
   const failed = useStore(
@@ -42,12 +41,8 @@ function EndAnnotationConfirmDialog({
   const locked = useStore(store, (state) =>
     ["running", "stopping"].includes(state.propagation.status),
   );
-  const frameReady = useStore(
-    store,
-    (state) =>
-      sourceReady && state.currentFrameId != undefined && state.isFrameReady(state.currentFrameId),
-  );
-  const busy = !frameReady || loading || locked;
+  // As in the submit menu: staged work can be saved without an editable frame on screen.
+  const submitBlocked = loading || locked;
 
   // Close automatically if everything became clean while the dialog was open.
   useEffect(() => {
@@ -138,7 +133,7 @@ function EndAnnotationConfirmDialog({
             variant="contained"
             color="warning"
             disableElevation
-            disabled={busy}
+            disabled={submitBlocked}
             onClick={handleSubmitAndEnd}
           >
             {t("submitAndEnd", { count: staged })}

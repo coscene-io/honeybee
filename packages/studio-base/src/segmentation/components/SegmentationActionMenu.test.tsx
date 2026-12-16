@@ -217,6 +217,69 @@ describe("SegmentationActionMenu", () => {
     runtime.dispose();
   });
 
+  it("submits staged deletes while the picture is not ready, as during playback", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    act(() => {
+      for (const { id } of runtime.store.getState().document!.instances) {
+        runtime.store.getState().deleteInstance(id, "all");
+      }
+      // Playing, or an image panel still waiting for its picture.
+      testHost().session.setState({ sourceReady: false });
+    });
+    const staged = runtime.store.getState().stagedOperations.length;
+    expect(staged).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: /^Submit/ }));
+    const menu = screen.getByRole("dialog", { name: "Submit" });
+    expect(within(menu).getByRole("button", { name: "Clear staged" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    const submit = within(menu).getByRole("button", { name: `Submit ${staged}` });
+    expect(submit).toHaveProperty("disabled", false);
+    fireEvent.click(submit);
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(runtime.store.getState().submissionQueue[0]?.status).toBe("succeeded");
+    expect(runtime.store.getState().document!.instances).toHaveLength(0);
+    runtime.dispose();
+  });
+
+  it("submits and ends while the picture is not ready", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    act(() => {
+      runtime.store.getState().deleteInstance("instance-1", "all");
+      testHost().session.setState({ sourceReady: false });
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Submit/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "End annotation" }));
+    const dialog = screen.getByRole("dialog", { name: "Unsubmitted annotation changes" });
+    const submitAndEnd = within(dialog).getByRole("button", { name: /^Submit/ });
+    expect(submitAndEnd).toHaveProperty("disabled", false);
+    fireEvent.click(submitAndEnd);
+    expect(testHost().session.getState().open).toBe(false);
+    await act(async () => {
+      await runtime.store.getState().waitForSubmissions();
+    });
+    expect(runtime.store.getState().submissionQueue[0]?.status).toBe("succeeded");
+    runtime.dispose();
+  });
+
+  it("keeps submit disabled while propagation is running", async () => {
+    const runtime = await open();
+    render(<SegmentationActionMenu />);
+    act(() => {
+      runtime.store.getState().addClass("Fresh class");
+      runtime.store.setState({ propagation: { status: "running", processedFrames: 1 } });
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Submit/ }));
+    const menu = screen.getByRole("dialog", { name: "Submit" });
+    expect(within(menu).getByRole("button", { name: "Submit 1" })).toHaveProperty("disabled", true);
+    runtime.dispose();
+  });
+
   it("disables undo and redo while propagation is running", async () => {
     const runtime = await open();
     render(<SegmentationActionMenu />);
