@@ -1141,6 +1141,8 @@ describe("ImageRenderable error handling", () => {
     expect(vf1.close).toHaveBeenCalledTimes(1);
     expect(closed1).toHaveBeenCalledTimes(1);
     expect(renderable.getDecodedImage()).toBeUndefined();
+    // The picture stays on screen, and its size known.
+    expect(renderable.getDisplayedImageSize()).toEqual({ width: 1280, height: 720 });
 
     // Next frame at identical 1280x720 reuses the same THREE.Texture (cached #textureWidth/#textureHeight)
     // and NEVER double-closes vf1!
@@ -1167,6 +1169,46 @@ describe("ImageRenderable error handling", () => {
     renderable.dispose();
     expect(vf2.close).toHaveBeenCalledTimes(1);
     expect(closed2).toHaveBeenCalledTimes(1);
+    isStoppedSpy.mockRestore();
+  });
+
+  it("takes back the pixels of the displayed VideoFrame without drawing or leaking it", () => {
+    const isStoppedSpy = jest.spyOn(mockRenderer, "isPlaybackStopped").mockReturnValue(false);
+    const renderable = new ImageRenderable(mockUserData.topic, mockRenderer, makeUserData());
+    const early = new MockVideoFrame(1280, 720);
+    renderable.restoreDisplayedVideoFrame(early as unknown as VideoFrame);
+    expect(early.close).toHaveBeenCalledTimes(1);
+
+    renderable.stagePreDecodedVideoFrame({
+      frame: new MockVideoFrame(1280, 720) as unknown as VideoFrame,
+      event: {
+        topic: mockUserData.topic,
+        schemaName: "foxglove.CompressedVideo",
+        receiveTime: { sec: 1, nsec: 0 },
+        sizeInBytes: 10,
+        message: {
+          timestamp: { sec: 1, nsec: 0 },
+          frame_id: "camera",
+          format: "h264",
+          data: new Uint8Array([0, 0, 0, 1, 0x65]),
+        },
+      },
+      commitId: 1,
+      canCommitNow: () => true,
+    });
+    emitter.emit("startFrame", 1_000_000_000n, mockRenderer);
+    const texture = renderable.userData.texture!;
+    texture.onUpdate();
+    const { version } = texture;
+
+    const restored = new MockVideoFrame(1280, 720);
+    const closed = jest.fn();
+    renderable.restoreDisplayedVideoFrame(restored as unknown as VideoFrame, closed);
+    expect(renderable.getDecodedImage()).toBe(restored);
+    expect(texture.version).toBe(version);
+    renderable.dispose();
+    expect(restored.close).toHaveBeenCalledTimes(1);
+    expect(closed).toHaveBeenCalledTimes(1);
     isStoppedSpy.mockRestore();
   });
 });

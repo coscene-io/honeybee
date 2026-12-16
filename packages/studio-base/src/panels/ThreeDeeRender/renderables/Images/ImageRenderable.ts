@@ -207,6 +207,17 @@ export type ImageUserData = BaseUserData & {
   mesh: THREE.Mesh | undefined;
 };
 
+export function getDecodedImageDimensions(decodedImage: ImageBitmap | ImageData | VideoFrame): {
+  width: number;
+  height: number;
+} {
+  if (typeof VideoFrame !== "undefined" && decodedImage instanceof VideoFrame) {
+    return { width: decodedImage.displayWidth, height: decodedImage.displayHeight };
+  }
+  const bitmap = decodedImage as ImageBitmap | ImageData;
+  return { width: bitmap.width, height: bitmap.height };
+}
+
 export class ImageRenderable extends Renderable<ImageUserData> {
   // Make sure that everything is build the first time we render
   // set when camera info or image changes
@@ -259,6 +270,43 @@ export class ImageRenderable extends Renderable<ImageUserData> {
 
   public getDecodedImage(): ImageBitmap | ImageData | VideoFrame | undefined {
     return this.#decodedImage;
+  }
+
+  /**
+   * Size of the image on screen. Known even when its pixels are not: during playback a video frame
+   * is closed as soon as the GPU has it (`#handleVideoFrameTextureUpload`).
+   */
+  public getDisplayedImageSize(): { width: number; height: number } | undefined {
+    const decoded = this.getDecodedImage();
+    if (decoded != undefined) {
+      return getDecodedImageDimensions(decoded);
+    }
+    return this.userData.texture != undefined && this.#textureWidth > 0 && this.#textureHeight > 0
+      ? { width: this.#textureWidth, height: this.#textureHeight }
+      : undefined;
+  }
+
+  /**
+   * Gives the displayed video frame its pixels back, for readers after playback paused. Takes
+   * ownership of `frame`; nothing is drawn again, the texture already shows it.
+   */
+  public restoreDisplayedVideoFrame(frame: VideoFrame, onFrameClosed?: () => void): void {
+    if (onFrameClosed != undefined) {
+      this.#frameClosedByResource.set(frame, onFrameClosed);
+    }
+    const { texture } = this.userData;
+    if (
+      this.#disposed ||
+      this.#decodedImage != undefined ||
+      texture == undefined ||
+      !isVideoFrame(texture.image as DecodedImageResource | undefined)
+    ) {
+      this.#closeResource(frame);
+      return;
+    }
+    this.#closeResource(texture.image);
+    texture.image = frame;
+    this.#decodedImage = frame;
   }
 
   public override dispose(): void {

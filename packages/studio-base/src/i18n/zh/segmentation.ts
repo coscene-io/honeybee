@@ -73,6 +73,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   convertMaskPolygons: "把 mask 转为多边形？",
   convertPolygons: "转为多边形…",
   convertedMaskPolygons: "已将 mask 转为多边形。",
+  coverageFrames_other: "共 {{count}} 帧",
+  coverageLabel: "{{camera}}：整条记录中的标注帧，点击跳到最近的一帧",
   creationTool: "创建工具",
   currentFrame: "本帧",
   currentMedia: "当前媒体",

@@ -75,6 +75,10 @@ export const segmentation = {
   convertMaskPolygons: "Convert the mask to polygons?",
   convertPolygons: "Convert to polygons…",
   convertedMaskPolygons: "Converted the mask to polygons.",
+  coverageFrames_one: "{{count}} frame",
+  coverageFrames_other: "{{count}} frames",
+  coverageLabel:
+    "{{camera}}: annotated frames in the whole recording. Click to go to the nearest one.",
   creationTool: "Creation tool",
   currentFrame: "Current frame",
   currentMedia: "Current media",
