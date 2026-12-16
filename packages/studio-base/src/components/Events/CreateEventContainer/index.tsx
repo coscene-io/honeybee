@@ -47,6 +47,7 @@ import {
   useEvents,
   type MomentCreationScope,
 } from "@foxglove/studio-base/context/EventsContext";
+import { useWorkspaceSlotsStore } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { getDomainConfig } from "@foxglove/studio-base/util/appConfig";
 import { secondsToDuration } from "@foxglove/studio-base/util/time";
 
@@ -169,6 +170,7 @@ function CreateEventFormContainer({ onClose }: { onClose: () => void }): React.R
   const coreDataStore = useContext(CoreDataContext)!;
   const eventsStore = useContext(EventsContext)!;
   const userStore = useContext(CoSceneCurrentUserContext);
+  const workspaceSlots = useWorkspaceSlotsStore();
   const getCreationScope = (): MomentCreationScope => {
     const { externalInitConfig: config, baseUrl } = coreDataStore.getState();
     return {
@@ -322,6 +324,18 @@ function CreateEventFormContainer({ onClose }: { onClose: () => void }): React.R
         filteredMeta.map((entry) => [entry.key.trim(), entry.value.trim()]),
       );
       const durationSeconds = getEventDurationSeconds(event.duration, event.durationUnit);
+
+      // Before anything is written, the image upload included.
+      for (const guard of Object.values(workspaceSlots?.getState().momentSaveGuards ?? {})) {
+        const answer = await guard({
+          values: Object.values(keyedMetadata),
+          previousValues: toModifyEvent?.metadataEntries.map(({ value }) => value) ?? [],
+        });
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- may unmount meanwhile
+        if (answer === "cancel" || !isMountedRef.current) {
+          return;
+        }
+      }
 
       let imageFiles = toModifyEvent?.files;
 

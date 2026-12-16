@@ -264,6 +264,11 @@ export type SegmentationSessionState = {
   /** The points of the drawing in progress, set by the canvas that holds them (see editHistory). */
   draftHistory?: DraftHistory;
   presentation?: { id: number; signal: AbortSignal };
+  /**
+   * `spatial://` values put in a moment form while their target was not submitted. They stay
+   * suspect even after the runtime that knew the target is gone (see `momentReferences`).
+   */
+  unsubmittedReferences?: ReadonlySet<string>;
   /** The side workflow panel of the in-panel workbench, driven from the panel header menu. */
   workflow: { open: boolean; target?: string; nonce: number };
   /** Moves the player clock to an exact log time. Set by mounted image panels. */
@@ -383,6 +388,8 @@ export type SegmentationRegistry = {
    * batch keeps saving after the user moves on to another recording. Returns the unsubscribe.
    */
   subscribeStores: (listener: SegmentationStoreListener) => () => void;
+  /** Every runtime held, also those whose recording is no longer on screen. */
+  runtimes: () => SegmentationRuntime[];
   /** Runtimes alive in the registry, for diagnostics and tests. */
   heldCount: () => number;
   /** Disposes every runtime, unsaved work included: the registry's owner is going away. */
@@ -494,6 +501,7 @@ export function createSegmentationRegistry(session: SegmentationSession): Segmen
         storeListeners.delete(listener);
       };
     },
+    runtimes: () => [...heldRuntimes.values()].map((held) => held.runtime),
     heldCount: () => heldRuntimes.size,
     dispose() {
       holderKeys.clear();
