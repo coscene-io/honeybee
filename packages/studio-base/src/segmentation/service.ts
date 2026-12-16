@@ -19,6 +19,7 @@ import { normalizedPolygonProblem } from "./normalizedPolygon";
 import type { QuickSegmentRequest, QuickSegmentResult } from "./quickSegment";
 import { SEGMENTATION_WINDOW_SEC } from "./segmentationWindow";
 import {
+  FrameSaveProgress,
   FrameWindow,
   ObservationGeometry,
   PropagationCapabilities,
@@ -79,7 +80,14 @@ export interface SegmentationService {
     endSec: number,
     signal?: AbortSignal,
   ): Promise<FrameWindow>;
-  submit(request: SubmitRequest): Promise<SubmitResult>;
+  /**
+   * A service may save the frames in several requests. It then reports each one, and a retry with
+   * the same request id continues after the frames already saved.
+   */
+  submit(
+    request: SubmitRequest,
+    onFramesSaved?: (progress: FrameSaveProgress) => void,
+  ): Promise<SubmitResult>;
   /**
    * The store no longer holds these frames' geometry (it evicted them). A service that caches
    * frames may forget them too; it must read a frame again before it next saves it.

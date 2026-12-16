@@ -88,6 +88,12 @@ export class AnnotationRpcError extends Error {
   }
 }
 
+/**
+ * Not a gRPC code: a proxy in front of the service refused the request body (HTTP 413). The client
+ * reports it as UNKNOWN, which says nothing about the cause.
+ */
+export const PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE";
+
 const RPC_REASONS: Record<string, SegmentationTextCode> = {
   ABORTED: "rpcReasonAborted",
   ALREADY_EXISTS: "rpcReasonAlreadyExists",
@@ -96,6 +102,7 @@ const RPC_REASONS: Record<string, SegmentationTextCode> = {
   INTERNAL: "rpcReasonInternal",
   INVALID_ARGUMENT: "rpcReasonInvalidArgument",
   NOT_FOUND: "rpcReasonNotFound",
+  [PAYLOAD_TOO_LARGE]: "rpcReasonPayloadTooLarge",
   PERMISSION_DENIED: "rpcReasonPermissionDenied",
   RESOURCE_EXHAUSTED: "rpcReasonResourceExhausted",
   UNAUTHENTICATED: "rpcReasonUnauthenticated",

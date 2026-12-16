@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { create, type MessageInitShape } from "@bufbuild/protobuf";
+import { create, type MessageInitShape, toBinary } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, createRouterTransport } from "@connectrpc/connect";
 import { v4 as uuidv4 } from "uuid";
 
@@ -18,6 +18,7 @@ import {
   type PropagateAnnotationRequest,
   PropagateAnnotationRequest_PropagateAnnotation_Direction as PropagationDirection,
   type SaveAnnotationRequest,
+  SaveAnnotationRequestSchema,
 } from "@foxglove/studio-base/services/api/spatial-annotation";
 
 import {
@@ -97,6 +98,8 @@ type Server = {
   segmentFrameError?: ConnectError;
   /** The next SaveAnnotation fails with this error. */
   failNextSave?: ConnectError;
+  /** The SaveAnnotation after this many accepted ones fails, once. */
+  failSaveAfter?: { saves: number; error: ConnectError };
   deleteInstanceError?: ConnectError;
   beforeNextSave?: () => Promise<void>;
   listClassesError?: ConnectError;
@@ -230,6 +233,11 @@ function setup(document = sourceDocument()) {
         server.failNextSave = undefined;
         if (failure) {
           throw failure;
+        }
+        if (server.saves.length === server.failSaveAfter?.saves) {
+          const { error } = server.failSaveAfter;
+          server.failSaveAfter = undefined;
+          throw error;
         }
         server.calls.push("saveAnnotation");
         server.saves.push(request);
@@ -1747,6 +1755,216 @@ describe("live adapter with the store", () => {
     // The read carries timeline placeholders where the base has exact summaries.
     await store.getState().initialize();
     expect(store.getState().canRedo).toBe(true);
+    store.getState().dispose();
+  });
+});
+
+describe("saving frames in several requests", () => {
+  // One-pixel runs: about 300 KB of counts, so three such masks fit in one request.
+  const LARGE_COUNTS = encodeCounts(new Array<number>(640 * 480).fill(1));
+  const SMALL_COUNTS = encodeCounts([1000, 10, 640 * 480 - 1010]);
+
+  function maskOperation(frameId: string, instanceId: string, counts: string): StagedOperation {
+    return {
+      id: uuidv4(),
+      labelKey: "opLabelPropagateFrame",
+      patch: {
+        annotations: {
+          [frameInstanceKey(frameId, instanceId)]: maskObservation(frameId, instanceId, {
+            counts,
+            width: 640,
+            height: 480,
+          }),
+        },
+      },
+    };
+  }
+
+  function createInstances(ids: string[]): StagedOperation {
+    return {
+      id: uuidv4(),
+      labelKey: "opLabelCreateInstance",
+      patch: {
+        instances: Object.fromEntries(
+          ids.map((id, index) => [id, { id, classId: CLASS_ID, name: `#${index}` }]),
+        ),
+      },
+    };
+  }
+
+  async function setupFrames(count: number) {
+    const times = Array.from(
+      { length: count },
+      (_value, index) => START_NS + 1_000_000_000n + BigInt(index) * 10_000_000n,
+    );
+    const context = setup(sourceDocument(times));
+    seedServer(context.server);
+    // The seeded observation sits on a time no frame here has.
+    context.server.frames = [];
+    await context.service.loadDocument();
+    const sentFrames = () =>
+      context.server.saves.map((save) =>
+        save.frames.map((frame) =>
+          times.findIndex((ns) => truncateToMicros(ns) === timestampToMicros(frame.frameTime!)),
+        ),
+      );
+    return { ...context, sentFrames };
+  }
+
+  it("splits by encoded size, after the catalog and before the deletes", async () => {
+    const { server, service, document, sentFrames } = await setupFrames(8);
+    const instanceId = uuidv4();
+    const operations = [
+      createInstances([instanceId]),
+      {
+        id: uuidv4(),
+        labelKey: "opLabelDeleteInstance" as const,
+        patch: { instances: { [OTHER_ID]: undefined } },
+      },
+      ...document.frames.map((frame) => maskOperation(frame.id, instanceId, LARGE_COUNTS)),
+    ];
+    const progress: unknown[] = [];
+    const result = await service.submit({ id: uuidv4(), message: "", operations }, (item) =>
+      progress.push(item),
+    );
+    expect(server.calls).toEqual([
+      `createInstance:${instanceId}`,
+      "saveAnnotation",
+      "saveAnnotation",
+      "saveAnnotation",
+      `deleteInstance:${R}/instances/${OTHER_ID}`,
+    ]);
+    expect(sentFrames()).toEqual([
+      [0, 1, 2],
+      [3, 4, 5],
+      [6, 7],
+    ]);
+    for (const save of server.saves) {
+      expect(toBinary(SaveAnnotationRequestSchema, save).byteLength).toBeLessThanOrEqual(1 << 20);
+    }
+    expect(progress).toEqual([0, 3, 6, 8].map((saved) => ({ saved, total: 8 })));
+    expect(Object.keys(result.document.annotations)).toHaveLength(8);
+    expect(service.diagnostics().lastSave?.frames).toBe(8);
+  });
+
+  it("sends at most 500 frames in one request", async () => {
+    const { server, service, document } = await setupFrames(501);
+    await service.submit({
+      id: uuidv4(),
+      message: "",
+      operations: document.frames.map((frame) => maskOperation(frame.id, OTHER_ID, SMALL_COUNTS)),
+    });
+    expect(server.saves.map((save) => save.frames.length)).toEqual([500, 1]);
+  });
+
+  it("sends a frame above the limit in a request of its own", async () => {
+    const { server, service, document, sentFrames } = await setupFrames(3);
+    const ids = Array.from({ length: 4 }, () => uuidv4());
+    await service.submit({
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances(ids),
+        maskOperation(document.frames[0]!.id, ids[0]!, SMALL_COUNTS),
+        ...ids.map((id) => maskOperation(document.frames[1]!.id, id, LARGE_COUNTS)),
+        maskOperation(document.frames[2]!.id, ids[0]!, SMALL_COUNTS),
+      ],
+    });
+    expect(sentFrames()).toEqual([[0], [1], [2]]);
+    expect(server.saves[1]!.frames[0]!.annotations).toHaveLength(4);
+    expect(toBinary(SaveAnnotationRequestSchema, server.saves[1]!).byteLength).toBeGreaterThan(
+      1 << 20,
+    );
+  });
+
+  it("stops at a failed request, and the retry sends only the remaining frames", async () => {
+    const { server, service, document, sentFrames } = await setupFrames(8);
+    const request = {
+      id: uuidv4(),
+      message: "",
+      operations: document.frames.map((frame) => maskOperation(frame.id, OTHER_ID, LARGE_COUNTS)),
+    };
+    server.failSaveAfter = { saves: 1, error: new ConnectError("HTTP 413", Code.Unknown) };
+    const progress: unknown[] = [];
+    await expect(service.submit(request, (item) => progress.push(item))).rejects.toMatchObject({
+      rpcCode: "PAYLOAD_TOO_LARGE",
+    });
+    expect(sentFrames()).toEqual([[0, 1, 2]]);
+    expect(progress).toEqual([0, 3].map((saved) => ({ saved, total: 8 })));
+
+    progress.length = 0;
+    const result = await service.submit(request, (item) => progress.push(item));
+    expect(sentFrames()).toEqual([
+      [0, 1, 2],
+      [3, 4, 5],
+      [6, 7],
+    ]);
+    expect(progress).toEqual([3, 6, 8].map((saved) => ({ saved, total: 8 })));
+    expect(Object.keys(result.document.annotations)).toHaveLength(8);
+
+    // Another submission of the same frames starts over.
+    await service.submit({ ...request, id: uuidv4() });
+    expect(server.saves.flatMap((save) => save.frames)).toHaveLength(16);
+  });
+
+  it("deletes nothing until every frame is saved", async () => {
+    const { server, service, document } = await setupFrames(4);
+    const instanceId = uuidv4();
+    const deleted = `deleteInstance:${R}/instances/${OTHER_ID}`;
+    const request = {
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances([instanceId]),
+        {
+          id: uuidv4(),
+          labelKey: "opLabelDeleteInstance" as const,
+          patch: { instances: { [OTHER_ID]: undefined } },
+        },
+        ...document.frames.map((frame) => maskOperation(frame.id, instanceId, LARGE_COUNTS)),
+      ],
+    };
+    server.failSaveAfter = { saves: 1, error: new ConnectError("busy", Code.Unavailable) };
+    await expect(service.submit(request)).rejects.toMatchObject({ rpcCode: "UNAVAILABLE" });
+    expect(server.calls).not.toContain(deleted);
+
+    // All frames are saved now, but the delete fails: the next retry only deletes.
+    server.deleteInstanceError = new ConnectError("busy", Code.Unavailable);
+    await expect(service.submit(request)).rejects.toMatchObject({ rpcCode: "UNAVAILABLE" });
+    expect(server.saves).toHaveLength(2);
+    server.deleteInstanceError = undefined;
+    await service.submit(request);
+    expect(server.saves).toHaveLength(2);
+    expect(server.calls.at(-1)).toBe(deleted);
+  });
+
+  it("shows the saved frames on the failed batch, and discarding keeps them", async () => {
+    const { server, service, document } = await setupFrames(4);
+    const store = createSegmentationStore(service);
+    await store.getState().initialize();
+    const draft = (frame: number) => frameInstanceKey(document.frames[frame]!.id, OTHER_ID);
+    store.setState({
+      stagedOperations: document.frames.map((frame) =>
+        maskOperation(frame.id, OTHER_ID, LARGE_COUNTS),
+      ),
+    });
+    server.failSaveAfter = { saves: 1, error: new ConnectError("HTTP 413", Code.Unknown) };
+    const id = store.getState().submit()!;
+    await store.getState().waitForSubmissions();
+    expect(store.getState().submissionQueue).toMatchObject([
+      { id, status: "failed", frameProgress: { saved: 3, total: 4 } },
+    ]);
+    expect(store.getState().error).toContain("too large");
+
+    store.getState().discardSubmission(id);
+    await store.getState().waitForSubmissions();
+    const { annotations } = store.getState().document!;
+    expect([0, 1, 2, 3].map((frame) => draft(frame) in annotations)).toEqual([
+      true,
+      true,
+      true,
+      false,
+    ]);
     store.getState().dispose();
   });
 });

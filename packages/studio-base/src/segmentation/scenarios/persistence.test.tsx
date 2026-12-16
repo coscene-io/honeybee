@@ -127,4 +127,49 @@ describe("persistence", () => {
     expect(submit).toHaveBeenCalledTimes(1);
     store.getState().dispose();
   });
+
+  it("shows a partly saved batch by the staged queue and retries it from there", async () => {
+    const { store, service } = await setup();
+    const original = service.submit.bind(service);
+    const submit = jest
+      .spyOn(service, "submit")
+      .mockImplementationOnce(async (_request, report) => {
+        report?.({ saved: 2, total: 5 });
+        throw new Error("offline");
+      });
+    store.getState().setPolygonPoints(polygon(store).id, triangle);
+    render(<SubmissionControls store={store} />);
+    expect(screen.queryByText(/Failed to submit/)).toBeNull();
+    await act(async () => {
+      store.getState().submit();
+      await store.getState().waitForSubmissions();
+    });
+    expect(screen.getByText(/Waiting to submit: 0/)).toBeTruthy();
+    expect(screen.getByText(/Failed to submit: 1 change/)).toBeTruthy();
+    expect(screen.getByText("Frames saved: 2 of 5")).toBeTruthy();
+
+    submit.mockImplementation(original);
+    fireEvent.click(screen.getByRole("button", { name: "Retry submit" }));
+    await act(async () => {
+      await store.getState().waitForSubmissions();
+    });
+    expect(store.getState().submissionQueue[0]?.status).toBe("succeeded");
+    expect(screen.queryByText(/Failed to submit/)).toBeNull();
+    store.getState().dispose();
+  });
+
+  it("says what a retry and a discard do to a partly saved batch", async () => {
+    const { store, service } = await setup();
+    jest.spyOn(service, "submit").mockImplementationOnce(async (_request, report) => {
+      report?.({ saved: 2, total: 5 });
+      throw new Error("offline");
+    });
+    store.getState().setPolygonPoints(polygon(store).id, triangle);
+    store.getState().submit();
+    await store.getState().waitForSubmissions();
+    render(<WorkflowControls store={store} />);
+    expect(screen.getByText("Frames saved: 2 of 5")).toBeTruthy();
+    expect(screen.getByText(/Discard does not undo what is already saved/)).toBeTruthy();
+    store.getState().dispose();
+  });
 });

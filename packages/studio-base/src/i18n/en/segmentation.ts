@@ -30,8 +30,11 @@ export const segmentation = {
   annotationDisplay: "Annotation display",
   annotationViewport: "Annotation viewport",
   batchFailed: "Failed",
+  batchFramesSaved: "Frames saved: {{saved}} of {{total}}",
   batchOperations_one: "{{count}} change",
   batchOperations_other: "{{count}} changes",
+  batchPartlySavedHint:
+    "Retry submits only the remaining frames. Discard does not undo what is already saved.",
   batchQueued: "Queued",
   batchSubmitting: "Submitting",
   batchSucceeded: "Submitted",
@@ -106,7 +109,7 @@ export const segmentation = {
   discardAndEnd: "Discard changes and end",
   discardSubmit: "Discard",
   discardSubmitHint:
-    "Drop this batch's changes. Batches queued after it were not sent; they return to the staged changes.",
+    "Drop this batch's unsaved changes. What is already saved on the server stays. Batches queued after it were not sent; they return to the staged changes.",
   doneEditing: "Done editing",
   dragNoChange: "No change: choose a different destination outside this object's own subtree.",
   dragOutsideFocus:
@@ -125,9 +128,9 @@ export const segmentation = {
   endAnnotationDraftNotSubmitted:
     "The unfinished drawing draft on the canvas will not be submitted.",
   endAnnotationFailedCount_one:
-    "{{count}} submission batch failed and has not been saved. Review the submission queue to retry or discard it.",
+    "{{count}} submission batch failed and is not fully saved. Review the submission queue to retry or discard it.",
   endAnnotationFailedCount_other:
-    "{{count}} submission batches failed and have not been saved. Review the submission queue to retry or discard them.",
+    "{{count}} submission batches failed and are not fully saved. Review the submission queue to retry or discard them.",
   endAnnotationStagedCount_one:
     "You have {{count}} staged change that has not been submitted to the server yet.",
   endAnnotationStagedCount_other:
@@ -229,6 +232,8 @@ export const segmentation = {
   errorWindowContextMismatch: "Propagation geometry window belongs to a different context",
   errorWindowSpan: "Frame windows must span between 0 and {{max}} seconds",
   expandNode: "Expand {{label}}",
+  failedQueue_one: "Failed to submit: {{count}} change",
+  failedQueue_other: "Failed to submit: {{count}} changes",
   finishDrawingBeforeSwitch: "Finish or cancel the drawing on the current canvas before switching.",
   finishMask: "Finish mask",
   finishOtherCanvas: "Finish the polygon on the other canvas before drawing here.",
@@ -414,6 +419,7 @@ export const segmentation = {
   rpcReasonInternal: "The annotation service had an internal error",
   rpcReasonInvalidArgument: "The annotation service rejected the data",
   rpcReasonNotFound: "Not found on the annotation service",
+  rpcReasonPayloadTooLarge: "This submission is too large for the server to accept",
   rpcReasonPermissionDenied: "You do not have permission",
   rpcReasonResourceExhausted: "The annotation service is over its limit",
   rpcReasonUnauthenticated: "Sign in again",
@@ -524,6 +530,10 @@ export const segmentation = {
     "Saving annotations. Refreshing or leaving the page now loses the annotations that are not saved yet.",
   submitMessage: "Submit message",
   submitMessagePlaceholder: "Submit message (optional)",
+  submitPartlySavedElsewhereToast:
+    "A submission to another recording failed partway. Frames saved: {{saved}} of {{total}}. Open that recording's annotations to retry the rest from the submission queue.",
+  submitPartlySavedToast:
+    "The submission failed partway. Frames saved: {{saved}} of {{total}}. The rest stays in the submission queue; retry it from there.",
   submitPendingHint_one: "{{count}} staged change not saved yet. Click to submit.",
   submitPendingHint_other: "{{count}} staged changes not saved yet. Click to submit.",
   submitSucceededToast_one: "Saved {{count}} change.",

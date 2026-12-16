@@ -137,6 +137,24 @@ describe("SubmissionNotices", () => {
     },
   );
 
+  it("says how many frames a batch that failed partway saved", async () => {
+    const runtime = await hold("record-notices-partial");
+    renderNotices();
+    jest.spyOn(runtime.service, "submit").mockImplementationOnce(async (_request, report) => {
+      report?.({ saved: 2, total: 5 });
+      throw new Error("offline");
+    });
+    act(() => {
+      runtime.store.getState().addClass("One");
+      runtime.store.getState().submit();
+    });
+    expect(
+      await screen.findByText(
+        "The submission failed partway. Frames saved: 2 of 5. The rest stays in the submission queue; retry it from there.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("confirms a retry that succeeds while the failure notice is still up", async () => {
     const failure =
       "1 change failed to submit. It stays in the submission queue; retry it from there.";

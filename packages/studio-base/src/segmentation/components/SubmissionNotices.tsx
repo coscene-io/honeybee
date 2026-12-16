@@ -60,10 +60,12 @@ export function SubmissionNotices(): ReactNull {
             failureKeys.current.set(batch.id, key);
             // The error itself shows on the canvas and in the queue; this says what to do next.
             // Another recording's queue is not on screen, so its notice says where to find it.
+            const here = host.session.getState().runtime === runtime;
+            const frames = batch.frameProgress;
             enqueueSnackbar(
-              host.session.getState().runtime === runtime
-                ? t("submitFailedToast", { count })
-                : t("submitFailedElsewhereToast", { count }),
+              frames && frames.saved > 0
+                ? t(here ? "submitPartlySavedToast" : "submitPartlySavedElsewhereToast", frames)
+                : t(here ? "submitFailedToast" : "submitFailedElsewhereToast", { count }),
               { variant: "error", key },
             );
           }
