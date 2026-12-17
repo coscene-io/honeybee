@@ -775,7 +775,7 @@ describe("<RealtimeVizPlaybackControls />", () => {
       ]) {
         pressHome(document, modifiers);
       }
-      for (const role of ["menu", "listbox", "tablist", "tree", "grid", "dialog"]) {
+      for (const role of ["menu", "listbox", "tablist", "grid", "dialog"]) {
         const owner = document.createElement("div");
         owner.setAttribute("role", role);
         const item = document.createElement("button");

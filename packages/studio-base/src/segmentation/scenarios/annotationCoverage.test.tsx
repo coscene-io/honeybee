@@ -124,16 +124,46 @@ describe("annotation coverage", () => {
     long.videos[0]!.fps = 30;
     const seconds = [100, 100 + 1 / 30, 100 + 2 / 30, 103, 103 + 1 / 30];
     expect(jumper(long, timelineOf(long, "instance-1", seconds)).coverage.segments).toHaveLength(2);
-    // A frame rate that is not known falls back to two cells.
-    const unknown = farDocument();
-    unknown.annotationSummaries = {};
-    unknown.videos[0]!.fps = 0;
-    expect(
-      jumper(unknown, timelineOf(unknown, "instance-1", [10, 10.5, 50])).coverage.segments,
-    ).toHaveLength(2);
   });
 
-  it("uses the frame the camera shows when the clock is a little past it", () => {
+  /** The live document has no frame rate; the frame interval has to come from the listed frames. */
+  function withListedFrames(periodSec: number, durationSec: number, count = 20) {
+    const document = farDocument();
+    document.annotationSummaries = {};
+    document.videos[0]!.fps = 0;
+    document.videos[0]!.durationSec = durationSec;
+    const base = BigInt(document.frames[0]!.logTimeNs);
+    document.frames = document.frames.slice(0, count).map((frame, i) => ({
+      ...frame,
+      timestampSec: i * periodSec,
+      logTimeNs: String(base + BigInt(Math.round(i * periodSec * 1e9))),
+    }));
+    return document;
+  }
+
+  it("takes the frame interval from the listed frames when the video has no frame rate", () => {
+    // 5 fps listed, 10 s recording: 6 frames in a row are one stretch, not six.
+    const slow = withListedFrames(0.2, 10);
+    expect(
+      jumper(slow, timelineOf(slow, "instance-1", [5, 5.2, 5.4, 5.6, 5.8, 6])).coverage.segments,
+    ).toHaveLength(1);
+    // 30 fps listed, 30 min recording: gaps of 3 s and of 20 s both split stretches.
+    for (const gap of [3, 20]) {
+      const long = withListedFrames(1 / 30, 1800);
+      const seconds = [100, 100 + 1 / 30, 100 + 2 / 30, 100 + gap, 100 + gap + 1 / 30];
+      expect(jumper(long, timelineOf(long, "instance-1", seconds)).coverage.segments).toHaveLength(
+        2,
+      );
+    }
+  });
+
+  it("makes one stretch when neither a recording length nor a frame interval is known", () => {
+    const document = withListedFrames(0.2, 0, 1);
+    const { coverage } = jumper(document, timelineOf(document, "instance-1", [50, 60, 90]));
+    expect(coverage.segments).toHaveLength(1);
+  });
+
+  it("uses the frame the camera shows only to go back, as the clock is a little past it", () => {
     const document = farDocument();
     document.annotationSummaries = {};
     document.videos[0]!.fps = 10;
@@ -146,6 +176,28 @@ describe("annotation coverage", () => {
     expect(jump("previous", 60.02)).toBe(60);
     // A stale frame far from the clock does not count.
     expect(jump("previous", 60.02, 10)).toBe(60);
+    // Going forward is by the clock: a frame behind it must not bring back an edge it passed.
+    document.videos[0]!.fps = 30;
+    const split = jumper(document, timelineOf(document, "instance-1", [20, 20.06, 60]));
+    expect(split.jump("next", 20.066, 20)).toBe(60);
+  });
+
+  it("drops a merged span whose frames were all deleted here", () => {
+    const document = farDocument();
+    const videoId = document.videos[0]!.id;
+    document.videos[0]!.fps = 30;
+    const frames = document.frames.filter((frame) => frame.videoId === videoId);
+    for (const frame of frames) {
+      delete document.annotationSummaries[frameInstanceKey(frame.id, "instance-1")];
+    }
+    const micros = (index: number) => truncateToMicros(frames[index]!.logTimeNs);
+    const timeline: RecordTimeline = {
+      startNs: startMicros(document) * 1000n,
+      byVideo: new Map([
+        [videoId, new Map([["instance-1", [{ fromMicros: micros(2), toMicros: micros(6) }]]])],
+      ]),
+    };
+    expect(jumper(document, timeline).coverage.segments).toEqual([]);
   });
 
   it("keeps jumps off frames deleted here from a span the server merged", () => {

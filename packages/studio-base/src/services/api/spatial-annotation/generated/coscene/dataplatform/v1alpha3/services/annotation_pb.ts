@@ -4,13 +4,25 @@
 
 import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
-import type { Class, ClassSchema, Frame, FrameSnapshot, Instance, InstanceSchema, Mask } from "../resources/annotation_pb";
+import type {
+  Class,
+  ClassSchema,
+  Frame,
+  FrameSnapshot,
+  Instance,
+  InstanceSchema,
+  Mask,
+} from "../resources/annotation_pb";
 import { file_coscene_dataplatform_v1alpha3_resources_annotation } from "../resources/annotation_pb";
 import { file_google_api_annotations } from "@buf/googleapis_googleapis.bufbuild_es/google/api/annotations_pb";
 import { file_google_api_field_behavior } from "@buf/googleapis_googleapis.bufbuild_es/google/api/field_behavior_pb";
 import { file_google_api_resource } from "@buf/googleapis_googleapis.bufbuild_es/google/api/resource_pb";
 import type { EmptySchema, FieldMask, Timestamp } from "@bufbuild/protobuf/wkt";
-import { file_google_protobuf_empty, file_google_protobuf_field_mask, file_google_protobuf_timestamp } from "@bufbuild/protobuf/wkt";
+import {
+  file_google_protobuf_empty,
+  file_google_protobuf_field_mask,
+  file_google_protobuf_timestamp,
+} from "@bufbuild/protobuf/wkt";
 import type { Status } from "@buf/googleapis_googleapis.bufbuild_es/google/rpc/status_pb";
 import { file_google_rpc_status } from "@buf/googleapis_googleapis.bufbuild_es/google/rpc/status_pb";
 import type { Message } from "@bufbuild/protobuf";
@@ -18,43 +30,58 @@ import type { Message } from "@bufbuild/protobuf";
 /**
  * Describes the file coscene/dataplatform/v1alpha3/services/annotation.proto.
  */
-export const file_coscene_dataplatform_v1alpha3_services_annotation: GenFile = /*@__PURE__*/
-  fileDesc("Cjdjb3NjZW5lL2RhdGFwbGF0Zm9ybS92MWFscGhhMy9zZXJ2aWNlcy9hbm5vdGF0aW9uLnByb3RvEiZjb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcyJpChJMaXN0Q2xhc3Nlc1JlcXVlc3QSLAoGcGFyZW50GAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJIm8KE0xpc3RDbGFzc2VzUmVzcG9uc2USPwoHY2xhc3NlcxgBIAMoCzIuLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5DbGFzcxIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkikwEKFExpc3RJbnN0YW5jZXNSZXF1ZXN0EiwKBnBhcmVudBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCRImCgVjbGFzcxgEIAEoCUIX+kEUChJkYXRhcGxhdGZvcm0vQ2xhc3MidgoVTGlzdEluc3RhbmNlc1Jlc3BvbnNlEkQKCWluc3RhbmNlcxgBIAMoCzIxLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5JbnN0YW5jZRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkitAEKGUxpc3RUaW1lbGluZVJhbmdlc1JlcXVlc3QSLAoGcGFyZW50GAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJEhMKBXRvcGljGAQgASgJQgTiQQECEi0KCWluc3RhbmNlcxgFIAMoCUIa+kEXChVkYXRhcGxhdGZvcm0vSW5zdGFuY2UizQIKGkxpc3RUaW1lbGluZVJhbmdlc1Jlc3BvbnNlEmkKD3RpbWVsaW5lX3JhbmdlcxgBIAMoCzJQLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLkxpc3RUaW1lbGluZVJhbmdlc1Jlc3BvbnNlLlRpbWVsaW5lUmFuZ2USFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJGqoBCg1UaW1lbGluZVJhbmdlEiwKCGluc3RhbmNlGAEgASgJQhr6QRcKFWRhdGFwbGF0Zm9ybS9JbnN0YW5jZRINCgV0b3BpYxgCIAEoCRIuCgpzdGFydF90aW1lGAMgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIsCghlbmRfdGltZRgEIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAilgIKEUxpc3RGcmFtZXNSZXF1ZXN0EiwKBnBhcmVudBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCRITCgV0b3BpYxgEIAEoCUIE4kEBAhI0CgpzdGFydF90aW1lGAUgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEIE4kEBAhIyCghlbmRfdGltZRgGIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCBOJBAQISLQoJaW5zdGFuY2VzGAcgAygJQhr6QRcKFWRhdGFwbGF0Zm9ybS9JbnN0YW5jZSJtChJMaXN0RnJhbWVzUmVzcG9uc2USPgoGZnJhbWVzGAEgAygLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkZyYW1lEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSKfAQoSQ3JlYXRlQ2xhc3NSZXF1ZXN0EiwKBnBhcmVudBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBJDCgVjbGFzcxgCIAEoCzIuLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5DbGFzc0IE4kEBAhIWCghjbGFzc19pZBgDIAEoCUIE4kEBAiKQAQoSVXBkYXRlQ2xhc3NSZXF1ZXN0EkMKBWNsYXNzGAEgASgLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkNsYXNzQgTiQQECEjUKC3VwZGF0ZV9tYXNrGAIgASgLMhouZ29vZ2xlLnByb3RvYnVmLkZpZWxkTWFza0IE4kEBAiJOChJEZWxldGVDbGFzc1JlcXVlc3QSKQoEbmFtZRgBIAEoCUIb4kEBAvpBFAoSZGF0YXBsYXRmb3JtL0NsYXNzEg0KBWZvcmNlGAIgASgIIqsBChVDcmVhdGVJbnN0YW5jZVJlcXVlc3QSLAoGcGFyZW50GAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEkkKCGluc3RhbmNlGAIgASgLMjEuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkluc3RhbmNlQgTiQQECEhkKC2luc3RhbmNlX2lkGAMgASgJQgTiQQECIpkBChVVcGRhdGVJbnN0YW5jZVJlcXVlc3QSSQoIaW5zdGFuY2UYASABKAsyMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuSW5zdGFuY2VCBOJBAQISNQoLdXBkYXRlX21hc2sYAiABKAsyGi5nb29nbGUucHJvdG9idWYuRmllbGRNYXNrQgTiQQECIkUKFURlbGV0ZUluc3RhbmNlUmVxdWVzdBIsCgRuYW1lGAEgASgJQh7iQQEC+kEXChVkYXRhcGxhdGZvcm0vSW5zdGFuY2UijQEKFVNhdmVBbm5vdGF0aW9uUmVxdWVzdBIsCgZyZWNvcmQYASABKAlCHOJBAQL6QRUKE2RhdGFwbGF0Zm9ybS9SZWNvcmQSRgoGZnJhbWVzGAIgAygLMjYuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkZyYW1lU25hcHNob3QitgQKGlByb3BhZ2F0ZUFubm90YXRpb25SZXF1ZXN0EiwKBnJlY29yZBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBJxCgtwcm9wYWdhdGlvbhgCIAEoCzJWLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXF1ZXN0LlByb3BhZ2F0ZUFubm90YXRpb25CBOJBAQIa9gIKE1Byb3BhZ2F0ZUFubm90YXRpb24SEwoFdG9waWMYASABKAlCBOJBAQISQwoFc2VlZHMYAiADKAsyLi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuRnJhbWVCBOJBAQISMgoIZW5kX3RpbWUYAyABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wQgTiQQECEhMKBW1vZGVsGAQgASgJQgTiQQECEnkKCWRpcmVjdGlvbhgFIAEoDjJgLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXF1ZXN0LlByb3BhZ2F0ZUFubm90YXRpb24uRGlyZWN0aW9uQgTiQQEBIkEKCURpcmVjdGlvbhIZChVESVJFQ1RJT05fVU5TUEVDSUZJRUQQABILCgdGT1JXQVJEEAESDAoIQkFDS1dBUkQQAiLcBAobUHJvcGFnYXRlQW5ub3RhdGlvblJlc3BvbnNlEmgKBXJlYWR5GAEgASgLMlcuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuUHJvcGFnYXRlQW5ub3RhdGlvblJlc3BvbnNlLlByb3BhZ2F0aW9uUHJvZ3Jlc3NIABJlCgVmcmFtZRgCIAEoCzJULmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXNwb25zZS5Qcm9wYWdhdGlvbkZyYW1lSAASZwoEZG9uZRgDIAEoCzJXLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXNwb25zZS5Qcm9wYWdhdGlvblByb2dyZXNzSAASIwoFZXJyb3IYBCABKAsyEi5nb29nbGUucnBjLlN0YXR1c0gAGkUKE1Byb3BhZ2F0aW9uUHJvZ3Jlc3MSGAoQcHJvY2Vzc2VkX2ZyYW1lcxgBIAEoAxIUCgx0b3RhbF9mcmFtZXMYAiABKAMajQEKEFByb3BhZ2F0aW9uRnJhbWUSNAoKZnJhbWVfdGltZRgBIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCBOJBAQMSQwoLYW5ub3RhdGlvbnMYAiADKAsyLi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuRnJhbWVCBwoFZXZlbnQi4AIKE1NlZ21lbnRGcmFtZVJlcXVlc3QSLAoGcmVjb3JkGAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEhMKBXRvcGljGAIgASgJQgTiQQECEjQKCmZyYW1lX3RpbWUYAyABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wQgTiQQECEhMKBWltYWdlGAQgASgMQgTiQQECEl0KBnBvaW50cxgFIAMoCzJHLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlNlZ21lbnRGcmFtZVJlcXVlc3QuUHJvbXB0UG9pbnRCBOJBAQISEwoFbW9kZWwYBiABKAlCBOJBAQEaRwoLUHJvbXB0UG9pbnQSDwoBeBgBIAEoAUIE4kEBAhIPCgF5GAIgASgBQgTiQQECEhYKCG5lZ2F0aXZlGAMgASgIQgTiQQEBIpkBChRTZWdtZW50RnJhbWVSZXNwb25zZRJBCgRtYXNrGAEgASgLMi0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLk1hc2tCBOJBAQMSEwoFc2NvcmUYAiABKAJCBOJBAQMSEwoFd2lkdGgYAyABKAVCBOJBAQMSFAoGaGVpZ2h0GAQgASgFQgTiQQEDMs8WChFBbm5vdGF0aW9uU2VydmljZRLZAQoLTGlzdENsYXNzZXMSOi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0Q2xhc3Nlc1JlcXVlc3QaOy5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0Q2xhc3Nlc1Jlc3BvbnNlIlGC0+STAksSSS9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3BhcmVudD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9L2NsYXNzZXMS0wEKC0NyZWF0ZUNsYXNzEjouY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuQ3JlYXRlQ2xhc3NSZXF1ZXN0Gi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkNsYXNzIliC0+STAlI6BWNsYXNzIkkvZGF0YXBsYXRmb3JtL3YxYWxwaGEzL3twYXJlbnQ9d2FyZWhvdXNlcy8qL3Byb2plY3RzLyovcmVjb3Jkcy8qfS9jbGFzc2VzEtkBCgtVcGRhdGVDbGFzcxI6LmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlVwZGF0ZUNsYXNzUmVxdWVzdBouLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5DbGFzcyJegtPkkwJYOgVjbGFzczJPL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97Y2xhc3MubmFtZT13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyovY2xhc3Nlcy8qfRK0AQoLRGVsZXRlQ2xhc3MSOi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5EZWxldGVDbGFzc1JlcXVlc3QaFi5nb29nbGUucHJvdG9idWYuRW1wdHkiUYLT5JMCSypJL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97bmFtZT13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyovY2xhc3Nlcy8qfRLhAQoNTGlzdEluc3RhbmNlcxI8LmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLkxpc3RJbnN0YW5jZXNSZXF1ZXN0Gj0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuTGlzdEluc3RhbmNlc1Jlc3BvbnNlIlOC0+STAk0SSy9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3BhcmVudD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9L2luc3RhbmNlcxLhAQoOQ3JlYXRlSW5zdGFuY2USPS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5DcmVhdGVJbnN0YW5jZVJlcXVlc3QaMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuSW5zdGFuY2UiXYLT5JMCVzoIaW5zdGFuY2UiSy9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3BhcmVudD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9L2luc3RhbmNlcxLqAQoOVXBkYXRlSW5zdGFuY2USPS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5VcGRhdGVJbnN0YW5jZVJlcXVlc3QaMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuSW5zdGFuY2UiZoLT5JMCYDoIaW5zdGFuY2UyVC9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve2luc3RhbmNlLm5hbWU9d2FyZWhvdXNlcy8qL3Byb2plY3RzLyovcmVjb3Jkcy8qL2luc3RhbmNlcy8qfRK8AQoORGVsZXRlSW5zdGFuY2USPS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5EZWxldGVJbnN0YW5jZVJlcXVlc3QaFi5nb29nbGUucHJvdG9idWYuRW1wdHkiU4LT5JMCTSpLL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97bmFtZT13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyovaW5zdGFuY2VzLyp9EvUBChJMaXN0VGltZWxpbmVSYW5nZXMSQS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0VGltZWxpbmVSYW5nZXNSZXF1ZXN0GkIuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuTGlzdFRpbWVsaW5lUmFuZ2VzUmVzcG9uc2UiWILT5JMCUhJQL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97cGFyZW50PXdhcmVob3VzZXMvKi9wcm9qZWN0cy8qL3JlY29yZHMvKn0vdGltZWxpbmVSYW5nZXMS1QEKCkxpc3RGcmFtZXMSOS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0RnJhbWVzUmVxdWVzdBo6LmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLkxpc3RGcmFtZXNSZXNwb25zZSJQgtPkkwJKEkgvZGF0YXBsYXRmb3JtL3YxYWxwaGEzL3twYXJlbnQ9d2FyZWhvdXNlcy8qL3Byb2plY3RzLyovcmVjb3Jkcy8qfS9mcmFtZXMSxAEKDlNhdmVBbm5vdGF0aW9uEj0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuU2F2ZUFubm90YXRpb25SZXF1ZXN0GhYuZ29vZ2xlLnByb3RvYnVmLkVtcHR5IluC0+STAlU6ASoiUC9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3JlY29yZD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9OnNhdmVBbm5vdGF0aW9uEoICChNQcm9wYWdhdGVBbm5vdGF0aW9uEkIuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuUHJvcGFnYXRlQW5ub3RhdGlvblJlcXVlc3QaQy5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5Qcm9wYWdhdGVBbm5vdGF0aW9uUmVzcG9uc2UiYILT5JMCWjoBKiJVL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97cmVjb3JkPXdhcmVob3VzZXMvKi9wcm9qZWN0cy8qL3JlY29yZHMvKn06cHJvcGFnYXRlQW5ub3RhdGlvbjABEuQBCgxTZWdtZW50RnJhbWUSOy5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5TZWdtZW50RnJhbWVSZXF1ZXN0GjwuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuU2VnbWVudEZyYW1lUmVzcG9uc2UiWYLT5JMCUzoBKiJOL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97cmVjb3JkPXdhcmVob3VzZXMvKi9wcm9qZWN0cy8qL3JlY29yZHMvKn06c2VnbWVudEZyYW1lQlxaWmdpdGh1Yi5jb20vY29zY2VuZS1pby9jb3NjZW5lYXBpcy9kYXRhcGxhdGZvcm0vZ2VucHJvdG8vdjFhbHBoYTMvc2VydmljZXM7c2VydmljZXN2MWFscGhhM2IGcHJvdG8z", [file_coscene_dataplatform_v1alpha3_resources_annotation, file_google_api_annotations, file_google_api_field_behavior, file_google_api_resource, file_google_protobuf_empty, file_google_protobuf_field_mask, file_google_protobuf_timestamp, file_google_rpc_status]);
+export const file_coscene_dataplatform_v1alpha3_services_annotation: GenFile =
+  /*@__PURE__*/
+  fileDesc(
+    "Cjdjb3NjZW5lL2RhdGFwbGF0Zm9ybS92MWFscGhhMy9zZXJ2aWNlcy9hbm5vdGF0aW9uLnByb3RvEiZjb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcyJpChJMaXN0Q2xhc3Nlc1JlcXVlc3QSLAoGcGFyZW50GAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJIm8KE0xpc3RDbGFzc2VzUmVzcG9uc2USPwoHY2xhc3NlcxgBIAMoCzIuLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5DbGFzcxIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkikwEKFExpc3RJbnN0YW5jZXNSZXF1ZXN0EiwKBnBhcmVudBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCRImCgVjbGFzcxgEIAEoCUIX+kEUChJkYXRhcGxhdGZvcm0vQ2xhc3MidgoVTGlzdEluc3RhbmNlc1Jlc3BvbnNlEkQKCWluc3RhbmNlcxgBIAMoCzIxLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5JbnN0YW5jZRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkitAEKGUxpc3RUaW1lbGluZVJhbmdlc1JlcXVlc3QSLAoGcGFyZW50GAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJEhMKBXRvcGljGAQgASgJQgTiQQECEi0KCWluc3RhbmNlcxgFIAMoCUIa+kEXChVkYXRhcGxhdGZvcm0vSW5zdGFuY2UizQIKGkxpc3RUaW1lbGluZVJhbmdlc1Jlc3BvbnNlEmkKD3RpbWVsaW5lX3JhbmdlcxgBIAMoCzJQLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLkxpc3RUaW1lbGluZVJhbmdlc1Jlc3BvbnNlLlRpbWVsaW5lUmFuZ2USFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJGqoBCg1UaW1lbGluZVJhbmdlEiwKCGluc3RhbmNlGAEgASgJQhr6QRcKFWRhdGFwbGF0Zm9ybS9JbnN0YW5jZRINCgV0b3BpYxgCIAEoCRIuCgpzdGFydF90aW1lGAMgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIsCghlbmRfdGltZRgEIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAilgIKEUxpc3RGcmFtZXNSZXF1ZXN0EiwKBnBhcmVudBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCRITCgV0b3BpYxgEIAEoCUIE4kEBAhI0CgpzdGFydF90aW1lGAUgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEIE4kEBAhIyCghlbmRfdGltZRgGIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCBOJBAQISLQoJaW5zdGFuY2VzGAcgAygJQhr6QRcKFWRhdGFwbGF0Zm9ybS9JbnN0YW5jZSJtChJMaXN0RnJhbWVzUmVzcG9uc2USPgoGZnJhbWVzGAEgAygLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkZyYW1lEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSKfAQoSQ3JlYXRlQ2xhc3NSZXF1ZXN0EiwKBnBhcmVudBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBJDCgVjbGFzcxgCIAEoCzIuLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5DbGFzc0IE4kEBAhIWCghjbGFzc19pZBgDIAEoCUIE4kEBAiKQAQoSVXBkYXRlQ2xhc3NSZXF1ZXN0EkMKBWNsYXNzGAEgASgLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkNsYXNzQgTiQQECEjUKC3VwZGF0ZV9tYXNrGAIgASgLMhouZ29vZ2xlLnByb3RvYnVmLkZpZWxkTWFza0IE4kEBAiJOChJEZWxldGVDbGFzc1JlcXVlc3QSKQoEbmFtZRgBIAEoCUIb4kEBAvpBFAoSZGF0YXBsYXRmb3JtL0NsYXNzEg0KBWZvcmNlGAIgASgIIqsBChVDcmVhdGVJbnN0YW5jZVJlcXVlc3QSLAoGcGFyZW50GAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEkkKCGluc3RhbmNlGAIgASgLMjEuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkluc3RhbmNlQgTiQQECEhkKC2luc3RhbmNlX2lkGAMgASgJQgTiQQECIpkBChVVcGRhdGVJbnN0YW5jZVJlcXVlc3QSSQoIaW5zdGFuY2UYASABKAsyMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuSW5zdGFuY2VCBOJBAQISNQoLdXBkYXRlX21hc2sYAiABKAsyGi5nb29nbGUucHJvdG9idWYuRmllbGRNYXNrQgTiQQECIkUKFURlbGV0ZUluc3RhbmNlUmVxdWVzdBIsCgRuYW1lGAEgASgJQh7iQQEC+kEXChVkYXRhcGxhdGZvcm0vSW5zdGFuY2UijQEKFVNhdmVBbm5vdGF0aW9uUmVxdWVzdBIsCgZyZWNvcmQYASABKAlCHOJBAQL6QRUKE2RhdGFwbGF0Zm9ybS9SZWNvcmQSRgoGZnJhbWVzGAIgAygLMjYuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkZyYW1lU25hcHNob3QitgQKGlByb3BhZ2F0ZUFubm90YXRpb25SZXF1ZXN0EiwKBnJlY29yZBgBIAEoCUIc4kEBAvpBFQoTZGF0YXBsYXRmb3JtL1JlY29yZBJxCgtwcm9wYWdhdGlvbhgCIAEoCzJWLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXF1ZXN0LlByb3BhZ2F0ZUFubm90YXRpb25CBOJBAQIa9gIKE1Byb3BhZ2F0ZUFubm90YXRpb24SEwoFdG9waWMYASABKAlCBOJBAQISQwoFc2VlZHMYAiADKAsyLi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuRnJhbWVCBOJBAQISMgoIZW5kX3RpbWUYAyABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wQgTiQQECEhMKBW1vZGVsGAQgASgJQgTiQQECEnkKCWRpcmVjdGlvbhgFIAEoDjJgLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXF1ZXN0LlByb3BhZ2F0ZUFubm90YXRpb24uRGlyZWN0aW9uQgTiQQEBIkEKCURpcmVjdGlvbhIZChVESVJFQ1RJT05fVU5TUEVDSUZJRUQQABILCgdGT1JXQVJEEAESDAoIQkFDS1dBUkQQAiLcBAobUHJvcGFnYXRlQW5ub3RhdGlvblJlc3BvbnNlEmgKBXJlYWR5GAEgASgLMlcuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuUHJvcGFnYXRlQW5ub3RhdGlvblJlc3BvbnNlLlByb3BhZ2F0aW9uUHJvZ3Jlc3NIABJlCgVmcmFtZRgCIAEoCzJULmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXNwb25zZS5Qcm9wYWdhdGlvbkZyYW1lSAASZwoEZG9uZRgDIAEoCzJXLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlByb3BhZ2F0ZUFubm90YXRpb25SZXNwb25zZS5Qcm9wYWdhdGlvblByb2dyZXNzSAASIwoFZXJyb3IYBCABKAsyEi5nb29nbGUucnBjLlN0YXR1c0gAGkUKE1Byb3BhZ2F0aW9uUHJvZ3Jlc3MSGAoQcHJvY2Vzc2VkX2ZyYW1lcxgBIAEoAxIUCgx0b3RhbF9mcmFtZXMYAiABKAMajQEKEFByb3BhZ2F0aW9uRnJhbWUSNAoKZnJhbWVfdGltZRgBIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCBOJBAQMSQwoLYW5ub3RhdGlvbnMYAiADKAsyLi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuRnJhbWVCBwoFZXZlbnQi4AIKE1NlZ21lbnRGcmFtZVJlcXVlc3QSLAoGcmVjb3JkGAEgASgJQhziQQEC+kEVChNkYXRhcGxhdGZvcm0vUmVjb3JkEhMKBXRvcGljGAIgASgJQgTiQQECEjQKCmZyYW1lX3RpbWUYAyABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wQgTiQQECEhMKBWltYWdlGAQgASgMQgTiQQECEl0KBnBvaW50cxgFIAMoCzJHLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlNlZ21lbnRGcmFtZVJlcXVlc3QuUHJvbXB0UG9pbnRCBOJBAQISEwoFbW9kZWwYBiABKAlCBOJBAQEaRwoLUHJvbXB0UG9pbnQSDwoBeBgBIAEoAUIE4kEBAhIPCgF5GAIgASgBQgTiQQECEhYKCG5lZ2F0aXZlGAMgASgIQgTiQQEBIpkBChRTZWdtZW50RnJhbWVSZXNwb25zZRJBCgRtYXNrGAEgASgLMi0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLk1hc2tCBOJBAQMSEwoFc2NvcmUYAiABKAJCBOJBAQMSEwoFd2lkdGgYAyABKAVCBOJBAQMSFAoGaGVpZ2h0GAQgASgFQgTiQQEDMs8WChFBbm5vdGF0aW9uU2VydmljZRLZAQoLTGlzdENsYXNzZXMSOi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0Q2xhc3Nlc1JlcXVlc3QaOy5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0Q2xhc3Nlc1Jlc3BvbnNlIlGC0+STAksSSS9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3BhcmVudD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9L2NsYXNzZXMS0wEKC0NyZWF0ZUNsYXNzEjouY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuQ3JlYXRlQ2xhc3NSZXF1ZXN0Gi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkNsYXNzIliC0+STAlI6BWNsYXNzIkkvZGF0YXBsYXRmb3JtL3YxYWxwaGEzL3twYXJlbnQ9d2FyZWhvdXNlcy8qL3Byb2plY3RzLyovcmVjb3Jkcy8qfS9jbGFzc2VzEtkBCgtVcGRhdGVDbGFzcxI6LmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLlVwZGF0ZUNsYXNzUmVxdWVzdBouLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5DbGFzcyJegtPkkwJYOgVjbGFzczJPL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97Y2xhc3MubmFtZT13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyovY2xhc3Nlcy8qfRK0AQoLRGVsZXRlQ2xhc3MSOi5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5EZWxldGVDbGFzc1JlcXVlc3QaFi5nb29nbGUucHJvdG9idWYuRW1wdHkiUYLT5JMCSypJL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97bmFtZT13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyovY2xhc3Nlcy8qfRLhAQoNTGlzdEluc3RhbmNlcxI8LmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLkxpc3RJbnN0YW5jZXNSZXF1ZXN0Gj0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuTGlzdEluc3RhbmNlc1Jlc3BvbnNlIlOC0+STAk0SSy9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3BhcmVudD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9L2luc3RhbmNlcxLhAQoOQ3JlYXRlSW5zdGFuY2USPS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5DcmVhdGVJbnN0YW5jZVJlcXVlc3QaMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuSW5zdGFuY2UiXYLT5JMCVzoIaW5zdGFuY2UiSy9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3BhcmVudD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9L2luc3RhbmNlcxLqAQoOVXBkYXRlSW5zdGFuY2USPS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5VcGRhdGVJbnN0YW5jZVJlcXVlc3QaMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuSW5zdGFuY2UiZoLT5JMCYDoIaW5zdGFuY2UyVC9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve2luc3RhbmNlLm5hbWU9d2FyZWhvdXNlcy8qL3Byb2plY3RzLyovcmVjb3Jkcy8qL2luc3RhbmNlcy8qfRK8AQoORGVsZXRlSW5zdGFuY2USPS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5EZWxldGVJbnN0YW5jZVJlcXVlc3QaFi5nb29nbGUucHJvdG9idWYuRW1wdHkiU4LT5JMCTSpLL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97bmFtZT13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyovaW5zdGFuY2VzLyp9EvUBChJMaXN0VGltZWxpbmVSYW5nZXMSQS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0VGltZWxpbmVSYW5nZXNSZXF1ZXN0GkIuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuTGlzdFRpbWVsaW5lUmFuZ2VzUmVzcG9uc2UiWILT5JMCUhJQL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97cGFyZW50PXdhcmVob3VzZXMvKi9wcm9qZWN0cy8qL3JlY29yZHMvKn0vdGltZWxpbmVSYW5nZXMS1QEKCkxpc3RGcmFtZXMSOS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5MaXN0RnJhbWVzUmVxdWVzdBo6LmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnNlcnZpY2VzLkxpc3RGcmFtZXNSZXNwb25zZSJQgtPkkwJKEkgvZGF0YXBsYXRmb3JtL3YxYWxwaGEzL3twYXJlbnQ9d2FyZWhvdXNlcy8qL3Byb2plY3RzLyovcmVjb3Jkcy8qfS9mcmFtZXMSxAEKDlNhdmVBbm5vdGF0aW9uEj0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuU2F2ZUFubm90YXRpb25SZXF1ZXN0GhYuZ29vZ2xlLnByb3RvYnVmLkVtcHR5IluC0+STAlU6ASoiUC9kYXRhcGxhdGZvcm0vdjFhbHBoYTMve3JlY29yZD13YXJlaG91c2VzLyovcHJvamVjdHMvKi9yZWNvcmRzLyp9OnNhdmVBbm5vdGF0aW9uEoICChNQcm9wYWdhdGVBbm5vdGF0aW9uEkIuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuUHJvcGFnYXRlQW5ub3RhdGlvblJlcXVlc3QaQy5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5Qcm9wYWdhdGVBbm5vdGF0aW9uUmVzcG9uc2UiYILT5JMCWjoBKiJVL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97cmVjb3JkPXdhcmVob3VzZXMvKi9wcm9qZWN0cy8qL3JlY29yZHMvKn06cHJvcGFnYXRlQW5ub3RhdGlvbjABEuQBCgxTZWdtZW50RnJhbWUSOy5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5zZXJ2aWNlcy5TZWdtZW50RnJhbWVSZXF1ZXN0GjwuY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMuc2VydmljZXMuU2VnbWVudEZyYW1lUmVzcG9uc2UiWYLT5JMCUzoBKiJOL2RhdGFwbGF0Zm9ybS92MWFscGhhMy97cmVjb3JkPXdhcmVob3VzZXMvKi9wcm9qZWN0cy8qL3JlY29yZHMvKn06c2VnbWVudEZyYW1lQlxaWmdpdGh1Yi5jb20vY29zY2VuZS1pby9jb3NjZW5lYXBpcy9kYXRhcGxhdGZvcm0vZ2VucHJvdG8vdjFhbHBoYTMvc2VydmljZXM7c2VydmljZXN2MWFscGhhM2IGcHJvdG8z",
+    [
+      file_coscene_dataplatform_v1alpha3_resources_annotation,
+      file_google_api_annotations,
+      file_google_api_field_behavior,
+      file_google_api_resource,
+      file_google_protobuf_empty,
+      file_google_protobuf_field_mask,
+      file_google_protobuf_timestamp,
+      file_google_rpc_status,
+    ],
+  );
 
 /**
  * Request message for ListClasses.
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListClassesRequest
  */
-export type ListClassesRequest = Message<"coscene.dataplatform.v1alpha3.services.ListClassesRequest"> & {
-  /**
-   * Parent record resource name.
-   *
-   * @generated from field: string parent = 1;
-   */
-  parent: string;
+export type ListClassesRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.ListClassesRequest"> & {
+    /**
+     * Parent record resource name.
+     *
+     * @generated from field: string parent = 1;
+     */
+    parent: string;
 
-  /**
-   * Requested page size; default 100, maximum 1000.
-   *
-   * @generated from field: int32 page_size = 2;
-   */
-  pageSize: number;
+    /**
+     * Requested page size; default 100, maximum 1000.
+     *
+     * @generated from field: int32 page_size = 2;
+     */
+    pageSize: number;
 
-  /**
-   * Opaque stateless cursor; record and query selectors must remain unchanged.
-   * Writes do not invalidate it; pages do not share a snapshot.
-   *
-   * @generated from field: string page_token = 3;
-   */
-  pageToken: string;
-};
+    /**
+     * Opaque stateless cursor; record and query selectors must remain unchanged.
+     * Writes do not invalidate it; pages do not share a snapshot.
+     *
+     * @generated from field: string page_token = 3;
+     */
+    pageToken: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListClassesRequest.
  * Use `create(ListClassesRequestSchema)` to create a new message.
  */
-export const ListClassesRequestSchema: GenMessage<ListClassesRequest> = /*@__PURE__*/
+export const ListClassesRequestSchema: GenMessage<ListClassesRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 0);
 
 /**
@@ -63,27 +90,29 @@ export const ListClassesRequestSchema: GenMessage<ListClassesRequest> = /*@__PUR
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListClassesResponse
  */
-export type ListClassesResponse = Message<"coscene.dataplatform.v1alpha3.services.ListClassesResponse"> & {
-  /**
-   * Results in stable resource-name order unless otherwise documented.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Class classes = 1;
-   */
-  classes: Class[];
+export type ListClassesResponse =
+  Message<"coscene.dataplatform.v1alpha3.services.ListClassesResponse"> & {
+    /**
+     * Results in stable resource-name order unless otherwise documented.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Class classes = 1;
+     */
+    classes: Class[];
 
-  /**
-   * Token for the next page; empty when complete.
-   *
-   * @generated from field: string next_page_token = 2;
-   */
-  nextPageToken: string;
-};
+    /**
+     * Token for the next page; empty when complete.
+     *
+     * @generated from field: string next_page_token = 2;
+     */
+    nextPageToken: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListClassesResponse.
  * Use `create(ListClassesResponseSchema)` to create a new message.
  */
-export const ListClassesResponseSchema: GenMessage<ListClassesResponse> = /*@__PURE__*/
+export const ListClassesResponseSchema: GenMessage<ListClassesResponse> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 1);
 
 /**
@@ -93,45 +122,47 @@ export const ListClassesResponseSchema: GenMessage<ListClassesResponse> = /*@__P
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListInstancesRequest
  */
-export type ListInstancesRequest = Message<"coscene.dataplatform.v1alpha3.services.ListInstancesRequest"> & {
-  /**
-   * Parent record resource name.
-   *
-   * @generated from field: string parent = 1;
-   */
-  parent: string;
+export type ListInstancesRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.ListInstancesRequest"> & {
+    /**
+     * Parent record resource name.
+     *
+     * @generated from field: string parent = 1;
+     */
+    parent: string;
 
-  /**
-   * Requested page size; default 100, maximum 1000.
-   *
-   * @generated from field: int32 page_size = 2;
-   */
-  pageSize: number;
+    /**
+     * Requested page size; default 100, maximum 1000.
+     *
+     * @generated from field: int32 page_size = 2;
+     */
+    pageSize: number;
 
-  /**
-   * Opaque stateless cursor; record and query selectors must remain unchanged.
-   * Writes do not invalidate it; pages do not share a snapshot.
-   *
-   * @generated from field: string page_token = 3;
-   */
-  pageToken: string;
+    /**
+     * Opaque stateless cursor; record and query selectors must remain unchanged.
+     * Writes do not invalidate it; pages do not share a snapshot.
+     *
+     * @generated from field: string page_token = 3;
+     */
+    pageToken: string;
 
-  /**
-   * Category restriction, when supplied; otherwise return all record instances.
-   * Include matching instances with no observations on any topic.
-   * (-- api-linter: core::0140::reserved-words=disabled
-   *     aip.dev/not-precedent: Matches the class reference on Instance. --)
-   *
-   * @generated from field: string class = 4;
-   */
-  class: string;
-};
+    /**
+     * Category restriction, when supplied; otherwise return all record instances.
+     * Include matching instances with no observations on any topic.
+     * (-- api-linter: core::0140::reserved-words=disabled
+     *     aip.dev/not-precedent: Matches the class reference on Instance. --)
+     *
+     * @generated from field: string class = 4;
+     */
+    class: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListInstancesRequest.
  * Use `create(ListInstancesRequestSchema)` to create a new message.
  */
-export const ListInstancesRequestSchema: GenMessage<ListInstancesRequest> = /*@__PURE__*/
+export const ListInstancesRequestSchema: GenMessage<ListInstancesRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 2);
 
 /**
@@ -140,27 +171,29 @@ export const ListInstancesRequestSchema: GenMessage<ListInstancesRequest> = /*@_
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListInstancesResponse
  */
-export type ListInstancesResponse = Message<"coscene.dataplatform.v1alpha3.services.ListInstancesResponse"> & {
-  /**
-   * Results in stable resource-name order unless otherwise documented.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Instance instances = 1;
-   */
-  instances: Instance[];
+export type ListInstancesResponse =
+  Message<"coscene.dataplatform.v1alpha3.services.ListInstancesResponse"> & {
+    /**
+     * Results in stable resource-name order unless otherwise documented.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Instance instances = 1;
+     */
+    instances: Instance[];
 
-  /**
-   * Token for the next page; empty when complete.
-   *
-   * @generated from field: string next_page_token = 2;
-   */
-  nextPageToken: string;
-};
+    /**
+     * Token for the next page; empty when complete.
+     *
+     * @generated from field: string next_page_token = 2;
+     */
+    nextPageToken: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListInstancesResponse.
  * Use `create(ListInstancesResponseSchema)` to create a new message.
  */
-export const ListInstancesResponseSchema: GenMessage<ListInstancesResponse> = /*@__PURE__*/
+export const ListInstancesResponseSchema: GenMessage<ListInstancesResponse> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 3);
 
 /**
@@ -170,50 +203,52 @@ export const ListInstancesResponseSchema: GenMessage<ListInstancesResponse> = /*
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListTimelineRangesRequest
  */
-export type ListTimelineRangesRequest = Message<"coscene.dataplatform.v1alpha3.services.ListTimelineRangesRequest"> & {
-  /**
-   * Parent record; enforce the same record permissions as ListFrames.
-   *
-   * @generated from field: string parent = 1;
-   */
-  parent: string;
+export type ListTimelineRangesRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.ListTimelineRangesRequest"> & {
+    /**
+     * Parent record; enforce the same record permissions as ListFrames.
+     *
+     * @generated from field: string parent = 1;
+     */
+    parent: string;
 
-  /**
-   * Maximum number of ranges per page, not instances; default 100, maximum 1000.
-   *
-   * @generated from field: int32 page_size = 2;
-   */
-  pageSize: number;
+    /**
+     * Maximum number of ranges per page, not instances; default 100, maximum 1000.
+     *
+     * @generated from field: int32 page_size = 2;
+     */
+    pageSize: number;
 
-  /**
-   * Opaque stateless cursor; record and query selectors must remain unchanged.
-   * Writes do not invalidate it; pages do not share a snapshot.
-   *
-   * @generated from field: string page_token = 3;
-   */
-  pageToken: string;
+    /**
+     * Opaque stateless cursor; record and query selectors must remain unchanged.
+     * Writes do not invalidate it; pages do not share a snapshot.
+     *
+     * @generated from field: string page_token = 3;
+     */
+    pageToken: string;
 
-  /**
-   * Required video topic in the parent record; covers all of its source frames.
-   *
-   * @generated from field: string topic = 4;
-   */
-  topic: string;
+    /**
+     * Required video topic in the parent record; covers all of its source frames.
+     *
+     * @generated from field: string topic = 4;
+     */
+    topic: string;
 
-  /**
-   * Instance restriction, when supplied; every instance must exist in the current
-   * record, otherwise reject. Empty selects instances that have observations on this topic.
-   *
-   * @generated from field: repeated string instances = 5;
-   */
-  instances: string[];
-};
+    /**
+     * Instance restriction, when supplied; every instance must exist in the current
+     * record, otherwise reject. Empty selects instances that have observations on this topic.
+     *
+     * @generated from field: repeated string instances = 5;
+     */
+    instances: string[];
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListTimelineRangesRequest.
  * Use `create(ListTimelineRangesRequestSchema)` to create a new message.
  */
-export const ListTimelineRangesRequestSchema: GenMessage<ListTimelineRangesRequest> = /*@__PURE__*/
+export const ListTimelineRangesRequestSchema: GenMessage<ListTimelineRangesRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 4);
 
 /**
@@ -222,33 +257,35 @@ export const ListTimelineRangesRequestSchema: GenMessage<ListTimelineRangesReque
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse
  */
-export type ListTimelineRangesResponse = Message<"coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse"> & {
-  /**
-   * Maximal consecutive ranges ordered by instance resource name then start_time.
-   * Adjacent frames with observations are coalesced, independent of storage blocks;
-   * ranges never overlap within an instance. Pagination occurs between ranges.
-   * Missing observations break ranges; occlusion does not split ranges.
-   * No interpolation is performed.
-   * Instances with no summarized frames return no ranges; use ListInstances for
-   * the full instance list, including empty instances. This is not a save payload.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.TimelineRange timeline_ranges = 1;
-   */
-  timelineRanges: ListTimelineRangesResponse_TimelineRange[];
+export type ListTimelineRangesResponse =
+  Message<"coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse"> & {
+    /**
+     * Maximal consecutive ranges ordered by instance resource name then start_time.
+     * Adjacent frames with observations are coalesced, independent of storage blocks;
+     * ranges never overlap within an instance. Pagination occurs between ranges.
+     * Missing observations break ranges; occlusion does not split ranges.
+     * No interpolation is performed.
+     * Instances with no summarized frames return no ranges; use ListInstances for
+     * the full instance list, including empty instances. This is not a save payload.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.TimelineRange timeline_ranges = 1;
+     */
+    timelineRanges: ListTimelineRangesResponse_TimelineRange[];
 
-  /**
-   * Token for the next page; empty when complete.
-   *
-   * @generated from field: string next_page_token = 2;
-   */
-  nextPageToken: string;
-};
+    /**
+     * Token for the next page; empty when complete.
+     *
+     * @generated from field: string next_page_token = 2;
+     */
+    nextPageToken: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.
  * Use `create(ListTimelineRangesResponseSchema)` to create a new message.
  */
-export const ListTimelineRangesResponseSchema: GenMessage<ListTimelineRangesResponse> = /*@__PURE__*/
+export const ListTimelineRangesResponseSchema: GenMessage<ListTimelineRangesResponse> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 5);
 
 /**
@@ -257,43 +294,45 @@ export const ListTimelineRangesResponseSchema: GenMessage<ListTimelineRangesResp
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.TimelineRange
  */
-export type ListTimelineRangesResponse_TimelineRange = Message<"coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.TimelineRange"> & {
-  /**
-   * Instance that has observations on the queried topic; must exist in the current record.
-   *
-   * @generated from field: string instance = 1;
-   */
-  instance: string;
+export type ListTimelineRangesResponse_TimelineRange =
+  Message<"coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.TimelineRange"> & {
+    /**
+     * Instance that has observations on the queried topic; must exist in the current record.
+     *
+     * @generated from field: string instance = 1;
+     */
+    instance: string;
 
-  /**
-   * Queried canvas topic. The same instance may have ranges on other topics.
-   *
-   * @generated from field: string topic = 2;
-   */
-  topic: string;
+    /**
+     * Queried canvas topic. The same instance may have ranges on other topics.
+     *
+     * @generated from field: string topic = 2;
+     */
+    topic: string;
 
-  /**
-   * Microsecond frame_time of the first source frame in the range (inclusive).
-   *
-   * @generated from field: google.protobuf.Timestamp start_time = 3;
-   */
-  startTime?: Timestamp;
+    /**
+     * Microsecond frame_time of the first source frame in the range (inclusive).
+     *
+     * @generated from field: google.protobuf.Timestamp start_time = 3;
+     */
+    startTime?: Timestamp;
 
-  /**
-   * Microsecond frame_time of the last source frame (inclusive); >= start_time.
-   * Equal endpoints represent one frame. Consecutive means adjacent source frames
-   * of this topic, not fixed microsecond intervals.
-   *
-   * @generated from field: google.protobuf.Timestamp end_time = 4;
-   */
-  endTime?: Timestamp;
-};
+    /**
+     * Microsecond frame_time of the last source frame (inclusive); >= start_time.
+     * Equal endpoints represent one frame. Consecutive means adjacent source frames
+     * of this topic, not fixed microsecond intervals.
+     *
+     * @generated from field: google.protobuf.Timestamp end_time = 4;
+     */
+    endTime?: Timestamp;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListTimelineRangesResponse.TimelineRange.
  * Use `create(ListTimelineRangesResponse_TimelineRangeSchema)` to create a new message.
  */
-export const ListTimelineRangesResponse_TimelineRangeSchema: GenMessage<ListTimelineRangesResponse_TimelineRange> = /*@__PURE__*/
+export const ListTimelineRangesResponse_TimelineRangeSchema: GenMessage<ListTimelineRangesResponse_TimelineRange> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 5, 0);
 
 /**
@@ -303,67 +342,69 @@ export const ListTimelineRangesResponse_TimelineRangeSchema: GenMessage<ListTime
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListFramesRequest
  */
-export type ListFramesRequest = Message<"coscene.dataplatform.v1alpha3.services.ListFramesRequest"> & {
-  /**
-   * Parent record resource name.
-   *
-   * @generated from field: string parent = 1;
-   */
-  parent: string;
+export type ListFramesRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.ListFramesRequest"> & {
+    /**
+     * Parent record resource name.
+     *
+     * @generated from field: string parent = 1;
+     */
+    parent: string;
 
-  /**
-   * Requested page size; default 100, maximum 1000.
-   *
-   * @generated from field: int32 page_size = 2;
-   */
-  pageSize: number;
+    /**
+     * Requested page size; default 100, maximum 1000.
+     *
+     * @generated from field: int32 page_size = 2;
+     */
+    pageSize: number;
 
-  /**
-   * Opaque stateless cursor; record and query selectors must remain unchanged.
-   * Writes do not invalidate it; pages do not share a snapshot.
-   *
-   * @generated from field: string page_token = 3;
-   */
-  pageToken: string;
+    /**
+     * Opaque stateless cursor; record and query selectors must remain unchanged.
+     * Writes do not invalidate it; pages do not share a snapshot.
+     *
+     * @generated from field: string page_token = 3;
+     */
+    pageToken: string;
 
-  /**
-   * Nonempty topic in the parent record; required to distinguish camera streams.
-   *
-   * @generated from field: string topic = 4;
-   */
-  topic: string;
+    /**
+     * Nonempty topic in the parent record; required to distinguish camera streams.
+     *
+     * @generated from field: string topic = 4;
+     */
+    topic: string;
 
-  /**
-   * Inclusive window start; frames with frame_time >= start_time are returned.
-   * Must be microsecond-aligned (nanos % 1000 == 0); otherwise reject.
-   *
-   * @generated from field: google.protobuf.Timestamp start_time = 5;
-   */
-  startTime?: Timestamp;
+    /**
+     * Inclusive window start; frames with frame_time >= start_time are returned.
+     * Must be microsecond-aligned (nanos % 1000 == 0); otherwise reject.
+     *
+     * @generated from field: google.protobuf.Timestamp start_time = 5;
+     */
+    startTime?: Timestamp;
 
-  /**
-   * Exclusive window end, later than start_time and at most ten seconds after it;
-   * paginate dense results. Must be microsecond-aligned; otherwise reject.
-   *
-   * @generated from field: google.protobuf.Timestamp end_time = 6;
-   */
-  endTime?: Timestamp;
+    /**
+     * Exclusive window end, later than start_time and at most ten seconds after it;
+     * paginate dense results. Must be microsecond-aligned; otherwise reject.
+     *
+     * @generated from field: google.protobuf.Timestamp end_time = 6;
+     */
+    endTime?: Timestamp;
 
-  /**
-   * Track restriction, when supplied; each track must belong to this record.
-   * Filtered/paginated results are not complete replacement snapshots: fetch all
-   * observations for a frame before editing and submitting its full snapshot.
-   *
-   * @generated from field: repeated string instances = 7;
-   */
-  instances: string[];
-};
+    /**
+     * Track restriction, when supplied; each track must belong to this record.
+     * Filtered/paginated results are not complete replacement snapshots: fetch all
+     * observations for a frame before editing and submitting its full snapshot.
+     *
+     * @generated from field: repeated string instances = 7;
+     */
+    instances: string[];
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListFramesRequest.
  * Use `create(ListFramesRequestSchema)` to create a new message.
  */
-export const ListFramesRequestSchema: GenMessage<ListFramesRequest> = /*@__PURE__*/
+export const ListFramesRequestSchema: GenMessage<ListFramesRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 6);
 
 /**
@@ -372,29 +413,31 @@ export const ListFramesRequestSchema: GenMessage<ListFramesRequest> = /*@__PURE_
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.ListFramesResponse
  */
-export type ListFramesResponse = Message<"coscene.dataplatform.v1alpha3.services.ListFramesResponse"> & {
-  /**
-   * Stored observations ordered by frame_time then instance name. Missing rows
-   * mean no annotation, without distinguishing absence from not yet annotated.
-   * No interpolation or implicit geometry is added.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Frame frames = 1;
-   */
-  frames: Frame[];
+export type ListFramesResponse =
+  Message<"coscene.dataplatform.v1alpha3.services.ListFramesResponse"> & {
+    /**
+     * Stored observations ordered by frame_time then instance name. Missing rows
+     * mean no annotation, without distinguishing absence from not yet annotated.
+     * No interpolation or implicit geometry is added.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Frame frames = 1;
+     */
+    frames: Frame[];
 
-  /**
-   * Token for the next page; empty when complete.
-   *
-   * @generated from field: string next_page_token = 2;
-   */
-  nextPageToken: string;
-};
+    /**
+     * Token for the next page; empty when complete.
+     *
+     * @generated from field: string next_page_token = 2;
+     */
+    nextPageToken: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.ListFramesResponse.
  * Use `create(ListFramesResponseSchema)` to create a new message.
  */
-export const ListFramesResponseSchema: GenMessage<ListFramesResponse> = /*@__PURE__*/
+export const ListFramesResponseSchema: GenMessage<ListFramesResponse> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 7);
 
 /**
@@ -402,37 +445,39 @@ export const ListFramesResponseSchema: GenMessage<ListFramesResponse> = /*@__PUR
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.CreateClassRequest
  */
-export type CreateClassRequest = Message<"coscene.dataplatform.v1alpha3.services.CreateClassRequest"> & {
-  /**
-   * Parent record resource name.
-   *
-   * @generated from field: string parent = 1;
-   */
-  parent: string;
+export type CreateClassRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.CreateClassRequest"> & {
+    /**
+     * Parent record resource name.
+     *
+     * @generated from field: string parent = 1;
+     */
+    parent: string;
 
-  /**
-   * Class to create. Name may be empty or must match parent and class_id.
-   * (-- api-linter: core::0140::reserved-words=disabled
-   *     aip.dev/not-precedent: Matches the Class resource name. --)
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.resources.Class class = 2;
-   */
-  class?: Class;
+    /**
+     * Class to create. Name may be empty or must match parent and class_id.
+     * (-- api-linter: core::0140::reserved-words=disabled
+     *     aip.dev/not-precedent: Matches the Class resource name. --)
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Class class = 2;
+     */
+    class?: Class;
 
-  /**
-   * Client-generated UUID, stable across draft propagation and persistence.
-   * Existing or previously deleted IDs return ALREADY_EXISTS; no upsert.
-   *
-   * @generated from field: string class_id = 3;
-   */
-  classId: string;
-};
+    /**
+     * Client-generated UUID, stable across draft propagation and persistence.
+     * Existing or previously deleted IDs return ALREADY_EXISTS; no upsert.
+     *
+     * @generated from field: string class_id = 3;
+     */
+    classId: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.CreateClassRequest.
  * Use `create(CreateClassRequestSchema)` to create a new message.
  */
-export const CreateClassRequestSchema: GenMessage<CreateClassRequest> = /*@__PURE__*/
+export const CreateClassRequestSchema: GenMessage<CreateClassRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 8);
 
 /**
@@ -440,30 +485,32 @@ export const CreateClassRequestSchema: GenMessage<CreateClassRequest> = /*@__PUR
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.UpdateClassRequest
  */
-export type UpdateClassRequest = Message<"coscene.dataplatform.v1alpha3.services.UpdateClassRequest"> & {
-  /**
-   * Existing class; name is required and identifies the update target; it cannot change.
-   * (-- api-linter: core::0140::reserved-words=disabled
-   *     aip.dev/not-precedent: Matches the Class resource name. --)
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.resources.Class class = 1;
-   */
-  class?: Class;
+export type UpdateClassRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.UpdateClassRequest"> & {
+    /**
+     * Existing class; name is required and identifies the update target; it cannot change.
+     * (-- api-linter: core::0140::reserved-words=disabled
+     *     aip.dev/not-precedent: Matches the Class resource name. --)
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Class class = 1;
+     */
+    class?: Class;
 
-  /**
-   * Nonempty mask of display_name and color; other paths are rejected.
-   * Listed fields are replaced, including empty display_name; unlisted fields stay.
-   *
-   * @generated from field: google.protobuf.FieldMask update_mask = 2;
-   */
-  updateMask?: FieldMask;
-};
+    /**
+     * Nonempty mask of display_name and color; other paths are rejected.
+     * Listed fields are replaced, including empty display_name; unlisted fields stay.
+     *
+     * @generated from field: google.protobuf.FieldMask update_mask = 2;
+     */
+    updateMask?: FieldMask;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.UpdateClassRequest.
  * Use `create(UpdateClassRequestSchema)` to create a new message.
  */
-export const UpdateClassRequestSchema: GenMessage<UpdateClassRequest> = /*@__PURE__*/
+export const UpdateClassRequestSchema: GenMessage<UpdateClassRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 9);
 
 /**
@@ -471,29 +518,31 @@ export const UpdateClassRequestSchema: GenMessage<UpdateClassRequest> = /*@__PUR
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.DeleteClassRequest
  */
-export type DeleteClassRequest = Message<"coscene.dataplatform.v1alpha3.services.DeleteClassRequest"> & {
-  /**
-   * Existing class resource name; missing resources return NOT_FOUND.
-   *
-   * @generated from field: string name = 1;
-   */
-  name: string;
+export type DeleteClassRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.DeleteClassRequest"> & {
+    /**
+     * Existing class resource name; missing resources return NOT_FOUND.
+     *
+     * @generated from field: string name = 1;
+     */
+    name: string;
 
-  /**
-   * Default false: classes with any instances return FAILED_PRECONDITION,
-   * including instances with no frame observations. True atomically deletes the
-   * class, all its instances and all their observations on every topic.
-   *
-   * @generated from field: bool force = 2;
-   */
-  force: boolean;
-};
+    /**
+     * Default false: classes with any instances return FAILED_PRECONDITION,
+     * including instances with no frame observations. True atomically deletes the
+     * class, all its instances and all their observations on every topic.
+     *
+     * @generated from field: bool force = 2;
+     */
+    force: boolean;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.DeleteClassRequest.
  * Use `create(DeleteClassRequestSchema)` to create a new message.
  */
-export const DeleteClassRequestSchema: GenMessage<DeleteClassRequest> = /*@__PURE__*/
+export const DeleteClassRequestSchema: GenMessage<DeleteClassRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 10);
 
 /**
@@ -501,36 +550,38 @@ export const DeleteClassRequestSchema: GenMessage<DeleteClassRequest> = /*@__PUR
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.CreateInstanceRequest
  */
-export type CreateInstanceRequest = Message<"coscene.dataplatform.v1alpha3.services.CreateInstanceRequest"> & {
-  /**
-   * Parent record resource name.
-   *
-   * @generated from field: string parent = 1;
-   */
-  parent: string;
+export type CreateInstanceRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.CreateInstanceRequest"> & {
+    /**
+     * Parent record resource name.
+     *
+     * @generated from field: string parent = 1;
+     */
+    parent: string;
 
-  /**
-   * Instance to create. Class must already exist in the parent record.
-   * Name may be empty or must match parent and instance_id.
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.resources.Instance instance = 2;
-   */
-  instance?: Instance;
+    /**
+     * Instance to create. Class must already exist in the parent record.
+     * Name may be empty or must match parent and instance_id.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Instance instance = 2;
+     */
+    instance?: Instance;
 
-  /**
-   * Client-generated UUID, stable across draft propagation and persistence.
-   * Existing or previously deleted IDs return ALREADY_EXISTS; no upsert.
-   *
-   * @generated from field: string instance_id = 3;
-   */
-  instanceId: string;
-};
+    /**
+     * Client-generated UUID, stable across draft propagation and persistence.
+     * Existing or previously deleted IDs return ALREADY_EXISTS; no upsert.
+     *
+     * @generated from field: string instance_id = 3;
+     */
+    instanceId: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.CreateInstanceRequest.
  * Use `create(CreateInstanceRequestSchema)` to create a new message.
  */
-export const CreateInstanceRequestSchema: GenMessage<CreateInstanceRequest> = /*@__PURE__*/
+export const CreateInstanceRequestSchema: GenMessage<CreateInstanceRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 11);
 
 /**
@@ -538,29 +589,31 @@ export const CreateInstanceRequestSchema: GenMessage<CreateInstanceRequest> = /*
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.UpdateInstanceRequest
  */
-export type UpdateInstanceRequest = Message<"coscene.dataplatform.v1alpha3.services.UpdateInstanceRequest"> & {
-  /**
-   * Existing instance; name is required and identifies the update target; it cannot change.
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.resources.Instance instance = 1;
-   */
-  instance?: Instance;
+export type UpdateInstanceRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.UpdateInstanceRequest"> & {
+    /**
+     * Existing instance; name is required and identifies the update target; it cannot change.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Instance instance = 1;
+     */
+    instance?: Instance;
 
-  /**
-   * Nonempty mask of display_name and class; other paths are rejected.
-   * Listed fields are replaced, including empty display_name; unlisted fields stay.
-   * Changing class requires an existing class in the same record and preserves frames.
-   *
-   * @generated from field: google.protobuf.FieldMask update_mask = 2;
-   */
-  updateMask?: FieldMask;
-};
+    /**
+     * Nonempty mask of display_name and class; other paths are rejected.
+     * Listed fields are replaced, including empty display_name; unlisted fields stay.
+     * Changing class requires an existing class in the same record and preserves frames.
+     *
+     * @generated from field: google.protobuf.FieldMask update_mask = 2;
+     */
+    updateMask?: FieldMask;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.UpdateInstanceRequest.
  * Use `create(UpdateInstanceRequestSchema)` to create a new message.
  */
-export const UpdateInstanceRequestSchema: GenMessage<UpdateInstanceRequest> = /*@__PURE__*/
+export const UpdateInstanceRequestSchema: GenMessage<UpdateInstanceRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 12);
 
 /**
@@ -568,20 +621,22 @@ export const UpdateInstanceRequestSchema: GenMessage<UpdateInstanceRequest> = /*
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.DeleteInstanceRequest
  */
-export type DeleteInstanceRequest = Message<"coscene.dataplatform.v1alpha3.services.DeleteInstanceRequest"> & {
-  /**
-   * Existing instance resource name; missing resources return NOT_FOUND.
-   *
-   * @generated from field: string name = 1;
-   */
-  name: string;
-};
+export type DeleteInstanceRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.DeleteInstanceRequest"> & {
+    /**
+     * Existing instance resource name; missing resources return NOT_FOUND.
+     *
+     * @generated from field: string name = 1;
+     */
+    name: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.DeleteInstanceRequest.
  * Use `create(DeleteInstanceRequestSchema)` to create a new message.
  */
-export const DeleteInstanceRequestSchema: GenMessage<DeleteInstanceRequest> = /*@__PURE__*/
+export const DeleteInstanceRequestSchema: GenMessage<DeleteInstanceRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 13);
 
 /**
@@ -589,33 +644,35 @@ export const DeleteInstanceRequestSchema: GenMessage<DeleteInstanceRequest> = /*
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.SaveAnnotationRequest
  */
-export type SaveAnnotationRequest = Message<"coscene.dataplatform.v1alpha3.services.SaveAnnotationRequest"> & {
-  /**
-   * Record whose current annotations will be saved.
-   *
-   * @generated from field: string record = 1;
-   */
-  record: string;
+export type SaveAnnotationRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.SaveAnnotationRequest"> & {
+    /**
+     * Record whose current annotations will be saved.
+     *
+     * @generated from field: string record = 1;
+     */
+    record: string;
 
-  /**
-   * Complete snapshots of changed topic/frames; duplicate keys are rejected.
-   * All referenced instances must already exist in this record at save time;
-   * missing or deleted instances fail the entire save with NOT_FOUND.
-   * Every observation must have foreground geometry; empty geometry is rejected.
-   * Omit an instance from a snapshot to clear its observation on that frame.
-   * Omitted frames stay unchanged; empty annotations clears one frame.
-   * Empty frames is a no-op. All supplied frames are saved atomically.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.FrameSnapshot frames = 2;
-   */
-  frames: FrameSnapshot[];
-};
+    /**
+     * Complete snapshots of changed topic/frames; duplicate keys are rejected.
+     * All referenced instances must already exist in this record at save time;
+     * missing or deleted instances fail the entire save with NOT_FOUND.
+     * Every observation must have foreground geometry; empty geometry is rejected.
+     * Omit an instance from a snapshot to clear its observation on that frame.
+     * Omitted frames stay unchanged; empty annotations clears one frame.
+     * Empty frames is a no-op. All supplied frames are saved atomically.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.FrameSnapshot frames = 2;
+     */
+    frames: FrameSnapshot[];
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.SaveAnnotationRequest.
  * Use `create(SaveAnnotationRequestSchema)` to create a new message.
  */
-export const SaveAnnotationRequestSchema: GenMessage<SaveAnnotationRequest> = /*@__PURE__*/
+export const SaveAnnotationRequestSchema: GenMessage<SaveAnnotationRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 14);
 
 /**
@@ -623,27 +680,29 @@ export const SaveAnnotationRequestSchema: GenMessage<SaveAnnotationRequest> = /*
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest
  */
-export type PropagateAnnotationRequest = Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest"> & {
-  /**
-   * Record containing the source topic and seed instances.
-   *
-   * @generated from field: string record = 1;
-   */
-  record: string;
+export type PropagateAnnotationRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest"> & {
+    /**
+     * Record containing the source topic and seed instances.
+     *
+     * @generated from field: string record = 1;
+     */
+    record: string;
 
-  /**
-   * Seeds, inclusive end time and direction for the selected instances.
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation propagation = 2;
-   */
-  propagation?: PropagateAnnotationRequest_PropagateAnnotation;
-};
+    /**
+     * Seeds, inclusive end time and direction for the selected instances.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation propagation = 2;
+     */
+    propagation?: PropagateAnnotationRequest_PropagateAnnotation;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.
  * Use `create(PropagateAnnotationRequestSchema)` to create a new message.
  */
-export const PropagateAnnotationRequestSchema: GenMessage<PropagateAnnotationRequest> = /*@__PURE__*/
+export const PropagateAnnotationRequestSchema: GenMessage<PropagateAnnotationRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 15);
 
 /**
@@ -653,68 +712,70 @@ export const PropagateAnnotationRequestSchema: GenMessage<PropagateAnnotationReq
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation
  */
-export type PropagateAnnotationRequest_PropagateAnnotation = Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation"> & {
-  /**
-   * Nonempty topic identifying the video stream within the record.
-   *
-   * @generated from field: string topic = 1;
-   */
-  topic: string;
+export type PropagateAnnotationRequest_PropagateAnnotation =
+  Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation"> & {
+    /**
+     * Nonempty topic identifying the video stream within the record.
+     *
+     * @generated from field: string topic = 1;
+     */
+    topic: string;
 
-  /**
-   * Nonempty selected draft seeds, all with the same microsecond-aligned frame_time.
-   * It must equal a source message's MCAP log_time truncated to microseconds.
-   * Reject nonaligned input, missing frames, or same-topic microsecond collisions.
-   * The uniquely matched source frame is the seed frame.
-   * All seed geometry is interpreted on this request's topic, including masks.
-   * Each seed must contain a mask with foreground pixels or a nonempty collection
-   * of valid polygons; empty polygon points are rejected.
-   * Seeds may reference locally new instance IDs.
-   * Create draft classes/instances through CRUD before saving their frame results.
-   * Propagation itself does not create them; instances deleted during inference
-   * cause later frame saves referencing them to fail.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Frame seeds = 2;
-   */
-  seeds: Frame[];
+    /**
+     * Nonempty selected draft seeds, all with the same microsecond-aligned frame_time.
+     * It must equal a source message's MCAP log_time truncated to microseconds.
+     * Reject nonaligned input, missing frames, or same-topic microsecond collisions.
+     * The uniquely matched source frame is the seed frame.
+     * All seed geometry is interpreted on this request's topic, including masks.
+     * Each seed must contain a mask with foreground pixels or a nonempty collection
+     * of valid polygons; empty polygon points are rejected.
+     * Seeds may reference locally new instance IDs.
+     * Create draft classes/instances through CRUD before saving their frame results.
+     * Propagation itself does not create them; instances deleted during inference
+     * cause later frame saves referencing them to fail.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Frame seeds = 2;
+     */
+    seeds: Frame[];
 
-  /**
-   * Inclusive propagation endpoint; must be microsecond-aligned.
-   * FORWARD (also the default): later than the seed; seed < frame_time <= end_time,
-   * returned in increasing frame_time order.
-   * BACKWARD: earlier than the seed; end_time <= frame_time < seed,
-   * returned in decreasing frame_time order. The seed is excluded in both directions.
-   * Reject nonaligned input, equal endpoints or an endpoint on the wrong side.
-   * A range containing no source frames returns zero frames successfully.
-   *
-   * @generated from field: google.protobuf.Timestamp end_time = 3;
-   */
-  endTime?: Timestamp;
+    /**
+     * Inclusive propagation endpoint; must be microsecond-aligned.
+     * FORWARD (also the default): later than the seed; seed < frame_time <= end_time,
+     * returned in increasing frame_time order.
+     * BACKWARD: earlier than the seed; end_time <= frame_time < seed,
+     * returned in decreasing frame_time order. The seed is excluded in both directions.
+     * Reject nonaligned input, equal endpoints or an endpoint on the wrong side.
+     * A range containing no source frames returns zero frames successfully.
+     *
+     * @generated from field: google.protobuf.Timestamp end_time = 3;
+     */
+    endTime?: Timestamp;
 
-  /**
-   * Public model name, for example sam2.1-motion or sam3.1; validated by server.
-   * Internal interpolation models are not independently selectable.
-   * Model configuration controls preprocessing resolution. All output geometry
-   * uses original-image coordinates and mask dimensions from the source media.
-   *
-   * @generated from field: string model = 4;
-   */
-  model: string;
+    /**
+     * Public model name, for example sam2.1-motion or sam3.1; validated by server.
+     * Internal interpolation models are not independently selectable.
+     * Model configuration controls preprocessing resolution. All output geometry
+     * uses original-image coordinates and mask dimensions from the source media.
+     *
+     * @generated from field: string model = 4;
+     */
+    model: string;
 
-  /**
-   * Direction relative to the seed frame; unspecified defaults to FORWARD.
-   * Unknown values are rejected. Unsupported directions fail before ready.
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation.Direction direction = 5;
-   */
-  direction: PropagateAnnotationRequest_PropagateAnnotation_Direction;
-};
+    /**
+     * Direction relative to the seed frame; unspecified defaults to FORWARD.
+     * Unknown values are rejected. Unsupported directions fail before ready.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation.Direction direction = 5;
+     */
+    direction: PropagateAnnotationRequest_PropagateAnnotation_Direction;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation.
  * Use `create(PropagateAnnotationRequest_PropagateAnnotationSchema)` to create a new message.
  */
-export const PropagateAnnotationRequest_PropagateAnnotationSchema: GenMessage<PropagateAnnotationRequest_PropagateAnnotation> = /*@__PURE__*/
+export const PropagateAnnotationRequest_PropagateAnnotationSchema: GenMessage<PropagateAnnotationRequest_PropagateAnnotation> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 15, 0);
 
 /**
@@ -748,7 +809,8 @@ export enum PropagateAnnotationRequest_PropagateAnnotation_Direction {
 /**
  * Describes the enum coscene.dataplatform.v1alpha3.services.PropagateAnnotationRequest.PropagateAnnotation.Direction.
  */
-export const PropagateAnnotationRequest_PropagateAnnotation_DirectionSchema: GenEnum<PropagateAnnotationRequest_PropagateAnnotation_Direction> = /*@__PURE__*/
+export const PropagateAnnotationRequest_PropagateAnnotation_DirectionSchema: GenEnum<PropagateAnnotationRequest_PropagateAnnotation_Direction> =
+  /*@__PURE__*/
   enumDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 15, 0, 0);
 
 /**
@@ -758,55 +820,62 @@ export const PropagateAnnotationRequest_PropagateAnnotation_DirectionSchema: Gen
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse
  */
-export type PropagateAnnotationResponse = Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse"> & {
-  /**
-   * Exactly one event; no events follow done or error.
-   *
-   * @generated from oneof coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.event
-   */
-  event: {
+export type PropagateAnnotationResponse =
+  Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse"> & {
     /**
-     * Media and inference workers are ready; processed_frames is zero.
+     * Exactly one event; no events follow done or error.
      *
-     * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress ready = 1;
+     * @generated from oneof coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.event
      */
-    value: PropagateAnnotationResponse_PropagationProgress;
-    case: "ready";
-  } | {
-    /**
-     * One complete result for the selected instances on a source frame.
-     * Every output frame is emitted, even with no observations, excluding the seed.
-     * Results follow strictly increasing frame_time for FORWARD (the default),
-     * or strictly decreasing frame_time for BACKWARD.
-     *
-     * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationFrame frame = 2;
-     */
-    value: PropagateAnnotationResponse_PropagationFrame;
-    case: "frame";
-  } | {
-    /**
-     * Successful completion, including an empty range with no output frames.
-     *
-     * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress done = 3;
-     */
-    value: PropagateAnnotationResponse_PropagationProgress;
-    case: "done";
-  } | {
-    /**
-     * Application failure; retain complete frame events already received.
-     *
-     * @generated from field: google.rpc.Status error = 4;
-     */
-    value: Status;
-    case: "error";
-  } | { case: undefined; value?: undefined };
-};
+    event:
+      | {
+          /**
+           * Media and inference workers are ready; processed_frames is zero.
+           *
+           * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress ready = 1;
+           */
+          value: PropagateAnnotationResponse_PropagationProgress;
+          case: "ready";
+        }
+      | {
+          /**
+           * One complete result for the selected instances on a source frame.
+           * Every output frame is emitted, even with no observations, excluding the seed.
+           * Results follow strictly increasing frame_time for FORWARD (the default),
+           * or strictly decreasing frame_time for BACKWARD.
+           *
+           * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationFrame frame = 2;
+           */
+          value: PropagateAnnotationResponse_PropagationFrame;
+          case: "frame";
+        }
+      | {
+          /**
+           * Successful completion, including an empty range with no output frames.
+           *
+           * @generated from field: coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress done = 3;
+           */
+          value: PropagateAnnotationResponse_PropagationProgress;
+          case: "done";
+        }
+      | {
+          /**
+           * Application failure; retain complete frame events already received.
+           *
+           * @generated from field: google.rpc.Status error = 4;
+           */
+          value: Status;
+          case: "error";
+        }
+      | { case: undefined; value?: undefined };
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.
  * Use `create(PropagateAnnotationResponseSchema)` to create a new message.
  */
-export const PropagateAnnotationResponseSchema: GenMessage<PropagateAnnotationResponse> = /*@__PURE__*/
+export const PropagateAnnotationResponseSchema: GenMessage<PropagateAnnotationResponse> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 16);
 
 /**
@@ -814,27 +883,29 @@ export const PropagateAnnotationResponseSchema: GenMessage<PropagateAnnotationRe
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress
  */
-export type PropagateAnnotationResponse_PropagationProgress = Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress"> & {
-  /**
-   * Number of complete output frames delivered so far.
-   *
-   * @generated from field: int64 processed_frames = 1;
-   */
-  processedFrames: bigint;
+export type PropagateAnnotationResponse_PropagationProgress =
+  Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress"> & {
+    /**
+     * Number of complete output frames delivered so far.
+     *
+     * @generated from field: int64 processed_frames = 1;
+     */
+    processedFrames: bigint;
 
-  /**
-   * Number of output frames expected, excluding the seed frame.
-   *
-   * @generated from field: int64 total_frames = 2;
-   */
-  totalFrames: bigint;
-};
+    /**
+     * Number of output frames expected, excluding the seed frame.
+     *
+     * @generated from field: int64 total_frames = 2;
+     */
+    totalFrames: bigint;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationProgress.
  * Use `create(PropagateAnnotationResponse_PropagationProgressSchema)` to create a new message.
  */
-export const PropagateAnnotationResponse_PropagationProgressSchema: GenMessage<PropagateAnnotationResponse_PropagationProgress> = /*@__PURE__*/
+export const PropagateAnnotationResponse_PropagationProgressSchema: GenMessage<PropagateAnnotationResponse_PropagationProgress> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 16, 0);
 
 /**
@@ -843,33 +914,35 @@ export const PropagateAnnotationResponse_PropagationProgressSchema: GenMessage<P
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationFrame
  */
-export type PropagateAnnotationResponse_PropagationFrame = Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationFrame"> & {
-  /**
-   * Source MCAP log_time truncated (never rounded) to microseconds.
-   * Uniquely identifies a frame on the request topic; present even for empty results.
-   *
-   * @generated from field: google.protobuf.Timestamp frame_time = 1;
-   */
-  frameTime?: Timestamp;
+export type PropagateAnnotationResponse_PropagationFrame =
+  Message<"coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationFrame"> & {
+    /**
+     * Source MCAP log_time truncated (never rounded) to microseconds.
+     * Uniquely identifies a frame on the request topic; present even for empty results.
+     *
+     * @generated from field: google.protobuf.Timestamp frame_time = 1;
+     */
+    frameTime?: Timestamp;
 
-  /**
-   * At most one observation per requested seed instance, all matching this frame_time.
-   * Only instances with foreground geometry are included; all-background masks
-   * and empty polygons are omitted. Unknown or duplicate instances are rejected.
-   * Replace this frame's draft observations for ALL requested seed instances:
-   * omitted selected instances clear old observations; unselected ones stay.
-   * Emit an empty list when no selected instance has foreground geometry.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Frame annotations = 2;
-   */
-  annotations: Frame[];
-};
+    /**
+     * At most one observation per requested seed instance, all matching this frame_time.
+     * Only instances with foreground geometry are included; all-background masks
+     * and empty polygons are omitted. Unknown or duplicate instances are rejected.
+     * Replace this frame's draft observations for ALL requested seed instances:
+     * omitted selected instances clear old observations; unselected ones stay.
+     * Emit an empty list when no selected instance has foreground geometry.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.resources.Frame annotations = 2;
+     */
+    annotations: Frame[];
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.PropagateAnnotationResponse.PropagationFrame.
  * Use `create(PropagateAnnotationResponse_PropagationFrameSchema)` to create a new message.
  */
-export const PropagateAnnotationResponse_PropagationFrameSchema: GenMessage<PropagateAnnotationResponse_PropagationFrame> = /*@__PURE__*/
+export const PropagateAnnotationResponse_PropagationFrameSchema: GenMessage<PropagateAnnotationResponse_PropagationFrame> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 16, 1);
 
 /**
@@ -877,64 +950,66 @@ export const PropagateAnnotationResponse_PropagationFrameSchema: GenMessage<Prop
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.SegmentFrameRequest
  */
-export type SegmentFrameRequest = Message<"coscene.dataplatform.v1alpha3.services.SegmentFrameRequest"> & {
-  /**
-   * Record containing the topic; segmentation requires the same permission as saves.
-   *
-   * @generated from field: string record = 1;
-   */
-  record: string;
+export type SegmentFrameRequest =
+  Message<"coscene.dataplatform.v1alpha3.services.SegmentFrameRequest"> & {
+    /**
+     * Record containing the topic; segmentation requires the same permission as saves.
+     *
+     * @generated from field: string record = 1;
+     */
+    record: string;
 
-  /**
-   * Nonempty topic of the displayed frame.
-   *
-   * @generated from field: string topic = 2;
-   */
-  topic: string;
+    /**
+     * Nonempty topic of the displayed frame.
+     *
+     * @generated from field: string topic = 2;
+     */
+    topic: string;
 
-  /**
-   * Source MCAP log_time of the displayed frame, truncated to microseconds.
-   * Identifies the frame the image came from; it is not used to read media.
-   * Reject non-microsecond-aligned input.
-   *
-   * @generated from field: google.protobuf.Timestamp frame_time = 3;
-   */
-  frameTime?: Timestamp;
+    /**
+     * Source MCAP log_time of the displayed frame, truncated to microseconds.
+     * Identifies the frame the image came from; it is not used to read media.
+     * Reject non-microsecond-aligned input.
+     *
+     * @generated from field: google.protobuf.Timestamp frame_time = 3;
+     */
+    frameTime?: Timestamp;
 
-  /**
-   * The displayed frame encoded as JPEG or PNG at the source frame's original
-   * resolution, at most 8 MiB. Point coordinates and the returned mask use its
-   * pixel grid. A downscaled image yields a mask that cannot be saved for the frame.
-   * At most 40 million pixels. Used for this call only and never stored.
-   *
-   * @generated from field: bytes image = 4;
-   */
-  image: Uint8Array;
+    /**
+     * The displayed frame encoded as JPEG or PNG at the source frame's original
+     * resolution, at most 8 MiB. Point coordinates and the returned mask use its
+     * pixel grid. A downscaled image yields a mask that cannot be saved for the frame.
+     * At most 40 million pixels. Used for this call only and never stored.
+     *
+     * @generated from field: bytes image = 4;
+     */
+    image: Uint8Array;
 
-  /**
-   * Point prompts for one object, 1 to 64 points, at least one positive.
-   * Coordinates are original-image pixels within [0, width] and [0, height].
-   * The single best mask is returned: one point is ambiguous, so the best of the
-   * model's candidates is chosen; more points select one mask directly.
-   *
-   * @generated from field: repeated coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.PromptPoint points = 5;
-   */
-  points: SegmentFrameRequest_PromptPoint[];
+    /**
+     * Point prompts for one object, 1 to 64 points, at least one positive.
+     * Coordinates are original-image pixels within [0, width] and [0, height].
+     * The single best mask is returned: one point is ambiguous, so the best of the
+     * model's candidates is chosen; more points select one mask directly.
+     *
+     * @generated from field: repeated coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.PromptPoint points = 5;
+     */
+    points: SegmentFrameRequest_PromptPoint[];
 
-  /**
-   * Public model name, for example sam2.1-motion or sam3.1; validated by server.
-   * Empty selects sam2.1-motion.
-   *
-   * @generated from field: string model = 6;
-   */
-  model: string;
-};
+    /**
+     * Public model name, for example sam2.1-motion or sam3.1; validated by server.
+     * Empty selects sam2.1-motion.
+     *
+     * @generated from field: string model = 6;
+     */
+    model: string;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.
  * Use `create(SegmentFrameRequestSchema)` to create a new message.
  */
-export const SegmentFrameRequestSchema: GenMessage<SegmentFrameRequest> = /*@__PURE__*/
+export const SegmentFrameRequestSchema: GenMessage<SegmentFrameRequest> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 17);
 
 /**
@@ -942,34 +1017,36 @@ export const SegmentFrameRequestSchema: GenMessage<SegmentFrameRequest> = /*@__P
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.PromptPoint
  */
-export type SegmentFrameRequest_PromptPoint = Message<"coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.PromptPoint"> & {
-  /**
-   * Finite horizontal coordinate in [0, image width].
-   *
-   * @generated from field: double x = 1;
-   */
-  x: number;
+export type SegmentFrameRequest_PromptPoint =
+  Message<"coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.PromptPoint"> & {
+    /**
+     * Finite horizontal coordinate in [0, image width].
+     *
+     * @generated from field: double x = 1;
+     */
+    x: number;
 
-  /**
-   * Finite vertical coordinate in [0, image height].
-   *
-   * @generated from field: double y = 2;
-   */
-  y: number;
+    /**
+     * Finite vertical coordinate in [0, image height].
+     *
+     * @generated from field: double y = 2;
+     */
+    y: number;
 
-  /**
-   * True for a background point that excludes its region; false for foreground.
-   *
-   * @generated from field: bool negative = 3;
-   */
-  negative: boolean;
-};
+    /**
+     * True for a background point that excludes its region; false for foreground.
+     *
+     * @generated from field: bool negative = 3;
+     */
+    negative: boolean;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.SegmentFrameRequest.PromptPoint.
  * Use `create(SegmentFrameRequest_PromptPointSchema)` to create a new message.
  */
-export const SegmentFrameRequest_PromptPointSchema: GenMessage<SegmentFrameRequest_PromptPoint> = /*@__PURE__*/
+export const SegmentFrameRequest_PromptPointSchema: GenMessage<SegmentFrameRequest_PromptPoint> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 17, 0);
 
 /**
@@ -977,42 +1054,44 @@ export const SegmentFrameRequest_PromptPointSchema: GenMessage<SegmentFrameReque
  *
  * @generated from message coscene.dataplatform.v1alpha3.services.SegmentFrameResponse
  */
-export type SegmentFrameResponse = Message<"coscene.dataplatform.v1alpha3.services.SegmentFrameResponse"> & {
-  /**
-   * Foreground of the object in the uploaded image's resolution. Unset when the
-   * prompts select no foreground pixel; the client keeps its previous result.
-   *
-   * @generated from field: coscene.dataplatform.v1alpha3.resources.Mask mask = 1;
-   */
-  mask?: Mask;
+export type SegmentFrameResponse =
+  Message<"coscene.dataplatform.v1alpha3.services.SegmentFrameResponse"> & {
+    /**
+     * Foreground of the object in the uploaded image's resolution. Unset when the
+     * prompts select no foreground pixel; the client keeps its previous result.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Mask mask = 1;
+     */
+    mask?: Mask;
 
-  /**
-   * Model confidence for the returned mask, in [0, 1]; zero when mask is unset.
-   *
-   * @generated from field: float score = 2;
-   */
-  score: number;
+    /**
+     * Model confidence for the returned mask, in [0, 1]; zero when mask is unset.
+     *
+     * @generated from field: float score = 2;
+     */
+    score: number;
 
-  /**
-   * Decoded width of the uploaded image in pixels.
-   *
-   * @generated from field: int32 width = 3;
-   */
-  width: number;
+    /**
+     * Decoded width of the uploaded image in pixels.
+     *
+     * @generated from field: int32 width = 3;
+     */
+    width: number;
 
-  /**
-   * Decoded height of the uploaded image in pixels.
-   *
-   * @generated from field: int32 height = 4;
-   */
-  height: number;
-};
+    /**
+     * Decoded height of the uploaded image in pixels.
+     *
+     * @generated from field: int32 height = 4;
+     */
+    height: number;
+  };
 
 /**
  * Describes the message coscene.dataplatform.v1alpha3.services.SegmentFrameResponse.
  * Use `create(SegmentFrameResponseSchema)` to create a new message.
  */
-export const SegmentFrameResponseSchema: GenMessage<SegmentFrameResponse> = /*@__PURE__*/
+export const SegmentFrameResponseSchema: GenMessage<SegmentFrameResponse> =
+  /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 18);
 
 /**
@@ -1037,7 +1116,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof ListClassesRequestSchema;
     output: typeof ListClassesResponseSchema;
-  },
+  };
   /**
    * Create a record-scoped class, including an empty placeholder.
    *
@@ -1047,7 +1126,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof CreateClassRequestSchema;
     output: typeof ClassSchema;
-  },
+  };
   /**
    * Update mutable class fields; does not create a missing resource.
    *
@@ -1057,7 +1136,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof UpdateClassRequestSchema;
     output: typeof ClassSchema;
-  },
+  };
   /**
    * Delete a class. With instances, reject unless force is true; then atomically
    * delete the class, all its instances and their observations across all topics.
@@ -1068,7 +1147,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof DeleteClassRequestSchema;
     output: typeof EmptySchema;
-  },
+  };
   /**
    * Read current tracks, including empty instances.
    *
@@ -1078,7 +1157,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof ListInstancesRequestSchema;
     output: typeof ListInstancesResponseSchema;
-  },
+  };
   /**
    * Create a record-scoped instance, including an empty placeholder.
    *
@@ -1088,7 +1167,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof CreateInstanceRequestSchema;
     output: typeof InstanceSchema;
-  },
+  };
   /**
    * Update mutable instance fields; does not create a missing resource.
    *
@@ -1098,7 +1177,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof UpdateInstanceRequestSchema;
     output: typeof InstanceSchema;
-  },
+  };
   /**
    * Atomically delete an instance and its observations across all topics.
    *
@@ -1108,7 +1187,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof DeleteInstanceRequestSchema;
     output: typeof EmptySchema;
-  },
+  };
   /**
    * Read lightweight timeline intervals across a topic without downloading geometry.
    *
@@ -1118,7 +1197,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof ListTimelineRangesRequestSchema;
     output: typeof ListTimelineRangesResponseSchema;
-  },
+  };
   /**
    * Fetch a bounded window by microsecond frame_time, optionally restricted to selected tracks.
    *
@@ -1128,7 +1207,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof ListFramesRequestSchema;
     output: typeof ListFramesResponseSchema;
-  },
+  };
   /**
    * Atomically replace supplied frames; does not create or modify classes/instances.
    * Saves to a record are serialized; returns only after persistence.
@@ -1142,7 +1221,7 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof SaveAnnotationRequestSchema;
     output: typeof EmptySchema;
-  },
+  };
   /**
    * Propagate draft seeds online; returned frames never save annotation state.
    * The server resolves media, prepares caches and allocates inference capacity.
@@ -1156,7 +1235,7 @@ export const AnnotationService: GenService<{
     methodKind: "server_streaming";
     input: typeof PropagateAnnotationRequestSchema;
     output: typeof PropagateAnnotationResponseSchema;
-  },
+  };
   /**
    * Segment one object on one displayed frame from point prompts (quick annotation).
    * Returns draft geometry only; never saves annotation state.
@@ -1177,7 +1256,5 @@ export const AnnotationService: GenService<{
     methodKind: "unary";
     input: typeof SegmentFrameRequestSchema;
     output: typeof SegmentFrameResponseSchema;
-  },
-}> = /*@__PURE__*/
-  serviceDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 0);
-
+  };
+}> = /*@__PURE__*/ serviceDesc(file_coscene_dataplatform_v1alpha3_services_annotation, 0);

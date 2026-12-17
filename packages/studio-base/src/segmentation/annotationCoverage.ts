@@ -97,15 +97,18 @@ export function annotationCoverage(
     }
     mark(micros, micros);
   }
-  const video = index.videoById.get(videoId);
-  // Without a frame rate, two bar cells are the widest gap still taken as one stretch.
-  const framePeriodMicros = BigInt(
-    Math.round(video && video.fps > 0 ? 1e6 / video.fps : (durationMicros / CELLS) * 2),
+  const listedFrames = index.framesByVideo.get(videoId) ?? [];
+  const framePeriodMicros = framePeriodOf(
+    index.videoById.get(videoId)?.fps ?? 0,
+    listedFrames,
+    durationMicros,
   );
   const segments = segmentSpans(
-    trimDeleted(spans, index.framesByVideo.get(videoId) ?? [], (frame) =>
-      summaryHasGeometry(document.annotationSummaries[frameInstanceKey(frame.id, instanceId)]),
-    ),
+    merged
+      ? trimDeleted(spans, listedFrames, (frame) =>
+          summaryHasGeometry(document.annotationSummaries[frameInstanceKey(frame.id, instanceId)]),
+        )
+      : spans,
     framePeriodMicros,
   );
   const runs: AnnotationCoverage["runs"] = [];
@@ -126,23 +129,52 @@ export function annotationCoverage(
   };
 }
 
-const byStart = (a: TimelineSpan, b: TimelineSpan) =>
-  a.fromMicros < b.fromMicros ? -1 : a.fromMicros > b.fromMicros ? 1 : 0;
+/**
+ * The camera's frame interval: from its frame rate when the video has one (the live document has
+ * none), else the median gap between the frames listed so far, else two bar cells. Zero when none
+ * of them is known.
+ */
+function framePeriodOf(
+  fps: number,
+  frames: readonly SegmentationFrame[],
+  durationMicros: number,
+): bigint {
+  if (fps > 0) {
+    return BigInt(Math.round(1e6 / fps));
+  }
+  const times = frames.map((frame) => truncateToMicros(frame.logTimeNs)).sort(compareMicros);
+  const gaps: bigint[] = [];
+  for (let i = 1; i < times.length; i++) {
+    const gap = times[i]! - times[i - 1]!;
+    if (gap > 0n) {
+      gaps.push(gap);
+    }
+  }
+  if (gaps.length > 0) {
+    return gaps.sort(compareMicros)[Math.floor(gaps.length / 2)]!;
+  }
+  return BigInt(Math.round((durationMicros / CELLS) * 2));
+}
+
+const compareMicros = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
+
+const byStart = (a: TimelineSpan, b: TimelineSpan) => compareMicros(a.fromMicros, b.fromMicros);
 
 /**
  * Joins spans whose frames follow each other: a gap of up to one and a half frame intervals is no
  * missing frame. (A shown bar cell is no measure: it is wider than a frame on a long recording
- * and narrower on a short one.)
+ * and narrower on a short one.) With no known frame interval (zero) nothing tells frames apart, so
+ * everything is one stretch.
  */
 export function segmentSpans(
   spans: readonly TimelineSpan[],
   framePeriodMicros: bigint,
 ): TimelineSpan[] {
-  const maxGap = (framePeriodMicros * 3n) / 2n;
+  const maxGap = framePeriodMicros > 0n ? (framePeriodMicros * 3n) / 2n : undefined;
   const segments: TimelineSpan[] = [];
   for (const span of [...spans].sort(byStart)) {
     const last = segments.at(-1);
-    if (last && span.fromMicros - last.toMicros <= maxGap) {
+    if (last && (maxGap == undefined || span.fromMicros - last.toMicros <= maxGap)) {
       if (span.toMicros > last.toMicros) {
         last.toMicros = span.toMicros;
       }
@@ -165,21 +197,33 @@ function trimDeleted(
 ): TimelineSpan[] {
   const listed = frames
     .map((frame) => ({ micros: truncateToMicros(frame.logTimeNs), alive: hasGeometry(frame) }))
-    .sort((a, b) => (a.micros < b.micros ? -1 : a.micros > b.micros ? 1 : 0));
+    .sort((a, b) => compareMicros(a.micros, b.micros));
   const deleted = new Set(listed.filter((frame) => !frame.alive).map((frame) => frame.micros));
   const alive = listed.filter((frame) => frame.alive).map((frame) => frame.micros);
-  return spans.map((span) => {
+  const first = listed[0]?.micros;
+  const last = listed.at(-1)?.micros;
+  return spans.flatMap((span) => {
     if (span.fromMicros === span.toMicros) {
-      return span;
+      return [span];
     }
     const { fromMicros, toMicros } = span;
+    // Inside the listed frames, where every frame is known, none left means the span is gone.
+    if (
+      first != undefined &&
+      last != undefined &&
+      first <= fromMicros &&
+      toMicros <= last &&
+      !alive.some((micros) => micros >= fromMicros && micros <= toMicros)
+    ) {
+      return [];
+    }
     const from = deleted.has(fromMicros)
       ? (alive.find((micros) => micros > fromMicros && micros <= toMicros) ?? fromMicros)
       : fromMicros;
     const to = deleted.has(toMicros)
       ? (alive.filter((micros) => micros < toMicros && micros >= from).at(-1) ?? toMicros)
       : toMicros;
-    return { fromMicros: from, toMicros: to };
+    return [{ fromMicros: from, toMicros: to }];
   });
 }
 
@@ -245,8 +289,8 @@ export type AnnotationJump = "previous" | "next";
 /**
  * The log time to seek to for a jump to the start or end of the stretch before or after the
  * clock; undefined when there is none that way. The camera may show a frame a little before the
- * clock (cameras differ in rate): then that frame is where the user is, or "previous" would
- * return to the edge already on screen.
+ * clock (cameras differ in rate): for "previous" that frame is where the user is, or it would
+ * return to the edge already on screen. "Next" goes by the clock.
  */
 export function annotationJumpTarget(
   { segments, framePeriodMicros }: AnnotationCoverage,
@@ -258,7 +302,7 @@ export function annotationJumpTarget(
     return undefined;
   }
   let at = truncateToMicros(clockNs);
-  if (shownNs != undefined) {
+  if (jump === "previous" && shownNs != undefined) {
     const shown = truncateToMicros(shownNs);
     if (shown <= at && at - shown <= framePeriodMicros * 2n) {
       at = shown;

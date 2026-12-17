@@ -497,7 +497,7 @@ export default function PlaybackControls(props: {
           ev.shiftKey ||
           (ev.target instanceof HTMLElement &&
             ev.target.closest(
-              "[role=menu], [role=listbox], [role=tablist], [role=tree], [role=grid], [role=dialog]",
+              "[role=menu], [role=listbox], [role=tablist], [role=grid], [role=dialog]",
             ))
         ) {
           return false;
