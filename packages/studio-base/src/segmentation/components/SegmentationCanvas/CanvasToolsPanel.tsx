@@ -19,8 +19,8 @@ import { makeStyles } from "tss-react/mui";
 
 import { ShortcutKeys } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
 
-import { FAB_SIZE, floatingSurface } from "./ResetViewButton";
 import { SEGMENTATION_SHORTCUTS } from "../../shortcuts";
+import { FAB_SIZE, FLOATING_EDGE, floatingSurface } from "../floatingLayout";
 
 const useStyles = makeStyles()((theme) => ({
   toolsPanel: {
@@ -89,8 +89,8 @@ const useStyles = makeStyles()((theme) => ({
   },
   toolsFab: {
     position: "absolute",
-    right: theme.spacing(1.5),
-    bottom: theme.spacing(1.5),
+    right: FLOATING_EDGE,
+    bottom: FLOATING_EDGE,
     zIndex: 6,
     width: FAB_SIZE,
     height: FAB_SIZE,

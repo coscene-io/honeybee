@@ -16,13 +16,10 @@ import type { MaskOverlayControls } from "../imageSource";
 import type { LiveSegmentationService } from "../liveService";
 import type { SegmentationRuntime, DecodedSegmentationFrame } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
-import {
-  ResetViewButton,
-  WORKBENCH_CONTAINER,
-  type NavigationLock,
-} from "./SegmentationCanvas/ResetViewButton";
+import { ResetViewButton, type NavigationLock } from "./SegmentationCanvas/ResetViewButton";
 import { SegmentationCanvas } from "./SegmentationCanvas/SegmentationCanvas";
 import { WorkflowControls } from "./WorkflowControls";
+import { WORKBENCH_CONTAINER } from "./floatingLayout";
 
 const useStyles = makeStyles()((theme) => ({
   // An overlay on the Image panel: the panel owns the pixels, so nothing here is opaque.

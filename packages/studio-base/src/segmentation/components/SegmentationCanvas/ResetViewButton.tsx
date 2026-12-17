@@ -6,60 +6,51 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Button, Tooltip } from "@mui/material";
-import type { Theme } from "@mui/material";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import { ShortcutHint } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
 
 import { SEGMENTATION_SHORTCUTS } from "../../shortcuts";
-import { QUEUE_PANEL_WIDTH } from "../WorkflowControls";
+import {
+  FAB_SIZE,
+  FLOATING_EDGE,
+  FLOATING_GAP,
+  QUEUE_PANEL_WIDTH,
+  RESET_VIEW_MAX_WIDTH,
+  WORKBENCH_CONTAINER,
+  floatingSurface,
+} from "../floatingLayout";
 
-/** Side of the square view tools toggle, in px. */
-export const FAB_SIZE = 40;
-
-/** Container name of the workbench root, which the button's placement queries. */
-export const WORKBENCH_CONTAINER = "segmentation-workbench";
-
-/** Room the button needs beside what holds the corner, in px: its width plus margins. */
-const BUTTON_ROOM = 120;
-
-/** The paper card look shared by the floating buttons at the canvas's bottom right. */
-export function floatingSurface(theme: Theme): Record<string, unknown> {
-  return {
-    color: theme.palette.text.primary,
-    backgroundColor: theme.palette.background.paper,
-    border: `1px solid ${theme.palette.divider}`,
-    borderRadius: 8,
-    boxShadow: theme.shadows[4],
-    // The hover tint is translucent: lay it over the paper, or the card turns see-through.
-    "&:hover": {
-      backgroundColor: theme.palette.background.paper,
-      backgroundImage: `linear-gradient(${theme.palette.action.hover}, ${theme.palette.action.hover})`,
-    },
-  };
-}
+/** Narrowest canvas with room for the button left of the view tools toggle. */
+const ROOM_BESIDE_TOOLBOX =
+  FLOATING_EDGE + FAB_SIZE + FLOATING_GAP + RESET_VIEW_MAX_WIDTH + FLOATING_EDGE;
+/** Narrowest canvas with room for the button left of the submit queue panel. */
+const ROOM_BESIDE_QUEUE = QUEUE_PANEL_WIDTH + FLOATING_GAP + RESET_VIEW_MAX_WIDTH + FLOATING_EDGE;
 
 const useStyles = makeStyles()((theme) => ({
-  place: { position: "absolute", bottom: theme.spacing(1.5), zIndex: 6 },
+  place: { position: "absolute", bottom: FLOATING_EDGE, zIndex: 6 },
   // Just left of the view tools toggle, on the same baseline.
   // Too narrow a canvas hides it rather than clip it; Fit in the view tools and F remain.
   besideToolbox: {
-    right: `calc(${theme.spacing(1.5)} + ${FAB_SIZE}px + ${theme.spacing(1)})`,
-    [`@container ${WORKBENCH_CONTAINER} (max-width: ${FAB_SIZE + 2 * 12 + BUTTON_ROOM}px)`]: {
+    right: FLOATING_EDGE + FAB_SIZE + FLOATING_GAP,
+    [`@container ${WORKBENCH_CONTAINER} (max-width: ${ROOM_BESIDE_TOOLBOX}px)`]: {
       display: "none",
     },
   },
   // The queue panel covers the toggle: stay just left of the panel, while there is room.
   besideQueue: {
-    right: `calc(min(${QUEUE_PANEL_WIDTH}px, 100%) + ${theme.spacing(1.5)})`,
-    [`@container ${WORKBENCH_CONTAINER} (max-width: ${QUEUE_PANEL_WIDTH + BUTTON_ROOM}px)`]: {
+    right: `calc(min(${QUEUE_PANEL_WIDTH}px, 100%) + ${FLOATING_GAP}px)`,
+    [`@container ${WORKBENCH_CONTAINER} (max-width: ${ROOM_BESIDE_QUEUE}px)`]: {
       display: "none",
     },
   },
+  // A longer translation is cut rather than outgrow the room the placement reserves.
+  label: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" },
   button: {
     "&&": {
       height: FAB_SIZE,
+      maxWidth: RESET_VIEW_MAX_WIDTH,
       paddingInline: theme.spacing(1.5),
       textTransform: "none",
       whiteSpace: "nowrap",
@@ -117,7 +108,7 @@ export function ResetViewButton({
           data-tool="reset-view"
           onClick={onReset}
         >
-          {t("resetView")}
+          <span className={classes.label}>{t("resetView")}</span>
         </Button>
       </span>
     </Tooltip>

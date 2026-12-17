@@ -37,6 +37,7 @@ import { useSegmentationHost } from "../segmentationHostContext";
 import { submissionProgress } from "../submissionQueue";
 import type { SegmentationStore, SubmissionBatch } from "../types";
 import { OperationList, OperationScope } from "./OperationScope";
+import { QUEUE_PANEL_WIDTH } from "./floatingLayout";
 
 const statusKeys = {
   queued: "batchQueued",
@@ -51,9 +52,6 @@ const statusColors: Record<SubmissionBatch["status"], "default" | "info" | "succ
   succeeded: "success",
   failed: "error",
 };
-
-/** Width of the submit queue side panel over the canvas, in px; it never exceeds the canvas. */
-export const QUEUE_PANEL_WIDTH = 340;
 
 const useStyles = makeStyles()((theme) => ({
   submission: { display: "flex", flexDirection: "column", gap: theme.spacing(1) },
