@@ -1047,6 +1047,7 @@ export function ThreeDeeRender(props: {
         reset: () => {
           renderer.resetView();
         },
+        hasModifiedView: () => renderer.canResetView(),
         zoom: (ratio, clientX, clientY) => {
           const rect = canvas.getBoundingClientRect();
           renderer.zoomImageViewAt(ratio, clientX - rect.left, clientY - rect.top);

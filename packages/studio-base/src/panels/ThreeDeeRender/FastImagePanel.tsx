@@ -3173,6 +3173,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           viewportRef.current?.resetView();
           segmentation.notifyFrame();
         },
+        hasModifiedView: () => viewportRef.current?.hasModifiedView() ?? false,
         zoom: (ratio, clientX, clientY) => {
           const canvas = viewportRef.current?.getCanvasElement();
           if (!canvas) {

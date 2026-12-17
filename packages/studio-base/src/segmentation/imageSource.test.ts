@@ -43,6 +43,7 @@ const sources = (): SegmentationRendererSources => ({
   image: () => undefined,
   viewControls: {
     reset: jest.fn(),
+    hasModifiedView: () => false,
     zoom: jest.fn(),
     panBy: jest.fn(),
     wheel: jest.fn(),

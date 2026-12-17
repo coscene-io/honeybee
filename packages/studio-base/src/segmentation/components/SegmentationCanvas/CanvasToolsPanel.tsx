@@ -12,7 +12,7 @@ import FitScreenIcon from "@mui/icons-material/FitScreen";
 import KeyboardIcon from "@mui/icons-material/Keyboard";
 import PanToolIcon from "@mui/icons-material/PanTool";
 import RemoveIcon from "@mui/icons-material/Remove";
-import { Button, Divider, IconButton, Typography } from "@mui/material";
+import { Button, Divider, IconButton, Tooltip, Typography } from "@mui/material";
 import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -100,6 +100,28 @@ const useStyles = makeStyles()((theme) => ({
     boxShadow: theme.shadows[4],
     "&:hover": { backgroundColor: theme.palette.action.hover },
   },
+  // Left of the tools toggle: the Image panel's own reset button lies under the editor overlay.
+  resetView: {
+    position: "absolute",
+    right: theme.spacing(7.5),
+    bottom: theme.spacing(1.5),
+    zIndex: 6,
+  },
+  resetViewButton: {
+    "&&": {
+      height: 40,
+      paddingInline: theme.spacing(1.5),
+      color: theme.palette.text.primary,
+      backgroundColor: theme.palette.background.paper,
+      border: `1px solid ${theme.palette.divider}`,
+      borderRadius: 8,
+      boxShadow: theme.shadows[4],
+      textTransform: "none",
+      whiteSpace: "nowrap",
+      "&:hover": { backgroundColor: theme.palette.action.hover },
+      "&.Mui-disabled": { color: theme.palette.text.disabled },
+    },
+  },
 }));
 
 export type ToolsActions = {
@@ -125,6 +147,10 @@ export type ToolsPanelProps = {
   width: number;
   height: number;
   navigationLocked: boolean;
+  /** Why navigation is locked, shown on the reset view button; undefined when unlocked. */
+  navigationLockReason?: string;
+  /** The Image panel's view is zoomed or panned away from its fit. */
+  viewModified: boolean;
   hasFocus: boolean;
   panTool: boolean;
   opacity: number;
@@ -157,6 +183,31 @@ function ToolsFab({ open, actions }: Pick<ToolsPanelProps, "open" | "actions">):
         <circle cx="8" cy="17" r="2" />
       </svg>
     </IconButton>
+  );
+}
+
+/** One-click way back to the fitted view, shown only while the view is zoomed or panned. */
+function ResetViewButton({
+  navigationLockReason,
+  actions,
+}: Pick<ToolsPanelProps, "navigationLockReason" | "actions">): React.JSX.Element {
+  const { classes } = useStyles();
+  const { t } = useTranslation("segmentation");
+  const locked = navigationLockReason != undefined;
+  return (
+    <Tooltip title={navigationLockReason ?? ""} placement="top">
+      {/* A disabled button fires no pointer events; the span keeps the tooltip working. */}
+      <span className={classes.resetView}>
+        <Button
+          className={classes.resetViewButton}
+          disabled={locked}
+          data-tool="reset-view"
+          onClick={actions.fit}
+        >
+          {t("resetView")}
+        </Button>
+      </span>
+    </Tooltip>
   );
 }
 
@@ -242,7 +293,7 @@ function ToolsPanel({
   width,
   height,
   actions,
-}: Omit<ToolsPanelProps, "open">): React.JSX.Element {
+}: Omit<ToolsPanelProps, "open" | "navigationLockReason" | "viewModified">): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   return (
@@ -333,14 +384,22 @@ function ToolsPanel({
   );
 }
 
-/** The view tools toggle and, when open, the zoom / fit / pan / opacity panel. */
+/**
+ * The view tools toggle and, when open, the zoom / fit / pan / opacity panel; while the view is
+ * zoomed or panned, a reset view button beside the toggle.
+ */
 export const CanvasToolsPanel = memo(function CanvasToolsPanel({
   open,
+  navigationLockReason,
+  viewModified,
   ...panel
 }: ToolsPanelProps): React.JSX.Element {
   return (
     <>
       {open && <ToolsPanel {...panel} />}
+      {viewModified && (
+        <ResetViewButton navigationLockReason={navigationLockReason} actions={panel.actions} />
+      )}
       <ToolsFab open={open} actions={panel.actions} />
     </>
   );

@@ -45,6 +45,8 @@ export type SegmentationImageSource = () => SegmentationImage | undefined;
  */
 export type SegmentationViewControls = {
   reset: () => void;
+  /** True once the user zoomed or panned away from the fitted view. */
+  hasModifiedView: () => boolean;
   zoom: (ratio: number, clientX: number, clientY: number) => void;
   panBy: (dx: number, dy: number) => void;
   /** Hands the renderer a wheel gesture made on the canvas laid over it. */
