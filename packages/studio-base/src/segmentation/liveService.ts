@@ -155,6 +155,30 @@ function rpcErrorCode(error: ConnectError): string {
 }
 
 /**
+ * The server's refusal of a propagation whose range touches more than one source MCAP of the
+ * topic (`AnnotationPropagationMedia.select`): the first version reads a single file per run.
+ */
+const MULTIPLE_SOURCE_FILES = /multiple source MCAP files/i;
+
+/** The service's refusal of a save over its size or frame limit (RESOURCE_EXHAUSTED). */
+const SUBMISSION_LIMIT = /submission limit exceeded/i;
+
+/**
+ * A propagation failure the user can act on: a range that spans several source files says so and
+ * how to work around it, instead of the server's English text. Other failures stay as they are.
+ */
+export function propagationFailure(code: string, detail: string, cause?: unknown): Error {
+  if (code === "FAILED_PRECONDITION" && MULTIPLE_SOURCE_FILES.test(detail)) {
+    return new SegmentationError("errorPropagationMultipleSourceFiles", {}, { cause });
+  }
+  return new AnnotationRpcError(code, `Propagation failed (${code}): ${detail}`, {
+    cause,
+    detail,
+    operation: "propagation",
+  });
+}
+
+/**
  * A ConnectError as an AnnotationRpcError; anything else (including cancellation, which callers
  * detect through their abort signal) unchanged.
  */
@@ -1125,9 +1149,18 @@ export function createSegmentationServiceForClient(options: {
     }
   }
 
-  /** A request of one frame cannot be split further: when it is too large, say which frame it is. */
+  /**
+   * A request of one frame cannot be split further: when it is too large, say which frame it is.
+   * A proxy refuses it with HTTP 413; the service itself with RESOURCE_EXHAUSTED "Annotation
+   * submission limit exceeded" (more than 16 MiB in one request). The service's other
+   * RESOURCE_EXHAUSTED, a polygon over the vertex limit, is not about size and stays as it is.
+   */
   function frameSaveError(frameId: string, error: unknown): unknown {
-    if (!(error instanceof ConnectError) || rpcErrorCode(error) !== PAYLOAD_TOO_LARGE) {
+    const tooLarge =
+      error instanceof ConnectError &&
+      (rpcErrorCode(error) === PAYLOAD_TOO_LARGE ||
+        (error.code === Code.ResourceExhausted && SUBMISSION_LIMIT.test(error.rawMessage)));
+    if (!tooLarge) {
       return error;
     }
     const frame = doc.frames.find((item) => item.id === frameId)!;
@@ -1660,15 +1693,7 @@ export function createSegmentationServiceForClient(options: {
             };
           }
         } else if (event.case === "error") {
-          const code = rpcCodeName(event.value.code);
-          throw new AnnotationRpcError(
-            code,
-            `Propagation failed (${code}): ${event.value.message}`,
-            {
-              detail: event.value.message,
-              operation: "propagation",
-            },
-          );
+          throw propagationFailure(rpcCodeName(event.value.code), event.value.message);
         } else if (event.case === "done") {
           finished = true;
           break;
@@ -1709,6 +1734,10 @@ export function createSegmentationServiceForClient(options: {
       try {
         yield* inner.propagate(request, signal);
       } catch (error) {
+        // The refusal can also come as the call's own status rather than an error event.
+        if (error instanceof ConnectError && error.code === Code.FailedPrecondition) {
+          throw propagationFailure(rpcErrorCode(error), error.rawMessage, error);
+        }
         throw toRpcError(error);
       }
     },

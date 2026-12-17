@@ -128,7 +128,7 @@ const useStyles = makeStyles()((theme) => ({
 
 /**
  * One-click propagation for one canvas: the checked seeded instances on the canvas's current
- * frame go forward, backward or both from that frame for the chosen range, starting at once. "Both" runs forward, then backward if forward completed.
+ * frame go forward, backward or both from that frame for the chosen range, starting at once. "Both" runs forward, then backward, unless the user stopped forward; a failed side does not cancel the other.
  */
 export function PropagationForm({
   store,
@@ -296,9 +296,12 @@ export function PropagationForm({
         endNs: ends.reduce((latest, end) => (end > latest ? end : latest), seedNs),
       });
       let completed = 0;
+      /** Why each failed direction failed: starting the next run clears the store's error. */
+      const failures: string[] = [];
       for (const [index, run] of runs.entries()) {
-        // A stopped or failed run ends the sequence; its received frames stay as drafts.
-        if (isCancelled() || (index > 0 && store.getState().propagation.status !== "completed")) {
+        // A stop ends the sequence. A failed direction does not: the other side can still work
+        // (e.g. only one side crosses into another source file). Received frames stay as drafts.
+        if (isCancelled() || (index > 0 && store.getState().propagation.status === "cancelled")) {
           break;
         }
         const request: PropagationRequest = {
@@ -315,9 +318,16 @@ export function PropagationForm({
           onStarted?.();
         }
         await running;
-        if (store.getState().propagation.status === "completed") {
+        const { propagation } = store.getState();
+        if (propagation.status === "completed") {
           completed++;
+        } else if (propagation.status === "failed" && propagation.error != undefined) {
+          failures.push(propagation.error);
         }
+      }
+      if (failures.length > 0 && runs.length > 1 && !isCancelled()) {
+        // Keep every failed direction's notice, also when a later direction succeeded.
+        store.setState({ error: failures.join(" ") });
       }
       autoplay.finish(!isCancelled() && completed === runs.length ? "completed" : "ended");
     })()

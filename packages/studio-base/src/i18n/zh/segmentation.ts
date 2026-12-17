@@ -174,6 +174,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   errorPropagationEndEqualsSeed: "结束时间不能与种子帧相同",
   errorPropagationMaskSizeMismatch:
     "传播结果中有 {{count}} 个 mask 与 {{topic}} 的源图尺寸 {{width}}×{{height}} 不符，这些帧保持原样未更新",
+  errorPropagationMultipleSourceFiles:
+    "这条记录由多个文件组成，本次传播范围跨越了文件边界，目前还不支持跨文件传播。请缩短传播范围、换一个方向，或换一个离文件边界远一些的种子帧后再试。",
   errorPropagationRequestFailed:
     "传播请求 {{requestId}} 失败：{{error}}。已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   errorQuickAnnotationFailed: "快速标注失败：{{error}}",

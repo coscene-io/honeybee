@@ -194,6 +194,8 @@ export const segmentation = {
   errorPropagationEndEqualsSeed: "End time must differ from the seed frame",
   errorPropagationMaskSizeMismatch:
     "{{count}} propagated masks do not match the {{width}}×{{height}} source size of {{topic}}; those frames were left unchanged",
+  errorPropagationMultipleSourceFiles:
+    "This recording is made of several files, and this propagation range crosses from one file into another. Propagation cannot yet run across files. Shorten the range, propagate in the other direction, or start from a seed frame further from the file boundary, then try again.",
   errorPropagationRequestFailed:
     "Propagation request {{requestId}} failed: {{error}}. Partial results received so far stay staged locally and are not submitted; the controls are unlocked so you can review and submit or clear the staged changes.",
   errorQuickAnnotationFailed: "Quick annotation failed: {{error}}",

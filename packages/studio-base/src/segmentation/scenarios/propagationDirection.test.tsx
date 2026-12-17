@@ -12,6 +12,7 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { createMuiTheme } from "@foxglove/theme";
 
 import { SegmentationPropagateButton } from "../components/SegmentationPropagateButton";
+import { SegmentationError } from "../errors";
 import { frameInstanceKey, propagationTargets } from "../service";
 import { render, testHost, installSegmentationTestHost } from "../testing/host";
 import { createMockSegmentationRuntime } from "../testing/mockRuntime";
@@ -443,6 +444,71 @@ describe("propagation direction", () => {
       "disabled",
       true,
     );
+  });
+
+  it("runs backward after a failed forward side and keeps both outcomes", async () => {
+    const { runtime, propagate, original, play } = await setup();
+    propagate.mockImplementation(async function* (request, signal) {
+      if (BigInt(request.endTimeNs) > seedNs(runtime)) {
+        throw new SegmentationError("errorPropagationMultipleSourceFiles");
+      }
+      yield* original(request, signal);
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    await waitFor(() => {
+      expect(propagate).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(runtime.store.getState().propagation.status).toBe("completed");
+    });
+    // The backward side landed on frame-19 … frame-15.
+    const written = runtime.store
+      .getState()
+      .stagedOperations.filter((op) => op.labelKey === "opLabelPropagateFrame")
+      .flatMap((op) => Object.keys(op.patch.annotations ?? {}));
+    expect(new Set(written)).toEqual(
+      new Set(
+        [19, 18, 17, 16, 15].flatMap((index) =>
+          ["instance-1", "instance-2"].map((id) => frameInstanceKey(`frame-${index}`, id)),
+        ),
+      ),
+    );
+    // The forward failure is still reported, in words the user can act on.
+    await waitFor(() => {
+      expect(runtime.store.getState().error).toContain("several files");
+    });
+    // A partial result is not replayed.
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("does not run backward after the user stopped forward", async () => {
+    const { runtime, propagate, original } = await setup();
+    propagate.mockImplementation(async function* (request, signal) {
+      runtime.store.getState().stopPropagation();
+      yield* original(request, signal);
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    await waitFor(() => {
+      expect(runtime.store.getState().propagation.status).toBe("cancelled");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(propagate).toHaveBeenCalledTimes(1);
   });
 
   it("both directions run forward, then backward", async () => {

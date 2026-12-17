@@ -1460,6 +1460,53 @@ describe("live annotation service", () => {
     };
     await expect(run()).rejects.toMatchObject({ code: "errorPropagationDisconnectedAfter" });
   });
+
+  it("explains a range across several source files, from an error event or the call status", async () => {
+    const { server, service, document } = setup();
+    seedServer(server);
+    await service.loadDocument();
+    await service.loadFrameWindow("video", 0, 5);
+    const run = async () => {
+      const received: unknown[] = [];
+      for await (const result of service.propagate(
+        {
+          instanceId: OTHER_ID,
+          fromFrameId: document.frames[1]!.id,
+          endTimeNs: LOG_TIMES[3]!.toString(),
+        },
+        new AbortController().signal,
+      )) {
+        received.push(result);
+      }
+      return received;
+    };
+    const refusal = "Propagation across multiple source MCAP files is not supported";
+    server.propagate = async function* () {
+      yield {
+        event: { case: "error", value: { code: Code.FailedPrecondition, message: refusal } },
+      };
+    };
+    await expect(run()).rejects.toMatchObject({
+      name: "SegmentationError",
+      code: "errorPropagationMultipleSourceFiles",
+    });
+    // eslint-disable-next-line require-yield
+    server.propagate = async function* () {
+      throw new ConnectError(refusal, Code.FailedPrecondition);
+    };
+    await expect(run()).rejects.toMatchObject({ code: "errorPropagationMultipleSourceFiles" });
+    // Another precondition keeps the server's reason.
+    server.propagate = async function* () {
+      yield {
+        event: { case: "error", value: { code: Code.FailedPrecondition, message: "No model" } },
+      };
+    };
+    await expect(run()).rejects.toMatchObject({
+      name: "AnnotationRpcError",
+      rpcCode: "FAILED_PRECONDITION",
+      detail: "No model",
+    });
+  });
 });
 
 const emptyDocument: SegmentationDocument = {
@@ -1897,6 +1944,30 @@ describe("saving frames in several requests", () => {
     expect(server.saves[1]!.frames[0]!.annotations).toHaveLength(4);
     expect(toBinary(SaveAnnotationRequestSchema, server.saves[1]!).byteLength).toBeGreaterThan(
       1 << 20,
+    );
+  });
+
+  it.each([
+    ["Annotation submission limit exceeded", "errorFrameTooLarge"],
+    ["Polygon exceeds 1024 vertices", undefined],
+  ])("maps RESOURCE_EXHAUSTED %j on a single frame", async (message, code) => {
+    const { server, service, document } = await setupFrames(3);
+    const ids = Array.from({ length: 4 }, () => uuidv4());
+    const request = {
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances(ids),
+        maskOperation(document.frames[0]!.id, ids[0]!, SMALL_COUNTS),
+        ...ids.map((id) => maskOperation(document.frames[1]!.id, id, LARGE_COUNTS)),
+      ],
+    };
+    // The large frame goes last, alone: the second request.
+    server.failSaveAfter = { saves: 1, error: new ConnectError(message, Code.ResourceExhausted) };
+    await expect(service.submit(request)).rejects.toMatchObject(
+      code
+        ? { code, params: { topic: TOPIC, time: document.frames[1]!.timestampSec.toFixed(3) } }
+        : { rpcCode: "RESOURCE_EXHAUSTED", detail: message },
     );
   });
 
