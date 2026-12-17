@@ -9,7 +9,7 @@ import { truncateToMicros } from "./frameTime";
 import { summaryHasGeometry } from "./maskGeometry";
 import { frameIndexOf } from "./segmentationTreeIndex";
 import { frameInstanceKey } from "./service";
-import type { SegmentationDocument } from "./types";
+import type { SegmentationDocument, SegmentationFrame } from "./types";
 
 /** Annotated frames of one instance on one camera; a single frame when both ends are equal. */
 export type TimelineSpan = { fromMicros: bigint; toMicros: bigint };
@@ -29,6 +29,13 @@ export type AnnotationCoverage = {
   runs: { from: number; to: number }[];
   /** Start of every span, ascending. */
   times: bigint[];
+  /**
+   * Stretches of consecutive annotated frames, by the camera's frame rate. Ascending and apart; a
+   * lone frame has both ends equal.
+   */
+  segments: TimelineSpan[];
+  /** The camera's frame interval, to tell frames next to the clock from far ones. */
+  framePeriodMicros: bigint;
   /** Undefined when the server merged frames into longer spans, which hides their number. */
   frameCount: number | undefined;
 };
@@ -59,32 +66,57 @@ export function annotationCoverage(
   const durationMicros = (index.videoById.get(videoId)?.durationSec ?? 0) * 1e6;
   const startMicros = truncateToMicros(startNs);
   const cells = new Set<number>();
+  const cellOf = (micros: bigint) =>
+    Math.min(
+      CELLS - 1,
+      Math.max(0, Math.floor((Number(micros - startMicros) / Math.max(1, durationMicros)) * CELLS)),
+    );
   const mark = (from: bigint, to: bigint) => {
-    const cellOf = (micros: bigint) =>
-      Math.min(
-        CELLS - 1,
-        Math.max(
-          0,
-          Math.floor((Number(micros - startMicros) / Math.max(1, durationMicros)) * CELLS),
-        ),
-      );
     for (let cell = cellOf(from); cell <= cellOf(to); cell++) {
       cells.add(cell);
     }
   };
+  const spans: TimelineSpan[] = [];
+  /** Starts of merged spans: in `times` to seek to, but the span itself covers them. */
+  const spanStarts = new Set<bigint>();
   let merged = false;
   for (const { fromMicros, toMicros } of byVideo.get(videoId)?.get(instanceId) ?? []) {
     if (fromMicros !== toMicros) {
       merged = true;
       times.add(fromMicros);
+      spanStarts.add(fromMicros);
+      spans.push({ fromMicros, toMicros });
       mark(fromMicros, toMicros);
     } else if (!listed.has(fromMicros)) {
       times.add(fromMicros);
     }
   }
   for (const micros of times) {
+    if (!spanStarts.has(micros)) {
+      spans.push({ fromMicros: micros, toMicros: micros });
+    }
     mark(micros, micros);
   }
+  const listedFrames = index.framesByVideo.get(videoId) ?? [];
+  const framePeriodMicros = framePeriodOf(
+    index.videoById.get(videoId)?.fps ?? 0,
+    listedFrames,
+    durationMicros,
+  );
+  const segments = segmentSpans(
+    merged
+      ? trimDeleted(
+          spans,
+          listedFrames,
+          (frame) =>
+            summaryHasGeometry(
+              document.annotationSummaries[frameInstanceKey(frame.id, instanceId)],
+            ),
+          framePeriodMicros,
+        )
+      : spans,
+    framePeriodMicros,
+  );
   const runs: AnnotationCoverage["runs"] = [];
   for (const cell of [...cells].sort((a, b) => a - b)) {
     const last = runs.at(-1);
@@ -97,8 +129,134 @@ export function annotationCoverage(
   return {
     runs,
     times: [...times].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    segments,
+    framePeriodMicros,
     frameCount: merged ? undefined : times.size,
   };
+}
+
+/**
+ * The camera's frame interval: from its frame rate when the video has one (the live document has
+ * none), else the median gap between the frames listed so far, else two bar cells. Zero when none
+ * of them is known.
+ */
+function framePeriodOf(
+  fps: number,
+  frames: readonly SegmentationFrame[],
+  durationMicros: number,
+): bigint {
+  if (fps > 0) {
+    return BigInt(Math.round(1e6 / fps));
+  }
+  const median = medianGapOf(frames);
+  return median ?? BigInt(Math.round((durationMicros / CELLS) * 2));
+}
+
+const medianGaps = new WeakMap<readonly SegmentationFrame[], bigint | undefined>();
+
+/** The median gap between listed frames, undefined with fewer than two. Cached per frame list. */
+function medianGapOf(frames: readonly SegmentationFrame[]): bigint | undefined {
+  if (medianGaps.has(frames)) {
+    return medianGaps.get(frames);
+  }
+  const times = frames.map((frame) => truncateToMicros(frame.logTimeNs)).sort(compareMicros);
+  const gaps: bigint[] = [];
+  for (let i = 1; i < times.length; i++) {
+    const gap = times[i]! - times[i - 1]!;
+    if (gap > 0n) {
+      gaps.push(gap);
+    }
+  }
+  const median =
+    gaps.length > 0 ? gaps.sort(compareMicros)[Math.floor(gaps.length / 2)] : undefined;
+  medianGaps.set(frames, median);
+  return median;
+}
+
+const compareMicros = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
+
+const byStart = (a: TimelineSpan, b: TimelineSpan) => compareMicros(a.fromMicros, b.fromMicros);
+
+/**
+ * Joins spans whose frames follow each other: a gap of up to one and a half frame intervals is no
+ * missing frame. (A shown bar cell is no measure: it is wider than a frame on a long recording
+ * and narrower on a short one.) With no known frame interval (zero) nothing tells frames apart, so
+ * everything is one stretch.
+ */
+export function segmentSpans(
+  spans: readonly TimelineSpan[],
+  framePeriodMicros: bigint,
+): TimelineSpan[] {
+  const maxGap = framePeriodMicros > 0n ? (framePeriodMicros * 3n) / 2n : undefined;
+  const segments: TimelineSpan[] = [];
+  for (const span of [...spans].sort(byStart)) {
+    const last = segments.at(-1);
+    if (last && (maxGap == undefined || span.fromMicros - last.toMicros <= maxGap)) {
+      if (span.toMicros > last.toMicros) {
+        last.toMicros = span.toMicros;
+      }
+    } else {
+      segments.push({ ...span });
+    }
+  }
+  return segments;
+}
+
+/**
+ * The ends of a span the server merged may be listed frames deleted here since: move such an end
+ * inwards to the next listed frame with geometry, so a jump never lands on a frame that is gone.
+ * A span with no such frame inside keeps its ends: what lies there is not listed.
+ */
+function trimDeleted(
+  spans: readonly TimelineSpan[],
+  frames: readonly SegmentationFrame[],
+  hasGeometry: (frame: SegmentationFrame) => boolean,
+  framePeriodMicros: bigint,
+): TimelineSpan[] {
+  const listed = frames
+    .map((frame) => ({ micros: truncateToMicros(frame.logTimeNs), alive: hasGeometry(frame) }))
+    .sort((a, b) => compareMicros(a.micros, b.micros));
+  const deleted = new Set(listed.filter((frame) => !frame.alive).map((frame) => frame.micros));
+  const alive = listed.filter((frame) => frame.alive).map((frame) => frame.micros);
+  const maxGap = (framePeriodMicros * 3n) / 2n;
+  /** Whether the listed frames follow each other from one end of the span to the other. */
+  const listedThroughout = (from: bigint, to: bigint) => {
+    if (framePeriodMicros <= 0n) {
+      return false;
+    }
+    let previous = from;
+    for (const { micros } of listed) {
+      if (micros < from || micros > to) {
+        continue;
+      }
+      if (micros - previous > maxGap) {
+        return false;
+      }
+      previous = micros;
+    }
+    return to - previous <= maxGap;
+  };
+  return spans.flatMap((span) => {
+    if (span.fromMicros === span.toMicros) {
+      return [span];
+    }
+    const { fromMicros, toMicros } = span;
+    // Where the listed frames cover the span without a gap every frame is known: none left means
+    // the span is gone. Across a gap the unlisted frames may still hold annotations.
+    if (
+      listedThroughout(fromMicros, toMicros) &&
+      !alive.some((micros) => micros >= fromMicros && micros <= toMicros)
+    ) {
+      return [];
+    }
+    const from = deleted.has(fromMicros)
+      ? (alive.find((micros) => micros > fromMicros && micros <= toMicros) ?? fromMicros)
+      : fromMicros;
+    const to = deleted.has(toMicros)
+      ? (alive.filter((micros) => micros < toMicros && micros >= from).at(-1) ?? toMicros)
+      : toMicros;
+    return [{ fromMicros: from, toMicros: to }];
+  });
 }
 
 const localInstances = new WeakMap<SegmentationDocument["annotations"], Map<string, Set<string>>>();
@@ -155,4 +313,42 @@ export function nearestAnnotatedLogTime(
   // Wire times are cut to microseconds. Aim at the end of that microsecond, or the player would
   // show the frame before.
   return best == undefined ? undefined : best * 1000n + 999n;
+}
+
+/** Where to go from the clock: the nearest start or end of a stretch of annotations. */
+export type AnnotationJump = "previous" | "next";
+
+/**
+ * The log time to seek to for a jump to the start or end of the stretch before or after the
+ * clock; undefined when there is none that way. The camera may show a frame a little before the
+ * clock (cameras differ in rate): for "previous" that frame is where the user is, or it would
+ * return to the edge already on screen. "Next" goes by the clock.
+ */
+export function annotationJumpTarget(
+  { segments, framePeriodMicros }: AnnotationCoverage,
+  jump: AnnotationJump,
+  clockNs: bigint | undefined,
+  shownNs?: bigint,
+): bigint | undefined {
+  if (clockNs == undefined) {
+    return undefined;
+  }
+  let at = truncateToMicros(clockNs);
+  if (jump === "previous" && shownNs != undefined) {
+    const shown = truncateToMicros(shownNs);
+    if (shown <= at && at - shown <= framePeriodMicros * 2n) {
+      at = shown;
+    }
+  }
+  const edges: bigint[] = [];
+  for (const { fromMicros, toMicros } of segments) {
+    edges.push(fromMicros);
+    if (toMicros !== fromMicros) {
+      edges.push(toMicros);
+    }
+  }
+  const target =
+    jump === "next" ? edges.find((edge) => edge > at) : edges.filter((edge) => edge < at).at(-1);
+  // Wire times are cut to microseconds: aim at the end of that microsecond (see above).
+  return target == undefined ? undefined : target * 1000n + 999n;
 }
