@@ -105,8 +105,14 @@ export function annotationCoverage(
   );
   const segments = segmentSpans(
     merged
-      ? trimDeleted(spans, listedFrames, (frame) =>
-          summaryHasGeometry(document.annotationSummaries[frameInstanceKey(frame.id, instanceId)]),
+      ? trimDeleted(
+          spans,
+          listedFrames,
+          (frame) =>
+            summaryHasGeometry(
+              document.annotationSummaries[frameInstanceKey(frame.id, instanceId)],
+            ),
+          framePeriodMicros,
         )
       : spans,
     framePeriodMicros,
@@ -142,6 +148,17 @@ function framePeriodOf(
   if (fps > 0) {
     return BigInt(Math.round(1e6 / fps));
   }
+  const median = medianGapOf(frames);
+  return median ?? BigInt(Math.round((durationMicros / CELLS) * 2));
+}
+
+const medianGaps = new WeakMap<readonly SegmentationFrame[], bigint | undefined>();
+
+/** The median gap between listed frames, undefined with fewer than two. Cached per frame list. */
+function medianGapOf(frames: readonly SegmentationFrame[]): bigint | undefined {
+  if (medianGaps.has(frames)) {
+    return medianGaps.get(frames);
+  }
   const times = frames.map((frame) => truncateToMicros(frame.logTimeNs)).sort(compareMicros);
   const gaps: bigint[] = [];
   for (let i = 1; i < times.length; i++) {
@@ -150,10 +167,10 @@ function framePeriodOf(
       gaps.push(gap);
     }
   }
-  if (gaps.length > 0) {
-    return gaps.sort(compareMicros)[Math.floor(gaps.length / 2)]!;
-  }
-  return BigInt(Math.round((durationMicros / CELLS) * 2));
+  const median =
+    gaps.length > 0 ? gaps.sort(compareMicros)[Math.floor(gaps.length / 2)] : undefined;
+  medianGaps.set(frames, median);
+  return median;
 }
 
 const compareMicros = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
@@ -194,25 +211,40 @@ function trimDeleted(
   spans: readonly TimelineSpan[],
   frames: readonly SegmentationFrame[],
   hasGeometry: (frame: SegmentationFrame) => boolean,
+  framePeriodMicros: bigint,
 ): TimelineSpan[] {
   const listed = frames
     .map((frame) => ({ micros: truncateToMicros(frame.logTimeNs), alive: hasGeometry(frame) }))
     .sort((a, b) => compareMicros(a.micros, b.micros));
   const deleted = new Set(listed.filter((frame) => !frame.alive).map((frame) => frame.micros));
   const alive = listed.filter((frame) => frame.alive).map((frame) => frame.micros);
-  const first = listed[0]?.micros;
-  const last = listed.at(-1)?.micros;
+  const maxGap = (framePeriodMicros * 3n) / 2n;
+  /** Whether the listed frames follow each other from one end of the span to the other. */
+  const listedThroughout = (from: bigint, to: bigint) => {
+    if (framePeriodMicros <= 0n) {
+      return false;
+    }
+    let previous = from;
+    for (const { micros } of listed) {
+      if (micros < from || micros > to) {
+        continue;
+      }
+      if (micros - previous > maxGap) {
+        return false;
+      }
+      previous = micros;
+    }
+    return to - previous <= maxGap;
+  };
   return spans.flatMap((span) => {
     if (span.fromMicros === span.toMicros) {
       return [span];
     }
     const { fromMicros, toMicros } = span;
-    // Inside the listed frames, where every frame is known, none left means the span is gone.
+    // Where the listed frames cover the span without a gap every frame is known: none left means
+    // the span is gone. Across a gap the unlisted frames may still hold annotations.
     if (
-      first != undefined &&
-      last != undefined &&
-      first <= fromMicros &&
-      toMicros <= last &&
+      listedThroughout(fromMicros, toMicros) &&
       !alive.some((micros) => micros >= fromMicros && micros <= toMicros)
     ) {
       return [];

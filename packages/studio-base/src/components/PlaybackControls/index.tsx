@@ -491,6 +491,7 @@ export default function PlaybackControls(props: {
       },
       Home: (ev: KeyboardEvent) => {
         // Home also belongs to menus, lists, tabs and dialogs, which move their own focus with it.
+        // Not role=tree: the annotation tree (where focus often rests) does not handle Home.
         if (
           ev.defaultPrevented ||
           hasPlaybackSpeedModifier(ev) ||

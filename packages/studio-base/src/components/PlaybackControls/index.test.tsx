@@ -765,6 +765,18 @@ describe("<RealtimeVizPlaybackControls />", () => {
       expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
     });
 
+    it("still jumps to the start on Home inside a tree, which has no Home of its own", () => {
+      const { seek } = renderStepControls();
+      const tree = document.createElement("div");
+      tree.setAttribute("role", "tree");
+      const item = document.createElement("button");
+      tree.appendChild(item);
+      document.body.appendChild(tree);
+      pressHome(item);
+      tree.remove();
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
+    });
+
     it("leaves Home to modifiers, menus, lists, dialogs and handlers that took it", () => {
       const { seek } = renderStepControls();
       for (const modifiers of [

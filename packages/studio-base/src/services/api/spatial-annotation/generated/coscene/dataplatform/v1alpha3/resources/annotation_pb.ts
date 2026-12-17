@@ -13,12 +13,8 @@ import type { Message } from "@bufbuild/protobuf";
 /**
  * Describes the file coscene/dataplatform/v1alpha3/resources/annotation.proto.
  */
-export const file_coscene_dataplatform_v1alpha3_resources_annotation: GenFile =
-  /*@__PURE__*/
-  fileDesc(
-    "Cjhjb3NjZW5lL2RhdGFwbGF0Zm9ybS92MWFscGhhMy9yZXNvdXJjZXMvYW5ub3RhdGlvbi5wcm90bxInY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzIqUBCgVDbGFzcxISCgRuYW1lGAEgASgJQgTiQQEFEhQKDGRpc3BsYXlfbmFtZRgCIAEoCRINCgVjb2xvchgDIAEoCTpj6kFgChJkYXRhcGxhdGZvcm0vQ2xhc3MSSndhcmVob3VzZXMve3dhcmVob3VzZX0vcHJvamVjdHMve3Byb2plY3R9L3JlY29yZHMve3JlY29yZH0vY2xhc3Nlcy97Y2xhc3N9IskBCghJbnN0YW5jZRISCgRuYW1lGAEgASgJQgTiQQEFEiYKBWNsYXNzGAIgASgJQhf6QRQKEmRhdGFwbGF0Zm9ybS9DbGFzcxIUCgxkaXNwbGF5X25hbWUYAyABKAk6a+pBaAoVZGF0YXBsYXRmb3JtL0luc3RhbmNlEk93YXJlaG91c2VzL3t3YXJlaG91c2V9L3Byb2plY3RzL3twcm9qZWN0fS9yZWNvcmRzL3tyZWNvcmR9L2luc3RhbmNlcy97aW5zdGFuY2V9IpkBCg1GcmFtZVNuYXBzaG90Eg0KBXRvcGljGAEgASgJEjQKCmZyYW1lX3RpbWUYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wQgTiQQECEkMKC2Fubm90YXRpb25zGAMgAygLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkZyYW1lIo8CCgVGcmFtZRIsCghpbnN0YW5jZRgBIAEoCUIa+kEXChVkYXRhcGxhdGZvcm0vSW5zdGFuY2USNAoKZnJhbWVfdGltZRgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCBOJBAQISRQoIcG9seWdvbnMYAyABKAsyMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuUG9seWdvbnNIABI9CgRtYXNrGAQgASgLMi0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLk1hc2tIABIQCghvY2NsdWRlZBgFIAEoCEIKCghnZW9tZXRyeSJOCghQb2x5Z29ucxJCCghwb2x5Z29ucxgBIAMoCzIwLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5Qb2x5Z29uIlUKB1BvbHlnb24SCgoCaWQYASABKAkSPgoGcG9pbnRzGAIgAygLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLlBvaW50Ih0KBVBvaW50EgkKAXgYASABKAESCQoBeRgCIAEoASIWCgRNYXNrEg4KBmNvdW50cxgBIAEoCUJeWlxnaXRodWIuY29tL2Nvc2NlbmUtaW8vY29zY2VuZWFwaXMvZGF0YXBsYXRmb3JtL2dlbnByb3RvL3YxYWxwaGEzL3Jlc291cmNlcztyZXNvdXJjZXN2MWFscGhhM2IGcHJvdG8z",
-    [file_google_api_field_behavior, file_google_api_resource, file_google_protobuf_timestamp],
-  );
+export const file_coscene_dataplatform_v1alpha3_resources_annotation: GenFile = /*@__PURE__*/
+  fileDesc("Cjhjb3NjZW5lL2RhdGFwbGF0Zm9ybS92MWFscGhhMy9yZXNvdXJjZXMvYW5ub3RhdGlvbi5wcm90bxInY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzIqUBCgVDbGFzcxISCgRuYW1lGAEgASgJQgTiQQEFEhQKDGRpc3BsYXlfbmFtZRgCIAEoCRINCgVjb2xvchgDIAEoCTpj6kFgChJkYXRhcGxhdGZvcm0vQ2xhc3MSSndhcmVob3VzZXMve3dhcmVob3VzZX0vcHJvamVjdHMve3Byb2plY3R9L3JlY29yZHMve3JlY29yZH0vY2xhc3Nlcy97Y2xhc3N9IskBCghJbnN0YW5jZRISCgRuYW1lGAEgASgJQgTiQQEFEiYKBWNsYXNzGAIgASgJQhf6QRQKEmRhdGFwbGF0Zm9ybS9DbGFzcxIUCgxkaXNwbGF5X25hbWUYAyABKAk6a+pBaAoVZGF0YXBsYXRmb3JtL0luc3RhbmNlEk93YXJlaG91c2VzL3t3YXJlaG91c2V9L3Byb2plY3RzL3twcm9qZWN0fS9yZWNvcmRzL3tyZWNvcmR9L2luc3RhbmNlcy97aW5zdGFuY2V9IpkBCg1GcmFtZVNuYXBzaG90Eg0KBXRvcGljGAEgASgJEjQKCmZyYW1lX3RpbWUYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wQgTiQQECEkMKC2Fubm90YXRpb25zGAMgAygLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLkZyYW1lIo8CCgVGcmFtZRIsCghpbnN0YW5jZRgBIAEoCUIa+kEXChVkYXRhcGxhdGZvcm0vSW5zdGFuY2USNAoKZnJhbWVfdGltZRgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCBOJBAQISRQoIcG9seWdvbnMYAyABKAsyMS5jb3NjZW5lLmRhdGFwbGF0Zm9ybS52MWFscGhhMy5yZXNvdXJjZXMuUG9seWdvbnNIABI9CgRtYXNrGAQgASgLMi0uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLk1hc2tIABIQCghvY2NsdWRlZBgFIAEoCEIKCghnZW9tZXRyeSJOCghQb2x5Z29ucxJCCghwb2x5Z29ucxgBIAMoCzIwLmNvc2NlbmUuZGF0YXBsYXRmb3JtLnYxYWxwaGEzLnJlc291cmNlcy5Qb2x5Z29uIlUKB1BvbHlnb24SCgoCaWQYASABKAkSPgoGcG9pbnRzGAIgAygLMi4uY29zY2VuZS5kYXRhcGxhdGZvcm0udjFhbHBoYTMucmVzb3VyY2VzLlBvaW50Ih0KBVBvaW50EgkKAXgYASABKAESCQoBeRgCIAEoASIWCgRNYXNrEg4KBmNvdW50cxgBIAEoCUJeWlxnaXRodWIuY29tL2Nvc2NlbmUtaW8vY29zY2VuZWFwaXMvZGF0YXBsYXRmb3JtL2dlbnByb3RvL3YxYWxwaGEzL3Jlc291cmNlcztyZXNvdXJjZXN2MWFscGhhM2IGcHJvdG8z", [file_google_api_field_behavior, file_google_api_resource, file_google_protobuf_timestamp]);
 
 /**
  * Record-scoped category; all its instances share this persistent color.
@@ -54,8 +50,7 @@ export type Class = Message<"coscene.dataplatform.v1alpha3.resources.Class"> & {
  * Describes the message coscene.dataplatform.v1alpha3.resources.Class.
  * Use `create(ClassSchema)` to create a new message.
  */
-export const ClassSchema: GenMessage<Class> =
-  /*@__PURE__*/
+export const ClassSchema: GenMessage<Class> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 0);
 
 /**
@@ -94,8 +89,7 @@ export type Instance = Message<"coscene.dataplatform.v1alpha3.resources.Instance
  * Describes the message coscene.dataplatform.v1alpha3.resources.Instance.
  * Use `create(InstanceSchema)` to create a new message.
  */
-export const InstanceSchema: GenMessage<Instance> =
-  /*@__PURE__*/
+export const InstanceSchema: GenMessage<Instance> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 1);
 
 /**
@@ -138,8 +132,7 @@ export type FrameSnapshot = Message<"coscene.dataplatform.v1alpha3.resources.Fra
  * Describes the message coscene.dataplatform.v1alpha3.resources.FrameSnapshot.
  * Use `create(FrameSnapshotSchema)` to create a new message.
  */
-export const FrameSnapshotSchema: GenMessage<FrameSnapshot> =
-  /*@__PURE__*/
+export const FrameSnapshotSchema: GenMessage<FrameSnapshot> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 2);
 
 /**
@@ -177,26 +170,23 @@ export type Frame = Message<"coscene.dataplatform.v1alpha3.resources.Frame"> & {
    *
    * @generated from oneof coscene.dataplatform.v1alpha3.resources.Frame.geometry
    */
-  geometry:
-    | {
-        /**
-         * Nonempty collection of valid editable components.
-         *
-         * @generated from field: coscene.dataplatform.v1alpha3.resources.Polygons polygons = 3;
-         */
-        value: Polygons;
-        case: "polygons";
-      }
-    | {
-        /**
-         * Pixel-level VOS or imported segmentation in original source-frame resolution.
-         *
-         * @generated from field: coscene.dataplatform.v1alpha3.resources.Mask mask = 4;
-         */
-        value: Mask;
-        case: "mask";
-      }
-    | { case: undefined; value?: undefined };
+  geometry: {
+    /**
+     * Nonempty collection of valid editable components.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Polygons polygons = 3;
+     */
+    value: Polygons;
+    case: "polygons";
+  } | {
+    /**
+     * Pixel-level VOS or imported segmentation in original source-frame resolution.
+     *
+     * @generated from field: coscene.dataplatform.v1alpha3.resources.Mask mask = 4;
+     */
+    value: Mask;
+    case: "mask";
+  } | { case: undefined; value?: undefined };
 
   /**
    * Whether the visible object is partially occluded.
@@ -210,8 +200,7 @@ export type Frame = Message<"coscene.dataplatform.v1alpha3.resources.Frame"> & {
  * Describes the message coscene.dataplatform.v1alpha3.resources.Frame.
  * Use `create(FrameSchema)` to create a new message.
  */
-export const FrameSchema: GenMessage<Frame> =
-  /*@__PURE__*/
+export const FrameSchema: GenMessage<Frame> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 3);
 
 /**
@@ -232,8 +221,7 @@ export type Polygons = Message<"coscene.dataplatform.v1alpha3.resources.Polygons
  * Describes the message coscene.dataplatform.v1alpha3.resources.Polygons.
  * Use `create(PolygonsSchema)` to create a new message.
  */
-export const PolygonsSchema: GenMessage<Polygons> =
-  /*@__PURE__*/
+export const PolygonsSchema: GenMessage<Polygons> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 4);
 
 /**
@@ -265,8 +253,7 @@ export type Polygon = Message<"coscene.dataplatform.v1alpha3.resources.Polygon">
  * Describes the message coscene.dataplatform.v1alpha3.resources.Polygon.
  * Use `create(PolygonSchema)` to create a new message.
  */
-export const PolygonSchema: GenMessage<Polygon> =
-  /*@__PURE__*/
+export const PolygonSchema: GenMessage<Polygon> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 5);
 
 /**
@@ -294,8 +281,7 @@ export type Point = Message<"coscene.dataplatform.v1alpha3.resources.Point"> & {
  * Describes the message coscene.dataplatform.v1alpha3.resources.Point.
  * Use `create(PointSchema)` to create a new message.
  */
-export const PointSchema: GenMessage<Point> =
-  /*@__PURE__*/
+export const PointSchema: GenMessage<Point> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 6);
 
 /**
@@ -321,6 +307,6 @@ export type Mask = Message<"coscene.dataplatform.v1alpha3.resources.Mask"> & {
  * Describes the message coscene.dataplatform.v1alpha3.resources.Mask.
  * Use `create(MaskSchema)` to create a new message.
  */
-export const MaskSchema: GenMessage<Mask> =
-  /*@__PURE__*/
+export const MaskSchema: GenMessage<Mask> = /*@__PURE__*/
   messageDesc(file_coscene_dataplatform_v1alpha3_resources_annotation, 7);
+

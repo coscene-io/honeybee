@@ -185,7 +185,7 @@ describe("annotation coverage", () => {
   it("drops a merged span whose frames were all deleted here", () => {
     const document = farDocument();
     const videoId = document.videos[0]!.id;
-    document.videos[0]!.fps = 30;
+    document.videos[0]!.fps = 0;
     const frames = document.frames.filter((frame) => frame.videoId === videoId);
     for (const frame of frames) {
       delete document.annotationSummaries[frameInstanceKey(frame.id, "instance-1")];
@@ -198,6 +198,27 @@ describe("annotation coverage", () => {
       ]),
     };
     expect(jumper(document, timeline).coverage.segments).toEqual([]);
+  });
+
+  it("keeps a merged span that runs past the listed frames, as frames there may be annotated", () => {
+    const document = farDocument();
+    const videoId = document.videos[0]!.id;
+    document.videos[0]!.fps = 0;
+    const frames = document.frames.filter((frame) => frame.videoId === videoId);
+    for (const frame of frames) {
+      delete document.annotationSummaries[frameInstanceKey(frame.id, "instance-1")];
+    }
+    const micros = (index: number) => truncateToMicros(frames[index]!.logTimeNs);
+    const timeline: RecordTimeline = {
+      startNs: startMicros(document) * 1000n,
+      byVideo: new Map([
+        [
+          videoId,
+          new Map([["instance-1", [{ fromMicros: micros(2), toMicros: micros(6) + 10_000_000n }]]]),
+        ],
+      ]),
+    };
+    expect(jumper(document, timeline).coverage.segments).toHaveLength(1);
   });
 
   it("keeps jumps off frames deleted here from a span the server merged", () => {
