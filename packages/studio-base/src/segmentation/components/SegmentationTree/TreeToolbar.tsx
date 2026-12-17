@@ -102,12 +102,14 @@ type TreeToolbarProps = {
   availability: ToolbarAvailability;
   hintId: string;
   actions: TreeToolbarActions;
+  /** Opens the delete-frames dialog (annotations of a span of frames). */
+  onDeleteFrames: () => void;
 };
 
 /** Header, display modes and the tree-wide action buttons. */
 export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): React.JSX.Element {
   const { instanceCount, viewMode, hasFocus, editing, selecting, disabled, hardLocked } = props;
-  const { availability, hintId, actions } = props;
+  const { availability, hintId, actions, onDeleteFrames } = props;
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   const reasonOf = (item: ActionAvailability): string =>
@@ -206,6 +208,17 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
               onClick={actions.toggleEditing}
             >
               {editing ? t("doneEditing") : t("edit")}
+            </Button>
+          </span>
+        </Tooltip>
+        <Tooltip title={reasonOf(availability.deleteFramesAction)}>
+          <span className={classes.inlineTooltipAnchor}>
+            <Button
+              size="small"
+              disabled={availability.deleteFramesAction.disabled}
+              onClick={onDeleteFrames}
+            >
+              {t("deleteFrames")}
             </Button>
           </span>
         </Tooltip>

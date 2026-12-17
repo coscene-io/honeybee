@@ -137,6 +137,13 @@ export type LiveSegmentationService = SegmentationService & {
    * undefined. Stable between changes; `subscribeTimeline` fires when it changes.
    */
   timelineWarning: () => string | undefined;
+  /**
+   * Whether the timelines of these cameras are known: `pending` while one is still being read,
+   * `warning` when a read failed. Frames whose geometry is not loaded show their annotations only
+   * through the timeline, so a bulk edit over them waits for it. Read when `subscribeTimeline`
+   * fires.
+   */
+  timelineStateFor: (videoIds: readonly string[]) => { pending: boolean; warning?: string };
 };
 
 export { AnnotationRpcError } from "./errors";
@@ -364,6 +371,10 @@ export function createSegmentationServiceForClient(options: {
   /** Aborts reads this service starts on its own (a camera registered later); see dispose(). */
   const background = new AbortController();
   let timelineWarning: string | undefined;
+  /** Reads that have finished, either way; a read not in here is still in flight. */
+  const settledReads = new WeakSet<Promise<void>>();
+  /** False until the first timeline refresh has finished: nothing is known before that. */
+  let timelineReady = false;
   let recordTimeline: RecordTimeline | undefined;
   /** `ranges` by instance. Rebuilt on demand after they change. */
   function buildRecordTimeline(): RecordTimeline {
@@ -524,6 +535,7 @@ export function createSegmentationServiceForClient(options: {
       return { items: response.timelineRanges, next: response.nextPageToken };
     }).then(
       (items) => {
+        settledReads.add(read);
         if (timelineReads.get(videoId) === read) {
           ranges.set(videoId, items);
           recordTimeline = undefined;
@@ -531,6 +543,7 @@ export function createSegmentationServiceForClient(options: {
         }
       },
       (error: unknown) => {
+        settledReads.add(read);
         if (timelineReads.get(videoId) === read) {
           timelineReads.delete(videoId);
           ranges.delete(videoId);
@@ -542,6 +555,23 @@ export function createSegmentationServiceForClient(options: {
     );
     timelineReads.set(videoId, read);
     await read;
+  }
+
+  /**
+   * Reads again the timelines of cameras a save touched: each acknowledged frame drops its
+   * camera's read record, and until they are read again those cameras count as unknown.
+   */
+  function refreshSavedTimelines(): void {
+    const savedVideos = doc.videos.filter(
+      (video) => ranges.has(video.id) && !timelineReads.has(video.id),
+    );
+    if (savedVideos.length > 0) {
+      void refreshTimeline(background.signal, savedVideos)
+        .then(notifyTimeline)
+        .catch(() => {
+          // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
+        });
+    }
   }
 
   async function refreshTimeline(signal?: AbortSignal, videos = doc.videos): Promise<void> {
@@ -558,7 +588,9 @@ export function createSegmentationServiceForClient(options: {
       errors.length === 0
         ? undefined
         : errors.map(([topic, error]) => `${topic}: ${error}`).join("; ");
-    if (warning !== timelineWarning) {
+    const becameReady = !timelineReady;
+    timelineReady = true;
+    if (warning !== timelineWarning || becameReady) {
       timelineWarning = warning;
       notifyTimeline();
     }
@@ -1258,6 +1290,26 @@ export function createSegmentationServiceForClient(options: {
     timelineSummaries: () => summaries,
     recordTimeline: () => (recordTimeline ??= buildRecordTimeline()),
     timelineWarning: () => timelineWarning,
+    timelineStateFor: (videoIds) => {
+      const warnings: string[] = [];
+      let pending = !timelineReady;
+      for (const id of videoIds) {
+        const topic = doc.videos.find((video) => video.id === id)?.topic;
+        if (topic == undefined || topic === "") {
+          continue;
+        }
+        const failure = diagnostics.timelineErrors[topic];
+        if (failure != undefined) {
+          warnings.push(`${topic}: ${failure}`);
+          continue;
+        }
+        const read = timelineReads.get(id);
+        if (read == undefined || !settledReads.has(read)) {
+          pending = true;
+        }
+      }
+      return { pending, ...(warnings.length > 0 ? { warning: warnings.join("; ") } : {}) };
+    },
     diagnostics: () => cloneSegmentation(diagnostics),
     supportsPropagationContext: true,
     supportsMultiInstanceSeeds: true,
@@ -1560,16 +1612,7 @@ export function createSegmentationServiceForClient(options: {
       rebuildSummaries();
       // What was saved is missing from the ranges read before. Read them again now: later, with
       // the clock elsewhere, they are all the tree knows about those frames.
-      const savedVideos = doc.videos.filter(
-        (video) => ranges.has(video.id) && !timelineReads.has(video.id),
-      );
-      if (savedVideos.length > 0) {
-        void refreshTimeline(background.signal, savedVideos)
-          .then(notifyTimeline)
-          .catch(() => {
-            // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
-          });
-      }
+      refreshSavedTimelines();
       // Observations are replaced, never changed in place, so the caller can share them. Only the
       // containers this adapter edits in place (reads and releases) are copied.
       return { document: snapshotOfDocument(doc) };
@@ -1703,8 +1746,15 @@ export function createSegmentationServiceForClient(options: {
     loadDocument: async (signal) => await withRpcErrors(inner.loadDocument(signal)),
     loadFrameWindow: async (videoId, startSec, endSec, signal) =>
       await withRpcErrors(inner.loadFrameWindow(videoId, startSec, endSec, signal)),
+    // A submission that fails part way has still saved some frames: read their cameras' timelines
+    // again, as a successful one does, so those cameras do not stay unknown.
     submit: async (request, onFramesSaved) =>
-      await withRpcErrors(inner.submit(request, onFramesSaved)),
+      await withRpcErrors(
+        inner.submit(request, onFramesSaved).catch((error: unknown) => {
+          refreshSavedTimelines();
+          throw error;
+        }),
+      ),
     async *propagate(request, signal) {
       try {
         yield* inner.propagate(request, signal);

@@ -17,7 +17,7 @@ import {
   type SegmentationErrorCode,
   segmentationErrorText,
 } from "./errors";
-import { evictFrames, frameOfKey, mergeFrameWindow } from "./frameWindows";
+import { evictFrames, frameAnnotationKeys, frameOfKey, mergeFrameWindow } from "./frameWindows";
 import {
   maskObservation,
   maskOfRuns,
@@ -1081,6 +1081,18 @@ export function createSegmentationStore(
             : { instances: { [id]: undefined } },
           { exitEditing: true },
         );
+      },
+      deleteFrameAnnotations(frameIds) {
+        const keys = new Set(frameAnnotationKeys(document(), new Set(frameIds)));
+        if (keys.size === 0) {
+          return 0;
+        }
+        stage(
+          "opLabelDeleteFrameAnnotations",
+          { annotations: Object.fromEntries([...keys].map((key) => [key, undefined])) },
+          { exitEditing: true },
+        );
+        return keys.size;
       },
       addPolygon(instanceId, points) {
         validateCompletePolygon(points);

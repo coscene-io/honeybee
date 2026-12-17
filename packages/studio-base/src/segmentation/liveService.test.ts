@@ -374,6 +374,25 @@ describe("live annotation service", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
+  it("reports whether the timelines of given cameras are known, per camera", async () => {
+    const { server, service } = setup();
+    seedServer(server);
+    // Nothing is read yet.
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: true });
+    await service.loadDocument();
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: false });
+    // A camera this delete does not touch cannot hold it back.
+    expect(service.timelineStateFor([])).toEqual({ pending: false });
+    expect(service.timelineStateFor(["unknown-camera"])).toEqual({ pending: false });
+    server.timelineError = new ConnectError("no metadata", Code.FailedPrecondition);
+    await service.loadDocument();
+    expect(service.timelineStateFor(["video"])).toEqual({
+      pending: false,
+      warning: `${TOPIC}: FAILED_PRECONDITION: no metadata`,
+    });
+    expect(service.timelineStateFor([])).toEqual({ pending: false });
+  });
+
   it("skips only windows proven empty by the complete timeline, including its endpoints", async () => {
     const { server, service } = setup();
     const check = service.previewWindowMayHaveAnnotations!.bind(service);
@@ -1972,6 +1991,28 @@ describe("saving frames in several requests", () => {
     await service.submit(request);
     expect(server.saves).toHaveLength(2);
     expect(server.calls.at(-1)).toBe(deleted);
+  });
+
+  it("reads the timelines of cameras a failed submission already saved, so they do not stay unknown", async () => {
+    const { server, service, document } = await setupFrames(4);
+    const instanceId = uuidv4();
+    const request = {
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances([instanceId]),
+        ...document.frames.map((frame) => maskOperation(frame.id, instanceId, LARGE_COUNTS)),
+      ],
+    };
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: false });
+    server.failSaveAfter = { saves: 1, error: new ConnectError("busy", Code.Unavailable) };
+    await expect(service.submit(request)).rejects.toMatchObject({ rpcCode: "UNAVAILABLE" });
+    // One request went through before the failure, which dropped the camera's timeline read.
+    expect(server.saves).toHaveLength(1);
+    for (let i = 0; i < 20 && service.timelineStateFor(["video"]).pending; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: false });
   });
 
   const deleteInstances = (ids: string[]): StagedOperation => ({

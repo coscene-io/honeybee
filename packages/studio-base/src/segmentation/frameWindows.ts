@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { summarizeObservation } from "./maskGeometry";
+import { summarizeObservation, summaryHasGeometry } from "./maskGeometry";
 import type { FrameWindow, SegmentationDocument } from "./types";
 
 export function frameOfKey(key: string): string {
@@ -79,4 +79,20 @@ export function evictFrames(
     annotations,
     ...(Object.keys(unreadable).length > 0 ? { unreadableObservations: unreadable } : {}),
   };
+}
+
+/** Keys of every annotation (loaded, summarized or unreadable) on `frameIds`. */
+export function frameAnnotationKeys(
+  document: SegmentationDocument,
+  frameIds: ReadonlySet<string>,
+): string[] {
+  return [
+    ...new Set([
+      ...Object.keys(document.annotations),
+      ...Object.entries(document.annotationSummaries)
+        .filter(([, summary]) => summaryHasGeometry(summary))
+        .map(([key]) => key),
+      ...Object.keys(document.unreadableObservations ?? {}),
+    ]),
+  ].filter((key) => frameIds.has(frameOfKey(key)));
 }

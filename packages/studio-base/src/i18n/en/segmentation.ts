@@ -94,11 +94,42 @@ export const segmentation = {
   deleteClassAllInstances: "Delete class and all instances",
   deleteClassHint:
     "This removes the class and retires all of its instances across all frames. Other classes remain unchanged.",
+  deleteFrames: "Delete frames…",
+  deleteFramesAfter: "Frames after",
+  deleteFramesAllCameras: "All cameras",
+  deleteFramesAnnotationCount_one: "{{count}} annotation",
+  deleteFramesAnnotationCount_other: "{{count}} annotations",
+  deleteFramesBefore: "Frames before",
+  deleteFramesCameraCount_one: "{{count}} camera",
+  deleteFramesCameraCount_other: "{{count}} cameras",
+  deleteFramesClosedCameras_one:
+    "{{count}} other camera is not open in an image panel, so it is not included.",
+  deleteFramesClosedCameras_other:
+    "{{count}} other cameras are not open in an image panel, so they are not included.",
+  deleteFramesCurrentCamera: "Current camera",
+  deleteFramesFrameCount_one: "{{count}} frame",
+  deleteFramesFrameCount_other: "{{count}} frames",
+  deleteFramesHint:
+    "Deletes the annotations of all instances on the current frame and the frames you choose. Nothing is saved until you submit; {{undo}} undoes it before that.",
+  deleteFramesRangeInvalid: "Enter a whole number of frames from 0 to {{max}}.",
+  deleteFramesReading: "Reading frames…",
+  deleteFramesScope: "Cameras",
+  deleteFramesSummaryAll:
+    "Will delete {{annotations}} on {{frames}} across {{cameras}} open in image panels, from the first to the last frame chosen on the current camera.",
+  deleteFramesSummaryCamera: "Will delete {{annotations}} on {{frames}} of the current camera.",
+  deleteFramesTimelinePending: "Waiting for the annotation timeline to load…",
+  deleteFramesTimelineUnavailable:
+    "Some annotations cannot be counted because the annotation timeline failed to load, so deleting several frames is off for now: {{error}}",
+  deleteFramesTitle: "Delete annotations on several frames",
   deleteInstanceAllFrames: "Delete instance in all frames…",
   deleteInstanceCurrentFrame: "Delete instance in current frame…",
   deleteNode: "Delete {{label}}",
   deletePolygon: "Delete polygon…",
   deleteSelectedAnnotations: "Delete selected annotations",
+  deletedFrameAnnotations_one:
+    "Deleted {{count}} annotation on this frame. Press {{undo}} to undo.",
+  deletedFrameAnnotations_other:
+    "Deleted {{count}} annotations on this frame. Press {{undo}} to undo.",
   deleteSelectionHint:
     "Selected polygons are deleted only in this frame. For classes and instances, choose the deletion scope. Empty classes remain available.",
   deleteUndoable: "Delete (Ctrl+Z undoes)",
@@ -319,6 +350,7 @@ export const segmentation = {
   opLabelCreateInstance: "Create instance",
   opLabelMoveInstance: "Move instance",
   opLabelDeleteInstance: "Delete instance",
+  opLabelDeleteFrameAnnotations: "Delete frame annotations",
   opLabelCreatePolygon: "Create polygon",
   opLabelQuickAnnotate: "Quick annotate",
   opLabelBrush: "Brush",
@@ -466,6 +498,7 @@ export const segmentation = {
   shortcutColumnTitle: "Spatial annotation",
   shortcutDeleteVertex: "Delete a vertex",
   shortcutDeleteVertices: "Delete selected vertices",
+  shortcutDeleteSelection: "Delete the selected annotation on this frame (no vertex selected)",
   shortcutDrag: "drag",
   shortcutFit: "Fit to canvas",
   shortcutFitSelection: "Fit to selection",
