@@ -14,6 +14,8 @@
 //   found at http://www.apache.org/licenses/LICENSE-2.0
 //   You may not use this file except in compliance with the License.
 import {
+  ArrowPrevious20Filled,
+  ArrowPrevious20Regular,
   ArrowRepeatAll20Regular,
   ArrowRepeatAllOff20Regular,
   Info20Regular,
@@ -440,6 +442,16 @@ export default function PlaybackControls(props: {
     [isKeyframeSearchActive, getTimeInfo, seekIfAllowed, effectiveSeekMs, overrideStep],
   );
 
+  const seekToStartAction = useCallback(() => {
+    if (isKeyframeSearchActive) {
+      return;
+    }
+    const { startTime: start } = getTimeInfo();
+    if (start) {
+      seekIfAllowed(start);
+    }
+  }, [isKeyframeSearchActive, getTimeInfo, seekIfAllowed]);
+
   const adjustPlaybackSpeed = useCallback(
     (direction: "decrease" | "increase") => {
       if (isKeyframeSearchActive) {
@@ -477,6 +489,13 @@ export default function PlaybackControls(props: {
       ArrowRight: (ev: KeyboardEvent) => {
         seekForwardAction(ev);
       },
+      Home: (ev: KeyboardEvent) => {
+        if (hasPlaybackSpeedModifier(ev) || ev.shiftKey) {
+          return false;
+        }
+        seekToStartAction();
+        return true;
+      },
       Minus: (ev: KeyboardEvent) => {
         if (hasPlaybackSpeedModifier(ev)) {
           return false;
@@ -497,6 +516,7 @@ export default function PlaybackControls(props: {
       hasPlaybackSpeedModifier,
       seekBackwardAction,
       seekForwardAction,
+      seekToStartAction,
       togglePlayPause,
     ],
   );
@@ -543,6 +563,20 @@ export default function PlaybackControls(props: {
           onToolbarHeightChange={setToolbarHeight}
           playback={
             <>
+              <HoverableIconButton
+                disabled={disableControls}
+                size="small"
+                aria-label={t("seekToStart", { ns: "general" })}
+                title={
+                  <ShortcutHint
+                    label={t("seekToStart", { ns: "general" })}
+                    keys={SHORTCUTS.seekToStart}
+                  />
+                }
+                icon={<ArrowPrevious20Regular />}
+                activeIcon={<ArrowPrevious20Filled />}
+                onClick={seekToStartAction}
+              />
               <HoverableIconButton
                 disabled={disableControls}
                 size="small"

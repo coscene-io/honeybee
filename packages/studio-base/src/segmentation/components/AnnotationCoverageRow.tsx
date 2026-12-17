@@ -5,14 +5,20 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { ButtonBase, Stack, Typography } from "@mui/material";
+import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
+import ChevronRightIcon from "@mui/icons-material/ChevronRight";
+import FirstPageIcon from "@mui/icons-material/FirstPage";
+import LastPageIcon from "@mui/icons-material/LastPage";
+import { ButtonBase, IconButton, Stack, Tooltip, Typography } from "@mui/material";
 import { memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import {
   annotationCoverage,
+  annotationJumpTarget,
   nearestAnnotatedLogTime,
+  type AnnotationJump,
   type RecordTimeline,
 } from "../annotationCoverage";
 import { useSegmentationSession } from "../segmentationHostContext";
@@ -40,12 +46,23 @@ const useStyles = makeStyles()((theme) => ({
     backgroundColor: theme.palette.text.primary,
   },
   count: { flex: "none", whiteSpace: "nowrap" },
+  jumps: { flex: "none", alignItems: "center" },
+  jump: { padding: 0, width: 18, height: 18, "& svg": { fontSize: 16 } },
+  tooltipAnchor: { display: "inline-flex" },
 }));
+
+const JUMPS: readonly { jump: AnnotationJump; Icon: typeof FirstPageIcon }[] = [
+  { jump: "start", Icon: FirstPageIcon },
+  { jump: "previous", Icon: ChevronLeftIcon },
+  { jump: "next", Icon: ChevronRightIcon },
+  { jump: "end", Icon: LastPageIcon },
+];
 
 /**
  * One camera's annotated frames of one instance over the whole recording, wherever the clock is.
  * The mini timeline (`CameraFrameStrip`) shows only the frames next to the current one. Clicking
- * moves the clock to the annotated frame nearest to the pointer.
+ * moves the clock to the annotated frame nearest to the pointer; the buttons go to where the
+ * annotation starts or ends, or to the previous and next such edge from the clock.
  */
 export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
   document,
@@ -72,6 +89,7 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   const seek = useSegmentationSession((session) => session.seek);
+  const playback = useSegmentationSession((session) => session.playback);
   const coverage = useMemo(
     () => annotationCoverage(document, timeline, videoId, instanceId),
     [document, timeline, videoId, instanceId],
@@ -84,6 +102,13 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
   const current = currentFrameId == undefined ? undefined : frameById.get(currentFrameId);
   const percent = (fraction: number) => `${Math.min(100, Math.max(0, fraction * 100))}%`;
   const label = t("coverageLabel", { camera: topic ?? camera });
+  const jumpTo = (jump: AnnotationJump) => {
+    const clockNs = playback?.()?.clockNs ?? (current ? BigInt(current.logTimeNs) : undefined);
+    const target = annotationJumpTarget(coverage, jump, clockNs);
+    if (target != undefined) {
+      seek?.(target);
+    }
+  };
   return (
     <Stack
       direction="row"
@@ -136,6 +161,28 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
           {t("coverageFrames", { count: coverage.frameCount })}
         </Typography>
       )}
+      <Stack direction="row" className={classes.jumps}>
+        {JUMPS.map(({ jump, Icon }) => {
+          const jumpLabel = t(`coverageJump_${jump}`, { camera: topic ?? camera });
+          return (
+            <Tooltip key={jump} title={jumpLabel}>
+              <span className={classes.tooltipAnchor}>
+                <IconButton
+                  size="small"
+                  className={classes.jump}
+                  aria-label={jumpLabel}
+                  disabled={disabled || seek == undefined}
+                  onClick={() => {
+                    jumpTo(jump);
+                  }}
+                >
+                  <Icon />
+                </IconButton>
+              </span>
+            </Tooltip>
+          );
+        })}
+      </Stack>
     </Stack>
   );
 });

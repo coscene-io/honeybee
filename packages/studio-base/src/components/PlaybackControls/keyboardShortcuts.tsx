@@ -41,6 +41,7 @@ export const SHORTCUTS = {
   seekBackward: ["←"],
   seekForward: ["→"],
   seekStep: ["←", "→"],
+  seekToStart: ["Home"],
   playbackSpeed: ["−", "+"],
   selectMoment: ["↑", "↓"],
   seekToMoment: ["Enter"],

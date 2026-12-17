@@ -8,7 +8,11 @@
 
 import { act, fireEvent, screen, within } from "@testing-library/react";
 
-import { annotationCoverage, type RecordTimeline } from "../annotationCoverage";
+import {
+  annotationCoverage,
+  annotationJumpTarget,
+  type RecordTimeline,
+} from "../annotationCoverage";
 import { SegmentationTree } from "../components/SegmentationTree/SegmentationTree";
 import { truncateToMicros } from "../frameTime";
 import { summarizeObservation } from "../maskGeometry";
@@ -61,6 +65,47 @@ describe("annotation coverage", () => {
     expect(annotationCoverage(document, timeline, videoId, "instance-2").times).toEqual([]);
   });
 
+  it("finds where the annotation starts and ends, and the edge before or after the clock", () => {
+    const document = farDocument();
+    const videoId = document.videos[0]!.id;
+    document.annotationSummaries = {};
+    // Two stretches: 20-21 s and 60 s, far enough apart to be separate on the bar.
+    const timeline = timelineOf(document, "instance-1", [20, 20.5, 21, 60]);
+    const coverage = annotationCoverage(document, timeline, videoId, "instance-1");
+    expect(coverage.segments).toHaveLength(2);
+    const start = startMicros(document);
+    const ns = (sec: number) => (start + BigInt(Math.round(sec * 1e6))) * 1000n;
+    const jump = (kind: "start" | "end" | "previous" | "next", clockSec?: number) => {
+      const target = annotationJumpTarget(
+        coverage,
+        kind,
+        clockSec == undefined ? undefined : ns(clockSec),
+      );
+      return target == undefined ? undefined : Number(truncateToMicros(target) - start) / 1e6;
+    };
+    expect(jump("start")).toBe(20);
+    expect(jump("end")).toBe(60);
+    expect(jump("next", 0)).toBe(20);
+    // From the edge it was just sent to, the next jump moves on.
+    expect(annotationJumpTarget(coverage, "next", ns(20) + 999n)).toBe(
+      (start + 21_000_000n) * 1000n + 999n,
+    );
+    expect(jump("next", 20.5)).toBe(21);
+    expect(jump("next", 30)).toBe(60);
+    expect(jump("next", 60)).toBeUndefined();
+    expect(jump("previous", 30)).toBe(21);
+    expect(jump("previous", 21)).toBe(20);
+    expect(jump("previous", 20)).toBeUndefined();
+    expect(jump("next")).toBeUndefined();
+    expect(
+      annotationJumpTarget(
+        annotationCoverage(document, timeline, videoId, "instance-2"),
+        "start",
+        undefined,
+      ),
+    ).toBeUndefined();
+  });
+
   it("does not guess a frame count when the server merged frames into spans", () => {
     const document = farDocument();
     const videoId = document.videos[0]!.id;
@@ -105,7 +150,7 @@ describe("annotation coverage", () => {
     render(<SegmentationTree store={store} timelineSource={timelineSource} />);
     const row = screen.getByTestId(/^coverage-instance-1-/);
     expect(within(row).getByText("2 frames")).toBeTruthy();
-    const bar = within(row).getByRole("button");
+    const bar = within(row).getByRole("button", { name: /annotated frames/ });
     jest.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 7));
     fireEvent.click(bar, { clientX: 85, detail: 1 });
     expect(truncateToMicros(seek.mock.calls[0]![0] as bigint)).toBe(
@@ -117,6 +162,45 @@ describe("annotation coverage", () => {
       notify();
     });
     expect(within(screen.getByTestId(/^coverage-instance-1-/)).getByText("3 frames")).toBeTruthy();
+    store.getState().dispose();
+  });
+
+  it("jumps from the buttons of a row to the start, the end and the edges around the clock", async () => {
+    const document = farDocument();
+    document.annotations = {};
+    document.annotationSummaries = {};
+    const store = createSegmentationStore(
+      createMockSegmentationService({ document, controls: { delayMs: 0 } }),
+    );
+    await store.getState().initialize();
+    const seek = jest.fn();
+    const start = startMicros(document);
+    testHost().session.setState({
+      seek,
+      playback: () => ({
+        clockNs: (start + 50_000_000n) * 1000n,
+        lastSeekTime: 0,
+        isPlaying: false,
+      }),
+    });
+    const timeline = timelineOf(document, "instance-1", [20, 50, 90]);
+    render(
+      <SegmentationTree
+        store={store}
+        timelineSource={{ recordTimeline: () => timeline, subscribeTimeline: () => () => {} }}
+      />,
+    );
+    const row = screen.getByTestId(/^coverage-instance-1-/);
+    const seekedSec = () =>
+      Number(truncateToMicros(seek.mock.calls.at(-1)![0] as bigint) - start) / 1e6;
+    fireEvent.click(within(row).getByRole("button", { name: /annotation starts/ }));
+    expect(seekedSec()).toBe(20);
+    fireEvent.click(within(row).getByRole("button", { name: /annotation ends/ }));
+    expect(seekedSec()).toBe(90);
+    fireEvent.click(within(row).getByRole("button", { name: /previous/ }));
+    expect(seekedSec()).toBe(20);
+    fireEvent.click(within(row).getByRole("button", { name: /next/ }));
+    expect(seekedSec()).toBe(90);
     store.getState().dispose();
   });
 

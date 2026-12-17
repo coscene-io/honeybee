@@ -29,6 +29,11 @@ export type AnnotationCoverage = {
   runs: { from: number; to: number }[];
   /** Start of every span, ascending. */
   times: bigint[];
+  /**
+   * Stretches of annotations, as the bar draws them: spans in neighbouring cells are one segment.
+   * Ascending and apart; a lone frame has both ends equal.
+   */
+  segments: TimelineSpan[];
   /** Undefined when the server merged frames into longer spans, which hides their number. */
   frameCount: number | undefined;
 };
@@ -59,31 +64,43 @@ export function annotationCoverage(
   const durationMicros = (index.videoById.get(videoId)?.durationSec ?? 0) * 1e6;
   const startMicros = truncateToMicros(startNs);
   const cells = new Set<number>();
+  const cellOf = (micros: bigint) =>
+    Math.min(
+      CELLS - 1,
+      Math.max(0, Math.floor((Number(micros - startMicros) / Math.max(1, durationMicros)) * CELLS)),
+    );
   const mark = (from: bigint, to: bigint) => {
-    const cellOf = (micros: bigint) =>
-      Math.min(
-        CELLS - 1,
-        Math.max(
-          0,
-          Math.floor((Number(micros - startMicros) / Math.max(1, durationMicros)) * CELLS),
-        ),
-      );
     for (let cell = cellOf(from); cell <= cellOf(to); cell++) {
       cells.add(cell);
     }
   };
+  const spans: TimelineSpan[] = [];
   let merged = false;
   for (const { fromMicros, toMicros } of byVideo.get(videoId)?.get(instanceId) ?? []) {
     if (fromMicros !== toMicros) {
       merged = true;
       times.add(fromMicros);
+      spans.push({ fromMicros, toMicros });
       mark(fromMicros, toMicros);
     } else if (!listed.has(fromMicros)) {
       times.add(fromMicros);
     }
   }
   for (const micros of times) {
+    spans.push({ fromMicros: micros, toMicros: micros });
     mark(micros, micros);
+  }
+  spans.sort((a, b) => (a.fromMicros < b.fromMicros ? -1 : a.fromMicros > b.fromMicros ? 1 : 0));
+  const segments: TimelineSpan[] = [];
+  for (const span of spans) {
+    const last = segments.at(-1);
+    if (last && cellOf(span.fromMicros) <= cellOf(last.toMicros) + 1) {
+      if (span.toMicros > last.toMicros) {
+        last.toMicros = span.toMicros;
+      }
+    } else {
+      segments.push({ ...span });
+    }
   }
   const runs: AnnotationCoverage["runs"] = [];
   for (const cell of [...cells].sort((a, b) => a - b)) {
@@ -97,6 +114,7 @@ export function annotationCoverage(
   return {
     runs,
     times: [...times].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    segments,
     frameCount: merged ? undefined : times.size,
   };
 }
@@ -155,4 +173,39 @@ export function nearestAnnotatedLogTime(
   // Wire times are cut to microseconds. Aim at the end of that microsecond, or the player would
   // show the frame before.
   return best == undefined ? undefined : best * 1000n + 999n;
+}
+
+/** Where to go on one camera's annotations, from the first one to the last. */
+export type AnnotationJump = "start" | "end" | "previous" | "next";
+
+/**
+ * The log time to seek to for a jump. "previous" and "next" move to the nearest start or end of a
+ * stretch of annotations before or after the clock; undefined when there is none that way.
+ */
+export function annotationJumpTarget(
+  { segments }: AnnotationCoverage,
+  jump: AnnotationJump,
+  clockNs: bigint | undefined,
+): bigint | undefined {
+  const edges: bigint[] = [];
+  for (const { fromMicros, toMicros } of segments) {
+    edges.push(fromMicros);
+    if (toMicros !== fromMicros) {
+      edges.push(toMicros);
+    }
+  }
+  let target: bigint | undefined;
+  if (jump === "start") {
+    target = edges[0];
+  } else if (jump === "end") {
+    target = edges.at(-1);
+  } else if (clockNs != undefined) {
+    const clock = truncateToMicros(clockNs);
+    target =
+      jump === "next"
+        ? edges.find((edge) => edge > clock)
+        : edges.filter((edge) => edge < clock).at(-1);
+  }
+  // Wire times are cut to microseconds: aim at the end of that microsecond (see above).
+  return target == undefined ? undefined : target * 1000n + 999n;
 }

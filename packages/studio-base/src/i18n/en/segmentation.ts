@@ -81,6 +81,10 @@ export const segmentation = {
   convertedMaskPolygons: "Converted the mask to polygons.",
   coverageFrames_one: "{{count}} frame",
   coverageFrames_other: "{{count}} frames",
+  coverageJump_end: "{{camera}}: go to where the annotation ends",
+  coverageJump_next: "{{camera}}: go to the next start or end of annotation",
+  coverageJump_previous: "{{camera}}: go to the previous start or end of annotation",
+  coverageJump_start: "{{camera}}: go to where the annotation starts",
   coverageLabel:
     "{{camera}}: annotated frames in the whole recording. Click to go to the nearest one.",
   creationTool: "Creation tool",

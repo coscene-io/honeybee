@@ -740,6 +740,26 @@ describe("<RealtimeVizPlaybackControls />", () => {
       expect(seek).toHaveBeenCalledTimes(1);
     });
 
+    it("jumps to the recording start with the button and the Home key", () => {
+      const { seek } = renderStepControls();
+      fireEvent.click(screen.getByRole("button", { name: "Jump to start" }));
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
+      seek.mockClear();
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { bubbles: true, code: "Home", key: "Home" }),
+        );
+      });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
+      seek.mockClear();
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { bubbles: true, code: "Home", key: "Home", ctrlKey: true }),
+        );
+      });
+      expect(seek).not.toHaveBeenCalled();
+    });
+
     it("ignores a deferred frame-step seek after the user seeks elsewhere", () => {
       const step = jest.fn<
         ReturnType<PlaybackStepOverride["step"]>,
