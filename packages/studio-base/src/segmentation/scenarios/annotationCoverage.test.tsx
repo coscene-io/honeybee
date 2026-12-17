@@ -16,6 +16,7 @@ import {
 import { SegmentationTree } from "../components/SegmentationTree/SegmentationTree";
 import { truncateToMicros } from "../frameTime";
 import { summarizeObservation } from "../maskGeometry";
+import { frameInstanceKey } from "../service";
 import { createSegmentationStore } from "../store";
 import { fixture } from "./fixtures/canvas";
 import { installSegmentationTestHost, render, testHost } from "../testing/host";
@@ -41,7 +42,7 @@ function timelineOf(
 ): RecordTimeline {
   const start = startMicros(document);
   const spans = seconds.map((sec) => {
-    const micros = start + BigInt(sec * 1e6);
+    const micros = start + BigInt(Math.round(sec * 1e6));
     return { fromMicros: micros, toMicros: micros };
   });
   return {
@@ -65,30 +66,38 @@ describe("annotation coverage", () => {
     expect(annotationCoverage(document, timeline, videoId, "instance-2").times).toEqual([]);
   });
 
-  it("finds where the annotation starts and ends, and the edge before or after the clock", () => {
-    const document = farDocument();
-    const videoId = document.videos[0]!.id;
-    document.annotationSummaries = {};
-    // Two stretches: 20-21 s and 60 s, far enough apart to be separate on the bar.
-    const timeline = timelineOf(document, "instance-1", [20, 20.5, 21, 60]);
-    const coverage = annotationCoverage(document, timeline, videoId, "instance-1");
-    expect(coverage.segments).toHaveLength(2);
+  /** Seconds from the recording start of the target a jump seeks to. */
+  function jumper(document: ReturnType<typeof fixture>, timeline: RecordTimeline) {
+    const coverage = annotationCoverage(document, timeline, document.videos[0]!.id, "instance-1");
     const start = startMicros(document);
     const ns = (sec: number) => (start + BigInt(Math.round(sec * 1e6))) * 1000n;
-    const jump = (kind: "start" | "end" | "previous" | "next", clockSec?: number) => {
+    const jump = (kind: "previous" | "next", clockSec?: number, shownSec?: number) => {
       const target = annotationJumpTarget(
         coverage,
         kind,
         clockSec == undefined ? undefined : ns(clockSec),
+        shownSec == undefined ? undefined : ns(shownSec),
       );
       return target == undefined ? undefined : Number(truncateToMicros(target) - start) / 1e6;
     };
-    expect(jump("start")).toBe(20);
-    expect(jump("end")).toBe(60);
+    return { coverage, jump, ns, start };
+  }
+
+  it("jumps to the edge of the stretch of annotations before or after the clock", () => {
+    const document = farDocument();
+    document.annotationSummaries = {};
+    document.videos[0]!.fps = 30;
+    // Frames 20 - 21 s at 30 fps and one at 60 s.
+    const frames = Array.from({ length: 31 }, (_, i) => 20 + i / 30);
+    const { coverage, jump, ns, start } = jumper(
+      document,
+      timelineOf(document, "instance-1", [...frames, 60]),
+    );
+    expect(coverage.segments).toHaveLength(2);
     expect(jump("next", 0)).toBe(20);
     // From the edge it was just sent to, the next jump moves on.
     expect(annotationJumpTarget(coverage, "next", ns(20) + 999n)).toBe(
-      (start + 21_000_000n) * 1000n + 999n,
+      (start + BigInt(Math.round(21 * 1e6))) * 1000n + 999n,
     );
     expect(jump("next", 20.5)).toBe(21);
     expect(jump("next", 30)).toBe(60);
@@ -97,13 +106,75 @@ describe("annotation coverage", () => {
     expect(jump("previous", 21)).toBe(20);
     expect(jump("previous", 20)).toBeUndefined();
     expect(jump("next")).toBeUndefined();
+  });
+
+  it("splits stretches by the camera's frame rate, not by the bar's cells", () => {
+    // 5 fps on a 10 s recording: one bar cell is 62 ms, a frame 200 ms, yet it is one stretch.
+    const slow = farDocument();
+    slow.annotationSummaries = {};
+    slow.videos[0]!.durationSec = 10;
+    slow.videos[0]!.fps = 5;
     expect(
-      annotationJumpTarget(
-        annotationCoverage(document, timeline, videoId, "instance-2"),
-        "start",
-        undefined,
-      ),
-    ).toBeUndefined();
+      jumper(slow, timelineOf(slow, "instance-1", [5, 5.2, 5.4, 5.6, 5.8, 6])).coverage.segments,
+    ).toHaveLength(1);
+    // 30 fps on a 30 min recording: a 3 s gap is far wider than a frame, though under a cell pair.
+    const long = farDocument();
+    long.annotationSummaries = {};
+    long.videos[0]!.durationSec = 1800;
+    long.videos[0]!.fps = 30;
+    const seconds = [100, 100 + 1 / 30, 100 + 2 / 30, 103, 103 + 1 / 30];
+    expect(jumper(long, timelineOf(long, "instance-1", seconds)).coverage.segments).toHaveLength(2);
+    // A frame rate that is not known falls back to two cells.
+    const unknown = farDocument();
+    unknown.annotationSummaries = {};
+    unknown.videos[0]!.fps = 0;
+    expect(
+      jumper(unknown, timelineOf(unknown, "instance-1", [10, 10.5, 50])).coverage.segments,
+    ).toHaveLength(2);
+  });
+
+  it("uses the frame the camera shows when the clock is a little past it", () => {
+    const document = farDocument();
+    document.annotationSummaries = {};
+    document.videos[0]!.fps = 10;
+    const { jump } = jumper(
+      document,
+      timelineOf(document, "instance-1", [20, 20.1, 20.2, 60, 60.1]),
+    );
+    // The shown frame is the edge at 60 s; the clock, of a faster camera, is 20 ms ahead.
+    expect(jump("previous", 60.02, 60)).toBe(20.2);
+    expect(jump("previous", 60.02)).toBe(60);
+    // A stale frame far from the clock does not count.
+    expect(jump("previous", 60.02, 10)).toBe(60);
+  });
+
+  it("keeps jumps off frames deleted here from a span the server merged", () => {
+    const document = farDocument();
+    const videoId = document.videos[0]!.id;
+    document.videos[0]!.fps = 30;
+    const start = startMicros(document);
+    // The server holds one span; the first two listed frames of it were deleted here.
+    const [first, second, third] = document.frames.filter((frame) => frame.videoId === videoId);
+    const micros = (frame: typeof first) => truncateToMicros(frame!.logTimeNs);
+    for (const frame of [first!, second!]) {
+      delete document.annotationSummaries[frameInstanceKey(frame.id, "instance-1")];
+    }
+    expect(Object.keys(document.annotationSummaries)).toContain(
+      frameInstanceKey(third!.id, "instance-1"),
+    );
+    const timeline: RecordTimeline = {
+      startNs: start * 1000n,
+      byVideo: new Map([
+        [
+          videoId,
+          new Map([
+            ["instance-1", [{ fromMicros: micros(first), toMicros: micros(third) + 100_000n }]],
+          ]),
+        ],
+      ]),
+    };
+    const { coverage } = jumper(document, timeline);
+    expect(coverage.segments[0]!.fromMicros).toBe(micros(third));
   });
 
   it("does not guess a frame count when the server merged frames into spans", () => {
@@ -165,10 +236,11 @@ describe("annotation coverage", () => {
     store.getState().dispose();
   });
 
-  it("jumps from the buttons of a row to the start, the end and the edges around the clock", async () => {
+  it("has buttons for the edge before and after the clock, and none for the ends of the bar", async () => {
     const document = farDocument();
     document.annotations = {};
     document.annotationSummaries = {};
+    document.videos[0]!.fps = 30;
     const store = createSegmentationStore(
       createMockSegmentationService({ document, controls: { delayMs: 0 } }),
     );
@@ -193,10 +265,7 @@ describe("annotation coverage", () => {
     const row = screen.getByTestId(/^coverage-instance-1-/);
     const seekedSec = () =>
       Number(truncateToMicros(seek.mock.calls.at(-1)![0] as bigint) - start) / 1e6;
-    fireEvent.click(within(row).getByRole("button", { name: /annotation starts/ }));
-    expect(seekedSec()).toBe(20);
-    fireEvent.click(within(row).getByRole("button", { name: /annotation ends/ }));
-    expect(seekedSec()).toBe(90);
+    expect(within(row).getAllByRole("button")).toHaveLength(3);
     fireEvent.click(within(row).getByRole("button", { name: /previous/ }));
     expect(seekedSec()).toBe(20);
     fireEvent.click(within(row).getByRole("button", { name: /next/ }));

@@ -7,8 +7,6 @@
 
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
-import FirstPageIcon from "@mui/icons-material/FirstPage";
-import LastPageIcon from "@mui/icons-material/LastPage";
 import { ButtonBase, IconButton, Stack, Tooltip, Typography } from "@mui/material";
 import { memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
@@ -51,18 +49,17 @@ const useStyles = makeStyles()((theme) => ({
   tooltipAnchor: { display: "inline-flex" },
 }));
 
-const JUMPS: readonly { jump: AnnotationJump; Icon: typeof FirstPageIcon }[] = [
-  { jump: "start", Icon: FirstPageIcon },
-  { jump: "previous", Icon: ChevronLeftIcon },
-  { jump: "next", Icon: ChevronRightIcon },
-  { jump: "end", Icon: LastPageIcon },
-];
+const JUMPS = [
+  { jump: "previous", Icon: ChevronLeftIcon, labelKey: "coverageJumpPrevious" },
+  { jump: "next", Icon: ChevronRightIcon, labelKey: "coverageJumpNext" },
+] as const;
 
 /**
  * One camera's annotated frames of one instance over the whole recording, wherever the clock is.
  * The mini timeline (`CameraFrameStrip`) shows only the frames next to the current one. Clicking
- * moves the clock to the annotated frame nearest to the pointer; the buttons go to where the
- * annotation starts or ends, or to the previous and next such edge from the clock.
+ * moves the clock to the annotated frame nearest to the pointer, so its two ends lead to the first
+ * and the last one; the buttons go to the previous or next start or end of a stretch of annotations
+ * from the clock.
  */
 export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
   document,
@@ -104,7 +101,12 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
   const label = t("coverageLabel", { camera: topic ?? camera });
   const jumpTo = (jump: AnnotationJump) => {
     const clockNs = playback?.()?.clockNs ?? (current ? BigInt(current.logTimeNs) : undefined);
-    const target = annotationJumpTarget(coverage, jump, clockNs);
+    const target = annotationJumpTarget(
+      coverage,
+      jump,
+      clockNs,
+      current ? BigInt(current.logTimeNs) : undefined,
+    );
     if (target != undefined) {
       seek?.(target);
     }
@@ -162,8 +164,8 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
         </Typography>
       )}
       <Stack direction="row" className={classes.jumps}>
-        {JUMPS.map(({ jump, Icon }) => {
-          const jumpLabel = t(`coverageJump_${jump}`, { camera: topic ?? camera });
+        {JUMPS.map(({ jump, Icon, labelKey }) => {
+          const jumpLabel = t(labelKey, { camera: topic ?? camera });
           return (
             <Tooltip key={jump} title={jumpLabel}>
               <span className={classes.tooltipAnchor}>

@@ -490,7 +490,16 @@ export default function PlaybackControls(props: {
         seekForwardAction(ev);
       },
       Home: (ev: KeyboardEvent) => {
-        if (hasPlaybackSpeedModifier(ev) || ev.shiftKey) {
+        // Home also belongs to menus, lists, tabs and dialogs, which move their own focus with it.
+        if (
+          ev.defaultPrevented ||
+          hasPlaybackSpeedModifier(ev) ||
+          ev.shiftKey ||
+          (ev.target instanceof HTMLElement &&
+            ev.target.closest(
+              "[role=menu], [role=listbox], [role=tablist], [role=tree], [role=grid], [role=dialog]",
+            ))
+        ) {
           return false;
         }
         seekToStartAction();
