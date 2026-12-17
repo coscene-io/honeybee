@@ -227,6 +227,8 @@ export const segmentation = {
   errorPropagationEndEqualsSeed: "End time must differ from the seed frame",
   errorPropagationMaskSizeMismatch:
     "{{count}} propagated masks do not match the {{width}}×{{height}} source size of {{topic}}; those frames were left unchanged",
+  errorPropagationMultipleSourceFiles:
+    "This recording is made of several files, and this propagation range crosses from one file into another. Propagation cannot yet run across files. Shorten the range, propagate in the other direction, or start from a seed frame further from the file boundary, then try again.",
   errorPropagationRequestFailed:
     "Propagation request {{requestId}} failed: {{error}}. Partial results received so far stay staged locally and are not submitted; the controls are unlocked so you can review and submit or clear the staged changes.",
   errorQuickAnnotationFailed: "Quick annotation failed: {{error}}",
@@ -307,7 +309,7 @@ export const segmentation = {
   loadingAnnotations: "Loading annotations…",
   loadingCapabilities: "Loading the model's propagation capabilities…",
   lockHoldsStart:
-    "The view stays on the start frame and plays the result once done. Everything else is locked until you stop.",
+    "The view stays on the start frame; once done it plays the propagated range once and stops on its last frame. Everything else is locked until you stop.",
   lockPreparing: "Preparing the video and model. The first frame usually takes 10–20 seconds…",
   lockRunning_one: "Propagating live · {{count}} frame received",
   lockRunning_other: "Propagating live · {{count}} frames received",
@@ -386,15 +388,24 @@ export const segmentation = {
   presenceAround: "Presence around current frame for {{name}}",
   presentCurrentFrame: "Present in current frame",
   propagate: "Propagate",
+  propagationAllDirectionsFailed:
+    "Propagation failed in both directions. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationBusy: "Propagating. Wait for it to finish or stop it.",
   propagationCancelled: "Stopped",
   propagationCompleted: "Completed",
   propagationDirection: "Propagation direction",
+  propagationDirectionFailed: "[{{direction}}, request {{requestId}}] {{reason}}",
+  propagationDirectionsFailed:
+    "Propagation failed in part. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationFailed: "Failed",
   propagationHint_one:
     "Propagates in the chosen direction for up to {{count}} second; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
   propagationHint_other:
     "Propagates in the chosen direction for up to {{count}} seconds; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
+  propagationHintFrames_one:
+    "Propagates in the chosen direction for up to {{count}} frame; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
+  propagationHintFrames_other:
+    "Propagates in the chosen direction for up to {{count}} frames; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
   propagationInstances: "Instances to propagate",
   propagationLock: "Live propagation lock",
   propagationModel: "Propagation model",
@@ -412,6 +423,19 @@ export const segmentation = {
   quickSam: "Quick (SAM)",
   quickSelectsNothing: "These points select nothing; the previous mask is kept.",
   range: "Range",
+  rangeCustom: "Custom",
+  rangeCustomHint: "Per direction, up to {{max}} {{unit}}",
+  rangeCustomUnit: "Range unit",
+  rangeCustomValue: "Custom range",
+  rangeFramesCapped:
+    "At about {{fps}} fps this is about {{estimate}} frames, over the limit of {{max}} frames per direction: each direction propagates only the {{max}} frames nearest the seed.",
+  rangeFramesEstimate_one: "At about {{fps}} fps: about {{count}} frame per direction",
+  rangeFramesEstimate_other: "At about {{fps}} fps: about {{count}} frames per direction",
+  rangeInvalidFrames: "Enter a whole number of frames greater than 0",
+  rangeInvalidSeconds: "Enter seconds greater than 0, with at most 3 decimals",
+  rangeTooLarge: "Too large: at most {{max}} {{unit}} per direction",
+  rangeUnitFrames: "frames",
+  rangeUnitSeconds: "seconds",
   rasterizeHint:
     "Rasterize the polygons into a mask to paint them. Only sub-pixel precision is lost.",
   readingFrames: "Reading the following frames…",

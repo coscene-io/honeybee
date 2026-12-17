@@ -277,8 +277,12 @@ export type SegmentationSessionState = {
   seek?: (logTimeNs: bigint) => void;
   /** Starts playback. Set with `seek`. */
   play?: () => void;
+  /** Pauses playback. Set with `seek`. */
+  pause?: () => void;
   /** The player clock now, to tell whether the user moved it. Set with `seek`. */
   playback?: () => PlaybackSnapshot | undefined;
+  /** Calls `listener` on every player update (read `playback` in it); returns the unsubscribe. */
+  subscribePlayback?: (listener: () => void) => () => void;
 };
 
 /** What the player is doing: a seek, a moved clock or playing all tell of a user's action. */

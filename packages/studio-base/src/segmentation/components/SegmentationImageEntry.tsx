@@ -16,6 +16,7 @@ import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import {
   useMessagePipeline,
   useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
@@ -196,6 +197,7 @@ export function SegmentationImageEntry({
   const host = useSegmentationHost();
   const { sidebarActions } = useWorkspaceActions();
   const getPipeline = useMessagePipelineGetter();
+  const subscribePipeline = useMessagePipelineSubscribe();
   // Narrow selectors: the full player state changes on every streamed message.
   const playerName = useMessagePipeline((state) => state.playerState.name);
   const playerUrlState = useMessagePipeline((state) => state.playerState.urlState);
@@ -337,6 +339,9 @@ export function SegmentationImageEntry({
     const play = () => {
       getPipeline().startPlayback?.();
     };
+    const pause = () => {
+      getPipeline().pausePlayback?.();
+    };
     const playback = () => {
       const data = getPipeline().playerState.activeData;
       return data
@@ -347,13 +352,20 @@ export function SegmentationImageEntry({
           }
         : undefined;
     };
-    host.session.setState({ seek, play, playback });
+    const subscribePlayback = (listener: () => void) => subscribePipeline(listener);
+    host.session.setState({ seek, play, pause, playback, subscribePlayback });
     return () => {
       if (host.session.getState().seek === seek) {
-        host.session.setState({ seek: undefined, play: undefined, playback: undefined });
+        host.session.setState({
+          seek: undefined,
+          play: undefined,
+          pause: undefined,
+          playback: undefined,
+          subscribePlayback: undefined,
+        });
       }
     };
-  }, [getPipeline, host]);
+  }, [getPipeline, host, subscribePipeline]);
   useEffect(() => {
     if (!annotatable || topic == undefined || sessionOpen || previewWindowStart == undefined) {
       return;

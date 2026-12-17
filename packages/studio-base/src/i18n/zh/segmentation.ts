@@ -199,6 +199,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   errorPropagationEndEqualsSeed: "结束时间不能与种子帧相同",
   errorPropagationMaskSizeMismatch:
     "传播结果中有 {{count}} 个 mask 与 {{topic}} 的源图尺寸 {{width}}×{{height}} 不符，这些帧保持原样未更新",
+  errorPropagationMultipleSourceFiles:
+    "这条记录由多个文件组成，本次传播范围跨越了文件边界，目前还不支持跨文件传播。请缩短传播范围、换一个方向，或换一个离文件边界远一些的种子帧后再试。",
   errorPropagationRequestFailed:
     "传播请求 {{requestId}} 失败：{{error}}。已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   errorQuickAnnotationFailed: "快速标注失败：{{error}}",
@@ -275,7 +277,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   keyboardShortcuts: "键盘快捷键",
   loadingAnnotations: "正在加载标注…",
   loadingCapabilities: "正在读取模型传播能力…",
-  lockHoldsStart: "画面停在开始传播的帧，完成后从头播放结果；其他操作已锁定，停止后可继续编辑。",
+  lockHoldsStart:
+    "画面停在开始传播的帧，完成后把传播范围播放一遍并停在最后一帧；其他操作已锁定，停止后可继续编辑。",
   lockPreparing: "正在准备视频和模型，第一帧通常要等 10–20 秒…",
   lockRunning_other: "在线传播中 · 已接收 {{count}} 帧",
   lockStopping_other: "正在停止传播，等待服务确认 · 已接收 {{count}} 帧",
@@ -350,13 +353,20 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   presenceAround: "{{name}} 在当前帧前后的出现情况",
   presentCurrentFrame: "当前帧存在",
   propagate: "传播",
+  propagationAllDirectionsFailed:
+    "两个方向都传播失败：{{failures}} 已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   propagationBusy: "正在传播，请等待完成或停止",
   propagationCancelled: "已停止",
   propagationCompleted: "已完成",
   propagationDirection: "传播方向",
+  propagationDirectionFailed: "【{{direction}}，请求 {{requestId}}】{{reason}}",
+  propagationDirectionsFailed:
+    "部分方向传播失败：{{failures}} 已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   propagationFailed: "失败",
   propagationHint_other:
     "最多{{direction}}传播 {{count}} 秒，结果逐帧出现。可随时点顶部的停止按钮，已收到的帧保留为草稿，提交后才保存。",
+  propagationHintFrames_other:
+    "最多{{direction}}传播 {{count}} 帧，结果逐帧出现。可随时点顶部的停止按钮，已收到的帧保留为草稿，提交后才保存。",
   propagationInstances: "传播实例",
   propagationLock: "在线传播锁定",
   propagationModel: "传播模型",
@@ -372,6 +382,18 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   quickSam: "快速标注",
   quickSelectsNothing: "这些点没有选中任何区域，保留上一次的结果。",
   range: "范围",
+  rangeCustom: "自定义",
+  rangeCustomHint: "每个方向最多 {{max}} {{unit}}",
+  rangeCustomUnit: "范围单位",
+  rangeCustomValue: "自定义范围",
+  rangeFramesCapped:
+    "按该相机约 {{fps}} fps 计算约 {{estimate}} 帧，超过每个方向 {{max}} 帧的上限：每个方向只传播离种子最近的 {{max}} 帧。",
+  rangeFramesEstimate_other: "按该相机约 {{fps}} fps 计算，每个方向约 {{count}} 帧",
+  rangeInvalidFrames: "请输入大于 0 的整数帧数",
+  rangeInvalidSeconds: "请输入大于 0 的秒数，最多 3 位小数",
+  rangeTooLarge: "超出上限：每个方向最多 {{max}} {{unit}}",
+  rangeUnitFrames: "帧",
+  rangeUnitSeconds: "秒",
   rasterizeHint: "把多边形栅格化为 mask 后可用画笔修改，只损失亚像素精度。",
   readingFrames: "正在读取后续帧…",
   recordChanged: "记录已改变，请取消后重新新建。",
