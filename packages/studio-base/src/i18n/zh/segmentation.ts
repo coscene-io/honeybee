@@ -355,6 +355,9 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   rangeCustomHint: "每个方向最多 {{max}} {{unit}}",
   rangeCustomUnit: "范围单位",
   rangeCustomValue: "自定义范围",
+  rangeFramesCapped:
+    "按该相机约 {{fps}} fps 计算约 {{estimate}} 帧，超过每个方向 {{max}} 帧的上限：每个方向只传播离种子最近的 {{max}} 帧。",
+  rangeFramesEstimate_other: "按该相机约 {{fps}} fps 计算，每个方向约 {{count}} 帧",
   rangeInvalidFrames: "请输入大于 0 的整数帧数",
   rangeInvalidSeconds: "请输入大于 0 的秒数，最多 3 位小数",
   rangeTooLarge: "超出上限：每个方向最多 {{max}} {{unit}}",

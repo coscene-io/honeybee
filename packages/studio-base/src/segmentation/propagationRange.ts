@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { cameraStepTarget, sortCameraFrames } from "./cameraFrames";
 import type { SourceFrameLoader } from "./sourceFrames";
 import type { SegmentationFrame } from "./types";
 
@@ -16,8 +17,9 @@ export type PropagationSide = "forward" | "backward";
 /**
  * Largest range on one side of the seed ("both" runs each side with it). The server stops a run
  * at 9000 frames, but the client keeps every result as an unsaved draft and submits them in
- * batches, and 10 s of 20 instances already takes about half a minute: one minute of 30 fps
- * video (1800 frames) keeps a run within what the editor handles well. STOP still ends it early.
+ * batches, and 10 s of 20 instances already takes about half a minute: 1800 frames keeps a run
+ * within what the editor handles well, so a range of seconds is also cut to 1800 frames on a
+ * faster camera (60 s is 1800 frames at 30 fps). STOP still ends it early.
  */
 export const MAX_PROPAGATION_RANGE = { seconds: 60, frames: 1800 } as const satisfies Record<
   PropagationRangeUnit,
@@ -76,8 +78,10 @@ export async function loadPropagationRange(
 }
 
 /**
- * Frames of the seed's video the range reaches on one side of the seed, in time order; the seed
- * is excluded. A range past the recording's edge ends at the edge.
+ * Frames of the seed's camera the range reaches on one side of the seed, in log-time order and one
+ * per log time; the seed is excluded. A range past the recording's edge ends at the edge, and a
+ * range of seconds holds at most `MAX_PROPAGATION_RANGE.frames` frames (the nearest to the seed),
+ * whatever the camera's frame rate.
  */
 export function propagationRangeFrames(
   frames: readonly SegmentationFrame[],
@@ -86,24 +90,36 @@ export function propagationRangeFrames(
   range: PropagationRange,
 ): SegmentationFrame[] {
   const seedNs = BigInt(seed.logTimeNs);
-  const rangeNs = range.unit === "seconds" ? secondsToNs(range.value) : undefined;
-  const onSide = frames
-    .filter((item) => {
-      if (item.videoId !== seed.videoId) {
-        return false;
-      }
-      const time = BigInt(item.logTimeNs);
-      if (side === "forward") {
-        return time > seedNs && (rangeNs == undefined || time <= seedNs + rangeNs);
-      }
-      return time < seedNs && (rangeNs == undefined || time >= seedNs - rangeNs);
-    })
-    .sort((a, b) => (BigInt(a.logTimeNs) < BigInt(b.logTimeNs) ? -1 : 1));
-  if (range.unit === "seconds") {
-    return onSide;
+  const camera = sortCameraFrames(frames.filter((item) => item.videoId === seed.videoId));
+  const direction = side === "forward" ? 1 : -1;
+  const count =
+    range.unit === "frames" ? range.value : Math.min(MAX_PROPAGATION_RANGE.frames, camera.length);
+  const stepEnd = cameraStepTarget(camera, seedNs, direction, count);
+  if (stepEnd == undefined) {
+    return [];
   }
-  return side === "forward" ? onSide.slice(0, range.value) : onSide.slice(-range.value);
+  let endNs = stepEnd;
+  if (range.unit === "seconds") {
+    const rangeNs = secondsToNs(range.value);
+    const timeEnd = side === "forward" ? seedNs + rangeNs : seedNs - rangeNs;
+    endNs = side === "forward" ? minNs(endNs, timeEnd) : maxNs(endNs, timeEnd);
+  }
+  return camera.filter((item) => {
+    const time = BigInt(item.logTimeNs);
+    return side === "forward" ? time > seedNs && time <= endNs : time < seedNs && time >= endNs;
+  });
 }
+
+/**
+ * About how many frames a range of seconds covers on a camera of `fps`, before the per-side cap;
+ * undefined when the frame rate is unknown.
+ */
+export function estimatedRangeFrames(seconds: number, fps: number | undefined): number | undefined {
+  return fps != undefined && fps > 0 ? Math.round(seconds * fps) : undefined;
+}
+
+const minNs = (a: bigint, b: bigint) => (a < b ? a : b);
+const maxNs = (a: bigint, b: bigint) => (a > b ? a : b);
 
 function secondsToNs(seconds: number): bigint {
   // Whole milliseconds (see PATTERNS), so the product is exact.

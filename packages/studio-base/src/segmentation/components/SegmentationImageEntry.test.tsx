@@ -60,9 +60,11 @@ const pipeline = {
   subscribeMessageRange: undefined as SubscribeMessageRange | undefined,
 };
 const getPipeline = () => pipeline;
+const mockSubscribePipeline = () => () => {};
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
   useMessagePipeline: (selector: (state: typeof pipeline) => unknown) => selector(pipeline),
   useMessagePipelineGetter: () => getPipeline,
+  useMessagePipelineSubscribe: () => mockSubscribePipeline,
 }));
 jest.mock("@foxglove/studio-base/context/CoSceneCurrentUserContext", () => ({
   useCurrentUser: (selector: (store: { user?: { userId: string } }) => unknown) =>

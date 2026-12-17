@@ -27,6 +27,7 @@ import { segmentationErrorText } from "../errors";
 import { armPropagationAutoplay } from "../propagationAutoplay";
 import {
   MAX_PROPAGATION_RANGE,
+  estimatedRangeFrames,
   loadPropagationRange,
   parsePropagationRange,
   propagationRangeFrames,
@@ -45,6 +46,11 @@ import type { PropagationRequest, SegmentationStore } from "../types";
  */
 export const PROPAGATION_RANGES_SEC = [1, 3, 10] as const;
 const DEFAULT_RANGE_SEC = 10;
+/** What the custom field shows when its unit is picked: a unit change never reuses a number. */
+const DEFAULT_CUSTOM_RANGE = {
+  seconds: String(DEFAULT_RANGE_SEC),
+  frames: "300",
+} as const satisfies Record<PropagationRangeUnit, string>;
 const CUSTOM_RANGE = "custom";
 type RangeChoice = number | typeof CUSTOM_RANGE;
 const RANGE_UNITS: readonly PropagationRangeUnit[] = ["seconds", "frames"];
@@ -123,7 +129,7 @@ const useStyles = makeStyles()((theme) => ({
     marginTop: theme.spacing(1),
   },
   customValue: { flex: 1 },
-  customUnit: { minWidth: 88 },
+  customUnit: { minWidth: theme.spacing(11) },
 }));
 
 /**
@@ -155,7 +161,7 @@ export function PropagationForm({
   const propagationStatus = useStore(store, (state) => state.propagation.status);
   const processedFrames = useStore(store, (state) => state.propagation.processedFrames);
   const [rangeChoice, setRangeChoice] = useState<RangeChoice>(DEFAULT_RANGE_SEC);
-  const [customText, setCustomText] = useState(String(DEFAULT_RANGE_SEC));
+  const [customText, setCustomText] = useState<string>(DEFAULT_CUSTOM_RANGE.seconds);
   const [customUnit, setCustomUnit] = useState<PropagationRangeUnit>("seconds");
   const [model, setModel] = useState("sam2.1-motion");
   const [direction, setDirection] = useState<PropagationDirection>("forward");
@@ -244,6 +250,10 @@ export function PropagationForm({
         ? customRange.range
         : undefined;
   const rangeError = customRange && "error" in customRange ? customRange.error : undefined;
+  /** Seconds become frames on the seed's camera, at most `MAX_PROPAGATION_RANGE.frames` a side. */
+  const fps = document?.videos.find((video) => video.id === frame?.videoId)?.fps;
+  const estimatedFrames =
+    range?.unit === "seconds" ? estimatedRangeFrames(range.value, fps) : undefined;
 
   const start = () => {
     if (!frame || !firstSeed || !range || preparation.current != undefined) {
@@ -563,7 +573,11 @@ export function PropagationForm({
               value={customUnit}
               inputProps={{ "aria-label": t("rangeCustomUnit") }}
               onChange={(event) => {
-                setCustomUnit(event.target.value);
+                const unit = event.target.value;
+                if (unit !== customUnit) {
+                  setCustomUnit(unit);
+                  setCustomText(DEFAULT_CUSTOM_RANGE[unit]);
+                }
               }}
             >
               {RANGE_UNITS.map((unit) => (
@@ -616,6 +630,21 @@ export function PropagationForm({
             direction: t(DIRECTION_KEYS[direction]),
             count: range.value,
           })}
+        </Typography>
+      )}
+      {estimatedFrames != undefined && (
+        <Typography
+          variant="caption"
+          color={estimatedFrames > MAX_PROPAGATION_RANGE.frames ? "warning.main" : "text.secondary"}
+          role="status"
+        >
+          {estimatedFrames > MAX_PROPAGATION_RANGE.frames
+            ? t("rangeFramesCapped", {
+                fps: Math.round(fps!),
+                estimate: estimatedFrames,
+                max: MAX_PROPAGATION_RANGE.frames,
+              })
+            : t("rangeFramesEstimate", { fps: Math.round(fps!), count: estimatedFrames })}
         </Typography>
       )}
       {propagationStatus !== "idle" && (

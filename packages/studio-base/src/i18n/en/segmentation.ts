@@ -388,6 +388,10 @@ export const segmentation = {
   rangeCustomHint: "Per direction, up to {{max}} {{unit}}",
   rangeCustomUnit: "Range unit",
   rangeCustomValue: "Custom range",
+  rangeFramesCapped:
+    "At about {{fps}} fps this is about {{estimate}} frames, over the limit of {{max}} frames per direction: each direction propagates only the {{max}} frames nearest the seed.",
+  rangeFramesEstimate_one: "At about {{fps}} fps: about {{count}} frame per direction",
+  rangeFramesEstimate_other: "At about {{fps}} fps: about {{count}} frames per direction",
   rangeInvalidFrames: "Enter a whole number of frames greater than 0",
   rangeInvalidSeconds: "Enter seconds greater than 0, with at most 3 decimals",
   rangeTooLarge: "Too large: at most {{max}} {{unit}} per direction",

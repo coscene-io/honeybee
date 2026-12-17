@@ -6,6 +6,8 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import {
+  MAX_PROPAGATION_RANGE,
+  estimatedRangeFrames,
   loadPropagationRange,
   parsePropagationRange,
   propagationRangeFrames,
@@ -89,6 +91,51 @@ describe("propagationRangeFrames", () => {
     const range = { unit: "frames", value: 100 } as const;
     expect(propagationRangeFrames(frames, seed, "forward", range)).toHaveLength(14);
     expect(propagationRangeFrames(frames, seed, "backward", range)).toHaveLength(15);
+  });
+});
+
+describe("propagationRangeFrames on uneven input", () => {
+  /** `count` frames of one camera every `stepNs` from t = 0, in reverse order. */
+  const camera = (count: number, stepNs: bigint): SegmentationFrame[] =>
+    Array.from({ length: count }, (_, index) => ({
+      id: `c${index}`,
+      videoId: "cam",
+      index,
+      timestampSec: 0,
+      logTimeNs: String(BigInt(index) * stepNs),
+      imageUrl: "",
+    })).reverse();
+
+  it("counts each log time once when a stream repeats a message", () => {
+    const listed = camera(10, 100n);
+    const duplicates = listed.map((frame) => ({ ...frame, id: `${frame.id}-again` }));
+    const seed5 = listed.find((frame) => frame.id === "c5")!;
+    const range = { unit: "frames", value: 3 } as const;
+    const forward = propagationRangeFrames([...listed, ...duplicates], seed5, "forward", range);
+    expect(forward.map((frame) => frame.logTimeNs)).toEqual(["600", "700", "800"]);
+    const backward = propagationRangeFrames([...duplicates, ...listed], seed5, "backward", range);
+    expect(backward.map((frame) => frame.logTimeNs)).toEqual(["200", "300", "400"]);
+  });
+
+  it("cuts a range of seconds to the frame limit on a fast camera, nearest the seed first", () => {
+    // 4000 frames at 200 fps: 20 s, of which 60 s would reach all.
+    const fast = camera(4000, 5_000_000n);
+    const first = fast.find((frame) => frame.id === "c0")!;
+    const forward = propagationRangeFrames(fast, first, "forward", { unit: "seconds", value: 60 });
+    expect(forward).toHaveLength(MAX_PROPAGATION_RANGE.frames);
+    expect(forward[0]!.id).toBe("c1");
+    expect(forward.at(-1)!.id).toBe(`c${MAX_PROPAGATION_RANGE.frames}`);
+    const last = fast.find((frame) => frame.id === "c3999")!;
+    const backward = propagationRangeFrames(fast, last, "backward", { unit: "seconds", value: 60 });
+    expect(backward).toHaveLength(MAX_PROPAGATION_RANGE.frames);
+    expect(backward.at(-1)!.id).toBe("c3998");
+  });
+
+  it("estimates frames from the camera's frame rate", () => {
+    expect(estimatedRangeFrames(10, 30)).toBe(300);
+    expect(estimatedRangeFrames(2.5, 29.97)).toBe(75);
+    expect(estimatedRangeFrames(10, 0)).toBeUndefined();
+    expect(estimatedRangeFrames(10, undefined)).toBeUndefined();
   });
 });
 

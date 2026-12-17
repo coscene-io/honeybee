@@ -65,14 +65,27 @@ async function setup() {
   act(() => {
     runtime.store.getState().setCurrentFrame(SEED_FRAME);
   });
-  // The player the session drives: a seek moves its clock and counts as a seek.
-  const player = {
-    clockNs: BigInt(
-      runtime.store.getState().document!.frames.find((f) => f.id === SEED_FRAME)!.logTimeNs,
-    ),
-    lastSeekTime: 1,
-    isPlaying: false,
-  };
+  // The player the session drives: a seek moves its clock and counts as a seek, and every
+  // change is reported to the session's playback subscribers.
+  const listeners = new Set<() => void>();
+  const player = new Proxy(
+    {
+      clockNs: BigInt(
+        runtime.store.getState().document!.frames.find((f) => f.id === SEED_FRAME)!.logTimeNs,
+      ),
+      lastSeekTime: 1,
+      isPlaying: false,
+    },
+    {
+      set(target, key, value) {
+        Reflect.set(target, key, value);
+        for (const listener of [...listeners]) {
+          listener();
+        }
+        return true;
+      },
+    },
+  );
   const seek = jest.fn((logTimeNs: bigint) => {
     player.clockNs = logTimeNs;
     player.lastSeekTime++;
@@ -88,6 +101,10 @@ async function setup() {
     play,
     pause,
     playback: () => ({ ...player }),
+    subscribePlayback: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     runtime,
     open: true,
     panelId: "canvas-a",
@@ -300,9 +317,9 @@ describe("propagation direction", () => {
     },
   );
 
-  it("waits for its own seek to land before taking later seeks as the user's", async () => {
+  it("plays only once its own seek has landed, then stops at the end", async () => {
     const { runtime, seek, play, pause, player } = await setup();
-    // The real player reports a seek only once it has read the new position, after play().
+    // The real player reports a seek only once it has read the new position.
     let land: (() => void) | undefined;
     seek.mockImplementation((logTimeNs: bigint) => {
       land = () => {
@@ -313,16 +330,17 @@ describe("propagation direction", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Backward" }));
     await start(runtime);
     await waitFor(() => {
-      expect(play).toHaveBeenCalledTimes(1);
+      expect(seek).toHaveBeenCalledTimes(1);
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(play).not.toHaveBeenCalled();
+    act(() => {
+      land!();
     });
-    land!();
-    player.clockNs = seedNs(runtime) + 20_000_000n;
-    await waitFor(() => {
-      expect(pause).toHaveBeenCalledTimes(1);
+    expect(play).toHaveBeenCalledTimes(1);
+    act(() => {
+      player.clockNs = seedNs(runtime) + 20_000_000n;
     });
+    expect(pause).toHaveBeenCalledTimes(1);
     expect(seek.mock.calls.at(-1)).toEqual([seedNs(runtime)]);
   });
 
@@ -443,6 +461,34 @@ describe("propagation direction", () => {
     expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
       "disabled",
       true,
+    );
+  });
+
+  it("shows how many frames a range of seconds covers, and the cap on a fast camera", async () => {
+    const { runtime } = await setup();
+    // The mock camera runs at 5 fps; the setup picked 1 s.
+    expect(screen.getByText("At about 5 fps: about 5 frames per direction")).toBeTruthy();
+    act(() => {
+      const document = runtime.store.getState().document!;
+      runtime.store.setState({
+        document: { ...document, videos: document.videos.map((video) => ({ ...video, fps: 120 })) },
+      });
+    });
+    customRange("20");
+    expect(
+      screen.getByText(
+        "At about 120 fps this is about 2400 frames, over the limit of 1800 frames per direction: each direction propagates only the 1800 frames nearest the seed.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("starts a unit change from that unit's default instead of reusing the number", async () => {
+    await setup();
+    customRange("7");
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Range unit" }));
+    fireEvent.click(screen.getByRole("option", { name: "frames" }));
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Custom range" }).value).toBe(
+      "300",
     );
   });
 
