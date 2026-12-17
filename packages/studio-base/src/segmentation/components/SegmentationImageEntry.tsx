@@ -766,6 +766,10 @@ export function SegmentationImageEntry({
     lastSyncedImage.current = image.decodedIdentity;
     const previous = session.surfaces[panelId]?.decodedFrame;
     const imageUrl = captured?.encodeImageUrl() ?? previousUrl ?? "";
+    const viewControls = bridge.sources()?.viewControls;
+    // Read here, on the frame the view change notifies, so the canvas gets it pushed: the flag can
+    // flip without the projection changing (a reset at fit, a zoom held at its limit).
+    const viewModified = viewControls?.hasModifiedView() ?? false;
     const decodedFrame =
       previous?.decodedIdentity === image.decodedIdentity &&
       previous.imageUrl === imageUrl &&
@@ -774,7 +778,8 @@ export function SegmentationImageEntry({
       previous.seekTime === data.lastSeekTime &&
       previous.bindingKey === binding.key &&
       previous.bindingGeneration === generation.current &&
-      previous.presentation === session.presentation
+      previous.presentation === session.presentation &&
+      previous.viewModified === viewModified
         ? previous
         : {
             recordId: binding.runtime.store.getState().document!.record.id,
@@ -787,7 +792,8 @@ export function SegmentationImageEntry({
             decodedIdentity: image.decodedIdentity,
             imageUrl,
             nativeView: image.nativeView,
-            viewControls: bridge.sources()?.viewControls,
+            viewControls,
+            viewModified,
             presentation: session.presentation,
           };
     if (!data.isPlaying && !binding.runtime.store.getState().isFrameReady(frame.id)) {

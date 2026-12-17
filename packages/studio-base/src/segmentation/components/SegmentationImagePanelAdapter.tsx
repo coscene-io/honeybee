@@ -106,6 +106,7 @@ export function SegmentationImagePanelAdapter({
       <SegmentationPanelOverlay
         panelId={panel.id}
         maskOverlayControls={bridge.maskOverlayControls}
+        coverPanel={bridge.coverPanel}
       />
     </div>
   );

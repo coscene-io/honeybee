@@ -20,6 +20,7 @@ import { makeStyles } from "tss-react/mui";
 import { ShortcutKeys } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
 
 import { SEGMENTATION_SHORTCUTS } from "../../shortcuts";
+import { FAB_SIZE, FLOATING_EDGE, floatingSurface } from "../floatingLayout";
 
 const useStyles = makeStyles()((theme) => ({
   toolsPanel: {
@@ -88,17 +89,12 @@ const useStyles = makeStyles()((theme) => ({
   },
   toolsFab: {
     position: "absolute",
-    right: theme.spacing(1.5),
-    bottom: theme.spacing(1.5),
+    right: FLOATING_EDGE,
+    bottom: FLOATING_EDGE,
     zIndex: 6,
-    width: 40,
-    height: 40,
-    color: theme.palette.text.primary,
-    backgroundColor: theme.palette.background.paper,
-    border: `1px solid ${theme.palette.divider}`,
-    borderRadius: 8,
-    boxShadow: theme.shadows[4],
-    "&:hover": { backgroundColor: theme.palette.action.hover },
+    width: FAB_SIZE,
+    height: FAB_SIZE,
+    ...floatingSurface(theme),
   },
 }));
 

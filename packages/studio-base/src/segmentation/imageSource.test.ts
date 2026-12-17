@@ -43,6 +43,7 @@ const sources = (): SegmentationRendererSources => ({
   image: () => undefined,
   viewControls: {
     reset: jest.fn(),
+    hasModifiedView: () => false,
     zoom: jest.fn(),
     panBy: jest.fn(),
     wheel: jest.fn(),
@@ -113,6 +114,26 @@ describe("segmentation panel bridge", () => {
     bridge.notifyFrame();
     expect(once).toHaveBeenCalledTimes(1);
     expect(every).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells the renderer when the annotation overlay starts and stops covering the panel", () => {
+    const bridge = createSegmentationPanelBridge(shared());
+    const listener = jest.fn();
+    const unsubscribe = bridge.subscribeOverlayCovers(listener);
+    expect(bridge.overlayCovers()).toBe(false);
+    const uncoverOld = bridge.coverPanel();
+    // A remounted overlay covers before the old one uncovers: still covered, no flicker.
+    const uncoverNew = bridge.coverPanel();
+    uncoverOld();
+    uncoverOld();
+    expect(bridge.overlayCovers()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    uncoverNew();
+    expect(bridge.overlayCovers()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+    unsubscribe();
+    bridge.coverPanel();
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 
   it("gives each panel its own sources but the host's overlay", () => {

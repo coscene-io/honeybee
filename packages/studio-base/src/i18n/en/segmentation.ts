@@ -411,6 +411,8 @@ export const segmentation = {
   referenceUnsubmittedTitle: "The referenced target is not submitted yet",
   renameClass: "Rename class",
   renameInstance: "Rename instance",
+  resetView: "Reset view",
+  resetViewLockedLoading: "Available once the frame finishes loading",
   retryCapabilities: "Retry",
   retryFrameWindow: "Retry this annotation window",
   retryStop: "Retry stop",

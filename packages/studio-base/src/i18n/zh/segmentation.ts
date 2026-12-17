@@ -377,6 +377,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   referenceUnsubmittedTitle: "引用的目标还没提交",
   renameClass: "修改类别名称",
   renameInstance: "修改实例名称",
+  resetView: "重置视图",
+  resetViewLockedLoading: "画面加载完成后可重置视图",
   retryCapabilities: "重试模型能力",
   retryFrameWindow: "重试当前标注窗口",
   retryStop: "重试停止",

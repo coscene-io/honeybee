@@ -235,6 +235,8 @@ export type DecodedSegmentationFrame = {
   nativeView?: NativeImageView;
   /** The Image panel's own camera, for an annotation canvas laid over it. */
   viewControls?: SegmentationViewControls;
+  /** The panel's camera is zoomed or panned away from its fit (`viewControls.hasModifiedView`). */
+  viewModified?: boolean;
   presentation?: { id: number; signal: AbortSignal };
 };
 
