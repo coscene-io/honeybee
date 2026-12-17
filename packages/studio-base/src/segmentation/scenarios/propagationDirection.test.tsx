@@ -529,7 +529,7 @@ describe("propagation direction", () => {
     // The forward failure is still reported, in words the user can act on.
     await waitFor(() => {
       expect(runtime.store.getState().error).toMatch(
-        /^Propagation failed in part\. \[Forward\] This recording is made of several files/,
+        /^Propagation failed in part\. \[Forward, request [\w-]+\] This recording is made of several files/,
       );
     });
     // A partial result is not replayed.
@@ -558,11 +558,16 @@ describe("propagation direction", () => {
       expect(propagate).toHaveBeenCalledTimes(2);
     });
     await waitFor(() => {
-      expect(runtime.store.getState().error).toContain("[Backward]");
+      expect(runtime.store.getState().error).toContain("[Backward, request");
     });
     const error = runtime.store.getState().error!;
-    expect(error).toContain("[Forward] This recording is made of several files");
-    expect(error).toContain("[Backward] End time must differ from the seed frame");
+    // Both failed: not "in part". Each direction names its own request, for tracing it.
+    expect(error).toMatch(/^Propagation failed in both directions\. /);
+    const requestIds = [...error.matchAll(/request ([\w-]+)\]/g)].map((match) => match[1]);
+    expect(requestIds).toHaveLength(2);
+    expect(new Set(requestIds).size).toBe(2);
+    expect(error).toMatch(/\[Forward, request [\w-]+\] This recording is made of several files/);
+    expect(error).toMatch(/\[Backward, request [\w-]+\] End time must differ from the seed frame/);
     expect(error.split("Frames received so far stay as local drafts")).toHaveLength(2);
   });
 

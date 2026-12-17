@@ -354,11 +354,13 @@ export const segmentation = {
   presenceAround: "Presence around current frame for {{name}}",
   presentCurrentFrame: "Present in current frame",
   propagate: "Propagate",
+  propagationAllDirectionsFailed:
+    "Propagation failed in both directions. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationBusy: "Propagating. Wait for it to finish or stop it.",
   propagationCancelled: "Stopped",
   propagationCompleted: "Completed",
   propagationDirection: "Propagation direction",
-  propagationDirectionFailed: "[{{direction}}] {{reason}}",
+  propagationDirectionFailed: "[{{direction}}, request {{requestId}}] {{reason}}",
   propagationDirectionsFailed:
     "Propagation failed in part. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationFailed: "Failed",

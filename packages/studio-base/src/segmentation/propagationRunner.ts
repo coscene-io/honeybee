@@ -376,7 +376,7 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
               ...get().propagation,
               status: "failed",
               error: failure,
-              failureReason: segmentationErrorText(error),
+              failure: { requestId: context.requestId, reason: segmentationErrorText(error) },
             },
             error: failure,
           });

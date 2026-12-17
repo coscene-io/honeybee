@@ -327,11 +327,13 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   presenceAround: "{{name}} 在当前帧前后的出现情况",
   presentCurrentFrame: "当前帧存在",
   propagate: "传播",
+  propagationAllDirectionsFailed:
+    "两个方向都传播失败：{{failures}} 已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   propagationBusy: "正在传播，请等待完成或停止",
   propagationCancelled: "已停止",
   propagationCompleted: "已完成",
   propagationDirection: "传播方向",
-  propagationDirectionFailed: "【{{direction}}】{{reason}}",
+  propagationDirectionFailed: "【{{direction}}，请求 {{requestId}}】{{reason}}",
   propagationDirectionsFailed:
     "部分方向传播失败：{{failures}} 已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   propagationFailed: "失败",

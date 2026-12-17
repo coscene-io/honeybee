@@ -192,8 +192,8 @@ export type PropagationState = {
   status: "idle" | "running" | "stopping" | "completed" | "cancelled" | "failed";
   processedFrames: number;
   error?: string;
-  /** Why a failed run failed, without the notice around it (`error` holds the whole notice). */
-  failureReason?: string;
+  /** A failed run's request and why it failed, without the notice around it (that is `error`). */
+  failure?: { requestId: string; reason: string };
   cancellationPending?: boolean;
 };
 export type MockControls = {

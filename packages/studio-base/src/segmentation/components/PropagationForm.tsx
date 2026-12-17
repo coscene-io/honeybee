@@ -319,7 +319,7 @@ export function PropagationForm({
       });
       let completed = 0;
       /** Why each failed direction failed: starting the next run clears the store's error. */
-      const failures: { side: "forward" | "backward"; reason: string }[] = [];
+      const failures: { side: "forward" | "backward"; requestId: string; reason: string }[] = [];
       for (const [index, run] of runs.entries()) {
         // Only a direction that ended on its own leads to the next: a failed one does not cancel
         // the other side (e.g. only one side crosses into another source file), but a STOP does,
@@ -351,7 +351,8 @@ export function PropagationForm({
         } else if (propagation.status === "failed") {
           failures.push({
             side: run.side,
-            reason: propagation.failureReason ?? propagation.error ?? "",
+            requestId: propagation.failure?.requestId ?? "",
+            reason: propagation.failure?.reason ?? propagation.error ?? "",
           });
         }
       }
@@ -360,16 +361,22 @@ export function PropagationForm({
         // received frames once. The runner reported only the last run, and starting a run clears
         // the store's error, so the form writes it (as SegmentationImageEntry does for its state).
         store.setState({
-          error: t("propagationDirectionsFailed", {
-            failures: failures
-              .map((failure) =>
-                t("propagationDirectionFailed", {
-                  direction: t(DIRECTION_KEYS[failure.side]),
-                  reason: failure.reason,
-                }),
-              )
-              .join(" "),
-          }),
+          error: t(
+            failures.length === runs.length
+              ? "propagationAllDirectionsFailed"
+              : "propagationDirectionsFailed",
+            {
+              failures: failures
+                .map((failure) =>
+                  t("propagationDirectionFailed", {
+                    direction: t(DIRECTION_KEYS[failure.side]),
+                    requestId: failure.requestId,
+                    reason: failure.reason,
+                  }),
+                )
+                .join(" "),
+            },
+          ),
         });
       }
       autoplay.finish(!isCancelled() && completed === runs.length ? "completed" : "ended");
