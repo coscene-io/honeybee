@@ -7,21 +7,31 @@
 
 import type { SegmentationSession } from "./runtime";
 
+/** How often the replay reads the clock to stop at the end of the range. */
+export const REPLAY_POLL_MS = 30;
+/** A replay whose seek and play never show up in the player gives up after this long. */
+export const REPLAY_START_TIMEOUT_MS = 10_000;
+
+/** The replay currently watching each session's clock: a new one replaces it. */
+const replays = new WeakMap<SegmentationSession, () => void>();
+
 /**
- * Plays a finished propagation from its start. The player stays on the seed frame while a run is
- * going; once every run of the request has completed, it seeks to `startNs` (the seed, or the
- * earliest frame of a backward run) and plays, so the user sees the result. A user who sought,
- * moved the clock or played meanwhile keeps what they chose, and a stopped, failed or cancelled
- * run never plays.
+ * Plays a finished propagation once over the propagated range and stops on its last frame. The
+ * player stays on the seed frame while a run is going; once every run of the request has
+ * completed, it seeks to `startNs` (the seed, or the earliest frame of a backward run), plays, and
+ * pauses on `endNs` (the latest propagated frame, or the seed of a backward run), so the result is
+ * shown without the player running on past it. A user who sought, moved the clock or played
+ * meanwhile keeps what they chose, and a stopped, failed or cancelled run never plays. During the
+ * replay, a seek, a pause or closing the session hands the player back to the user.
  */
 export function armPropagationAutoplay(
   session: SegmentationSession,
-  startNs: bigint,
+  range: { startNs: bigint; endNs: bigint },
 ): { finish: (outcome: "completed" | "ended") => boolean } {
   const before = session.getState().playback?.();
   return {
     finish(outcome) {
-      const { seek, play, playback } = session.getState();
+      const { seek, play, pause, playback } = session.getState();
       const now = playback?.();
       if (
         outcome !== "completed" ||
@@ -36,9 +46,60 @@ export function armPropagationAutoplay(
       ) {
         return false;
       }
-      seek(startNs);
+      replays.get(session)?.();
+      seek(range.startNs);
+      if (range.endNs <= range.startNs || !pause) {
+        // Nothing to play over, or no way to stop: show the start of the result.
+        return true;
+      }
       play();
+      watchReplay(session, range.endNs, pause);
       return true;
     },
   };
+}
+
+/**
+ * Pauses the replay once the clock reaches `endNs` and seeks back onto it, since the clock moves
+ * in ticks and can pass the last frame. Seeks are taken as the replay's own until the player
+ * shows it playing; after that a seek or a pause is the user's, and the watch ends.
+ */
+function watchReplay(session: SegmentationSession, endNs: bigint, pause: () => void): void {
+  const startedAt = Date.now();
+  let playingSeek: number | undefined;
+  const stop = () => {
+    clearInterval(timer);
+    if (replays.get(session) === stop) {
+      replays.delete(session);
+    }
+  };
+  const timer = setInterval(() => {
+    const state = session.getState();
+    const now = state.playback?.();
+    if (!now || !state.open || state.pause !== pause) {
+      stop();
+      return;
+    }
+    if (playingSeek == undefined) {
+      if (now.isPlaying) {
+        playingSeek = now.lastSeekTime;
+      } else if (Date.now() - startedAt > REPLAY_START_TIMEOUT_MS) {
+        stop();
+        return;
+      }
+    }
+    if (playingSeek == undefined) {
+      return;
+    }
+    if (!now.isPlaying || now.lastSeekTime !== playingSeek) {
+      stop();
+      return;
+    }
+    if (now.clockNs >= endNs) {
+      stop();
+      pause();
+      state.seek?.(endNs);
+    }
+  }, REPLAY_POLL_MS);
+  replays.set(session, stop);
 }

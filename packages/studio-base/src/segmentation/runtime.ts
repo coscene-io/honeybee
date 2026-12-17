@@ -275,6 +275,8 @@ export type SegmentationSessionState = {
   seek?: (logTimeNs: bigint) => void;
   /** Starts playback. Set with `seek`. */
   play?: () => void;
+  /** Pauses playback. Set with `seek`. */
+  pause?: () => void;
   /** The player clock now, to tell whether the user moved it. Set with `seek`. */
   playback?: () => PlaybackSnapshot | undefined;
 };

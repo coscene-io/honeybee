@@ -337,6 +337,9 @@ export function SegmentationImageEntry({
     const play = () => {
       getPipeline().startPlayback?.();
     };
+    const pause = () => {
+      getPipeline().pausePlayback?.();
+    };
     const playback = () => {
       const data = getPipeline().playerState.activeData;
       return data
@@ -347,10 +350,15 @@ export function SegmentationImageEntry({
           }
         : undefined;
     };
-    host.session.setState({ seek, play, playback });
+    host.session.setState({ seek, play, pause, playback });
     return () => {
       if (host.session.getState().seek === seek) {
-        host.session.setState({ seek: undefined, play: undefined, playback: undefined });
+        host.session.setState({
+          seek: undefined,
+          play: undefined,
+          pause: undefined,
+          playback: undefined,
+        });
       }
     };
   }, [getPipeline, host]);

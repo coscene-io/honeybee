@@ -274,7 +274,7 @@ export const segmentation = {
   loadingAnnotations: "Loading annotations…",
   loadingCapabilities: "Loading the model's propagation capabilities…",
   lockHoldsStart:
-    "The view stays on the start frame and plays the result once done. Everything else is locked until you stop.",
+    "The view stays on the start frame; once done it plays the propagated range once and stops on its last frame. Everything else is locked until you stop.",
   lockPreparing: "Preparing the video and model. The first frame usually takes 10–20 seconds…",
   lockRunning_one: "Propagating live · {{count}} frame received",
   lockRunning_other: "Propagating live · {{count}} frames received",
@@ -361,6 +361,10 @@ export const segmentation = {
     "Propagates in the chosen direction for up to {{count}} second; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
   propagationHint_other:
     "Propagates in the chosen direction for up to {{count}} seconds; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
+  propagationHintFrames_one:
+    "Propagates in the chosen direction for up to {{count}} frame; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
+  propagationHintFrames_other:
+    "Propagates in the chosen direction for up to {{count}} frames; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
   propagationInstances: "Instances to propagate",
   propagationLock: "Live propagation lock",
   propagationModel: "Propagation model",
@@ -378,6 +382,15 @@ export const segmentation = {
   quickSam: "Quick (SAM)",
   quickSelectsNothing: "These points select nothing; the previous mask is kept.",
   range: "Range",
+  rangeCustom: "Custom",
+  rangeCustomHint: "Per direction, up to {{max}} {{unit}}",
+  rangeCustomUnit: "Range unit",
+  rangeCustomValue: "Custom range",
+  rangeInvalidFrames: "Enter a whole number of frames greater than 0",
+  rangeInvalidSeconds: "Enter seconds greater than 0, with at most 3 decimals",
+  rangeTooLarge: "At most {{max}} {{unit}} per direction",
+  rangeUnitFrames: "frames",
+  rangeUnitSeconds: "seconds",
   rasterizeHint:
     "Rasterize the polygons into a mask to paint them. Only sub-pixel precision is lost.",
   readingFrames: "Reading the following frames…",

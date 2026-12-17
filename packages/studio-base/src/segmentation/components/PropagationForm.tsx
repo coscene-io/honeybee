@@ -12,6 +12,7 @@ import {
   Divider,
   MenuItem,
   Select,
+  TextField,
   ToggleButton,
   ToggleButtonGroup,
   Typography,
@@ -24,17 +25,33 @@ import type { StoreApi } from "zustand";
 
 import { segmentationErrorText } from "../errors";
 import { armPropagationAutoplay } from "../propagationAutoplay";
+import {
+  MAX_PROPAGATION_RANGE,
+  loadPropagationRange,
+  parsePropagationRange,
+  propagationRangeFrames,
+  type PropagationRange,
+  type PropagationRangeUnit,
+} from "../propagationRange";
 import type { CanvasPropagationScope } from "../propagationSeeds";
 import { useSegmentationHost } from "../segmentationHostContext";
-import type { PropagationRequest, SegmentationFrame, SegmentationStore } from "../types";
+import type { PropagationRequest, SegmentationStore } from "../types";
 
 /**
- * How far one click propagates. The API needs an end time (there is no open-ended stream) and
- * the backend loads the whole range into memory, so the range is bounded; STOP ends it early and
- * keeps every frame received so far.
+ * How far one click propagates: a preset, or a custom number of seconds or frames. The API needs
+ * an end time (there is no open-ended stream) and the backend loads the whole range into memory,
+ * so the range is bounded (`MAX_PROPAGATION_RANGE`); STOP ends it early and keeps every frame
+ * received so far.
  */
 export const PROPAGATION_RANGES_SEC = [1, 3, 10] as const;
 const DEFAULT_RANGE_SEC = 10;
+const CUSTOM_RANGE = "custom";
+type RangeChoice = number | typeof CUSTOM_RANGE;
+const RANGE_UNITS: readonly PropagationRangeUnit[] = ["seconds", "frames"];
+const RANGE_UNIT_KEYS = {
+  seconds: "rangeUnitSeconds",
+  frames: "rangeUnitFrames",
+} as const satisfies Record<PropagationRangeUnit, string>;
 
 export type PropagationDirection = "forward" | "backward" | "both";
 const DIRECTION_KEYS = {
@@ -99,6 +116,14 @@ const useStyles = makeStyles()((theme) => ({
     padding: theme.spacing(0.25, 1),
     fontSize: theme.typography.body2.fontSize,
   },
+  customRange: {
+    display: "flex",
+    alignItems: "flex-start",
+    gap: theme.spacing(1),
+    marginTop: theme.spacing(1),
+  },
+  customValue: { flex: 1 },
+  customUnit: { minWidth: 88 },
 }));
 
 /**
@@ -129,7 +154,9 @@ export function PropagationForm({
   const selection = useStore(store, (state) => state.selection);
   const propagationStatus = useStore(store, (state) => state.propagation.status);
   const processedFrames = useStore(store, (state) => state.propagation.processedFrames);
-  const [rangeSec, setRangeSec] = useState<number>(DEFAULT_RANGE_SEC);
+  const [rangeChoice, setRangeChoice] = useState<RangeChoice>(DEFAULT_RANGE_SEC);
+  const [customText, setCustomText] = useState(String(DEFAULT_RANGE_SEC));
+  const [customUnit, setCustomUnit] = useState<PropagationRangeUnit>("seconds");
   const [model, setModel] = useState("sam2.1-motion");
   const [direction, setDirection] = useState<PropagationDirection>("forward");
   /** Instances the user checked; undefined follows the default (tree selection, else all). */
@@ -208,29 +235,18 @@ export function PropagationForm({
     ...(maskCount > 0 ? [t("seedMasks", { count: maskCount })] : []),
   ].join(" · ");
   const running = ["running", "stopping"].includes(propagationStatus);
-
-  /** Frames of the seed's video within the range on one side of the seed, in time order. */
-  const framesTowards = (side: "forward" | "backward"): SegmentationFrame[] => {
-    if (!frame) {
-      return [];
-    }
-    const seedNs = BigInt(frame.logTimeNs);
-    const rangeNs = BigInt(rangeSec) * 1_000_000_000n;
-    return (store.getState().document?.frames ?? [])
-      .filter((item) => {
-        if (item.videoId !== frame.videoId) {
-          return false;
-        }
-        const time = BigInt(item.logTimeNs);
-        return side === "forward"
-          ? time > seedNs && time <= seedNs + rangeNs
-          : time < seedNs && time >= seedNs - rangeNs;
-      })
-      .sort((a, b) => (BigInt(a.logTimeNs) < BigInt(b.logTimeNs) ? -1 : 1));
-  };
+  const customRange =
+    rangeChoice === CUSTOM_RANGE ? parsePropagationRange(customText, customUnit) : undefined;
+  const range: PropagationRange | undefined =
+    rangeChoice !== CUSTOM_RANGE
+      ? { unit: "seconds", value: rangeChoice }
+      : customRange && "range" in customRange
+        ? customRange.range
+        : undefined;
+  const rangeError = customRange && "error" in customRange ? customRange.error : undefined;
 
   const start = () => {
-    if (!frame || !firstSeed || preparation.current != undefined) {
+    if (!frame || !firstSeed || !range || preparation.current != undefined) {
       return;
     }
     const requestLifetime = new AbortController();
@@ -247,21 +263,17 @@ export function PropagationForm({
     void (async () => {
       // The document lists only the frames read so far: read the whole range first, so every
       // propagated frame has a local frame to land on.
-      const loader = host.sourceFrames.get(frame.videoId);
       const seedNs = BigInt(frame.logTimeNs);
-      const rangeNs = BigInt(rangeSec) * 1_000_000_000n;
       const sides: ("forward" | "backward")[] =
         direction === "both" ? ["forward", "backward"] : [direction];
-      await loader?.ensureRange(
-        sides.includes("backward") ? seedNs - rangeNs : seedNs,
-        sides.includes("forward") ? seedNs + rangeNs : seedNs,
-      );
+      await loadPropagationRange(host.sourceFrames.get(frame.videoId), seedNs, sides, range);
       if (isCancelled()) {
         return;
       }
       // The end of each run: the last frame forward, the earliest frame backward.
+      const frames = store.getState().document?.frames ?? [];
       const runs = sides.flatMap((side) => {
-        const targets = framesTowards(side);
+        const targets = propagationRangeFrames(frames, frame, side, range);
         const end = side === "forward" ? targets.at(-1) : targets[0];
         return end ? [{ side, endTimeNs: end.logTimeNs }] : [];
       });
@@ -275,13 +287,14 @@ export function PropagationForm({
         );
       }
       setBusy("starting");
-      // The player stays on the seed while the runs go; afterwards it plays the result from the
-      // earliest propagated frame, unless the user took the clock meanwhile.
-      const startNs = runs.reduce(
-        (earliest, run) => (BigInt(run.endTimeNs) < earliest ? BigInt(run.endTimeNs) : earliest),
-        seedNs,
-      );
-      const autoplay = armPropagationAutoplay(host.session, startNs);
+      // The player stays on the seed while the runs go; afterwards it plays the propagated range
+      // once, from its earliest frame to its latest, and stops there, unless the user took the
+      // clock meanwhile.
+      const ends = runs.map((run) => BigInt(run.endTimeNs));
+      const autoplay = armPropagationAutoplay(host.session, {
+        startNs: ends.reduce((earliest, end) => (end < earliest ? end : earliest), seedNs),
+        endNs: ends.reduce((latest, end) => (end > latest ? end : latest), seedNs),
+      });
       let completed = 0;
       for (const [index, run] of runs.entries()) {
         // A stopped or failed run ends the sequence; its received frames stay as drafts.
@@ -477,12 +490,12 @@ export function PropagationForm({
           fullWidth
           size="small"
           color="primary"
-          value={rangeSec}
+          value={rangeChoice}
           role="radiogroup"
           aria-label={t("propagationRange")}
-          onChange={(_event, value: number | ReactNull) => {
+          onChange={(_event, value: RangeChoice | ReactNull) => {
             if (value != undefined) {
-              setRangeSec(value);
+              setRangeChoice(value);
             }
           }}
         >
@@ -491,13 +504,66 @@ export function PropagationForm({
               key={value}
               value={value}
               role="radio"
-              aria-checked={rangeSec === value}
+              aria-checked={rangeChoice === value}
               className={classes.toggle}
             >
               {t("seconds", { count: value })}
             </ToggleButton>
           ))}
+          <ToggleButton
+            value={CUSTOM_RANGE}
+            role="radio"
+            aria-checked={rangeChoice === CUSTOM_RANGE}
+            className={classes.toggle}
+          >
+            {t("rangeCustom")}
+          </ToggleButton>
         </ToggleButtonGroup>
+        {rangeChoice === CUSTOM_RANGE && (
+          <div className={classes.customRange}>
+            <TextField
+              size="small"
+              className={classes.customValue}
+              value={customText}
+              error={rangeError != undefined}
+              helperText={
+                rangeError != undefined
+                  ? t(rangeError, {
+                      max: MAX_PROPAGATION_RANGE[customUnit],
+                      unit: t(RANGE_UNIT_KEYS[customUnit]),
+                    })
+                  : t("rangeCustomHint", {
+                      max: MAX_PROPAGATION_RANGE[customUnit],
+                      unit: t(RANGE_UNIT_KEYS[customUnit]),
+                    })
+              }
+              slotProps={{
+                htmlInput: {
+                  "aria-label": t("rangeCustomValue"),
+                  inputMode: customUnit === "frames" ? "numeric" : "decimal",
+                },
+              }}
+              onChange={(event) => {
+                setCustomText(event.target.value);
+              }}
+            />
+            <Select
+              size="small"
+              className={classes.customUnit}
+              value={customUnit}
+              inputProps={{ "aria-label": t("rangeCustomUnit") }}
+              onChange={(event) => {
+                setCustomUnit(event.target.value);
+              }}
+            >
+              {RANGE_UNITS.map((unit) => (
+                <MenuItem key={unit} value={unit}>
+                  {t(RANGE_UNIT_KEYS[unit])}
+                </MenuItem>
+              ))}
+            </Select>
+          </div>
+        )}
       </div>
 
       {allowedModels.length > 1 && (
@@ -527,14 +593,21 @@ export function PropagationForm({
       <Button
         variant="contained"
         fullWidth
-        disabled={!sourceReady || !hasSeed || !supportedParameters || busy !== "idle" || running}
+        disabled={
+          !sourceReady || !hasSeed || !range || !supportedParameters || busy !== "idle" || running
+        }
         onClick={start}
       >
         {busy === "preparing" ? t("readingFrames") : t("startPropagation")}
       </Button>
-      <Typography variant="caption" color="text.secondary">
-        {t("propagationHint", { direction: t(DIRECTION_KEYS[direction]), count: rangeSec })}
-      </Typography>
+      {range && (
+        <Typography variant="caption" color="text.secondary">
+          {t(range.unit === "frames" ? "propagationHintFrames" : "propagationHint", {
+            direction: t(DIRECTION_KEYS[direction]),
+            count: range.value,
+          })}
+        </Typography>
+      )}
       {propagationStatus !== "idle" && (
         <Typography variant="caption" color="text.secondary" aria-live="polite">
           {t("propagationProgress", {

@@ -79,9 +79,13 @@ async function setup() {
   const play = jest.fn(() => {
     player.isPlaying = true;
   });
+  const pause = jest.fn(() => {
+    player.isPlaying = false;
+  });
   testHost().session.setState({
     seek,
     play,
+    pause,
     playback: () => ({ ...player }),
     runtime,
     open: true,
@@ -98,7 +102,7 @@ async function setup() {
   const propagate = jest.spyOn(runtime.service, "propagate");
   fireEvent.click(screen.getByRole("button", { name: "Propagate" }));
   fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
-  return { runtime, propagate, original, player, seek, play };
+  return { runtime, propagate, original, player, seek, play, pause };
 }
 
 async function start(runtime: Awaited<ReturnType<typeof setup>>["runtime"]) {
@@ -229,19 +233,81 @@ describe("propagation direction", () => {
     BigInt(runtime.store.getState().document!.frames.find((f) => f.id === frameId)!.logTimeNs);
 
   it.each([
-    ["Forward", SEED_FRAME],
-    ["Backward", "frame-15"],
-    ["Both ways", "frame-15"],
-  ] as const)("plays a completed %s run once from its earliest frame", async (direction, from) => {
-    const { runtime, seek, play, propagate } = await setup();
-    fireEvent.click(screen.getByRole("radio", { name: direction }));
+    ["Forward", SEED_FRAME, "frame-25"],
+    ["Backward", "frame-15", SEED_FRAME],
+    ["Both ways", "frame-15", "frame-25"],
+  ] as const)(
+    "plays a completed %s run once over its range and stops on its last frame",
+    async (direction, from, to) => {
+      const { runtime, seek, play, pause, propagate, player } = await setup();
+      fireEvent.click(screen.getByRole("radio", { name: direction }));
+      await start(runtime);
+      await waitFor(() => {
+        expect(play).toHaveBeenCalledTimes(1);
+      });
+      expect(propagate).toHaveBeenCalledTimes(direction === "Both ways" ? 2 : 1);
+      expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
+      expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+      // Short of the end the replay keeps playing.
+      player.clockNs = logTimeOf(runtime, to) - 1n;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      expect(pause).not.toHaveBeenCalled();
+      // A tick past the last frame: pause, and land exactly on it.
+      player.clockNs = logTimeOf(runtime, to) + 20_000_000n;
+      await waitFor(() => {
+        expect(pause).toHaveBeenCalledTimes(1);
+      });
+      expect(player.isPlaying).toBe(false);
+      expect(seek.mock.calls.at(-1)).toEqual([logTimeOf(runtime, to)]);
+      expect(pause.mock.invocationCallOrder[0]).toBeLessThan(seek.mock.invocationCallOrder.at(-1)!);
+    },
+  );
+
+  it.each(["seek", "pause"] as const)(
+    "leaves the player to the user after a %s during the replay",
+    async (action) => {
+      const { runtime, seek, play, pause, player } = await setup();
+      await start(runtime);
+      await waitFor(() => {
+        expect(play).toHaveBeenCalledTimes(1);
+      });
+      // Let the replay see the player playing before the user acts.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      if (action === "seek") {
+        player.lastSeekTime++;
+      } else {
+        player.isPlaying = false;
+      }
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      player.clockNs = logTimeOf(runtime, "frame-25") + 20_000_000n;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      expect(pause).not.toHaveBeenCalled();
+      expect(seek).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("only shows the start of the result when the player cannot pause", async () => {
+    const { runtime, seek, play } = await setup();
+    act(() => {
+      testHost().session.setState({ pause: undefined });
+    });
     await start(runtime);
     await waitFor(() => {
-      expect(play).toHaveBeenCalledTimes(1);
+      expect(seek).toHaveBeenCalledTimes(1);
     });
-    expect(propagate).toHaveBeenCalledTimes(direction === "Both ways" ? 2 : 1);
-    expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
-    expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(seek.mock.calls).toEqual([[seedNs(runtime)]]);
+    expect(play).not.toHaveBeenCalled();
   });
 
   it.each(["seek", "play"] as const)(
@@ -288,6 +354,63 @@ describe("propagation direction", () => {
     });
     expect(seek).not.toHaveBeenCalled();
     expect(play).not.toHaveBeenCalled();
+  });
+
+  /** Picks the custom range and types it in the given unit. */
+  function customRange(value: string, unit: "Seconds" | "Frames" = "Seconds") {
+    fireEvent.click(screen.getByRole("radio", { name: "Custom" }));
+    if (unit === "Frames") {
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Range unit" }));
+      fireEvent.click(screen.getByRole("option", { name: "frames" }));
+    }
+    fireEvent.change(screen.getByRole("textbox", { name: "Custom range" }), {
+      target: { value },
+    });
+  }
+
+  it.each([
+    ["Forward", "3", "Frames", "frame-23"],
+    ["Backward", "3", "Frames", "frame-17"],
+    ["Forward", "0.4", "Seconds", "frame-22"],
+    ["Backward", "0.4", "Seconds", "frame-18"],
+  ] as const)("propagates %s over a custom range of %s %s", async (direction, value, unit, end) => {
+    const { runtime, propagate } = await setup();
+    fireEvent.click(screen.getByRole("radio", { name: direction }));
+    customRange(value, unit);
+    await start(runtime);
+    expect(propagate).toHaveBeenCalledTimes(1);
+    expect(BigInt(propagate.mock.calls[0]![0].endTimeNs)).toBe(logTimeOf(runtime, end));
+  });
+
+  it("runs each side of a both-ways custom frame range over that many frames", async () => {
+    const { runtime, propagate } = await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    customRange("2", "Frames");
+    await start(runtime);
+    await waitFor(() => {
+      expect(propagate).toHaveBeenCalledTimes(2);
+    });
+    expect(propagate.mock.calls.map((call) => BigInt(call[0].endTimeNs))).toEqual([
+      logTimeOf(runtime, "frame-22"),
+      logTimeOf(runtime, "frame-18"),
+    ]);
+  });
+
+  it.each([
+    ["abc", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
+    ["0", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
+    ["1.2345", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
+    ["61", "Seconds", "At most 60 seconds per direction"],
+    ["1.5", "Frames", "Enter a whole number of frames greater than 0"],
+    ["1801", "Frames", "At most 1800 frames per direction"],
+  ] as const)("rejects a custom range of %s %s", async (value, unit, message) => {
+    await setup();
+    customRange(value, unit);
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+      "disabled",
+      true,
+    );
   });
 
   it("both directions run forward, then backward", async () => {
