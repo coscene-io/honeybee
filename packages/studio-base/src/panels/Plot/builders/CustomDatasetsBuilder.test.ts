@@ -8,6 +8,7 @@
 import * as _ from "lodash-es";
 
 import { unwrap } from "@foxglove/den/monads";
+import { collectTransferableBuffers } from "@foxglove/den/worker";
 import { parseMessagePath } from "@foxglove/message-path";
 import { MessageEvent } from "@foxglove/studio";
 import { CustomDatasetWorkerLease } from "@foxglove/studio-base/panels/shared/DatasetWorkerPool";
@@ -94,6 +95,8 @@ function buildSeriesItems(
       lineSize: item.lineSize ?? 1,
       messagePath: item.value,
       showLine: item.showLine ?? true,
+      ...(item.yAxisID != undefined ? { yAxisID: item.yAxisID } : undefined),
+      ...(item.interpolation != undefined ? { interpolation: item.interpolation } : undefined),
     } satisfies SeriesItem;
   });
 }
@@ -1418,6 +1421,163 @@ describe("CustomDatasetsBuilder", () => {
       datasetsByConfigIndex: [],
     });
     await expect(builder.getCsvData()).resolves.toEqual([]);
+  });
+
+  it("forwards timeHighlightWindow across the worker boundary, transfers inWindow, and keeps XY bounds unchanged", async () => {
+    const impl = new CustomDatasetsBuilderImpl();
+    const getViewportDatasetsSpy = jest.fn(
+      (...args: Parameters<CustomDatasetsBuilderImpl["getViewportDatasets"]>) => {
+        const raw = impl.getViewportDatasets(...args);
+        const transfer = collectTransferableBuffers(raw);
+        return structuredClone(raw, { transfer });
+      },
+    );
+    const remote = {
+      getCsvData: () => impl.getCsvData(),
+      getCsvDataChunk: (...args: Parameters<CustomDatasetsBuilderImpl["getCsvDataChunk"]>) =>
+        impl.getCsvDataChunk(...args),
+      getViewportDatasets: getViewportDatasetsSpy,
+      getXRange: () => impl.getXRange(),
+      updateData: (actions: UpdateDataAction[]) => {
+        impl.updateData(actions);
+      },
+    } as unknown as CustomDatasetWorkerLease["remote"];
+    const builder = createBuilder({
+      acquireWorker: async () => ({ remote, release: async () => undefined }),
+    });
+
+    const startTime = { sec: 50, nsec: 0 };
+    builder.setXPath(parseMessagePath("/odom.x"));
+    builder.setSeries(buildSeriesItems([{ value: "/odom.y" }]));
+
+    const block0: MessageBlock = {
+      sizeInBytes: 0,
+      messagesByTopic: groupByTopic([
+        {
+          topic: "/odom",
+          schemaName: "odom",
+          receiveTime: { sec: 50, nsec: 0 },
+          sizeInBytes: 0,
+          message: { x: 1, y: 10 },
+        },
+        {
+          topic: "/odom",
+          schemaName: "odom",
+          receiveTime: { sec: 52, nsec: 0 },
+          sizeInBytes: 0,
+          message: { x: 5, y: 20 },
+        },
+      ]),
+    };
+
+    builder.handlePlayerState(
+      buildPlayerState(
+        {
+          startTime,
+          messages: [
+            {
+              topic: "/odom",
+              schemaName: "odom",
+              receiveTime: { sec: 55, nsec: 0 },
+              sizeInBytes: 0,
+              message: { x: 9, y: 30 },
+            },
+          ],
+        },
+        [block0],
+      ),
+    );
+
+    const withoutWindow = await builder.getViewportDatasets({
+      size: { width: 800, height: 600 },
+      bounds: {},
+    });
+    expect(withoutWindow.datasetRange).toEqual({ min: 1, max: 9 });
+    expect(withoutWindow.datasetsByConfigIndex[0]?.packedData?.inWindow).toBeUndefined();
+    expect(withoutWindow.datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 1, y: 10, value: 10 },
+      { x: 5, y: 20, value: 20 },
+      { x: 9, y: 30, value: 30 },
+    ]);
+
+    const firstWindow = { startTime, bounds: { min: 0, max: 2 } };
+    const highlighted = await builder.getViewportDatasets({
+      size: { width: 800, height: 600 },
+      bounds: {},
+      timeHighlightWindow: firstWindow,
+    });
+    expect(getViewportDatasetsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ timeHighlightWindow: firstWindow }),
+      undefined,
+    );
+    expect(highlighted.datasetRange).toEqual({ min: 1, max: 9 });
+    expect(highlighted.datasetsByConfigIndex[0]?.packedData?.inWindow).toEqual(
+      new Uint8Array([1, 1, 0]),
+    );
+    expect(highlighted.datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 1, y: 10, value: 10, inWindow: true },
+      { x: 5, y: 20, value: 20, inWindow: true },
+      { x: 9, y: 30, value: 30, inWindow: false },
+    ]);
+
+    const secondWindow = { startTime, bounds: { min: 2, max: 5 } };
+    const updated = await builder.getViewportDatasets({
+      size: { width: 800, height: 600 },
+      bounds: {},
+      timeHighlightWindow: secondWindow,
+    });
+    expect(updated.datasetRange).toEqual({ min: 1, max: 9 });
+    expect(updated.datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 1, y: 10, value: 10, inWindow: false },
+      { x: 5, y: 20, value: 20, inWindow: true },
+      { x: 9, y: 30, value: 30, inWindow: true },
+    ]);
+  });
+
+  it("passes yAxisID through setSeries to returned datasets without applying step interpolation", async () => {
+    const builder = createBuilder();
+    builder.setXPath(parseMessagePath("/odom.x"));
+    builder.setSeries(
+      buildSeriesItems([
+        { value: "/odom.y", interpolation: "step" },
+        { value: "/odom.z", yAxisID: "y1", interpolation: "step" },
+      ]),
+    );
+    builder.handlePlayerState(
+      buildPlayerState({
+        messages: [
+          {
+            topic: "/odom",
+            schemaName: "odom",
+            receiveTime: { sec: 1, nsec: 0 },
+            sizeInBytes: 0,
+            message: { x: 1, y: 2, z: 3 },
+          },
+        ],
+      }),
+    );
+
+    const initial = await builder.getViewportDatasets({
+      size: { width: 800, height: 600 },
+      bounds: {},
+    });
+    expect(initial.datasetsByConfigIndex[0]?.yAxisID).toBe("y");
+    expect(initial.datasetsByConfigIndex[0]?.stepped).toBeUndefined();
+    expect(initial.datasetsByConfigIndex[1]?.yAxisID).toBe("y1");
+    expect(initial.datasetsByConfigIndex[1]?.stepped).toBeUndefined();
+
+    builder.setSeries(
+      buildSeriesItems([
+        { value: "/odom.y", yAxisID: "y1" },
+        { value: "/odom.z", yAxisID: "y" },
+      ]),
+    );
+    const updated = await builder.getViewportDatasets({
+      size: { width: 800, height: 600 },
+      bounds: {},
+    });
+    expect(updated.datasetsByConfigIndex[0]?.yAxisID).toBe("y1");
+    expect(updated.datasetsByConfigIndex[1]?.yAxisID).toBe("y");
   });
 });
 

@@ -22,7 +22,7 @@ import {
   SeriesItem,
   Viewport,
 } from "./IDatasetsBuilder";
-import { restoreUnpackedDataAccessor } from "../PackedDataset";
+import { getPackedDatasetTransferables, restoreUnpackedDataAccessor } from "../PackedDataset";
 import { OriginalValue } from "../datum";
 
 const viewport: Viewport = { size: { width: 1_000, height: 600 }, bounds: {} };
@@ -1040,5 +1040,359 @@ describe("CustomDatasetsBuilderImpl", () => {
       ]);
       expect(clone.currentValuesByConfigIndex).toEqual([4, 6]);
     }
+  });
+
+  it("classifies inWindow across full and current points with exact boundaries while preserving XY extents", () => {
+    const builder = new CustomDatasetsBuilderImpl();
+    const config = seriesItem("trajectory");
+    const startTime: Time = { sec: 1_700_000_000, nsec: 500_000_000 };
+    const fullTimes: Time[] = [
+      { sec: 1_699_999_999, nsec: 500_000_000 }, // -1.0 s (before min)
+      { sec: 1_700_000_000, nsec: 500_000_000 }, // 0.0 s (exact min)
+      { sec: 1_700_000_002, nsec: 0 }, // 1.5 s (inside)
+    ];
+    const currentTimes: Time[] = [
+      { sec: 1_700_000_003, nsec: 500_000_000 }, // 3.0 s (exact max)
+      { sec: 1_700_000_003, nsec: 500_000_001 }, // 3.000000001 s (just after max)
+      { sec: 1_700_000_005, nsec: 500_000_000 }, // 5.0 s (after max)
+    ];
+
+    builder.updateData([
+      { type: "update-series-config", seriesItems: [config] },
+      {
+        type: "append-full-x",
+        items: encodeNumericItems(items([-10, 0, 5], undefined, fullTimes)),
+      },
+      {
+        type: "append-full",
+        series: config.key,
+        items: encodeValueItems(items([1, 2, 3], undefined, fullTimes)),
+      },
+      {
+        type: "append-current-x",
+        items: encodeNumericItems(items([20, 30, 40], undefined, currentTimes)),
+      },
+      {
+        type: "append-current",
+        series: config.key,
+        items: encodeValueItems(items([4, 5, 6], undefined, currentTimes)),
+      },
+    ]);
+
+    const baselineRange = builder.getXRange();
+    const withoutWindow = builder.getViewportDatasets(viewport);
+    const baselineDataset = withoutWindow.datasetsByConfigIndex[0]!;
+    expect(baselineDataset.packedData?.inWindow).toBeUndefined();
+    expect("inWindow" in baselineDataset.packedData!).toBe(false);
+    expect(baselineDataset.data).toEqual([
+      { x: -10, y: 1, value: 1 },
+      { x: 0, y: 2, value: 2 },
+      { x: 5, y: 3, value: 3 },
+      { x: 20, y: 4, value: 4 },
+      { x: 30, y: 5, value: 5 },
+      { x: 40, y: 6, value: 6 },
+    ]);
+
+    const highlighted = builder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 0, max: 3 } },
+    });
+    const highlightedDataset = highlighted.datasetsByConfigIndex[0]!;
+    expect(builder.getXRange()).toEqual(baselineRange);
+    expect(highlightedDataset.packedData?.inWindow).toEqual(new Uint8Array([0, 1, 1, 1, 0, 0]));
+    expect(getPackedDatasetTransferables(highlightedDataset.packedData!)).toHaveLength(4);
+    expect(highlightedDataset.data).toEqual([
+      { x: -10, y: 1, value: 1, inWindow: false },
+      { x: 0, y: 2, value: 2, inWindow: true },
+      { x: 5, y: 3, value: 3, inWindow: true },
+      { x: 20, y: 4, value: 4, inWindow: true },
+      { x: 30, y: 5, value: 5, inWindow: false },
+      { x: 40, y: 6, value: 6, inWindow: false },
+    ]);
+
+    // Transfer buffers including inWindow cleanly through structuredClone
+    const transferables = collectTransferableBuffers(highlighted);
+    expect(transferables).toHaveLength(4);
+    const cloned = structuredClone(highlighted, { transfer: transferables });
+    expect(transferables.every((buffer) => buffer.byteLength === 0)).toBe(true);
+    restoreUnpackedDataAccessor(cloned.datasetsByConfigIndex[0]!);
+    expect(cloned.datasetsByConfigIndex[0]?.packedData?.inWindow).toEqual(
+      new Uint8Array([0, 1, 1, 1, 0, 0]),
+    );
+    expect(cloned.datasetsByConfigIndex[0]?.data.map((datum) => datum.inWindow)).toEqual([
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+    ]);
+  });
+
+  it("keeps an in-window scatter sample when a pixel also contains older samples", () => {
+    const builder = new CustomDatasetsBuilderImpl();
+    const config = seriesItem("overlap", 0, { showLine: false });
+    const values = Array.from({ length: 5_001 }, (_, index) => index % 2);
+    builder.updateData([
+      { type: "update-series-config", seriesItems: [config] },
+      { type: "append-full-x", items: encodeNumericItems(items(values)) },
+      {
+        type: "append-full",
+        series: config.key,
+        items: encodeValueItems(items(values)),
+      },
+    ]);
+    const highlighted = builder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime: { sec: 0, nsec: 0 }, bounds: { min: 3, max: 4 } },
+    });
+    expect(highlighted.datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 1, y: 1, value: 1, inWindow: true },
+      { x: 0, y: 0, value: 0, inWindow: true },
+    ]);
+    expect(builder.getViewportDatasets(viewport).datasetsByConfigIndex[0]?.data).toEqual([
+      { x: 0, y: 0, value: 0 },
+      { x: 1, y: 1, value: 1 },
+    ]);
+  });
+
+  it("re-evaluates inWindow on timeHighlightWindow updates without dropping accumulated data", () => {
+    const builder = new CustomDatasetsBuilderImpl();
+    const config = seriesItem("window-updates");
+    const startTime: Time = { sec: 100, nsec: 0 };
+    const sampleTimes: Time[] = [
+      { sec: 100, nsec: 0 },
+      { sec: 102, nsec: 0 },
+      { sec: 104, nsec: 0 },
+      { sec: 106, nsec: 0 },
+    ];
+
+    builder.updateData([
+      { type: "update-series-config", seriesItems: [config] },
+      {
+        type: "append-full-x",
+        items: encodeNumericItems(items([1, 2, 3, 4], undefined, sampleTimes)),
+      },
+      {
+        type: "append-full",
+        series: config.key,
+        items: encodeValueItems(items([10, 20, 30, 40], undefined, sampleTimes)),
+      },
+    ]);
+
+    const first = builder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 0, max: 2 } },
+    });
+    expect(first.datasetsByConfigIndex[0]?.data.map((datum) => datum.inWindow)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+
+    const second = builder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 2, max: 5 } },
+    });
+    expect(
+      second.datasetsByConfigIndex[0]?.data.map((datum) => ({ x: datum.x, y: datum.y })),
+    ).toEqual([
+      { x: 1, y: 10 },
+      { x: 2, y: 20 },
+      { x: 3, y: 30 },
+      { x: 4, y: 40 },
+    ]);
+    expect(second.datasetsByConfigIndex[0]?.data.map((datum) => datum.inWindow)).toEqual([
+      false,
+      true,
+      true,
+      false,
+    ]);
+
+    const cleared = builder.getViewportDatasets(viewport);
+    expect(cleared.datasetsByConfigIndex[0]?.packedData?.inWindow).toBeUndefined();
+    expect(cleared.datasetsByConfigIndex[0]?.data).toHaveLength(4);
+    expect(cleared.datasetsByConfigIndex[0]?.data.every((datum) => !("inWindow" in datum))).toBe(
+      true,
+    );
+
+    const third = builder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 5, max: 6 } },
+    });
+    expect(third.datasetsByConfigIndex[0]?.data.map((datum) => datum.inWindow)).toEqual([
+      false,
+      false,
+      false,
+      true,
+    ]);
+  });
+
+  it("keeps inWindow aligned 1:1 with emitted points across NaN discontinuities, line decimation, scatter downsampling, and empty results", () => {
+    const startTime: Time = { sec: 10, nsec: 0 };
+
+    // 1. Empty dataset with timeHighlightWindow active
+    const emptyBuilder = new CustomDatasetsBuilderImpl();
+    emptyBuilder.updateData([{ type: "update-series-config", seriesItems: [seriesItem("empty")] }]);
+    const emptyResult = emptyBuilder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 0, max: 5 } },
+    });
+    expect(emptyResult.datasetsByConfigIndex[0]?.packedData?.inWindow).toEqual(new Uint8Array(0));
+    expect(emptyResult.datasetsByConfigIndex[0]?.data).toEqual([]);
+
+    // 2. NaN discontinuity preservation in line mode
+    const nanBuilder = new CustomDatasetsBuilderImpl();
+    const nanConfig = seriesItem("nan-line");
+    const nanTimes: Time[] = [
+      { sec: 10, nsec: 0 },
+      { sec: 11, nsec: 0 },
+      { sec: 12, nsec: 0 },
+      { sec: 13, nsec: 0 },
+    ];
+    nanBuilder.updateData([
+      { type: "update-series-config", seriesItems: [nanConfig] },
+      {
+        type: "append-full-x",
+        items: encodeNumericItems(items([1, Number.NaN, 2, 3], undefined, nanTimes)),
+      },
+      {
+        type: "append-full",
+        series: nanConfig.key,
+        items: encodeValueItems(items([10, 20, 30, 40], undefined, nanTimes)),
+      },
+    ]);
+    const nanDataset = nanBuilder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 1, max: 2 } },
+    }).datasetsByConfigIndex[0]!;
+    expect(nanDataset.packedData?.inWindow).toEqual(new Uint8Array([0, 1, 1, 0]));
+    expect(nanDataset.data).toEqual([
+      { x: 1, y: 10, value: 10, inWindow: false },
+      { x: Number.NaN, y: 20, value: 20, inWindow: true },
+      { x: 2, y: 30, value: 30, inWindow: true },
+      { x: 3, y: 40, value: 40, inWindow: false },
+    ]);
+
+    // 3. Over-budget line decimation with a NaN sentinel
+    const lineBuilder = new CustomDatasetsBuilderImpl();
+    const lineConfig = seriesItem("decimated-line");
+    const lineLength = 6_000;
+    const lineX = Array.from({ length: lineLength }, (_, index) => index);
+    lineX[2_500] = Number.NaN;
+    const lineY = Array.from({ length: lineLength }, (_, index) => index);
+    const lineTimes = Array.from({ length: lineLength }, (_, index) => ({
+      sec: 10 + index,
+      nsec: 0,
+    }));
+    lineBuilder.updateData([
+      { type: "update-series-config", seriesItems: [lineConfig] },
+      { type: "append-full-x", items: encodeNumericItems(items(lineX, undefined, lineTimes)) },
+      {
+        type: "append-full",
+        series: lineConfig.key,
+        items: encodeValueItems(items(lineY, undefined, lineTimes)),
+      },
+    ]);
+    const lineDataset = lineBuilder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 2_000, max: 3_000 } },
+    }).datasetsByConfigIndex[0]!;
+    expect(lineDataset.data.length).toBeLessThanOrEqual(5_000);
+    expect(lineDataset.packedData?.inWindow?.length).toBe(lineDataset.data.length);
+    expect(lineDataset.data.some((datum) => Number.isNaN(datum.x) && datum.inWindow === true)).toBe(
+      true,
+    );
+    expect(lineDataset.data.some((datum) => datum.inWindow === true)).toBe(true);
+    expect(lineDataset.data.some((datum) => datum.inWindow === false)).toBe(true);
+    for (const datum of lineDataset.data) {
+      // For every point (including the NaN sentinel at y=2500), y equals its sample index and relSec
+      const expectedInWindow = datum.y >= 2_000 && datum.y <= 3_000;
+      expect(datum.inWindow).toBe(expectedInWindow);
+    }
+
+    const narrowWindow = lineBuilder.getViewportDatasets({
+      ...viewport,
+      timeHighlightWindow: { startTime, bounds: { min: 2, max: 5 } },
+    }).datasetsByConfigIndex[0]!;
+    expect(
+      narrowWindow.data.filter((datum) => datum.inWindow === true).map((datum) => datum.x),
+    ).toEqual([2, 5]);
+    expect(narrowWindow.data.length).toBeLessThanOrEqual(5_000);
+
+    // 4. Over-budget scatter downsampling
+    const scatterBuilder = new CustomDatasetsBuilderImpl();
+    const scatterConfig = seriesItem("decimated-scatter", 0, { showLine: false });
+    const scatterLength = 6_000;
+    const scatterX = Array.from({ length: scatterLength }, (_, index) => index);
+    const scatterY = Array.from({ length: scatterLength }, (_, index) => index);
+    const scatterTimes = Array.from({ length: scatterLength }, (_, index) => ({
+      sec: 10 + index,
+      nsec: 0,
+    }));
+    scatterBuilder.updateData([
+      { type: "update-series-config", seriesItems: [scatterConfig] },
+      {
+        type: "append-full-x",
+        items: encodeNumericItems(items(scatterX, undefined, scatterTimes)),
+      },
+      {
+        type: "append-full",
+        series: scatterConfig.key,
+        items: encodeValueItems(items(scatterY, undefined, scatterTimes)),
+      },
+    ]);
+    const scatterDataset = scatterBuilder.getViewportDatasets({
+      size: { width: 200, height: 200 },
+      bounds: { x: { min: 0, max: 6_000 }, y: { min: 0, max: 6_000 } },
+      timeHighlightWindow: { startTime, bounds: { min: 1_000, max: 4_000 } },
+    }).datasetsByConfigIndex[0]!;
+    expect(scatterDataset.data.length).toBeLessThan(scatterLength);
+    expect(scatterDataset.packedData?.inWindow?.length).toBe(scatterDataset.data.length);
+    for (const datum of scatterDataset.data) {
+      expect(datum.inWindow).toBe(datum.y >= 1_000 && datum.y <= 4_000);
+    }
+  });
+
+  it("passes yAxisID through without step interpolation and uses bounds.y1 for y1 scatter downsampling", () => {
+    const builder = new CustomDatasetsBuilderImpl();
+    const primary = seriesItem("primary", 0, { interpolation: "step" });
+    const secondary = seriesItem("secondary", 1, {
+      yAxisID: "y1",
+      interpolation: "step",
+      showLine: false,
+    });
+    const length = 6_000;
+    // Constant x so scatter pixel deduplication depends purely on y pixel resolution.
+    const xValues = new Array<number>(length).fill(5);
+    const primaryY = Array.from({ length }, (_, index) => index);
+    const secondaryY = Array.from({ length }, (_, index) => 1_000 + index / length);
+
+    builder.updateData([
+      { type: "update-series-config", seriesItems: [primary, secondary] },
+      { type: "append-full-x", items: encodeNumericItems(items(xValues)) },
+      { type: "append-full", series: primary.key, items: encodeValueItems(items(primaryY)) },
+      { type: "append-full", series: secondary.key, items: encodeValueItems(items(secondaryY)) },
+    ]);
+
+    const result = builder.getViewportDatasets({
+      size: { width: 200, height: 100 },
+      bounds: {
+        x: { min: 0, max: 10 },
+        y: { min: 0, max: 1_000_000 },
+        y1: { min: 1_000, max: 1_001 },
+      },
+    });
+
+    const primaryDataset = result.datasetsByConfigIndex[0];
+    const secondaryDataset = result.datasetsByConfigIndex[1];
+    expect(primaryDataset?.yAxisID).toBe("y");
+    expect(primaryDataset?.stepped).toBeUndefined();
+    expect(secondaryDataset?.yAxisID).toBe("y1");
+    expect(secondaryDataset?.stepped).toBeUndefined();
+    // With bounds.y1 = [1000, 1001] over height=100, secondary points span ~100 distinct pixel rows
+    // (instead of collapsing to 1 pixel row under bounds.y = [0, 1_000_000]).
+    expect(secondaryDataset?.data.length).toBeGreaterThan(50);
   });
 });

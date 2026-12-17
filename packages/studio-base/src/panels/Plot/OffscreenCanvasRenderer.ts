@@ -11,9 +11,8 @@ import type { Theme } from "@mui/material";
 import { ComlinkWrap } from "@foxglove/den/worker";
 import Logger from "@foxglove/log";
 import { Immutable } from "@foxglove/studio";
-import { Bounds } from "@foxglove/studio-base/types/Bounds";
 
-import { ChartRenderer, Dataset, HoverElement, Scale, UpdateAction } from "./ChartRenderer";
+import { ChartRenderer, ChartScales, Dataset, HoverElement, UpdateAction } from "./ChartRenderer";
 import type { Service } from "./ChartRenderer.worker";
 import { getPackedDatasetTransferables } from "./PackedDataset";
 
@@ -75,21 +74,24 @@ export class OffscreenCanvasRenderer {
     registry.register(this, dispose, this.#registryToken);
   }
 
-  public async update(action: Immutable<UpdateAction>): Promise<Bounds | undefined> {
+  public async update(action: Immutable<UpdateAction>): Promise<ChartScales | undefined> {
     if (this.#destroyed) {
       return undefined;
     }
     return await (await this.#remote).update(action);
   }
 
-  public async getElementsAtPixel(pixel: { x: number; y: number }): Promise<HoverElement[]> {
+  public async getElementsAtPixel(
+    pixel: { x: number; y: number },
+    mode: "x" | "nearest" = "x",
+  ): Promise<HoverElement[]> {
     if (this.#destroyed) {
       return [];
     }
-    return await (await this.#remote).getElementsAtPixel(pixel);
+    return await (await this.#remote).getElementsAtPixel(pixel, mode);
   }
 
-  public async updateDatasets(datasets: Dataset[]): Promise<Scale | undefined> {
+  public async updateDatasets(datasets: Dataset[]): Promise<ChartScales | undefined> {
     if (this.#destroyed) {
       return undefined;
     }
