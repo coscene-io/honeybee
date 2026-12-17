@@ -16,7 +16,11 @@ import type { MaskOverlayControls } from "../imageSource";
 import type { LiveSegmentationService } from "../liveService";
 import type { SegmentationRuntime, DecodedSegmentationFrame } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
-import { ResetViewButton } from "./SegmentationCanvas/CanvasToolsPanel";
+import {
+  ResetViewButton,
+  WORKBENCH_CONTAINER,
+  type NavigationLock,
+} from "./SegmentationCanvas/ResetViewButton";
 import { SegmentationCanvas } from "./SegmentationCanvas/SegmentationCanvas";
 import { WorkflowControls } from "./WorkflowControls";
 
@@ -29,6 +33,9 @@ const useStyles = makeStyles()((theme) => ({
     display: "flex",
     flexDirection: "column",
     color: theme.palette.text.primary,
+    // The reset view button places itself by this root's width.
+    containerType: "inline-size",
+    containerName: WORKBENCH_CONTAINER,
   },
   focused: { boxShadow: `inset 0 0 0 2px ${theme.palette.primary.main}` },
   // The notices column ignores the pointer so the canvas stays usable around it.
@@ -138,8 +145,12 @@ export function SegmentationWorkbench({
   const generalError =
     (storeError !== frameWindowError?.message ? storeError : undefined) ?? initializationError;
   const queueShown = workflow.open && active;
-  // The same conditions that lock the canvas's navigation, propagation named first.
-  const resetViewLock = locked ? "propagating" : !frameReady || loading ? "loading" : undefined;
+  // One answer for the canvas and the reset view button: why the view cannot move now.
+  const navigationLock: NavigationLock | undefined = locked
+    ? "propagating"
+    : !frameReady || loading
+      ? "loading"
+      : undefined;
   useEffect(() => {
     void runtime.initialize().catch((error: unknown) => {
       setInitializationError(segmentationErrorText(error));
@@ -232,7 +243,7 @@ export function SegmentationWorkbench({
                 viewportRef={viewportRef}
                 imageUrl={imageUrl}
                 decodedFrame={decodedFrame}
-                disabled={locked || !frameReady || loading}
+                disabled={navigationLock != undefined}
                 frameId={frameId}
                 onClaimFocus={onClaimFocus}
                 maskOverlayControls={maskOverlayControls}
@@ -254,11 +265,15 @@ export function SegmentationWorkbench({
       </fieldset>
       {/* Here, not in the canvas: the workbench knows why the view is locked and when the queue
           panel takes this corner. The canvas fills this root, so it lines up with its toolbox. */}
-      {decodedFrame?.viewModified === true && decodedFrame.viewControls && !queueShown && (
+      {decodedFrame?.viewModified === true && decodedFrame.viewControls && (
         <ResetViewButton
-          lock={resetViewLock}
+          lock={navigationLock}
+          beside={queueShown ? "queue" : "toolbox"}
           onReset={() => {
-            decodedFrame.viewControls?.reset();
+            // The canvas's Fit holds the same guard.
+            if (navigationLock == undefined) {
+              decodedFrame.viewControls?.reset();
+            }
           }}
         />
       )}

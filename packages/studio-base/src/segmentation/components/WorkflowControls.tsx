@@ -52,6 +52,9 @@ const statusColors: Record<SubmissionBatch["status"], "default" | "info" | "succ
   failed: "error",
 };
 
+/** Width of the submit queue side panel over the canvas, in px; it never exceeds the canvas. */
+export const QUEUE_PANEL_WIDTH = 340;
+
 const useStyles = makeStyles()((theme) => ({
   submission: { display: "flex", flexDirection: "column", gap: theme.spacing(1) },
   row: { display: "flex", gap: theme.spacing(1), alignItems: "center", flexWrap: "wrap" },
@@ -82,7 +85,7 @@ const useStyles = makeStyles()((theme) => ({
     position: "absolute",
     inset: "0 0 0 auto",
     zIndex: 12,
-    width: "min(340px, 100%)",
+    width: `min(${QUEUE_PANEL_WIDTH}px, 100%)`,
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",

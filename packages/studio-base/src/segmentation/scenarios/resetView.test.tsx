@@ -77,7 +77,8 @@ describe("reset view over the Image panel", () => {
     rerender(view(panelFrame("zoomed")));
     // The toolbox no longer claims the view is fitted.
     expect(within(openViewTools()).queryByText(/^Fit · /)).toBeNull();
-    expect(await hoverHint()).toContain("Fit");
+    // One name for the control: the tooltip repeats it with the Fit shortcut it shares.
+    expect(await hoverHint()).toBe("Reset viewF");
     fireEvent.click(resetButton()!);
     expect(reset).toHaveBeenCalledTimes(1);
 
@@ -118,23 +119,38 @@ describe("reset view over the Image panel", () => {
     expect(reset).not.toHaveBeenCalled();
   });
 
-  it("explains a frame still loading", async () => {
+  it("explains a frame still loading, locked exactly when the canvas's navigation is", async () => {
     const { rerender, view } = await setup();
     rerender(view(panelFrame("zoomed"), "loading"));
     expect(resetButton()).toHaveProperty("disabled", true);
+    expect(within(openViewTools()).getByRole("button", { name: "Fit" })).toHaveProperty(
+      "disabled",
+      true,
+    );
     expect(await hoverHint()).toBe("Available once the frame finishes loading");
+    fireEvent.click(resetButton()!);
+    expect(reset).not.toHaveBeenCalled();
+
+    rerender(view(panelFrame("zoomed")));
+    expect(resetButton()).toHaveProperty("disabled", false);
+    expect(within(openViewTools()).getByRole("button", { name: "Fit" })).toHaveProperty(
+      "disabled",
+      false,
+    );
   });
 
-  it("makes way for the submit queue panel", async () => {
+  it("stays reachable beside the submit queue panel, which covers the view tools", async () => {
     const { rerender, view } = await setup();
     rerender(view(panelFrame("zoomed")));
-    expect(resetButton()).toBeTruthy();
+    expect(resetButton()!.parentElement!.dataset.beside).toBe("toolbox");
     act(() => {
       testHost().session.setState((session) => ({
         workflow: { ...session.workflow, open: true },
       }));
     });
-    expect(resetButton()).toBeNull();
+    expect(resetButton()!.parentElement!.dataset.beside).toBe("queue");
+    fireEvent.click(resetButton()!);
+    expect(reset).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -12,37 +12,15 @@ import FitScreenIcon from "@mui/icons-material/FitScreen";
 import KeyboardIcon from "@mui/icons-material/Keyboard";
 import PanToolIcon from "@mui/icons-material/PanTool";
 import RemoveIcon from "@mui/icons-material/Remove";
-import { Button, Divider, IconButton, Tooltip, Typography } from "@mui/material";
-import type { Theme } from "@mui/material";
+import { Button, Divider, IconButton, Typography } from "@mui/material";
 import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
-import {
-  ShortcutHint,
-  ShortcutKeys,
-} from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
+import { ShortcutKeys } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
 
+import { FAB_SIZE, floatingSurface } from "./ResetViewButton";
 import { SEGMENTATION_SHORTCUTS } from "../../shortcuts";
-
-/** Side of the square view tools toggle, in px. */
-const FAB_SIZE = 40;
-
-/** The paper card look shared by the floating buttons at the canvas's bottom right. */
-function floatingSurface(theme: Theme) {
-  return {
-    color: theme.palette.text.primary,
-    backgroundColor: theme.palette.background.paper,
-    border: `1px solid ${theme.palette.divider}`,
-    borderRadius: 8,
-    boxShadow: theme.shadows[4],
-    // The hover tint is translucent: lay it over the paper, or the card turns see-through.
-    "&:hover": {
-      backgroundColor: theme.palette.background.paper,
-      backgroundImage: `linear-gradient(${theme.palette.action.hover}, ${theme.palette.action.hover})`,
-    },
-  };
-}
 
 const useStyles = makeStyles()((theme) => ({
   toolsPanel: {
@@ -118,23 +96,6 @@ const useStyles = makeStyles()((theme) => ({
     height: FAB_SIZE,
     ...floatingSurface(theme),
   },
-  // Just left of the toolbox toggle, on the same baseline.
-  resetView: {
-    position: "absolute",
-    right: `calc(${theme.spacing(1.5)} + ${FAB_SIZE}px + ${theme.spacing(1)})`,
-    bottom: theme.spacing(1.5),
-    zIndex: 6,
-  },
-  resetViewButton: {
-    "&&": {
-      height: FAB_SIZE,
-      paddingInline: theme.spacing(1.5),
-      textTransform: "none",
-      whiteSpace: "nowrap",
-      ...floatingSurface(theme),
-      "&.Mui-disabled": { color: theme.palette.text.disabled },
-    },
-  },
 }));
 
 export type ToolsActions = {
@@ -192,50 +153,6 @@ function ToolsFab({ open, actions }: Pick<ToolsPanelProps, "open" | "actions">):
         <circle cx="8" cy="17" r="2" />
       </svg>
     </IconButton>
-  );
-}
-
-/**
- * Back to the fitted view of the Image panel under the annotation overlay, shown while that view is
- * zoomed or panned. Named like the panel's own button, which the overlay covers; it does what the
- * toolbox's Fit (F) does.
- */
-export function ResetViewButton({
-  lock,
-  onReset,
-}: {
-  /**
-   * Why the view cannot be reset now. Propagation gets no tooltip of its own: the global
-   * propagation lock covers the whole app (inert, so nothing under it can open a tooltip) and
-   * its bar already says what is running.
-   */
-  lock?: "loading" | "propagating";
-  onReset: () => void;
-}): React.JSX.Element {
-  const { classes } = useStyles();
-  const { t } = useTranslation("segmentation");
-  const title =
-    lock === "propagating" ? (
-      ""
-    ) : lock === "loading" ? (
-      t("resetViewLockedLoading")
-    ) : (
-      <ShortcutHint label={t("fitCanvas")} keys={SEGMENTATION_SHORTCUTS.fit} />
-    );
-  return (
-    <Tooltip placement="top" title={title}>
-      {/* A disabled button fires no pointer events; the span keeps the tooltip working. */}
-      <span className={classes.resetView}>
-        <Button
-          className={classes.resetViewButton}
-          disabled={lock != undefined}
-          data-tool="reset-view"
-          onClick={onReset}
-        >
-          {t("resetView")}
-        </Button>
-      </span>
-    </Tooltip>
   );
 }
 
