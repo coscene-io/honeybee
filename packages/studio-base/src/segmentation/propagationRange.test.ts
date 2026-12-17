@@ -134,7 +134,7 @@ describe("propagationRangeFrames on uneven input", () => {
 
   it("measures a camera's frame rate on its listed frames, ignoring unread gaps", () => {
     // 30 fps frames in two read windows far apart, plus duplicates and another camera.
-    const window = (from: number) =>
+    const readWindow = (from: number) =>
       Array.from({ length: 10 }, (_, index) => ({
         id: `w${from}-${index}`,
         videoId: "cam",
@@ -143,7 +143,7 @@ describe("propagationRangeFrames on uneven input", () => {
         logTimeNs: String(BigInt(from) * 1_000_000_000n + BigInt(index) * 33_333_333n),
         imageUrl: "",
       }));
-    const listed = [...window(0), ...window(50), ...window(0)];
+    const listed = [...readWindow(0), ...readWindow(50), ...readWindow(0)];
     expect(measuredCameraFps(listed, "cam")).toBeCloseTo(30, 3);
     expect(measuredCameraFps(listed, "other")).toBeUndefined();
     expect(measuredCameraFps(listed.slice(0, 1), "cam")).toBeUndefined();
