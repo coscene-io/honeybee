@@ -1993,6 +1993,28 @@ describe("saving frames in several requests", () => {
     expect(server.calls.at(-1)).toBe(deleted);
   });
 
+  it("reads the timelines of cameras a failed submission already saved, so they do not stay unknown", async () => {
+    const { server, service, document } = await setupFrames(4);
+    const instanceId = uuidv4();
+    const request = {
+      id: uuidv4(),
+      message: "",
+      operations: [
+        createInstances([instanceId]),
+        ...document.frames.map((frame) => maskOperation(frame.id, instanceId, LARGE_COUNTS)),
+      ],
+    };
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: false });
+    server.failSaveAfter = { saves: 1, error: new ConnectError("busy", Code.Unavailable) };
+    await expect(service.submit(request)).rejects.toMatchObject({ rpcCode: "UNAVAILABLE" });
+    // One request went through before the failure, which dropped the camera's timeline read.
+    expect(server.saves).toHaveLength(1);
+    for (let i = 0; i < 20 && service.timelineStateFor(["video"]).pending; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: false });
+  });
+
   const deleteInstances = (ids: string[]): StagedOperation => ({
     id: uuidv4(),
     labelKey: "opLabelDeleteInstance",

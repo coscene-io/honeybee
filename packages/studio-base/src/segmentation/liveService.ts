@@ -557,6 +557,23 @@ export function createSegmentationServiceForClient(options: {
     await read;
   }
 
+  /**
+   * Reads again the timelines of cameras a save touched: each acknowledged frame drops its
+   * camera's read record, and until they are read again those cameras count as unknown.
+   */
+  function refreshSavedTimelines(): void {
+    const savedVideos = doc.videos.filter(
+      (video) => ranges.has(video.id) && !timelineReads.has(video.id),
+    );
+    if (savedVideos.length > 0) {
+      void refreshTimeline(background.signal, savedVideos)
+        .then(notifyTimeline)
+        .catch(() => {
+          // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
+        });
+    }
+  }
+
   async function refreshTimeline(signal?: AbortSignal, videos = doc.videos): Promise<void> {
     await Promise.all(
       videos.map(async (video) => {
@@ -1595,16 +1612,7 @@ export function createSegmentationServiceForClient(options: {
       rebuildSummaries();
       // What was saved is missing from the ranges read before. Read them again now: later, with
       // the clock elsewhere, they are all the tree knows about those frames.
-      const savedVideos = doc.videos.filter(
-        (video) => ranges.has(video.id) && !timelineReads.has(video.id),
-      );
-      if (savedVideos.length > 0) {
-        void refreshTimeline(background.signal, savedVideos)
-          .then(notifyTimeline)
-          .catch(() => {
-            // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
-          });
-      }
+      refreshSavedTimelines();
       // Observations are replaced, never changed in place, so the caller can share them. Only the
       // containers this adapter edits in place (reads and releases) are copied.
       return { document: snapshotOfDocument(doc) };
@@ -1738,8 +1746,15 @@ export function createSegmentationServiceForClient(options: {
     loadDocument: async (signal) => await withRpcErrors(inner.loadDocument(signal)),
     loadFrameWindow: async (videoId, startSec, endSec, signal) =>
       await withRpcErrors(inner.loadFrameWindow(videoId, startSec, endSec, signal)),
+    // A submission that fails part way has still saved some frames: read their cameras' timelines
+    // again, as a successful one does, so those cameras do not stay unknown.
     submit: async (request, onFramesSaved) =>
-      await withRpcErrors(inner.submit(request, onFramesSaved)),
+      await withRpcErrors(
+        inner.submit(request, onFramesSaved).catch((error: unknown) => {
+          refreshSavedTimelines();
+          throw error;
+        }),
+      ),
     async *propagate(request, signal) {
       try {
         yield* inner.propagate(request, signal);
