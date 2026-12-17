@@ -246,8 +246,13 @@ describe("propagation direction", () => {
         expect(play).toHaveBeenCalledTimes(1);
       });
       expect(propagate).toHaveBeenCalledTimes(direction === "Both ways" ? 2 : 1);
-      expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
-      expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+      if (from === SEED_FRAME) {
+        // Already on the start: the player would ignore the seek.
+        expect(seek).not.toHaveBeenCalled();
+      } else {
+        expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
+        expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+      }
       // Short of the end the replay keeps playing.
       player.clockNs = logTimeOf(runtime, to) - 1n;
       await act(async () => {
@@ -290,15 +295,42 @@ describe("propagation direction", () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
       });
       expect(pause).not.toHaveBeenCalled();
-      expect(seek).toHaveBeenCalledTimes(1);
+      expect(seek).not.toHaveBeenCalled();
     },
   );
+
+  it("waits for its own seek to land before taking later seeks as the user's", async () => {
+    const { runtime, seek, play, pause, player } = await setup();
+    // The real player reports a seek only once it has read the new position, after play().
+    let land: (() => void) | undefined;
+    seek.mockImplementation((logTimeNs: bigint) => {
+      land = () => {
+        player.clockNs = logTimeNs;
+        player.lastSeekTime++;
+      };
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Backward" }));
+    await start(runtime);
+    await waitFor(() => {
+      expect(play).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    land!();
+    player.clockNs = seedNs(runtime) + 20_000_000n;
+    await waitFor(() => {
+      expect(pause).toHaveBeenCalledTimes(1);
+    });
+    expect(seek.mock.calls.at(-1)).toEqual([seedNs(runtime)]);
+  });
 
   it("only shows the start of the result when the player cannot pause", async () => {
     const { runtime, seek, play } = await setup();
     act(() => {
       testHost().session.setState({ pause: undefined });
     });
+    fireEvent.click(screen.getByRole("radio", { name: "Backward" }));
     await start(runtime);
     await waitFor(() => {
       expect(seek).toHaveBeenCalledTimes(1);
@@ -306,7 +338,7 @@ describe("propagation direction", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
-    expect(seek.mock.calls).toEqual([[seedNs(runtime)]]);
+    expect(seek.mock.calls).toEqual([[logTimeOf(runtime, "frame-15")]]);
     expect(play).not.toHaveBeenCalled();
   });
 
@@ -400,9 +432,9 @@ describe("propagation direction", () => {
     ["abc", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
     ["0", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
     ["1.2345", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
-    ["61", "Seconds", "At most 60 seconds per direction"],
+    ["61", "Seconds", "Too large: at most 60 seconds per direction"],
     ["1.5", "Frames", "Enter a whole number of frames greater than 0"],
-    ["1801", "Frames", "At most 1800 frames per direction"],
+    ["1801", "Frames", "Too large: at most 1800 frames per direction"],
   ] as const)("rejects a custom range of %s %s", async (value, unit, message) => {
     await setup();
     customRange(value, unit);

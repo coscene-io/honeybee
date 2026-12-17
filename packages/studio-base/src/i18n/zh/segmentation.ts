@@ -355,7 +355,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   rangeCustomValue: "自定义范围",
   rangeInvalidFrames: "请输入大于 0 的整数帧数",
   rangeInvalidSeconds: "请输入大于 0 的秒数，最多 3 位小数",
-  rangeTooLarge: "每个方向最多 {{max}} {{unit}}",
+  rangeTooLarge: "超出上限：每个方向最多 {{max}} {{unit}}",
   rangeUnitFrames: "帧",
   rangeUnitSeconds: "秒",
   rasterizeHint: "把多边形栅格化为 mask 后可用画笔修改，只损失亚像素精度。",

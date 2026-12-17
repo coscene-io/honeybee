@@ -388,7 +388,7 @@ export const segmentation = {
   rangeCustomValue: "Custom range",
   rangeInvalidFrames: "Enter a whole number of frames greater than 0",
   rangeInvalidSeconds: "Enter seconds greater than 0, with at most 3 decimals",
-  rangeTooLarge: "At most {{max}} {{unit}} per direction",
+  rangeTooLarge: "Too large: at most {{max}} {{unit}} per direction",
   rangeUnitFrames: "frames",
   rangeUnitSeconds: "seconds",
   rasterizeHint:
