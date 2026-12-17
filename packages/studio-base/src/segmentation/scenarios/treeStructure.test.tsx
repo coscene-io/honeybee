@@ -593,7 +593,9 @@ describe("structure tree acceptance", () => {
     expect(store.getState().submissionQueue[0]!.status).toBe("failed");
     expect(store.getState().submissionQueue[0]!.error).toBe("Simulated service failure");
     expect(screen.getByRole("alert").textContent).toContain("Simulated service failure");
-    expect(screen.getByRole("button", { name: "Retry submit" })).toBeDefined();
+    expect(
+      within(screen.getByRole("alert")).getByRole("button", { name: "Retry submit" }),
+    ).toBeDefined();
     expect(store.getState().document).toEqual(localBeforeSubmit);
     expect(await service.loadFrameWindow("video-1", 0, 0.6)).toEqual(backendBefore);
   });

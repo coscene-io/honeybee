@@ -170,7 +170,12 @@ function ActionButtons({
       >
         <div role="dialog" aria-label={t("submit")}>
           <div className={classes.content}>
-            <SubmissionControls store={store} disabled={submitBlocked} menu />
+            <SubmissionControls
+              store={store}
+              disabled={submitBlocked}
+              menu
+              onQueued={closeSubmit}
+            />
           </div>
           <Divider />
           <MenuList dense>

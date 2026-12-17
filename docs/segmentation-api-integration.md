@@ -24,7 +24,7 @@ The editor reads and writes annotations for eligible cloud recordings through th
 | "Has annotations" on frames not yet loaded, in the tree and strips | Registered frames covered by a timeline range get a `{ fromTimeline: true }` summary; the geometry replaces it once read.                                                                     |
 | Create, rename or recolor a class                                  | `CreateClass(classId = UUID)` / `UpdateClass(update_mask = display_name, color)`                                                                                                              |
 | Create or rename an instance, or move it to another class          | `CreateInstance(instanceId = UUID)` / `UpdateInstance(update_mask = display_name, class)`                                                                                                     |
-| Draw, edit or delete geometry; delete an instance on one frame     | The **complete** `FrameSnapshot` of each changed frame, in one `SaveAnnotation`                                                                                                               |
+| Draw, edit or delete geometry; delete an instance on one frame     | The **complete** `FrameSnapshot` of each changed frame, in one or more `SaveAnnotation` requests                                                                                              |
 | Delete an instance on all frames                                   | `DeleteInstance` (the server deletes its observations; the editor does not resend those frames)                                                                                               |
 | Delete a class with its instances                                  | `DeleteClass(force = true)`                                                                                                                                                                   |
 | Move a class's instances to another class                          | One `UpdateInstance` per moved instance. The source class remains.                                                                                                                            |
@@ -37,8 +37,8 @@ The order of one submission (`submit`):
 1. The adapter rejects batches that merge instances. It groups changed, unloaded frames by camera and reads them with paginated `ListFrames` windows of at most 10 seconds. Each window starts at the first target frame and ends 1 µs after the last target. A single target uses a 1 µs window.
 2. All `FrameSnapshot`s are computed locally, and **nothing is written until all of them pass validation** (sizes, microsecond collisions, geometry).
 3. Catalog: create or update classes first, then instances.
-4. If any frame snapshots were prepared, one `SaveAnnotation` saves them atomically. Catalog-only submissions skip this step.
-5. Deletions: `DeleteInstance`, then `DeleteClass`.
+4. The prepared frame snapshots are sent in order, in `SaveAnnotation` requests of at most 1000 KiB (encoded) and 500 frames. A frame is never split, so a frame above the byte limit gets a request of its own, after all the others. If the server refuses such a request as too large, the error names the camera and the time of the frame. The snapshots still contain the observations of instances this submission deletes, so a submission that fails before the deletions does not lose them. A frame that is above the byte limit with them is sent without them, after the other frames. If the server answers `NOT_FOUND` because someone else already deleted one of those instances, the adapter lists the instances and sends the request again without the missing ones. The adapter takes over each request's frames as soon as it succeeds, and stops at the first failure. Catalog-only submissions skip this step.
+5. Deletions, only after every frame is saved: `DeleteInstance`, then `DeleteClass`.
 
 The adapter's cache is updated after each successful catalog request, so a retry does not create anything twice. A create that returns `ALREADY_EXISTS` (the previous response was lost) converges by updating, as the contract prescribes.
 
@@ -66,8 +66,8 @@ Implemented in `segmentation/frameTime.ts`.
 ## Save semantics and concurrency
 
 - The backend keeps only the current state, without versions. Undo and redo apply only to local operations that have not been submitted; a deleted id cannot be reused, so a submitted deletion cannot be restored under the same id.
-- One `SaveAnnotation` saves all of its frames atomically. If a later request fails, any successful catalog requests or frame save still apply. The store keeps the failed batch for retry. Discarding a failed batch first reloads the server catalog and current frame window so that any writes that succeeded remain visible.
-- The last save of a frame wins and replaces the **whole frame** (the snapshot includes other people's instances). When two people edit the same frame, the later save overwrites the earlier one; different frames do not affect each other. The catalog is overwritten field by field (`update_mask` names only the changed fields). The editor does not fetch other people's changes on its own.
+- One `SaveAnnotation` saves all of its frames atomically, but a submission is not atomic: it can take several. If a request fails, the catalog requests and frame saves before it still apply. The store keeps the failed batch for retry and shows how many of its frames are saved. The retry skips those frames, so it does not overwrite what others saved on them since. Discarding does not undo them: discarding a failed batch first reloads the server catalog and current frame window so that any writes that succeeded remain visible.
+- The last save of a frame wins and replaces the **whole frame** (the snapshot includes other people's instances). When two people edit the same frame, the later save overwrites the earlier one; different frames do not affect each other. The catalog is overwritten field by field (`update_mask` names only the changed fields). The editor does not fetch other people's changes on its own. The server refuses a whole `SaveAnnotation` that names a deleted instance, so a save fails when someone else deleted an instance that is still on one of its frames. The exception is an instance the same submission deletes (see `submit` above). Discarding the failed batch reloads the catalog.
 - Operations that have not been submitted exist only in memory and are lost on reload.
 - A snapshot includes editor observations with foreground geometry and preserves any unreadable observations that the user has yet to replace or clear, including empty masks and observations with no geometry. The adapter sends empty `annotations` once the frame has neither foreground geometry nor preserved observations.
 
@@ -98,7 +98,7 @@ The published `@coscene-io/cosceneapis-es-v2` has no `services/annotation_pb` ye
 ## Known limitations and open questions for the backend
 
 - Instances cannot be merged (see the table above).
-- A submission with changed frame snapshots sends them in one `SaveAnnotation`. The server's limits on frames or bytes are unknown.
+- The server accepts at most 1000 frames and 16 MiB in one `SaveAnnotation`. A proxy in front of it may accept less and answer HTTP 413, which the editor reports as a request that is too large. The editor's own limits per request are lower (see `submit` above), but a single frame above a limit still fails.
 - Timeline summaries cover only registered frames, so the tree does not show the distribution of annotations over the whole recording.
 - The backend validates neither mask pixel counts nor the upper bound of polygon coordinates. The editor does both for now; the server should too.
 - `ListTimelineRanges` returns one point range per observation instead of coalesced ranges, so the number of pages grows with the number of observations.

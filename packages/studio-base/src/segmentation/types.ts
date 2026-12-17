@@ -130,7 +130,11 @@ export type SubmissionBatch = {
   operations: StagedOperation[];
   status: "queued" | "submitting" | "succeeded" | "failed";
   error?: string;
+  /** Set once the service starts saving frames. It stays on a failed batch, to say what was saved. */
+  frameProgress?: FrameSaveProgress;
 };
+/** Frames of one batch the server has, over every attempt, out of the frames the batch changes. */
+export type FrameSaveProgress = { saved: number; total: number };
 export type SubmitRequest = {
   id: string;
   message: string;

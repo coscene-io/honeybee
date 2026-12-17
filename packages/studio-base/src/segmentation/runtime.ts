@@ -22,7 +22,7 @@ import {
 } from "./service";
 import { createSegmentationStore, type SegmentationStoreOptions } from "./store";
 import { submissionProgress } from "./submissionQueue";
-import type { SegmentationDocument, SegmentationStore, SubmitRequest } from "./types";
+import type { SegmentationDocument, SegmentationStore } from "./types";
 
 export type SegmentationRuntime = {
   store: ReturnType<typeof createSegmentationStore>;
@@ -134,8 +134,8 @@ export function createSegmentationRuntime(
       service.updateSourceMetadata?.(metadata);
       return { ...merged, ...metadata };
     },
-    submit: async (request: SubmitRequest) => {
-      const result = await service.submit(request);
+    submit: async (request, onFramesSaved) => {
+      const result = await service.submit(request, onFramesSaved);
       return metadata ? { ...result, document: { ...result.document, ...metadata } } : result;
     },
   };

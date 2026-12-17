@@ -30,11 +30,15 @@ export const segmentation = {
   annotationDisplay: "Annotation display",
   annotationViewport: "Annotation viewport",
   batchFailed: "Failed",
+  batchFramesSaved: "Frames saved: {{saved}} of {{total}}",
   batchOperations_one: "{{count}} change",
   batchOperations_other: "{{count}} changes",
+  batchPartlySavedHint: "Saved frames are not sent again, and discarding does not undo them.",
   batchQueued: "Queued",
   batchSubmitting: "Submitting",
   batchSucceeded: "Submitted",
+  blockedQueue_one: "{{count}} more change is waiting. Resolve the failed submission first.",
+  blockedQueue_other: "{{count}} more changes are waiting. Resolve the failed submission first.",
   brush: "Brush",
   brushSize: "Brush size",
   cameraPolygonLabel: "{{camera}} · Polygon {{positionNumber}}",
@@ -106,7 +110,7 @@ export const segmentation = {
   discardAndEnd: "Discard changes and end",
   discardSubmit: "Discard",
   discardSubmitHint:
-    "Drop this batch's changes. Batches queued after it were not sent; they return to the staged changes.",
+    "Drop this batch's unsaved changes. What is already saved on the server stays. Batches queued after it were not sent; they return to the staged changes.",
   doneEditing: "Done editing",
   dragNoChange: "No change: choose a different destination outside this object's own subtree.",
   dragOutsideFocus:
@@ -125,9 +129,9 @@ export const segmentation = {
   endAnnotationDraftNotSubmitted:
     "The unfinished drawing draft on the canvas will not be submitted.",
   endAnnotationFailedCount_one:
-    "{{count}} submission batch failed and has not been saved. Review the submission queue to retry or discard it.",
+    "{{count}} submission batch failed and is not fully saved. Review the submission queue to retry or discard it.",
   endAnnotationFailedCount_other:
-    "{{count}} submission batches failed and have not been saved. Review the submission queue to retry or discard them.",
+    "{{count}} submission batches failed and are not fully saved. Review the submission queue to retry or discard them.",
   endAnnotationStagedCount_one:
     "You have {{count}} staged change that has not been submitted to the server yet.",
   endAnnotationStagedCount_other:
@@ -155,6 +159,8 @@ export const segmentation = {
   errorEmptySeedMask: "Propagation requires a nonempty seed mask",
   errorEmptySeedPolygon: "Propagation requires a nonempty seed polygon",
   errorFrameGeometryLoading: "Wait for frame geometry to load",
+  errorFrameTooLarge:
+    "The annotations on one frame ({{topic}}, {{time}} s) are too large for the server to accept. A retry fails again unless the server's limit is raised. Discard this submission in the queue (saved frames are kept), reduce the annotations on that frame, then submit again.",
   errorInitializeFailed: "Unable to initialize source annotations",
   errorInstanceMergeUnsupported: "This annotation service does not support merging instances",
   errorInstanceNameLength: "Instance names must contain 1–100 characters",
@@ -229,6 +235,8 @@ export const segmentation = {
   errorWindowContextMismatch: "Propagation geometry window belongs to a different context",
   errorWindowSpan: "Frame windows must span between 0 and {{max}} seconds",
   expandNode: "Expand {{label}}",
+  failedQueue_one: "Failed to submit: {{count}} change",
+  failedQueue_other: "Failed to submit: {{count}} changes",
   finishDrawingBeforeSwitch: "Finish or cancel the drawing on the current canvas before switching.",
   finishMask: "Finish mask",
   finishOtherCanvas: "Finish the polygon on the other canvas before drawing here.",
@@ -414,6 +422,7 @@ export const segmentation = {
   rpcReasonInternal: "The annotation service had an internal error",
   rpcReasonInvalidArgument: "The annotation service rejected the data",
   rpcReasonNotFound: "Not found on the annotation service",
+  rpcReasonPayloadTooLarge: "The request is too large for the server to accept",
   rpcReasonPermissionDenied: "You do not have permission",
   rpcReasonResourceExhausted: "The annotation service is over its limit",
   rpcReasonUnauthenticated: "Sign in again",
@@ -506,15 +515,17 @@ export const segmentation = {
   submitAndSaveMoment: "Submit and save",
   submitCount: "Submit {{count}}",
   submitFailedElsewhereToast_one:
-    "{{count}} change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+    "{{count}} change to another recording failed to submit. Open that recording's annotations to resolve it in the submission queue.",
   submitFailedElsewhereToast_other:
-    "{{count}} changes to another recording failed to submit. Open that recording's annotations to retry them from the submission queue.",
-  submitFailedHint_one: "{{count}} change failed to submit. Open the submission queue to retry.",
-  submitFailedHint_other: "{{count}} changes failed to submit. Open the submission queue to retry.",
+    "{{count}} changes to another recording failed to submit. Open that recording's annotations to resolve them in the submission queue.",
+  submitFailedHint_one:
+    "{{count}} change failed to submit. Open the submission queue to resolve it.",
+  submitFailedHint_other:
+    "{{count}} changes failed to submit. Open the submission queue to resolve them.",
   submitFailedToast_one:
-    "{{count}} change failed to submit. It stays in the submission queue; retry it from there.",
+    "{{count}} change failed to submit. It stays in the submission queue; resolve it there.",
   submitFailedToast_other:
-    "{{count}} changes failed to submit. They stay in the submission queue; retry them from there.",
+    "{{count}} changes failed to submit. They stay in the submission queue; resolve them there.",
   submitInBackground: "Submissions run in a background queue; you can keep editing.",
   submitInFlightHint_one:
     "Saving {{count}} change. Do not refresh or leave the page until it finishes.",
@@ -524,6 +535,10 @@ export const segmentation = {
     "Saving annotations. Refreshing or leaving the page now loses the annotations that are not saved yet.",
   submitMessage: "Submit message",
   submitMessagePlaceholder: "Submit message (optional)",
+  submitPartlySavedElsewhereToast:
+    "A submission to another recording failed partway. Frames saved: {{saved}} of {{total}}. Open that recording's annotations to resolve the rest in the submission queue.",
+  submitPartlySavedToast:
+    "The submission failed partway. Frames saved: {{saved}} of {{total}}. The rest stays in the submission queue; resolve it there.",
   submitPendingHint_one: "{{count}} staged change not saved yet. Click to submit.",
   submitPendingHint_other: "{{count}} staged changes not saved yet. Click to submit.",
   submitSucceededToast_one: "Saved {{count}} change.",

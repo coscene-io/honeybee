@@ -83,7 +83,7 @@ describe("SubmissionNotices", () => {
     });
     expect(
       await screen.findByText(
-        "1 change failed to submit. It stays in the submission queue; retry it from there.",
+        "1 change failed to submit. It stays in the submission queue; resolve it there.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/^Saved/)).toBeNull();
@@ -106,14 +106,24 @@ describe("SubmissionNotices", () => {
     [false, "Saved 1 change."],
     [
       true,
-      "1 change to another recording failed to submit. Open that recording's annotations to retry it from the submission queue.",
+      "1 change to another recording failed to submit. Open that recording's annotations to resolve it in the submission queue.",
     ],
   ])(
     "reports the outcome after the session moved to another recording (fails: %s)",
     async (failNext, message) => {
       const first = await hold(`record-notices-left-${failNext}`);
       renderNotices();
-      setMockControls(first.service, { delayMs: 20, failNext });
+      setMockControls(first.service, { failNext });
+      // The save returns only once the session has moved, however slow the runner is.
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const save = first.service.submit.bind(first.service);
+      jest.spyOn(first.service, "submit").mockImplementationOnce(async (request, report) => {
+        await held;
+        return await save(request, report);
+      });
       act(() => {
         first.store.getState().addClass("One");
         first.store.getState().submit();
@@ -123,7 +133,9 @@ describe("SubmissionNotices", () => {
         await hold(`record-notices-next-${failNext}`);
       });
       expect(testHost().session.getState().runtime).not.toBe(first);
+      expect(first.store.getState().submissionQueue[0]?.status).toBe("submitting");
       await act(async () => {
+        release();
         await first.store.getState().waitForSubmissions();
       });
       expect(await screen.findByText(message)).toBeTruthy();
@@ -137,9 +149,27 @@ describe("SubmissionNotices", () => {
     },
   );
 
+  it("says how many frames a batch that failed partway saved", async () => {
+    const runtime = await hold("record-notices-partial");
+    renderNotices();
+    jest.spyOn(runtime.service, "submit").mockImplementationOnce(async (_request, report) => {
+      report?.({ saved: 2, total: 5 });
+      throw new Error("offline");
+    });
+    act(() => {
+      runtime.store.getState().addClass("One");
+      runtime.store.getState().submit();
+    });
+    expect(
+      await screen.findByText(
+        "The submission failed partway. Frames saved: 2 of 5. The rest stays in the submission queue; resolve it there.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("confirms a retry that succeeds while the failure notice is still up", async () => {
     const failure =
-      "1 change failed to submit. It stays in the submission queue; retry it from there.";
+      "1 change failed to submit. It stays in the submission queue; resolve it there.";
     const runtime = await hold("record-notices-retry");
     renderNotices();
     act(() => {

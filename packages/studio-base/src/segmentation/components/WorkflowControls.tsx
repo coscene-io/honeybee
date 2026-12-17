@@ -34,6 +34,7 @@ import {
   undoSegmentationEdit,
 } from "../editHistory";
 import { useSegmentationHost } from "../segmentationHostContext";
+import { submissionProgress } from "../submissionQueue";
 import type { SegmentationStore, SubmissionBatch } from "../types";
 import { OperationList, OperationScope } from "./OperationScope";
 
@@ -54,6 +55,12 @@ const statusColors: Record<SubmissionBatch["status"], "default" | "info" | "succ
 const useStyles = makeStyles()((theme) => ({
   submission: { display: "flex", flexDirection: "column", gap: theme.spacing(1) },
   row: { display: "flex", gap: theme.spacing(1), alignItems: "center", flexWrap: "wrap" },
+  failed: {
+    display: "flex",
+    alignItems: "center",
+    gap: theme.spacing(1),
+    paddingLeft: theme.spacing(0.625),
+  },
   stagedToggle: { justifyContent: "space-between", textTransform: "none" },
   dot: {
     width: 8,
@@ -107,16 +114,27 @@ export function SubmissionControls({
   store,
   disabled = false,
   menu = false,
+  onQueued,
 }: {
   store: StoreApi<SegmentationStore>;
   disabled?: boolean;
   /** Inside the app-bar submit menu, where undo and redo are app-bar buttons already. */
   menu?: boolean;
+  /**
+   * Runs once a submit or a retry is on its way, before the save returns. Not when a failed batch
+   * holds the new one: nothing is sent then, and the controls say why.
+   */
+  onQueued?: () => void;
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   const document = useStore(store, (state) => state.document);
   const stagedOperations = useStore(store, (state) => state.stagedOperations);
+  // A failed batch holds the queue, so there is at most one.
+  const failedBatch = useStore(store, (state) =>
+    state.submissionQueue.find((batch) => batch.status === "failed"),
+  );
+  const blocked = useStore(store, (state) => submissionProgress(state).blocked);
   const canUndo = useStore(store, canUndoSegmentationEdit);
   const canRedo = useStore(store, canRedoSegmentationEdit);
   const host = useSegmentationHost();
@@ -178,6 +196,9 @@ export function SubmissionControls({
         onClick={() => {
           store.getState().submit(message || undefined);
           setMessage("");
+          if (!failedBatch) {
+            onQueued?.();
+          }
         }}
       >
         {dirty ? t("submitCount", { count: staged }) : t("submit")}
@@ -199,6 +220,32 @@ export function SubmissionControls({
           {t("stagedQueue", { count: staged })}
         </span>
       </Button>
+      {failedBatch && (
+        <div className={classes.failed}>
+          <div className={classes.panelTitle}>
+            <Typography variant="body2" color="error">
+              {t("failedQueue", { count: failedBatch.operations.length })}
+            </Typography>
+            <FrameProgress batch={failedBatch} />
+            {blocked > 0 && (
+              <Typography variant="caption" color="text.secondary" component="p">
+                {t("blockedQueue", { count: blocked })}
+              </Typography>
+            )}
+          </div>
+          <Button
+            size="small"
+            color="error"
+            disabled={disabled}
+            onClick={() => {
+              store.getState().retrySubmission(failedBatch.id);
+              onQueued?.();
+            }}
+          >
+            {t("retrySubmit")}
+          </Button>
+        </div>
+      )}
       {/* Mounted only while open: large snapshots stay out of the render path. */}
       <Collapse in={showStaged} unmountOnExit>
         <div className={classes.staged}>
@@ -319,6 +366,12 @@ export function WorkflowControls({
             <Typography variant="caption" color="text.secondary" component="p" title={batch.id}>
               {t("batchOperations", { count: batch.operations.length })}
             </Typography>
+            {batch.status !== "succeeded" && <FrameProgress batch={batch} />}
+            {batch.status === "failed" && (batch.frameProgress?.saved ?? 0) > 0 && (
+              <Typography variant="caption" color="text.secondary" component="p">
+                {t("batchPartlySavedHint")}
+              </Typography>
+            )}
             <OperationList operations={batch.operations} document={document} />
             {batch.error && (
               // Actions go under the message: server errors can be long (a URL, a rule) and the
@@ -340,9 +393,21 @@ export function WorkflowControls({
   );
 }
 
+/** How many of a batch's frames the server has, once the batch started saving frames. */
+function FrameProgress({ batch }: { batch: SubmissionBatch }): React.JSX.Element | undefined {
+  const { t } = useTranslation("segmentation");
+  return (
+    batch.frameProgress && (
+      <Typography variant="caption" color="text.secondary" component="p">
+        {t("batchFramesSaved", batch.frameProgress)}
+      </Typography>
+    )
+  );
+}
+
 /**
- * A failed batch holds the queue. Retry sends it again; Discard drops its changes and returns the
- * batches held behind it to staging (`discardSubmission`).
+ * A failed batch holds the queue. Retry sends what is not saved yet; Discard drops its unsaved
+ * changes and returns the batches held behind it to staging (`discardSubmission`).
  */
 function FailedBatchActions({
   store,

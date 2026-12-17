@@ -96,11 +96,18 @@ export function createSubmissionQueue(
       }
       updateBatch(batch.id, { status: "submitting" });
       try {
-        const result = await service.submit({
-          id: batch.id,
-          message: batch.message,
-          operations: batch.operations,
-        });
+        const result = await service.submit(
+          {
+            id: batch.id,
+            message: batch.message,
+            operations: batch.operations,
+          },
+          (frameProgress) => {
+            if (!isDisposed()) {
+              updateBatch(batch.id, { frameProgress });
+            }
+          },
+        );
         if (isDisposed()) {
           return;
         }
