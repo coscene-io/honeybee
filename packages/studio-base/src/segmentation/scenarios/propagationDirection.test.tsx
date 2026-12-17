@@ -528,17 +528,23 @@ describe("propagation direction", () => {
     );
     // The forward failure is still reported, in words the user can act on.
     await waitFor(() => {
-      expect(runtime.store.getState().error).toContain("several files");
+      expect(runtime.store.getState().error).toMatch(
+        /^Propagation failed in part\. \[Forward\] This recording is made of several files/,
+      );
     });
     // A partial result is not replayed.
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("does not run backward after the user stopped forward", async () => {
-    const { runtime, propagate, original } = await setup();
-    propagate.mockImplementation(async function* (request, signal) {
-      runtime.store.getState().stopPropagation();
-      yield* original(request, signal);
+  it("names each failed direction once and explains the received frames once", async () => {
+    const { runtime, propagate } = await setup();
+    propagate.mockImplementation(async function* (request) {
+      yield* [];
+      throw new SegmentationError(
+        BigInt(request.endTimeNs) > seedNs(runtime)
+          ? "errorPropagationMultipleSourceFiles"
+          : "errorPropagationEndEqualsSeed",
+      );
     });
     fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
     await waitFor(() => {
@@ -549,13 +555,51 @@ describe("propagation direction", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
     await waitFor(() => {
-      expect(runtime.store.getState().propagation.status).toBe("cancelled");
+      expect(propagate).toHaveBeenCalledTimes(2);
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(() => {
+      expect(runtime.store.getState().error).toContain("[Backward]");
     });
-    expect(propagate).toHaveBeenCalledTimes(1);
+    const error = runtime.store.getState().error!;
+    expect(error).toContain("[Forward] This recording is made of several files");
+    expect(error).toContain("[Backward] End time must differ from the seed frame");
+    expect(error.split("Frames received so far stay as local drafts")).toHaveLength(2);
   });
+
+  it.each([
+    ["acknowledged at once", {}, "cancelled"],
+    ["acknowledged late", { cancelDelayMs: 300 }, "cancelled"],
+    ["not acknowledged", { failCancelNext: true }, "stopping"],
+  ] as const)(
+    "does not run backward after the user stopped forward, the stop %s",
+    async (_case, controls, settled) => {
+      const { runtime, propagate, original } = await setup();
+      setMockControls(runtime.service, controls);
+      const startPropagation = jest.spyOn(runtime.store.getState(), "startPropagation");
+      propagate.mockImplementation(async function* (request, signal) {
+        runtime.store.getState().stopPropagation();
+        yield* original(request, signal);
+      });
+      fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+          "disabled",
+          false,
+        );
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+      await waitFor(() => {
+        expect(runtime.store.getState().propagation.status).toBe(settled);
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      });
+      // Not even tried: while the stop is pending the store would refuse it with an error.
+      expect(startPropagation).toHaveBeenCalledTimes(1);
+      expect(propagate).toHaveBeenCalledTimes(1);
+      expect(runtime.store.getState().propagation.status).toBe(settled);
+    },
+  );
 
   it("both directions run forward, then backward", async () => {
     const { runtime, propagate } = await setup();

@@ -157,6 +157,9 @@ function rpcErrorCode(error: ConnectError): string {
 /**
  * The server's refusal of a propagation whose range touches more than one source MCAP of the
  * topic (`AnnotationPropagationMedia.select`): the first version reads a single file per run.
+ * The status carries no structured reason (no `google.rpc.ErrorInfo`), so this matches the
+ * server's wording; if it changes, the refusal falls back to the generic message with the
+ * server's text, which still says what happened.
  */
 const MULTIPLE_SOURCE_FILES = /multiple source MCAP files/i;
 
@@ -165,17 +168,16 @@ const SUBMISSION_LIMIT = /submission limit exceeded/i;
 
 /**
  * A propagation failure the user can act on: a range that spans several source files says so and
- * how to work around it, instead of the server's English text. Other failures stay as they are.
+ * how to work around it, instead of the server's English text. Undefined for other failures.
  */
-export function propagationFailure(code: string, detail: string, cause?: unknown): Error {
-  if (code === "FAILED_PRECONDITION" && MULTIPLE_SOURCE_FILES.test(detail)) {
-    return new SegmentationError("errorPropagationMultipleSourceFiles", {}, { cause });
-  }
-  return new AnnotationRpcError(code, `Propagation failed (${code}): ${detail}`, {
-    cause,
-    detail,
-    operation: "propagation",
-  });
+export function multipleSourceFilesError(
+  code: string,
+  detail: string,
+  cause?: unknown,
+): SegmentationError | undefined {
+  return code === "FAILED_PRECONDITION" && MULTIPLE_SOURCE_FILES.test(detail)
+    ? new SegmentationError("errorPropagationMultipleSourceFiles", {}, { cause })
+    : undefined;
 }
 
 /**
@@ -1693,7 +1695,14 @@ export function createSegmentationServiceForClient(options: {
             };
           }
         } else if (event.case === "error") {
-          throw propagationFailure(rpcCodeName(event.value.code), event.value.message);
+          const code = rpcCodeName(event.value.code);
+          throw (
+            multipleSourceFilesError(code, event.value.message) ??
+            new AnnotationRpcError(code, `Propagation failed (${code}): ${event.value.message}`, {
+              detail: event.value.message,
+              operation: "propagation",
+            })
+          );
         } else if (event.case === "done") {
           finished = true;
           break;
@@ -1734,11 +1743,13 @@ export function createSegmentationServiceForClient(options: {
       try {
         yield* inner.propagate(request, signal);
       } catch (error) {
-        // The refusal can also come as the call's own status rather than an error event.
-        if (error instanceof ConnectError && error.code === Code.FailedPrecondition) {
-          throw propagationFailure(rpcErrorCode(error), error.rawMessage, error);
-        }
-        throw toRpcError(error);
+        // The refusal can also come as the call's own status rather than an error event; any
+        // other status keeps the usual "CODE: detail" form.
+        throw (
+          (error instanceof ConnectError
+            ? multipleSourceFilesError(rpcErrorCode(error), error.rawMessage, error)
+            : undefined) ?? toRpcError(error)
+        );
       }
     },
   };

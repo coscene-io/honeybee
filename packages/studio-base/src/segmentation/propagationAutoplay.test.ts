@@ -132,6 +132,17 @@ describe("armPropagationAutoplay", () => {
     expect(listeners.size).toBe(0);
   });
 
+  it("leaves the player alone when the user seeks elsewhere before its seek lands", () => {
+    const { session, update, play, pause, seek } = setup();
+    armPropagationAutoplay(session, { startNs: START, endNs: END }).finish("completed");
+    // The user's seek past the end lands instead of ours.
+    update({ clockNs: END + 500n, lastSeekTime: 2 });
+    update({ clockNs: END + 600n });
+    expect(play).not.toHaveBeenCalled();
+    expect(pause).not.toHaveBeenCalled();
+    expect(seek).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves the player alone when the user presses play before its seek lands", () => {
     const { session, update, land, play, pause } = setup();
     armPropagationAutoplay(session, { startNs: START, endNs: END }).finish("completed");

@@ -331,6 +331,9 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   propagationCancelled: "已停止",
   propagationCompleted: "已完成",
   propagationDirection: "传播方向",
+  propagationDirectionFailed: "【{{direction}}】{{reason}}",
+  propagationDirectionsFailed:
+    "部分方向传播失败：{{failures}} 已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   propagationFailed: "失败",
   propagationHint_other:
     "最多{{direction}}传播 {{count}} 秒，结果逐帧出现。可随时点顶部的停止按钮，已收到的帧保留为草稿，提交后才保存。",

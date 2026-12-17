@@ -319,11 +319,16 @@ export function PropagationForm({
       });
       let completed = 0;
       /** Why each failed direction failed: starting the next run clears the store's error. */
-      const failures: string[] = [];
+      const failures: { side: "forward" | "backward"; reason: string }[] = [];
       for (const [index, run] of runs.entries()) {
-        // A stop ends the sequence. A failed direction does not: the other side can still work
-        // (e.g. only one side crosses into another source file). Received frames stay as drafts.
-        if (isCancelled() || (index > 0 && store.getState().propagation.status === "cancelled")) {
+        // Only a direction that ended on its own leads to the next: a failed one does not cancel
+        // the other side (e.g. only one side crosses into another source file), but a STOP does,
+        // also while its acknowledgement is pending or failed ("stopping"). Received frames stay
+        // as drafts.
+        if (
+          isCancelled() ||
+          (index > 0 && !["completed", "failed"].includes(store.getState().propagation.status))
+        ) {
           break;
         }
         const request: PropagationRequest = {
@@ -343,13 +348,29 @@ export function PropagationForm({
         const { propagation } = store.getState();
         if (propagation.status === "completed") {
           completed++;
-        } else if (propagation.status === "failed" && propagation.error != undefined) {
-          failures.push(propagation.error);
+        } else if (propagation.status === "failed") {
+          failures.push({
+            side: run.side,
+            reason: propagation.failureReason ?? propagation.error ?? "",
+          });
         }
       }
       if (failures.length > 0 && runs.length > 1 && !isCancelled()) {
-        // Keep every failed direction's notice, also when a later direction succeeded.
-        store.setState({ error: failures.join(" ") });
+        // One notice for the request: each failed direction's reason, then what happened to the
+        // received frames once. The runner reported only the last run, and starting a run clears
+        // the store's error, so the form writes it (as SegmentationImageEntry does for its state).
+        store.setState({
+          error: t("propagationDirectionsFailed", {
+            failures: failures
+              .map((failure) =>
+                t("propagationDirectionFailed", {
+                  direction: t(DIRECTION_KEYS[failure.side]),
+                  reason: failure.reason,
+                }),
+              )
+              .join(" "),
+          }),
+        });
       }
       autoplay.finish(!isCancelled() && completed === runs.length ? "completed" : "ended");
     })()
@@ -648,7 +669,6 @@ export function PropagationForm({
         <Typography
           variant="caption"
           color={estimatedFrames > MAX_PROPAGATION_RANGE.frames ? "warning.main" : "text.secondary"}
-          role="status"
         >
           {estimatedFrames > MAX_PROPAGATION_RANGE.frames
             ? t("rangeFramesCapped", {

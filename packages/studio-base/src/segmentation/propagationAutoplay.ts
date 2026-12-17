@@ -63,6 +63,7 @@ export function armPropagationAutoplay(
       }
       if (range.endNs > range.startNs && pause && subscribePlayback) {
         replay(session, {
+          startNs: range.startNs,
           endNs: range.endNs,
           from: now,
           seeking,
@@ -91,12 +92,14 @@ type ReplayPhase =
 function replay(
   session: SegmentationSession,
   {
+    startNs,
     endNs,
     from,
     seeking,
     subscribePlayback,
     startTimeoutMs,
   }: {
+    startNs: bigint;
     endNs: bigint;
     from: PlaybackSnapshot;
     seeking: boolean;
@@ -151,8 +154,15 @@ function replay(
       if (now.isPlaying) {
         // The user pressed play before our seek landed.
         end({ pause: false });
-      } else if (!seeking || now.lastSeekTime !== from.lastSeekTime) {
+      } else if (!seeking) {
         startPlaying(now);
+      } else if (now.lastSeekTime !== from.lastSeekTime) {
+        // A seek landed: ours only if it landed on the start, else the user sought meanwhile.
+        if (now.clockNs === startNs) {
+          startPlaying(now);
+        } else {
+          end({ pause: false });
+        }
       }
       return;
     }

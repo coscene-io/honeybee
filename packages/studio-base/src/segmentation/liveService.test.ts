@@ -1495,7 +1495,16 @@ describe("live annotation service", () => {
       throw new ConnectError(refusal, Code.FailedPrecondition);
     };
     await expect(run()).rejects.toMatchObject({ code: "errorPropagationMultipleSourceFiles" });
-    // Another precondition keeps the server's reason.
+    // Another precondition keeps the server's reason, in the usual form for each path.
+    // eslint-disable-next-line require-yield
+    server.propagate = async function* () {
+      throw new ConnectError("No model", Code.FailedPrecondition);
+    };
+    await expect(run()).rejects.toMatchObject({
+      name: "AnnotationRpcError",
+      rpcCode: "FAILED_PRECONDITION",
+      message: "FAILED_PRECONDITION: No model",
+    });
     server.propagate = async function* () {
       yield {
         event: { case: "error", value: { code: Code.FailedPrecondition, message: "No model" } },

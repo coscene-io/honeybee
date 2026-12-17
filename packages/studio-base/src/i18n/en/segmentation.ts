@@ -358,6 +358,9 @@ export const segmentation = {
   propagationCancelled: "Stopped",
   propagationCompleted: "Completed",
   propagationDirection: "Propagation direction",
+  propagationDirectionFailed: "[{{direction}}] {{reason}}",
+  propagationDirectionsFailed:
+    "Propagation failed in part. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationFailed: "Failed",
   propagationHint_one:
     "Propagates in the chosen direction for up to {{count}} second; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
