@@ -25,6 +25,7 @@ import { useEffect } from "react";
 import toast from "react-hot-toast";
 
 import { EventsList } from "@foxglove/studio-base/components/Events/EventsList";
+import { WindowedList } from "@foxglove/studio-base/components/Events/WindowedList";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
@@ -62,6 +63,13 @@ import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockApp
 import { DOUBTFUL_FIELD_KEY } from "../momentDoubtful";
 
 installSegmentationTestHost();
+
+jest.mock("@foxglove/studio-base/components/Events/WindowedList", () => {
+  const actual = jest.requireActual<
+    typeof import("@foxglove/studio-base/components/Events/WindowedList")
+  >("@foxglove/studio-base/components/Events/WindowedList");
+  return { ...actual, WindowedList: jest.fn(actual.WindowedList) };
+});
 
 jest.mock("react-hot-toast", () => ({
   __esModule: true,
@@ -696,6 +704,20 @@ describe("<EventsList />", () => {
       });
     },
   );
+
+  it("keeps the horizontal window mounted without rerendering it on local row hover", async () => {
+    const events = Array.from({ length: 100 }, (_, index) =>
+      makeEvent({ name: `events/row-${index}`, startSec: index }),
+    );
+    render(<Wrapper consoleApi={makeConsoleApi()} events={events} view="moments" />);
+    const first = await screen.findByText("events/row-0");
+    const second = screen.getByText("events/row-1");
+    fireEvent.mouseEnter(first);
+    const renders = jest.mocked(WindowedList).mock.calls.length;
+    fireEvent.mouseOut(first, { relatedTarget: second });
+    expect(screen.getByTestId("hover-state").textContent).toBe("events/row-1|event_events/row-1");
+    expect(jest.mocked(WindowedList).mock.calls).toHaveLength(renders);
+  });
 
   it("resumes external hover after the horizontal list is emptied while hovered", async () => {
     const events = Array.from({ length: 100 }, (_, index) =>

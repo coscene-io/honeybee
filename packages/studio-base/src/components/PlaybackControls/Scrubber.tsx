@@ -826,14 +826,26 @@ export default function Scrubber(props: Props): React.JSX.Element {
     return cleanupTimelineDragPointerUp;
   }, [cleanupTimelineDragPointerUp]);
 
-  const onTimelineContentPointerLeave = useCallback((): void => {
-    cancelPendingTimelineHover();
-    if (!isDragging) {
-      onHoverOut();
-    } else {
-      timelineDragLeftRef.current = true;
-    }
-  }, [cancelPendingTimelineHover, isDragging, onHoverOut]);
+  const onTimelineContentPointerOut = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>): void => {
+      const { currentTarget, target, relatedTarget } = event;
+      // React treats a portal as a descendant for pointerleave. Use the DOM boundary here.
+      if (
+        !(target instanceof Node) ||
+        !currentTarget.contains(target) ||
+        (relatedTarget instanceof Node && currentTarget.contains(relatedTarget))
+      ) {
+        return;
+      }
+      cancelPendingTimelineHover();
+      if (!isDragging) {
+        onHoverOut();
+      } else {
+        timelineDragLeftRef.current = true;
+      }
+    },
+    [cancelPendingTimelineHover, isDragging, onHoverOut],
+  );
 
   const onScrubberPointerDownCapture = useCallback(
     (event: React.PointerEvent<HTMLDivElement>): void => {
@@ -1405,7 +1417,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
             data-testid="timeline-content"
             style={{ minHeight: timelineContentHeight }}
             onPointerMoveCapture={onTimelineContentPointerMoveCapture}
-            onPointerLeave={onTimelineContentPointerLeave}
+            onPointerOutCapture={onTimelineContentPointerOut}
             onPointerUp={finishTimelinePointerInteraction}
           >
             {resolvedViewport && startTime && (

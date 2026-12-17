@@ -595,6 +595,12 @@ describe("<EventsOverlay />", () => {
     expect(Number(getComputedStyle(popper!).zIndex)).toBeGreaterThan(
       Number(getComputedStyle(tooltip).zIndex),
     );
+
+    fireEvent(
+      slider,
+      new MouseEvent("pointerout", { bubbles: true, relatedTarget: createEventContainer }),
+    );
+    expect(screen.queryByTestId("timeline-hover-tooltip")).toBeNull();
   });
 
   it("does not rewrite event marks when a dragged create mark stays at the same position", async () => {

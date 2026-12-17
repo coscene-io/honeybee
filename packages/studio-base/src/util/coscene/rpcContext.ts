@@ -25,11 +25,31 @@ export function expectingCodes(...codes: Code[]): { contextValues: ContextValues
   return { contextValues: createContextValues().set(expectedRpcCodes, codes) };
 }
 
-/** True for an error the interceptor should not log: a cancellation or a code the caller expects. */
-export function isExpectedRpcError(error: unknown, contextValues: ContextValues): boolean {
-  const code = (error as { code?: unknown } | undefined)?.code;
-  if (typeof code !== "number") {
+function isCancellation(error: unknown): boolean {
+  if (error instanceof DOMException) {
+    // DOMException.code is a DOM status, not a Connect status.
+    return error.name === "AbortError";
+  }
+  return (
+    (error instanceof Error && error.name === "AbortError") ||
+    (error as { code?: unknown } | undefined)?.code === Code.Canceled
+  );
+}
+
+/** A cancellation or a status the caller handles itself can be omitted from error logs. */
+export function isExpectedRpcError(
+  error: unknown,
+  contextValues: ContextValues,
+  signal?: AbortSignal,
+): boolean {
+  if (isCancellation(error)) {
+    // Session-scoped fetch can surface AbortError even if the original request timed out.
+    const reason: unknown = signal?.reason;
+    return reason == undefined || isCancellation(reason);
+  }
+  if (error instanceof DOMException) {
     return false;
   }
-  return code === Code.Canceled || contextValues.get(expectedRpcCodes).includes(code);
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code === "number" && contextValues.get(expectedRpcCodes).includes(code);
 }
