@@ -66,6 +66,7 @@ export function getSegmentationShortcuts(
           { labelKey: "shortcutToggleEditing", keys: ["Enter"] },
           { labelKey: "shortcutCancel", keys: ["Esc"] },
           { labelKey: "shortcutDeleteVertices", keys: ["Delete", "Backspace"] },
+          { labelKey: "shortcutDeleteSelection", keys: ["Delete", "Backspace"] },
           {
             labelKey: "shortcutDeleteVertex",
             keys: [`${mac ? "Option" : "Alt"} + ${words.click}`],

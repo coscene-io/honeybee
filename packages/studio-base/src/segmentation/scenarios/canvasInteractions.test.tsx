@@ -726,3 +726,53 @@ describe("polygon editing keys and multi-point selection", () => {
     expect(screen.getByText(/at least 3 vertices/)).toBeTruthy();
   });
 });
+
+describe("Delete with nothing finer selected", () => {
+  const key = (frameId: string, instanceId: string) => frameInstanceKey(frameId, instanceId);
+
+  it("deletes the focused instance on this frame only, as one undo step", async () => {
+    const { store, viewport } = await setup();
+    const history = store.getState().stagedOperations.length;
+    fireEvent.keyDown(viewport, { key: "Delete" });
+    const annotations = store.getState().document!.annotations;
+    expect(annotations[key("frame-0", "instance-1")]).toBeUndefined();
+    expect(annotations[key("frame-1", "instance-1")]).toBeDefined();
+    expect(annotations[key("frame-0", "instance-2")]).toBeDefined();
+    expect(store.getState().stagedOperations).toHaveLength(history + 1);
+    expect(store.getState().editing).toBe(false);
+    act(() => {
+      store.getState().undo();
+    });
+    expect(store.getState().document!.annotations[key("frame-0", "instance-1")]).toBeDefined();
+  });
+
+  it("deletes every selected instance on this frame with Backspace", async () => {
+    const { store, viewport } = await setup();
+    act(() => {
+      store.getState().setEditing(false);
+      store.getState().setSelection([
+        { type: "instance", id: "instance-1" },
+        { type: "instance", id: "instance-2" },
+      ]);
+    });
+    fireEvent.keyDown(viewport, { key: "Backspace" });
+    const annotations = store.getState().document!.annotations;
+    expect(annotations[key("frame-0", "instance-1")]).toBeUndefined();
+    expect(annotations[key("frame-0", "instance-2")]).toBeUndefined();
+    expect(annotations[key("frame-1", "instance-2")]).toBeDefined();
+  });
+
+  it("does nothing while Space pans or without anything selected", async () => {
+    const { store, viewport } = await setup();
+    const history = store.getState().stagedOperations.length;
+    fireEvent.keyDown(viewport, { key: " " });
+    fireEvent.keyDown(viewport, { key: "Delete" });
+    fireEvent.keyUp(viewport, { key: " " });
+    act(() => {
+      store.getState().setFocus(undefined);
+      store.getState().setSelection([]);
+    });
+    fireEvent.keyDown(viewport, { key: "Delete" });
+    expect(store.getState().stagedOperations).toHaveLength(history);
+  });
+});

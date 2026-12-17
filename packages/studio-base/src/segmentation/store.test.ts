@@ -335,6 +335,30 @@ describe("segmentation state", () => {
     ).toHaveLength(0);
   });
 
+  it("deletes every instance's annotation on the given frames as one undoable operation", async () => {
+    const { store } = await setup();
+    const history = store.getState().stagedOperations.length;
+    // frame-119's geometry is not loaded: its summary is enough to delete it.
+    expect(store.getState().deleteFrameAnnotations(["frame-0", "frame-1", "frame-119"])).toBe(6);
+    const staged = store.getState().stagedOperations;
+    expect(staged).toHaveLength(history + 1);
+    expect(staged.at(-1)!.labelKey).toBe("opLabelDeleteFrameAnnotations");
+    const document = store.getState().document!;
+    for (const frame of ["frame-0", "frame-1", "frame-119"]) {
+      for (const instance of ["instance-1", "instance-2"]) {
+        expect(document.annotations[frameInstanceKey(frame, instance)]).toBeUndefined();
+        expect(document.annotationSummaries[frameInstanceKey(frame, instance)]).toBeUndefined();
+      }
+    }
+    expect(document.annotations[frameInstanceKey("frame-2", "instance-1")]).toBeDefined();
+    expect(store.getState().deleteFrameAnnotations(["frame-0"])).toBe(0);
+    expect(store.getState().stagedOperations).toHaveLength(history + 1);
+    store.getState().undo();
+    expect(
+      store.getState().document!.annotations[frameInstanceKey("frame-0", "instance-1")],
+    ).toBeDefined();
+  });
+
   it("loads only bounded windows, ignores stale responses, and exposes unloaded presence summaries", async () => {
     const { service, store } = await setup();
     expect(

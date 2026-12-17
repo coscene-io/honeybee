@@ -6,13 +6,14 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Alert, Box, Stack, Typography } from "@mui/material";
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { makeStyles } from "tss-react/mui";
 import type { StoreApi } from "zustand";
 
 import { useStableCallback } from "@foxglove/studio-base/hooks/useStableCallback";
 
 import { ClassCreationRow } from "./ClassCreationRow";
+import { DeleteFramesDialog } from "./DeleteFramesDialog";
 import { TreeContextMenu } from "./TreeContextMenu";
 import { TreeDialogView } from "./TreeDialogView";
 import { TreeList } from "./TreeList";
@@ -73,10 +74,12 @@ export function SegmentationTree({
   const { env, hintId, collapsed, setCollapsed, setSelecting, error, setError } = shell;
   const { state, document, selection, selecting, hardLocked, locked, t } = env;
   const dlg = useTreeDialog(env);
+  const [deleteFramesOpen, setDeleteFramesOpen] = useState(false);
   const drag = useTreeDrag();
   const creation = useClassCreation(env);
   useInteractionReset(store, state.interactionResetVersion, () => {
     setSelecting(false);
+    setDeleteFramesOpen(false);
     dlg.reset();
     creation.reset();
     setError(undefined);
@@ -122,6 +125,12 @@ export function SegmentationTree({
   const closeDialog = useStableCallback(() => {
     dlg.setDialog(undefined);
   });
+  const openDeleteFrames = useStableCallback(() => {
+    setDeleteFramesOpen(true);
+  });
+  const closeDeleteFrames = useStableCallback(() => {
+    setDeleteFramesOpen(false);
+  });
   const dismissError = useStableCallback(() => {
     setError(undefined);
   });
@@ -159,6 +168,7 @@ export function SegmentationTree({
         availability={toolbarAvailability}
         hintId={hintId}
         actions={toolbarActions}
+        onDeleteFrames={openDeleteFrames}
       />
       {drag.dropMessage && (
         <Typography role="status" variant="caption">
@@ -213,6 +223,13 @@ export function SegmentationTree({
         onScope={dlg.setScope}
         onClose={closeDialog}
         onConfirm={confirm}
+      />
+      <DeleteFramesDialog
+        store={store}
+        sourceFrames={env.host.sourceFrames}
+        open={deleteFramesOpen}
+        disabled={hardLocked}
+        onClose={closeDeleteFrames}
       />
     </Stack>
   );

@@ -22,6 +22,7 @@ import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
 import { removeVertices, nudge } from "./vertexEditing";
 import { fit, fitSelection, panelView, zoomAt } from "./viewControls";
+import { deleteSelectedInCurrentFrame } from "../../deleteSelection";
 import { redoSegmentationEdit, undoSegmentationEdit } from "../../editHistory";
 import { isSegmentationCanvasTarget } from "../../segmentationInput";
 
@@ -283,9 +284,14 @@ const deleteKey: KeyHandler = (c, event) => {
   const { drawing, selectedEditable } = c.d;
   if (drawing != undefined) {
     removeLastDraftPoint(c);
-  } else if (c.state.editing && !c.ui.panTool && !c.ui.peekOriginal) {
-    if (selectedEditable.length > 0) {
+  } else if (!c.ui.panTool && !c.ui.peekOriginal && !c.ui.space.current) {
+    if (c.state.editing && selectedEditable.length > 0) {
       removeVertices(c, selectedEditable, c.ui.preview);
+    } else if (!event.repeat) {
+      // Nothing finer is selected: the selected annotation goes from this frame (Ctrl+Z undoes).
+      run(c, () => {
+        deleteSelectedInCurrentFrame(c.store.getState());
+      });
     }
   }
   return true;

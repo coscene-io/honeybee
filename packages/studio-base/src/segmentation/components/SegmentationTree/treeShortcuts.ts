@@ -11,8 +11,9 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
  * Canvas shortcuts that also apply with focus in the tree: view (F, Shift+F, 0, +/-, hold O),
  * history (Cmd/Ctrl+Z, Shift+Z, Y), help (?), and while drawing P / Q (switch tool) and Esc.
  * Focus stays on the tree's + after it starts a drawing, and the drawing help names P. They act on
- * the canvas that holds the edit. Tree-only keys (Enter, typing in a name field) and keys with a different meaning
- * here (Space plays, arrows step frames, Delete) stay with the tree and the app.
+ * the canvas that holds the edit; Delete / Backspace deletes the selected annotation on the
+ * current frame there. Tree-only keys (Enter, typing in a name field) and keys with a different
+ * meaning here (Space plays, arrows step frames) stay with the tree and the app.
  */
 const TREE_FORWARDED_KEYS = new Set([
   "f",
@@ -56,7 +57,12 @@ export function forwardCanvasShortcut(event: ReactKeyboardEvent<HTMLElement>): v
   const view =
     !event.ctrlKey && !event.metaKey && !event.altKey && TREE_FORWARDED_KEYS.has(event.key);
   const escape = event.key === "Escape";
-  if (!history && !view && !escape) {
+  const remove =
+    (event.key === "Delete" || event.key === "Backspace") &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey;
+  if (!history && !view && !escape && !remove) {
     return;
   }
   const viewport = activeCanvasViewport();
