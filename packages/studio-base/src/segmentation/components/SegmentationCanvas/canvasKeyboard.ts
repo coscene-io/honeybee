@@ -277,6 +277,20 @@ const enterKey: KeyHandler = (c, event) => {
   return true;
 };
 
+/**
+ * Clears the delete notice as soon as the staged edits change again: its "press ⌘+Z" is moot once
+ * the user has undone the delete, and stale once they edit on.
+ */
+function dismissOnNextEdit(c: CanvasContext): void {
+  const last = c.store.getState().stagedOperations.at(-1)?.id;
+  const unsubscribe = c.store.subscribe((state) => {
+    if (state.stagedOperations.at(-1)?.id !== last) {
+      unsubscribe();
+      c.ui.setNotice(undefined);
+    }
+  });
+}
+
 const deleteKey: KeyHandler = (c, event) => {
   if (
     (event.key !== "Delete" && event.key !== "Backspace") ||
@@ -302,6 +316,7 @@ const deleteKey: KeyHandler = (c, event) => {
           c.ui.setNotice(
             c.t("deletedFrameAnnotations", { count: removed, undo: undoShortcutLabel() }),
           );
+          dismissOnNextEdit(c);
         }
       });
     }

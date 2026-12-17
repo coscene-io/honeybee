@@ -53,10 +53,12 @@ type DeleteFramesDialogProps = {
   /** Propagation is running or the tree is turned off: nothing may be staged. */
   disabled: boolean;
   /**
-   * Why some annotations cannot be counted (the annotation timeline failed to load). Frames whose
-   * geometry is not loaded are counted from that timeline, so deleting would miss some.
+   * Whether the annotation timelines of these cameras are known. Frames whose geometry is not
+   * loaded are counted from them, so deleting while one is still being read or failed to load
+   * would miss annotations. Only the cameras of this delete matter. Absent for sources without a
+   * timeline.
    */
-  timelineWarning?: string;
+  timelineStateFor?: (videoIds: readonly string[]) => { pending: boolean; warning?: string };
   onClose: () => void;
 };
 
@@ -70,7 +72,7 @@ export function DeleteFramesDialog({
   sourceFrames,
   open,
   disabled,
-  timelineWarning,
+  timelineStateFor,
   onClose,
 }: DeleteFramesDialogProps): React.JSX.Element {
   const { classes } = useStyles();
@@ -164,6 +166,16 @@ export function DeleteFramesDialog({
         : 0,
     [document, span],
   );
+  const timeline = timelineStateFor?.([...new Set(span.frames.map((frame) => frame.videoId))]);
+  const timelineWarning = timeline?.warning;
+  const timelinePending = timeline?.pending === true;
+  // Cameras with no image panel have no frame loader: their frames are not listed, so not counted.
+  const closedCameras =
+    scope === "all" && document
+      ? document.videos.filter(
+          (video) => video.id !== videoId && sourceFrames.get(video.id) == undefined,
+        ).length
+      : 0;
   const close = () => {
     setError(undefined);
     onClose();
@@ -241,8 +253,18 @@ export function DeleteFramesDialog({
             ? ""
             : reading
               ? t("deleteFramesReading")
-              : t(scope === "all" ? "deleteFramesSummaryAll" : "deleteFramesSummaryCamera", counts)}
+              : timelinePending
+                ? t("deleteFramesTimelinePending")
+                : t(
+                    scope === "all" ? "deleteFramesSummaryAll" : "deleteFramesSummaryCamera",
+                    counts,
+                  )}
         </Typography>
+        {closedCameras > 0 && (
+          <Typography variant="caption" color="text.secondary" component="p">
+            {t("deleteFramesClosedCameras", { count: closedCameras })}
+          </Typography>
+        )}
       </DialogContent>
       <DialogActions>
         <Button onClick={close}>{t("cancel")}</Button>
@@ -253,6 +275,7 @@ export function DeleteFramesDialog({
             !valid ||
             reading ||
             error != undefined ||
+            timelinePending ||
             timelineWarning != undefined ||
             annotationCount === 0
           }

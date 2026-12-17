@@ -100,6 +100,10 @@ export const segmentation = {
   deleteFramesBefore: "Frames before",
   deleteFramesCameraCount_one: "{{count}} camera",
   deleteFramesCameraCount_other: "{{count}} cameras",
+  deleteFramesClosedCameras_one:
+    "{{count}} other camera is not open in an image panel, so it is not included.",
+  deleteFramesClosedCameras_other:
+    "{{count}} other cameras are not open in an image panel, so they are not included.",
   deleteFramesCurrentCamera: "Current camera",
   deleteFramesFrameCount_one: "{{count}} frame",
   deleteFramesFrameCount_other: "{{count}} frames",
@@ -109,8 +113,9 @@ export const segmentation = {
   deleteFramesReading: "Reading frames…",
   deleteFramesScope: "Cameras",
   deleteFramesSummaryAll:
-    "Will delete {{annotations}} on {{frames}} across {{cameras}}, from the first to the last frame chosen on the current camera.",
+    "Will delete {{annotations}} on {{frames}} across {{cameras}} open in image panels, from the first to the last frame chosen on the current camera.",
   deleteFramesSummaryCamera: "Will delete {{annotations}} on {{frames}} of the current camera.",
+  deleteFramesTimelinePending: "Waiting for the annotation timeline to load…",
   deleteFramesTimelineUnavailable:
     "Some annotations cannot be counted because the annotation timeline failed to load, so deleting several frames is off for now: {{error}}",
   deleteFramesTitle: "Delete annotations on several frames",

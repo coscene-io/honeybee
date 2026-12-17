@@ -90,7 +90,7 @@ describe("deleting the annotations of several frames", () => {
     await waitFor(() => {
       expect(
         within(dialog).getByText(
-          /Will delete 4 annotations on 1 frame across 1 camera, from the first to the last frame chosen/,
+          /Will delete 4 annotations on 1 frame across 1 camera open in image panels, from the first to the last frame chosen/,
         ),
       ).toBeTruthy();
     });
@@ -121,22 +121,39 @@ describe("deleting the annotations of several frames", () => {
     expect(within(openDialog()).getByLabelText<HTMLInputElement>("Frames after").value).toBe("10");
   });
 
-  it("does not delete while the annotation timeline is unavailable, and says why", async () => {
+  it("says which cameras an all-cameras delete leaves out", async () => {
+    await setup();
+    const dialog = openDialog();
+    expect(within(dialog).queryByText(/not open in an image panel/)).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "All cameras" }));
+    expect(
+      await within(dialog).findByText(
+        "1 other camera is not open in an image panel, so it is not included.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it.each([
+    ["has failed to load", { pending: false, warning: "head: unavailable" }, /head: unavailable/],
+    ["is still loading", { pending: true }, /Waiting for the annotation timeline/],
+  ])("does not delete while the annotation timeline %s", async (_name, state, text) => {
     const { store } = await setup();
+    const timelineStateFor = jest.fn(() => state);
     const view = render(
       <DeleteFramesDialog
         store={store}
         sourceFrames={createSourceFrameLoaders()}
         open
         disabled={false}
-        timelineWarning="head: unavailable"
+        timelineStateFor={timelineStateFor}
         onClose={() => {}}
       />,
     );
-    const alerts = within(view.baseElement).getAllByRole("alert");
-    expect(alerts.map((item) => item.textContent).join(" ")).toMatch(/head: unavailable/);
+    expect(await within(view.baseElement).findByText(text)).toBeTruthy();
     expect(
       within(view.baseElement).getByRole<HTMLButtonElement>("button", { name: "Delete" }).disabled,
     ).toBe(true);
+    // Only the cameras this delete reaches are asked about.
+    expect(timelineStateFor).toHaveBeenCalledWith(["video-1"]);
   });
 });

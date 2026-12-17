@@ -92,6 +92,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   deleteFramesAnnotationCount_other: "{{count}} 处标注",
   deleteFramesBefore: "向前帧数",
   deleteFramesCameraCount_other: "{{count}} 路相机",
+  deleteFramesClosedCameras_other: "另有 {{count}} 路相机没有在图像面板中打开，未计入。",
   deleteFramesCurrentCamera: "当前相机",
   deleteFramesFrameCount_other: "{{count}} 帧",
   deleteFramesHint:
@@ -100,8 +101,9 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   deleteFramesReading: "正在读取帧…",
   deleteFramesScope: "相机范围",
   deleteFramesSummaryAll:
-    "将删除 {{cameras}}、{{frames}}上的 {{annotations}}（时间范围取自当前相机所选的首尾帧）。",
+    "将删除已在图像面板中打开的 {{cameras}}、{{frames}}上的 {{annotations}}（时间范围取自当前相机所选的首尾帧）。",
   deleteFramesSummaryCamera: "将删除当前相机 {{frames}}上的 {{annotations}}。",
+  deleteFramesTimelinePending: "正在等待标注时间轴加载…",
   deleteFramesTimelineUnavailable:
     "标注时间轴读取失败，部分帧上的标注无法统计，暂不能批量删除多帧：{{error}}",
   deleteFramesTitle: "删除多帧标注",

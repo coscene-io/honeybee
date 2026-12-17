@@ -753,6 +753,8 @@ describe("Delete with nothing finer selected", () => {
       store.getState().undo();
     });
     expect(store.getState().document!.annotations[key("frame-0", "instance-1")]).toBeDefined();
+    // The "press undo" notice is moot once the delete is undone.
+    expect(screen.queryByTestId("geometry-notice")).toBeNull();
   });
 
   it("deletes every selected instance on this frame with Backspace", async () => {
