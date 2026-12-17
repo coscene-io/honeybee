@@ -413,7 +413,6 @@ export const segmentation = {
   renameInstance: "Rename instance",
   resetView: "Reset view",
   resetViewLockedLoading: "Available once the frame finishes loading",
-  resetViewLockedPropagating: "The view is locked while propagation runs",
   retryCapabilities: "Retry",
   retryFrameWindow: "Retry this annotation window",
   retryStop: "Retry stop",

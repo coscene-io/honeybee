@@ -139,11 +139,7 @@ export function SegmentationWorkbench({
     (storeError !== frameWindowError?.message ? storeError : undefined) ?? initializationError;
   const queueShown = workflow.open && active;
   // The same conditions that lock the canvas's navigation, propagation named first.
-  const resetViewLock = locked
-    ? t("resetViewLockedPropagating")
-    : !frameReady || loading
-      ? t("resetViewLockedLoading")
-      : undefined;
+  const resetViewLock = locked ? "propagating" : !frameReady || loading ? "loading" : undefined;
   useEffect(() => {
     void runtime.initialize().catch((error: unknown) => {
       setInitializationError(segmentationErrorText(error));
@@ -256,11 +252,11 @@ export function SegmentationWorkbench({
           />
         </div>
       </fieldset>
-      {/* Outside the fieldset, which turns inert while propagation runs: its lock tooltip must
-          still open. The canvas fills this root, so it lines up with the canvas's toolbox. */}
+      {/* Here, not in the canvas: the workbench knows why the view is locked and when the queue
+          panel takes this corner. The canvas fills this root, so it lines up with its toolbox. */}
       {decodedFrame?.viewModified === true && decodedFrame.viewControls && !queueShown && (
         <ResetViewButton
-          lockReason={resetViewLock}
+          lock={resetViewLock}
           onReset={() => {
             decodedFrame.viewControls?.reset();
           }}

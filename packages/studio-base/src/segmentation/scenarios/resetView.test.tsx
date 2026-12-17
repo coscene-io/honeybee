@@ -9,6 +9,7 @@
 
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 
+import { GlobalPropagationLock } from "../components/GlobalPropagationLock";
 import { SegmentationPanelOverlay } from "../components/SegmentationPanelOverlay";
 import { SegmentationWorkbench } from "../components/SegmentationWorkbench";
 import type { DecodedSegmentationFrame } from "../runtime";
@@ -85,18 +86,34 @@ describe("reset view over the Image panel", () => {
     expect(resetButton()).toBeNull();
   });
 
-  it("stays out of the propagation lock so its tooltip can say why it is disabled", async () => {
+  it("is disabled under the global propagation lock, which explains itself", async () => {
     const { rerender, view, runtime } = await setup();
-    rerender(view(panelFrame("zoomed")));
+    const lockedView = (frame: DecodedSegmentationFrame) => (
+      <>
+        {view(frame)}
+        <GlobalPropagationLock />
+      </>
+    );
+    rerender(lockedView(panelFrame("zoomed")));
     act(() => {
       runtime.store.setState({ propagation: { status: "running", processedFrames: 0 } });
     });
     const button = resetButton()!;
     expect(button).toHaveProperty("disabled", true);
-    // The canvas is inert while propagation runs; the button must not be inside it.
-    expect(document.querySelector("fieldset[inert]")).toBeTruthy();
-    expect(button.closest("[inert]")).toBeNull();
-    expect(await hoverHint()).toBe("The view is locked while propagation runs");
+    // The whole app sits under the lock's dialog, which names what runs and offers Stop.
+    const lock = screen.getByRole("dialog", { name: "Live propagation lock" });
+    expect(within(lock).getByRole("button", { name: /Stop/ })).toBeTruthy();
+    let root: HTMLElement = button;
+    while (root.parentElement !== document.body) {
+      root = root.parentElement!;
+    }
+    expect(root.inert).toBe(true);
+    // So the button adds no tooltip of its own.
+    fireEvent.mouseOver(button.parentElement!);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(screen.queryByRole("tooltip")).toBeNull();
     fireEvent.click(button);
     expect(reset).not.toHaveBeenCalled();
   });
