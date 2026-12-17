@@ -76,16 +76,6 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
   useCanvasEffects(c);
   const actions = useCanvasActions(c);
   const menuTarget = ui.contextMenu?.target;
-  const atFit = ui.zoom === 1 && ui.pan.x === 0 && ui.pan.y === 0;
-  // Over the Image panel the camera is the panel's: its zoom and pan never reach ui.zoom / ui.pan.
-  const nativeView = props.decodedFrame?.viewControls;
-  const viewModified = nativeView ? nativeView.hasModifiedView() : !atFit;
-  // navigationLocked is disabled || propagating: without `disabled`, propagation holds the view.
-  const navigationLockReason = !d.navigationLocked
-    ? undefined
-    : disabled
-      ? t("resetViewLockedLoading")
-      : t("resetViewLockedPropagating");
   return (
     <Stack
       ref={ui.root}
@@ -98,13 +88,16 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
     >
       <CanvasToolsPanel
         open={ui.toolsOpen}
-        atFit={atFit}
+        atFit={
+          // Over the Image panel the camera is the panel's; ui.zoom / ui.pan never move.
+          props.decodedFrame?.viewControls
+            ? props.decodedFrame.viewModified !== true
+            : ui.zoom === 1 && ui.pan.x === 0 && ui.pan.y === 0
+        }
         screenScale={ui.screenScale}
         width={ui.size.width}
         height={ui.size.height}
         navigationLocked={d.navigationLocked}
-        navigationLockReason={navigationLockReason}
-        viewModified={viewModified}
         hasFocus={state.focus != undefined}
         panTool={ui.panTool}
         opacity={ui.opacity}

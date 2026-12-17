@@ -511,38 +511,6 @@ it("closes annotation portals and disables navigation when propagation locks the
   expect(store.getState().stagedOperations).toHaveLength(0);
 });
 
-it("resets the Image panel's zoomed view from a button the editor overlay does not cover", async () => {
-  const { store, rerender } = await setup();
-  let modified = false;
-  const reset = jest.fn();
-  const viewControls = {
-    reset,
-    hasModifiedView: () => modified,
-    zoom: jest.fn(),
-    panBy: jest.fn(),
-    wheel: jest.fn(),
-    mouseDown: jest.fn(),
-  };
-  rerender(
-    <SegmentationCanvas decodedFrame={{ ...TEST_DECODED_FRAME, viewControls }} store={store} />,
-  );
-  // At the fitted view there is nothing to reset.
-  expect(screen.queryByRole("button", { name: "Reset view" })).toBeNull();
-  // The panel zoomed: the renderer hands over a new native view.
-  modified = true;
-  rerender(<SegmentationCanvas decodedFrame={{ ...scaledFrame(2), viewControls }} store={store} />);
-  fireEvent.click(screen.getByRole("button", { name: "Reset view" }));
-  expect(reset).toHaveBeenCalledTimes(1);
-
-  act(() => {
-    store.setState({ propagation: { status: "running", processedFrames: 0 } });
-  });
-  const button = screen.getByRole("button", { name: "Reset view" });
-  expect(button).toHaveProperty("disabled", true);
-  fireEvent.mouseOver(button.parentElement!);
-  expect(await screen.findByText("The view is locked while propagation runs")).toBeTruthy();
-});
-
 describe("Studio keyboard shortcuts dialog", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");

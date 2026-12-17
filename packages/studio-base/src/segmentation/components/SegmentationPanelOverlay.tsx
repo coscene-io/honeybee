@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { useEffect } from "react";
 import { makeStyles } from "tss-react/mui";
 import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
@@ -31,6 +32,7 @@ function ActiveWorkbench({
   focused,
   onClaimFocus,
   maskOverlayControls,
+  coverPanel,
 }: {
   runtime: SegmentationRuntime;
   imageUrl?: string;
@@ -41,8 +43,11 @@ function ActiveWorkbench({
   focused: boolean;
   onClaimFocus: () => void;
   maskOverlayControls?: MaskOverlayControls;
+  coverPanel?: () => () => void;
 }): React.JSX.Element {
   const { classes } = useStyles();
+  // Mounted means laid over the panel: the panel leaves out the view buttons drawn here instead.
+  useEffect(() => coverPanel?.(), [coverPanel]);
   const loading = useStore(runtime.store, (state) => state.loading);
   const document = useStore(runtime.store, (state) => state.document);
   const frame = document?.frames.find((item) => item.id === frameId);
@@ -74,9 +79,12 @@ function ActiveWorkbench({
 export function SegmentationPanelOverlay({
   panelId,
   maskOverlayControls,
+  coverPanel,
 }: {
   panelId: string;
   maskOverlayControls?: MaskOverlayControls;
+  /** The panel bridge's `coverPanel`, held while this overlay is mounted. */
+  coverPanel?: () => () => void;
 }): React.JSX.Element | undefined {
   // Only the fields read here: a whole-store subscription re-rendered every panel's workspace for
   // any panel's surface change.
@@ -104,6 +112,7 @@ export function SegmentationPanelOverlay({
       frameId={surface.frameId}
       focused={focused}
       maskOverlayControls={maskOverlayControls}
+      coverPanel={coverPanel}
       onClaimFocus={() => {
         const live = host.session.getState();
         const ready = live.surfaces[panelId]?.sourceReady ?? false;

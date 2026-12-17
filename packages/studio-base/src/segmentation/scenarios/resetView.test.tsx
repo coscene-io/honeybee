@@ -1,0 +1,142 @@
+/** @jest-environment jsdom */
+
+// SPDX-FileCopyrightText: Copyright (C) 2022-2024 Shanghai coScene Information Technology Co., Ltd.<hi@coscene.io>
+// SPDX-License-Identifier: MPL-2.0
+
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/
+
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
+
+import { SegmentationPanelOverlay } from "../components/SegmentationPanelOverlay";
+import { SegmentationWorkbench } from "../components/SegmentationWorkbench";
+import type { DecodedSegmentationFrame } from "../runtime";
+import { createTestBridge, installSegmentationTestHost, render, testHost } from "../testing/host";
+import { createMockSegmentationRuntime } from "../testing/mockRuntime";
+import { scaledFrame, TEST_DECODED_FRAME } from "../testing/nativeFrame";
+import { allowSlowRunner } from "../testing/slowRunner";
+import { openViewTools } from "../testing/viewTools";
+
+allowSlowRunner();
+
+installSegmentationTestHost();
+
+afterEach(() => {
+  cleanup();
+  testHost().session.setState({ runtime: undefined, open: false });
+});
+
+const reset = jest.fn();
+const viewControls = {
+  reset,
+  hasModifiedView: () => false,
+  zoom: jest.fn(),
+  panBy: jest.fn(),
+  wheel: jest.fn(),
+  mouseDown: jest.fn(),
+};
+
+/** The Image panel's frame as the entry publishes it, zoomed or at fit. */
+function panelFrame(view: "zoomed" | "fit"): DecodedSegmentationFrame {
+  const zoomed = view === "zoomed";
+  return { ...(zoomed ? scaledFrame(2) : TEST_DECODED_FRAME), viewControls, viewModified: zoomed };
+}
+
+async function setup() {
+  reset.mockClear();
+  const runtime = createMockSegmentationRuntime();
+  await runtime.initialize();
+  testHost().session.setState({ runtime, open: true });
+  const view = (frame: DecodedSegmentationFrame, source: "ready" | "loading" = "ready") => (
+    <SegmentationWorkbench
+      runtime={runtime}
+      decodedFrame={frame}
+      sourceReady={source === "ready"}
+    />
+  );
+  const result = render(view(panelFrame("fit")));
+  return { ...result, runtime, view };
+}
+
+const resetButton = () => screen.queryByRole("button", { name: "Reset view" });
+
+/** Hovers the button's wrapper (a disabled button gets no pointer events) and reads the tooltip. */
+async function hoverHint(): Promise<string> {
+  fireEvent.mouseOver(resetButton()!.parentElement!);
+  return (await screen.findByRole("tooltip")).textContent;
+}
+
+describe("reset view over the Image panel", () => {
+  it("shows only while the panel's view is zoomed, resets the panel's camera and agrees with the toolbox", async () => {
+    const { rerender, view } = await setup();
+    expect(resetButton()).toBeNull();
+    expect(within(openViewTools()).getByText(/^Fit · /)).toBeTruthy();
+
+    rerender(view(panelFrame("zoomed")));
+    // The toolbox no longer claims the view is fitted.
+    expect(within(openViewTools()).queryByText(/^Fit · /)).toBeNull();
+    expect(await hoverHint()).toContain("Fit");
+    fireEvent.click(resetButton()!);
+    expect(reset).toHaveBeenCalledTimes(1);
+
+    // The panel reports the reset with its next frame.
+    rerender(view(panelFrame("fit")));
+    expect(resetButton()).toBeNull();
+  });
+
+  it("stays out of the propagation lock so its tooltip can say why it is disabled", async () => {
+    const { rerender, view, runtime } = await setup();
+    rerender(view(panelFrame("zoomed")));
+    act(() => {
+      runtime.store.setState({ propagation: { status: "running", processedFrames: 0 } });
+    });
+    const button = resetButton()!;
+    expect(button).toHaveProperty("disabled", true);
+    // The canvas is inert while propagation runs; the button must not be inside it.
+    expect(document.querySelector("fieldset[inert]")).toBeTruthy();
+    expect(button.closest("[inert]")).toBeNull();
+    expect(await hoverHint()).toBe("The view is locked while propagation runs");
+    fireEvent.click(button);
+    expect(reset).not.toHaveBeenCalled();
+  });
+
+  it("explains a frame still loading", async () => {
+    const { rerender, view } = await setup();
+    rerender(view(panelFrame("zoomed"), "loading"));
+    expect(resetButton()).toHaveProperty("disabled", true);
+    expect(await hoverHint()).toBe("Available once the frame finishes loading");
+  });
+
+  it("makes way for the submit queue panel", async () => {
+    const { rerender, view } = await setup();
+    rerender(view(panelFrame("zoomed")));
+    expect(resetButton()).toBeTruthy();
+    act(() => {
+      testHost().session.setState((session) => ({
+        workflow: { ...session.workflow, open: true },
+      }));
+    });
+    expect(resetButton()).toBeNull();
+  });
+});
+
+it("tells the panel bridge while the overlay covers the panel", async () => {
+  const runtime = createMockSegmentationRuntime();
+  await runtime.initialize();
+  const bridge = createTestBridge();
+  render(<SegmentationPanelOverlay panelId="panel-1" coverPanel={bridge.coverPanel} />);
+  expect(bridge.overlayCovers()).toBe(false);
+  act(() => {
+    testHost().session.setState({
+      runtime,
+      open: true,
+      surfaces: { "panel-1": { imageUrl: "data:image/png;base64,x", sourceReady: true } },
+    });
+  });
+  expect(bridge.overlayCovers()).toBe(true);
+  act(() => {
+    testHost().session.setState({ open: false });
+  });
+  expect(bridge.overlayCovers()).toBe(false);
+});

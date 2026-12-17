@@ -230,4 +230,14 @@ export type SegmentationPanelBridge = {
   subscribeFrames: (listener: () => void) => () => void;
   /** Renderer side: a frame was drawn. */
   notifyFrame: () => void;
+  /**
+   * Editor side: the annotation overlay now covers this panel; call the returned function when it
+   * stops. While it covers, the panel's own floating view buttons sit under it and cannot be
+   * clicked, so the overlay draws them itself.
+   */
+  coverPanel: () => () => void;
+  /** Renderer side: whether the annotation overlay covers this panel now. */
+  overlayCovers: () => boolean;
+  /** Renderer side: calls `listener` when `overlayCovers()` changes. */
+  subscribeOverlayCovers: (listener: () => void) => () => void;
 };

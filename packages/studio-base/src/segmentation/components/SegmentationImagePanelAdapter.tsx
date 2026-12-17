@@ -34,16 +34,7 @@ type Props = {
 
 const useStyles = makeStyles()({
   // The editor's overlay and alerts are positioned against the panel.
-  container: {
-    position: "relative",
-    width: "100%",
-    height: "100%",
-    // The editor overlay covers the Image panel's own reset view button, which then shows through
-    // but takes no clicks; the editor draws its own beside the view tools toggle.
-    '&:has([data-testid="segmentation-native-overlay"]) [data-testid="reset-view"]': {
-      display: "none",
-    },
-  },
+  container: { position: "relative", width: "100%", height: "100%" },
 });
 
 /**
@@ -115,6 +106,7 @@ export function SegmentationImagePanelAdapter({
       <SegmentationPanelOverlay
         panelId={panel.id}
         maskOverlayControls={bridge.maskOverlayControls}
+        coverPanel={bridge.coverPanel}
       />
     </div>
   );

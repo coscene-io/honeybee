@@ -62,6 +62,7 @@ import { PublishClickEventMap, PublishClickType } from "./renderables/PublishCli
 import { DEFAULT_PUBLISH_SETTINGS } from "./renderables/PublishSettings";
 import { getTopicMessageFrequencies } from "./topicMessageFrequencies";
 import { InterfaceMode } from "./types";
+import { useSegmentationOverlayCovers } from "./useSegmentationOverlayCovers";
 
 const log = Logger.getLogger(__filename);
 const ZOOM_IN_LIMITATION = 1;
@@ -164,6 +165,7 @@ export function ThreeDeeRender(props: {
   segmentation?: SegmentationPanelBridge;
 }): React.JSX.Element {
   const { context, interfaceMode, testOptions, customSceneExtensions, segmentation } = props;
+  const segmentationCovers = useSegmentationOverlayCovers(segmentation);
   const {
     initialState,
     saveState,
@@ -1121,6 +1123,7 @@ export function ThreeDeeRender(props: {
             onZoomOut={onZoomOut}
             selectedImageTopic={selectedImageTopic}
             selectedImageTopicMessageFrequency={selectedImageTopicMessageFrequency}
+            segmentationCovers={segmentationCovers}
           />
         </RendererContext.Provider>
       </div>

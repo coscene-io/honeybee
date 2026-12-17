@@ -216,6 +216,7 @@ import { fieldSize } from "./settings";
 import { t3D } from "./t3D";
 import { topicIsConvertibleToSchema } from "./topicIsConvertibleToSchema";
 import { makePose } from "./transforms";
+import { useSegmentationOverlayCovers } from "./useSegmentationOverlayCovers";
 
 const log = Logger.getLogger(__filename);
 
@@ -671,6 +672,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   // Rare React UI state only — NEVER updated on playback ticks.
   const [hudItems, setHudItems] = useState<HUDItem[]>([]);
   const [hasModifiedView, setHasModifiedView] = useState(false);
+  // The annotation overlay draws its own reset button; ours would sit under it, unclickable.
+  const segmentationCovers = useSegmentationOverlayCovers(segmentation);
   const [interactionsTabType, setInteractionsTabType] = useState<TabType | undefined>(undefined);
   const [pickedAnnotations, setPickedAnnotations] = useState<readonly PickedAnnotation2D[]>([]);
   const [selectedAnnotation, setSelectedAnnotation] = useState<PickedAnnotation2D | undefined>(
@@ -3380,7 +3383,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             </div>
           ) : undefined}
 
-          {hasModifiedView && (
+          {hasModifiedView && !segmentationCovers && (
             <Button
               className={classes.resetViewButton}
               variant="contained"

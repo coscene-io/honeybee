@@ -16,6 +16,7 @@ import type { MaskOverlayControls } from "../imageSource";
 import type { LiveSegmentationService } from "../liveService";
 import type { SegmentationRuntime, DecodedSegmentationFrame } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
+import { ResetViewButton } from "./SegmentationCanvas/CanvasToolsPanel";
 import { SegmentationCanvas } from "./SegmentationCanvas/SegmentationCanvas";
 import { WorkflowControls } from "./WorkflowControls";
 
@@ -136,6 +137,13 @@ export function SegmentationWorkbench({
   const active = focused !== false;
   const generalError =
     (storeError !== frameWindowError?.message ? storeError : undefined) ?? initializationError;
+  const queueShown = workflow.open && active;
+  // The same conditions that lock the canvas's navigation, propagation named first.
+  const resetViewLock = locked
+    ? t("resetViewLockedPropagating")
+    : !frameReady || loading
+      ? t("resetViewLockedLoading")
+      : undefined;
   useEffect(() => {
     void runtime.initialize().catch((error: unknown) => {
       setInitializationError(segmentationErrorText(error));
@@ -239,7 +247,7 @@ export function SegmentationWorkbench({
           <WorkflowControls
             store={store}
             // One queue for the session: only the canvas holding the edit shows it.
-            hidden={!workflow.open || !active}
+            hidden={!queueShown}
             onClose={() => {
               host.session.setState((session) => ({
                 workflow: { ...session.workflow, open: false },
@@ -248,6 +256,16 @@ export function SegmentationWorkbench({
           />
         </div>
       </fieldset>
+      {/* Outside the fieldset, which turns inert while propagation runs: its lock tooltip must
+          still open. The canvas fills this root, so it lines up with the canvas's toolbox. */}
+      {decodedFrame?.viewModified === true && decodedFrame.viewControls && !queueShown && (
+        <ResetViewButton
+          lockReason={resetViewLock}
+          onReset={() => {
+            decodedFrame.viewControls?.reset();
+          }}
+        />
+      )}
     </div>
   );
 }

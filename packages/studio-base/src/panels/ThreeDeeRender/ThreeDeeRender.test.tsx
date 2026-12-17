@@ -95,7 +95,14 @@ let mockSettingsTree = {};
 const mockDispose = jest.fn();
 const mockSnackbar = { enqueueSnackbar: jest.fn() };
 let mockBeforeRenderer: (() => void) | undefined;
-jest.mock("./RendererOverlay", () => ({ RendererOverlay: () => ReactNull }));
+let mockOverlayProps: { segmentationCovers?: boolean } | undefined;
+jest.mock("./RendererOverlay", () => ({
+  RendererOverlay: (props: { segmentationCovers?: boolean }) => {
+    mockOverlayProps = props;
+    return ReactNull;
+  },
+}));
+let mockCanResetView = false;
 jest.mock("@foxglove/studio-base/theme/ThemeProvider", () => ({
   __esModule: true,
   default: ({ children }: { children: React.ReactNode }): React.ReactNode => children,
@@ -150,6 +157,7 @@ jest.mock("./Renderer", () => ({
       animationFrame: mockDraw,
       processMessageEvents: mockEnqueue,
       setSegmentationBridge: mockSetSegmentationBridge,
+      canResetView: () => mockCanResetView,
       dispose: mockDispose,
     });
     return instance;
@@ -511,6 +519,28 @@ describe("segmentation bridge", () => {
       ["wheel", 3],
       ["mousedown", 4],
     ]);
+    view.unmount();
+  });
+
+  it("tells the editor whether the image view is zoomed, and leaves its reset button to the covering overlay", () => {
+    const bridge = newBridge();
+    const { view } = mountPanel(undefined, { interfaceMode: "image", segmentation: bridge });
+    const controls = bridge.sources()!.viewControls;
+    mockCanResetView = true;
+    expect(controls.hasModifiedView()).toBe(true);
+    mockCanResetView = false;
+    expect(controls.hasModifiedView()).toBe(false);
+
+    expect(mockOverlayProps?.segmentationCovers).toBe(false);
+    let uncover = () => {};
+    act(() => {
+      uncover = bridge.coverPanel();
+    });
+    expect(mockOverlayProps?.segmentationCovers).toBe(true);
+    act(() => {
+      uncover();
+    });
+    expect(mockOverlayProps?.segmentationCovers).toBe(false);
     view.unmount();
   });
 });
