@@ -118,6 +118,29 @@ export function estimatedRangeFrames(seconds: number, fps: number | undefined): 
   return fps != undefined && fps > 0 ? Math.round(seconds * fps) : undefined;
 }
 
+/**
+ * The frame rate of one camera from the frames listed so far: the median gap between neighbouring
+ * frames, so windows not read yet (long gaps) do not skew it. Undefined with fewer than two frames.
+ */
+export function measuredCameraFps(
+  frames: readonly SegmentationFrame[],
+  videoId: string,
+): number | undefined {
+  const times = sortCameraFrames(frames.filter((item) => item.videoId === videoId)).map((item) =>
+    BigInt(item.logTimeNs),
+  );
+  const gaps: bigint[] = [];
+  for (let index = 1; index < times.length; index++) {
+    gaps.push(times[index]! - times[index - 1]!);
+  }
+  if (gaps.length === 0) {
+    return undefined;
+  }
+  gaps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const median = Number(gaps[Math.floor(gaps.length / 2)]!);
+  return median > 0 ? 1e9 / median : undefined;
+}
+
 const minNs = (a: bigint, b: bigint) => (a < b ? a : b);
 const maxNs = (a: bigint, b: bigint) => (a > b ? a : b);
 

@@ -17,7 +17,7 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 import { useStore } from "zustand";
@@ -29,6 +29,7 @@ import {
   MAX_PROPAGATION_RANGE,
   estimatedRangeFrames,
   loadPropagationRange,
+  measuredCameraFps,
   parsePropagationRange,
   propagationRangeFrames,
   type PropagationRange,
@@ -251,7 +252,18 @@ export function PropagationForm({
         : undefined;
   const rangeError = customRange && "error" in customRange ? customRange.error : undefined;
   /** Seconds become frames on the seed's camera, at most `MAX_PROPAGATION_RANGE.frames` a side. */
-  const fps = document?.videos.find((video) => video.id === frame?.videoId)?.fps;
+  const listedFps = document?.videos.find((video) => video.id === frame?.videoId)?.fps;
+  const documentFrames = document?.frames;
+  // Live documents do not know the frame rate: measure it on the frames listed so far.
+  const fps = useMemo(
+    () =>
+      listedFps != undefined && listedFps > 0
+        ? listedFps
+        : documentFrames && frame
+          ? measuredCameraFps(documentFrames, frame.videoId)
+          : undefined,
+    [documentFrames, frame, listedFps],
+  );
   const estimatedFrames =
     range?.unit === "seconds" ? estimatedRangeFrames(range.value, fps) : undefined;
 

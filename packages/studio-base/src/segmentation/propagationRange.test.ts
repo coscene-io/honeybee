@@ -9,6 +9,7 @@ import {
   MAX_PROPAGATION_RANGE,
   estimatedRangeFrames,
   loadPropagationRange,
+  measuredCameraFps,
   parsePropagationRange,
   propagationRangeFrames,
 } from "./propagationRange";
@@ -129,6 +130,23 @@ describe("propagationRangeFrames on uneven input", () => {
     const backward = propagationRangeFrames(fast, last, "backward", { unit: "seconds", value: 60 });
     expect(backward).toHaveLength(MAX_PROPAGATION_RANGE.frames);
     expect(backward.at(-1)!.id).toBe("c3998");
+  });
+
+  it("measures a camera's frame rate on its listed frames, ignoring unread gaps", () => {
+    // 30 fps frames in two read windows far apart, plus duplicates and another camera.
+    const window = (from: number) =>
+      Array.from({ length: 10 }, (_, index) => ({
+        id: `w${from}-${index}`,
+        videoId: "cam",
+        index,
+        timestampSec: 0,
+        logTimeNs: String(BigInt(from) * 1_000_000_000n + BigInt(index) * 33_333_333n),
+        imageUrl: "",
+      }));
+    const listed = [...window(0), ...window(50), ...window(0)];
+    expect(measuredCameraFps(listed, "cam")).toBeCloseTo(30, 3);
+    expect(measuredCameraFps(listed, "other")).toBeUndefined();
+    expect(measuredCameraFps(listed.slice(0, 1), "cam")).toBeUndefined();
   });
 
   it("estimates frames from the camera's frame rate", () => {
