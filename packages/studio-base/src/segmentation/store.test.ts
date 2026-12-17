@@ -357,6 +357,10 @@ describe("segmentation state", () => {
     expect(
       store.getState().document!.annotations[frameInstanceKey("frame-0", "instance-1")],
     ).toBeDefined();
+    store.getState().redo();
+    expect(
+      store.getState().document!.annotations[frameInstanceKey("frame-0", "instance-1")],
+    ).toBeUndefined();
   });
 
   it("loads only bounded windows, ignores stale responses, and exposes unloaded presence summaries", async () => {

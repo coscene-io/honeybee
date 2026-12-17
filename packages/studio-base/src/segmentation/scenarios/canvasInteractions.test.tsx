@@ -729,9 +729,15 @@ describe("polygon editing keys and multi-point selection", () => {
 
 describe("Delete with nothing finer selected", () => {
   const key = (frameId: string, instanceId: string) => frameInstanceKey(frameId, instanceId);
+  const select = (store: Awaited<ReturnType<typeof setup>>["store"], ids: string[]) => {
+    act(() => {
+      store.getState().setSelection(ids.map((id) => ({ type: "instance" as const, id })));
+    });
+  };
 
-  it("deletes the focused instance on this frame only, as one undo step", async () => {
+  it("deletes the selected instance on this frame only, tells how to undo, as one undo step", async () => {
     const { store, viewport } = await setup();
+    select(store, ["instance-1"]);
     const history = store.getState().stagedOperations.length;
     fireEvent.keyDown(viewport, { key: "Delete" });
     const annotations = store.getState().document!.annotations;
@@ -740,6 +746,9 @@ describe("Delete with nothing finer selected", () => {
     expect(annotations[key("frame-0", "instance-2")]).toBeDefined();
     expect(store.getState().stagedOperations).toHaveLength(history + 1);
     expect(store.getState().editing).toBe(false);
+    expect(screen.getByTestId("geometry-notice").textContent).toMatch(
+      /Deleted 1 annotation on this frame\. Press (⌘|Ctrl)\+Z to undo\./,
+    );
     act(() => {
       store.getState().undo();
     });
@@ -750,11 +759,8 @@ describe("Delete with nothing finer selected", () => {
     const { store, viewport } = await setup();
     act(() => {
       store.getState().setEditing(false);
-      store.getState().setSelection([
-        { type: "instance", id: "instance-1" },
-        { type: "instance", id: "instance-2" },
-      ]);
     });
+    select(store, ["instance-1", "instance-2"]);
     fireEvent.keyDown(viewport, { key: "Backspace" });
     const annotations = store.getState().document!.annotations;
     expect(annotations[key("frame-0", "instance-1")]).toBeUndefined();
@@ -762,16 +768,30 @@ describe("Delete with nothing finer selected", () => {
     expect(annotations[key("frame-1", "instance-2")]).toBeDefined();
   });
 
-  it("does nothing while Space pans or without anything selected", async () => {
+  it("does not fall back to the focused node: a second press after the selection is spent does nothing", async () => {
     const { store, viewport } = await setup();
+    select(store, ["instance-2"]);
+    fireEvent.keyDown(viewport, { key: "Delete" });
+    const history = store.getState().stagedOperations.length;
+    // instance-1 is still focused, but nothing is selected any more.
+    expect(store.getState().focus).toEqual({ type: "instance", id: "instance-1" });
+    fireEvent.keyDown(viewport, { key: "Delete" });
+    expect(store.getState().stagedOperations).toHaveLength(history);
+    expect(store.getState().document!.annotations[key("frame-0", "instance-1")]).toBeDefined();
+  });
+
+  it("does nothing while Space pans, with a modifier held, or without a selection", async () => {
+    const { store, viewport } = await setup();
+    select(store, ["instance-1"]);
     const history = store.getState().stagedOperations.length;
     fireEvent.keyDown(viewport, { key: " " });
     fireEvent.keyDown(viewport, { key: "Delete" });
     fireEvent.keyUp(viewport, { key: " " });
-    act(() => {
-      store.getState().setFocus(undefined);
-      store.getState().setSelection([]);
-    });
+    fireEvent.keyDown(viewport, { key: "Backspace", metaKey: true });
+    fireEvent.keyDown(viewport, { key: "Backspace", ctrlKey: true });
+    fireEvent.keyDown(viewport, { key: "Backspace", altKey: true });
+    expect(store.getState().stagedOperations).toHaveLength(history);
+    select(store, []);
     fireEvent.keyDown(viewport, { key: "Delete" });
     expect(store.getState().stagedOperations).toHaveLength(history);
   });

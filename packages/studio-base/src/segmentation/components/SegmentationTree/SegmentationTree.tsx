@@ -57,7 +57,8 @@ export type SegmentationTreeProps = {
   timelineSource?: TimelineSource;
 };
 
-export type TimelineSource = Pick<LiveSegmentationService, "recordTimeline" | "subscribeTimeline">;
+export type TimelineSource = Pick<LiveSegmentationService, "recordTimeline" | "subscribeTimeline"> &
+  Partial<Pick<LiveSegmentationService, "timelineWarning">>;
 
 const noTimeline = () => undefined;
 const noTimelineSubscription = () => () => {};
@@ -97,6 +98,8 @@ export function SegmentationTree({
     timelineSource?.subscribeTimeline ?? noTimelineSubscription,
     timelineSource?.recordTimeline ?? noTimeline,
   );
+  // Read with the timeline: the service notifies both through the one subscription above.
+  const timelineWarning = timelineSource?.timelineWarning?.();
   const rows = flatTreeRows({
     document,
     timeline,
@@ -143,6 +146,7 @@ export function SegmentationTree({
     supportsInstanceMerge: state.supportsInstanceMerge,
     hardLocked,
     editLocked: env.editLocked,
+    currentFrameId: state.currentFrameId,
   });
   const menuAvailability = dlg.menu
     ? contextMenuAvailability({
@@ -229,6 +233,7 @@ export function SegmentationTree({
         sourceFrames={env.host.sourceFrames}
         open={deleteFramesOpen}
         disabled={hardLocked}
+        timelineWarning={timelineWarning}
         onClose={closeDeleteFrames}
       />
     </Stack>

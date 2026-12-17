@@ -6,45 +6,28 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { compactSelection } from "./editorTree";
-import { frameOfKey } from "./frameWindows";
 import { polygonsOf, summaryHasGeometry } from "./maskGeometry";
 import { frameInstanceKey } from "./service";
 import type { SegmentationDocument, SegmentationNodeRef, SegmentationStore } from "./types";
 
-/** Keys of every annotation (loaded, summarized or unreadable) on `frameIds`. */
-export function frameAnnotationKeys(
-  document: SegmentationDocument,
-  frameIds: ReadonlySet<string>,
-): string[] {
-  return [
-    ...new Set([
-      ...Object.keys(document.annotations),
-      ...Object.entries(document.annotationSummaries)
-        .filter(([, summary]) => summaryHasGeometry(summary))
-        .map(([key]) => key),
-      ...Object.keys(document.unreadableObservations ?? {}),
-    ]),
-  ].filter((key) => frameIds.has(frameOfKey(key)));
-}
-
 type DeleteTarget = { polygons: string[]; instances: string[] };
 
 /**
- * What the Delete key removes on `frameId`: the tree selection, else the focused node. Polygons
+ * What the Delete key removes on `frameId`: the selected nodes, and nothing else. Focus is not a
+ * fallback: once a delete clears the selection, pressing Delete again must not widen to the
+ * focused class or instance. Polygons
  * go one by one; classes and instances lose only their annotation on this frame, as with the
  * tree's "current frame" scope. Nodes with nothing on the frame are left out.
  */
 export function selectedDeleteTarget(
   document: SegmentationDocument,
   selection: readonly SegmentationNodeRef[],
-  focus: SegmentationNodeRef | undefined,
   frameId: string | undefined,
 ): DeleteTarget {
-  const nodes = selection.length > 0 ? [...selection] : focus ? [focus] : [];
-  if (frameId == undefined || nodes.length === 0) {
+  if (frameId == undefined || selection.length === 0) {
     return { polygons: [], instances: [] };
   }
-  const compact = compactSelection(document, nodes);
+  const compact = compactSelection(document, [...selection]);
   const instanceIds = [
     ...compact.instances,
     ...document.instances
@@ -70,31 +53,28 @@ export function selectedDeleteTarget(
   };
 }
 
-/** Deletes the selection's annotations on the current frame as one undo step. */
+/**
+ * Deletes the selection's annotations on the current frame as one undo step. Returns how many
+ * polygons and instance observations it removed (0 when there was nothing to delete).
+ */
 export function deleteSelectedInCurrentFrame(
   state: Pick<
     SegmentationStore,
     | "document"
     | "selection"
-    | "focus"
     | "currentFrameId"
     | "deletePolygon"
     | "deleteInstance"
     | "runTransaction"
     | "setSelection"
   >,
-): boolean {
+): number {
   if (!state.document) {
-    return false;
+    return 0;
   }
-  const target = selectedDeleteTarget(
-    state.document,
-    state.selection,
-    state.focus,
-    state.currentFrameId,
-  );
+  const target = selectedDeleteTarget(state.document, state.selection, state.currentFrameId);
   if (target.polygons.length === 0 && target.instances.length === 0) {
-    return false;
+    return 0;
   }
   state.runTransaction("opLabelDelete", () => {
     for (const id of target.polygons) {
@@ -105,5 +85,5 @@ export function deleteSelectedInCurrentFrame(
     }
   });
   state.setSelection([]);
-  return true;
+  return target.polygons.length + target.instances.length;
 }

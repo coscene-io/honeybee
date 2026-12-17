@@ -363,6 +363,8 @@ export type ToolbarAvailability = {
   newAction: ActionAvailability;
   mergeAction: ActionAvailability;
   deleteAction: ActionAvailability;
+  /** Deleting the annotations of several frames; needs a current frame, not a selection. */
+  deleteFramesAction: ActionAvailability;
   editAction: ActionAvailability;
 };
 
@@ -376,6 +378,8 @@ export function toolbarActionAvailability(input: {
   supportsInstanceMerge: boolean;
   hardLocked: boolean;
   editLocked: boolean;
+  /** The frame the user is on; without one there is no span to delete. */
+  currentFrameId?: string | undefined;
 }): ToolbarAvailability {
   const {
     document,
@@ -386,6 +390,7 @@ export function toolbarActionAvailability(input: {
     supportsInstanceMerge,
     hardLocked,
     editLocked,
+    currentFrameId,
   } = input;
 
   const newAction: ActionAvailability =
@@ -457,7 +462,14 @@ export function toolbarActionAvailability(input: {
     editAction = { disabled: false };
   }
 
-  return { newAction, mergeAction, deleteAction, editAction };
+  // Like deleting an instance in all frames, this touches no frame image, so it stays available
+  // while the edited camera waits for its picture.
+  const deleteFramesAction: ActionAvailability =
+    hardLocked || !document || currentFrameId == undefined
+      ? { disabled: true }
+      : { disabled: false };
+
+  return { newAction, mergeAction, deleteAction, deleteFramesAction, editAction };
 }
 
 export type ContextMenuAvailability = {

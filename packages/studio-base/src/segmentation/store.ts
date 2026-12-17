@@ -11,14 +11,13 @@ import { createStore, StoreApi } from "zustand";
 
 import { getLineColor } from "@foxglove/studio-base/util/plotColors";
 
-import { frameAnnotationKeys } from "./deleteSelection";
 import {
   SegmentationError,
   type OperationLabelKey,
   type SegmentationErrorCode,
   segmentationErrorText,
 } from "./errors";
-import { evictFrames, frameOfKey, mergeFrameWindow } from "./frameWindows";
+import { evictFrames, frameAnnotationKeys, frameOfKey, mergeFrameWindow } from "./frameWindows";
 import {
   maskObservation,
   maskOfRuns,

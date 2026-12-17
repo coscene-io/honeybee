@@ -13,31 +13,38 @@ import {
   DialogContent,
   DialogTitle,
   TextField,
+  ToggleButton,
+  ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 import type { StoreApi } from "zustand";
 import { useStore } from "zustand";
 
-import { MAX_DELETE_FRAMES_SIDE, framesAroundCurrent } from "./deleteFramesLogic";
-import { frameAnnotationKeys } from "../../deleteSelection";
+import {
+  MAX_DELETE_FRAMES_SIDE,
+  framesAroundCurrent,
+  framesToDelete,
+  parseFrameCount,
+  type DeleteFramesScope,
+} from "./deleteFramesLogic";
 import { segmentationErrorText } from "../../errors";
+import { frameAnnotationKeys } from "../../frameWindows";
+import { undoShortcutLabel } from "../../shortcuts";
 import type { SourceFrameLoaders } from "../../sourceFrames";
 import type { SegmentationStore } from "../../types";
 
 const useStyles = makeStyles()((theme) => ({
   fields: { display: "flex", gap: theme.spacing(1.5), margin: theme.spacing(1.5, 0) },
+  scope: { margin: theme.spacing(0, 0, 1.5) },
 }));
 
-const DEFAULT_AFTER = 10;
-
-/** `value` as a whole number between 0 and the per-side limit; empty input counts as 0. */
-function countOf(value: string): number {
-  const parsed = Math.floor(Number(value));
-  return Number.isFinite(parsed) ? Math.min(MAX_DELETE_FRAMES_SIDE, Math.max(0, parsed)) : 0;
-}
+const DEFAULT_BEFORE = "0";
+const DEFAULT_AFTER = "10";
+/** Typing waits this long before frames are read, so one number is not many reads. */
+const READ_DELAY_MS = 300;
 
 type DeleteFramesDialogProps = {
   store: StoreApi<SegmentationStore>;
@@ -45,78 +52,125 @@ type DeleteFramesDialogProps = {
   open: boolean;
   /** Propagation is running or the tree is turned off: nothing may be staged. */
   disabled: boolean;
+  /**
+   * Why some annotations cannot be counted (the annotation timeline failed to load). Frames whose
+   * geometry is not loaded are counted from that timeline, so deleting would miss some.
+   */
+  timelineWarning?: string;
   onClose: () => void;
 };
 
 /**
  * Deletes every instance's annotation on the current frame and a number of frames before and
- * after it, on the camera being edited. It stages one operation, so Ctrl+Z restores them all and
- * nothing is saved before the user submits.
+ * after it, on the current camera or on all cameras. It stages one operation, so undo restores
+ * them all and nothing is saved before the user submits.
  */
 export function DeleteFramesDialog({
   store,
   sourceFrames,
   open,
   disabled,
+  timelineWarning,
   onClose,
 }: DeleteFramesDialogProps): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   const document = useStore(store, (state) => state.document);
   const currentFrameId = useStore(store, (state) => state.currentFrameId);
-  const [before, setBefore] = useState("0");
-  const [after, setAfter] = useState(String(DEFAULT_AFTER));
+  const [before, setBefore] = useState(DEFAULT_BEFORE);
+  const [after, setAfter] = useState(DEFAULT_AFTER);
+  const [scope, setScope] = useState<DeleteFramesScope>("camera");
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string>();
-  const beforeCount = countOf(before);
-  const afterCount = countOf(after);
+  const beforeCount = parseFrameCount(before);
+  const afterCount = parseFrameCount(after);
+  const valid = beforeCount != undefined && afterCount != undefined;
   const current = document?.frames.find((frame) => frame.id === currentFrameId);
   const videoId = current?.videoId;
   const currentNs = current?.logTimeNs;
 
-  // The document lists only the frames read so far: read the wanted span so every one is counted.
+  // Each opening starts from the defaults: the span is about the frame the user is on now.
   useEffect(() => {
-    if (!open || videoId == undefined || currentNs == undefined) {
-      return;
+    if (open) {
+      setBefore(DEFAULT_BEFORE);
+      setAfter(DEFAULT_AFTER);
+      setScope("camera");
+      setError(undefined);
     }
-    const loader = sourceFrames.get(videoId);
-    if (!loader) {
+  }, [open]);
+
+  // The document lists only the frames read so far: read the wanted span (and, for all cameras,
+  // the same time span of the other cameras) so every frame is listed and counted.
+  useEffect(() => {
+    if (!open || !valid || videoId == undefined || currentNs == undefined) {
       return;
     }
     let cancelled = false;
     setReading(true);
-    void Promise.all([
-      loader.ensurePreceding(BigInt(currentNs), beforeCount),
-      loader.ensureFollowing(BigInt(currentNs), afterCount),
-    ])
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(segmentationErrorText(err));
+    setError(undefined);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const loader = sourceFrames.get(videoId);
+          await Promise.all([
+            loader?.ensurePreceding(BigInt(currentNs), beforeCount),
+            loader?.ensureFollowing(BigInt(currentNs), afterCount),
+          ]);
+          const latest = store.getState().document;
+          const own = latest
+            ? framesAroundCurrent(latest, store.getState().currentFrameId, beforeCount, afterCount)
+            : [];
+          const first = own[0];
+          const last = own.at(-1);
+          if (scope === "all" && first && last) {
+            await Promise.all(
+              (latest?.videos ?? [])
+                .filter((video) => video.id !== videoId)
+                .map(async (video) => {
+                  await sourceFrames
+                    .get(video.id)
+                    ?.ensureRange(BigInt(first.logTimeNs), BigInt(last.logTimeNs));
+                }),
+            );
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setError(segmentationErrorText(err));
+          }
+        } finally {
+          if (!cancelled) {
+            setReading(false);
+          }
         }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setReading(false);
-        }
-      });
+      })();
+    }, READ_DELAY_MS);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [open, sourceFrames, videoId, currentNs, beforeCount, afterCount]);
+  }, [open, valid, sourceFrames, store, videoId, currentNs, beforeCount, afterCount, scope]);
 
-  const frames = document
-    ? framesAroundCurrent(document, currentFrameId, beforeCount, afterCount)
-    : [];
-  const annotationCount = document
-    ? frameAnnotationKeys(document, new Set(frames.map((frame) => frame.id))).length
-    : 0;
+  const span = useMemo(
+    () =>
+      document && valid
+        ? framesToDelete(document, currentFrameId, beforeCount, afterCount, scope)
+        : { frames: [], cameras: 0 },
+    [document, valid, currentFrameId, beforeCount, afterCount, scope],
+  );
+  const annotationCount = useMemo(
+    () =>
+      document
+        ? frameAnnotationKeys(document, new Set(span.frames.map((frame) => frame.id))).length
+        : 0,
+    [document, span],
+  );
   const close = () => {
     setError(undefined);
     onClose();
   };
   const confirm = () => {
     try {
-      store.getState().deleteFrameAnnotations(frames.map((frame) => frame.id));
+      store.getState().deleteFrameAnnotations(span.frames.map((frame) => frame.id));
       close();
     } catch (err) {
       setError(segmentationErrorText(err));
@@ -132,6 +186,7 @@ export function DeleteFramesDialog({
       type="number"
       label={label}
       value={value}
+      error={parseFrameCount(value) == undefined}
       onChange={(event) => {
         onChange(event.target.value);
       }}
@@ -139,27 +194,68 @@ export function DeleteFramesDialog({
       fullWidth
     />
   );
+  const counts = {
+    annotations: t("deleteFramesAnnotationCount", { count: annotationCount }),
+    frames: t("deleteFramesFrameCount", { count: span.frames.length }),
+    cameras: t("deleteFramesCameraCount", { count: span.cameras }),
+  };
   return (
     <Dialog open={open} onClose={close} fullWidth maxWidth="xs">
       <DialogTitle>{t("deleteFramesTitle")}</DialogTitle>
       <DialogContent>
         {error && <Alert severity="error">{error}</Alert>}
-        <Typography variant="body2">{t("deleteFramesHint")}</Typography>
+        {timelineWarning != undefined && (
+          <Alert severity="warning">
+            {t("deleteFramesTimelineUnavailable", { error: timelineWarning })}
+          </Alert>
+        )}
+        <Typography variant="body2">
+          {t("deleteFramesHint", { undo: undoShortcutLabel() })}
+        </Typography>
         <div className={classes.fields}>
           {field(t("deleteFramesBefore"), before, setBefore)}
           {field(t("deleteFramesAfter"), after, setAfter)}
         </div>
+        {!valid && (
+          <Typography variant="caption" color="error" role="alert">
+            {t("deleteFramesRangeInvalid", { max: MAX_DELETE_FRAMES_SIDE })}
+          </Typography>
+        )}
+        <ToggleButtonGroup
+          exclusive
+          size="small"
+          value={scope}
+          aria-label={t("deleteFramesScope")}
+          className={classes.scope}
+          onChange={(_event, value: DeleteFramesScope | ReactNull) => {
+            if (value) {
+              setScope(value);
+            }
+          }}
+        >
+          <ToggleButton value="camera">{t("deleteFramesCurrentCamera")}</ToggleButton>
+          <ToggleButton value="all">{t("deleteFramesAllCameras")}</ToggleButton>
+        </ToggleButtonGroup>
         <Typography variant="body2" color="text.secondary" role="status">
-          {reading
-            ? t("deleteFramesReading")
-            : t("deleteFramesSummary", { frames: frames.length, count: annotationCount })}
+          {!valid
+            ? ""
+            : reading
+              ? t("deleteFramesReading")
+              : t(scope === "all" ? "deleteFramesSummaryAll" : "deleteFramesSummaryCamera", counts)}
         </Typography>
       </DialogContent>
       <DialogActions>
         <Button onClick={close}>{t("cancel")}</Button>
         <Button
           color="error"
-          disabled={disabled || reading || annotationCount === 0}
+          disabled={
+            disabled ||
+            !valid ||
+            reading ||
+            error != undefined ||
+            timelineWarning != undefined ||
+            annotationCount === 0
+          }
           onClick={confirm}
         >
           {t("delete")}

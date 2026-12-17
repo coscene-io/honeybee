@@ -25,6 +25,7 @@ import { fit, fitSelection, panelView, zoomAt } from "./viewControls";
 import { deleteSelectedInCurrentFrame } from "../../deleteSelection";
 import { redoSegmentationEdit, undoSegmentationEdit } from "../../editHistory";
 import { isSegmentationCanvasTarget } from "../../segmentationInput";
+import { undoShortcutLabel } from "../../shortcuts";
 
 type KeyEvent = ReactKeyboardEvent<HTMLElement>;
 
@@ -277,7 +278,12 @@ const enterKey: KeyHandler = (c, event) => {
 };
 
 const deleteKey: KeyHandler = (c, event) => {
-  if ((event.key !== "Delete" && event.key !== "Backspace") || c.d.locked) {
+  if (
+    (event.key !== "Delete" && event.key !== "Backspace") ||
+    isModified(event) ||
+    event.altKey ||
+    c.d.locked
+  ) {
     return false;
   }
   consume(event);
@@ -288,9 +294,15 @@ const deleteKey: KeyHandler = (c, event) => {
     if (c.state.editing && selectedEditable.length > 0) {
       removeVertices(c, selectedEditable, c.ui.preview);
     } else if (!event.repeat) {
-      // Nothing finer is selected: the selected annotation goes from this frame (Ctrl+Z undoes).
+      // Nothing finer is selected: the selected annotation goes from this frame, and the notice
+      // says so with the way back.
       run(c, () => {
-        deleteSelectedInCurrentFrame(c.store.getState());
+        const removed = deleteSelectedInCurrentFrame(c.store.getState());
+        if (removed > 0) {
+          c.ui.setNotice(
+            c.t("deletedFrameAnnotations", { count: removed, undo: undoShortcutLabel() }),
+          );
+        }
       });
     }
   }

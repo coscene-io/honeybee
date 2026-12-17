@@ -96,6 +96,13 @@ export function getSegmentationShortcuts(
   };
 }
 
+/** The undo chord as this platform writes it, for hints such as "press ⌘+Z to undo". */
+export function undoShortcutLabel(
+  currentUserAgent: string = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): string {
+  return isMacUserAgent(currentUserAgent) ? "⌘+Z" : "Ctrl+Z";
+}
+
 export const SEGMENTATION_SHORTCUTS = getSegmentationShortcuts(
   typeof navigator !== "undefined" ? navigator.userAgent : "",
 ).byAction;

@@ -211,9 +211,17 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
             </Button>
           </span>
         </Tooltip>
-        <Button size="small" disabled={hardLocked} onClick={onDeleteFrames}>
-          {t("deleteFrames")}
-        </Button>
+        <Tooltip title={reasonOf(availability.deleteFramesAction)}>
+          <span className={classes.inlineTooltipAnchor}>
+            <Button
+              size="small"
+              disabled={availability.deleteFramesAction.disabled}
+              onClick={onDeleteFrames}
+            >
+              {t("deleteFrames")}
+            </Button>
+          </span>
+        </Tooltip>
         {hasFocus && (
           <Button size="small" disabled={hardLocked} onClick={actions.clearFocus}>
             {t("clearFocus")}
