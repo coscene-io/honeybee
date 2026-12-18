@@ -61,7 +61,9 @@ export function framesAroundCurrent(
 
 /**
  * The frames a delete reaches. For one camera, the current frame and its neighbours. For all
- * cameras, every frame of every camera inside the time span those neighbours cover.
+ * cameras, every frame of every open camera (`isOpen`, the current camera always) inside the time
+ * span those neighbours cover. A closed camera's frames stay in the document, but its panel is
+ * gone, so the delete leaves them alone.
  */
 export function framesToDelete(
   document: SegmentationDocument,
@@ -69,6 +71,7 @@ export function framesToDelete(
   before: number,
   after: number,
   scope: DeleteFramesScope,
+  isOpen: (videoId: string) => boolean = () => true,
 ): { frames: SegmentationFrame[]; cameras: number } {
   const own = framesAroundCurrent(document, currentFrameId, before, after);
   const first = own[0];
@@ -79,6 +82,7 @@ export function framesToDelete(
   const byCamera = new Map<string, SegmentationFrame[]>();
   for (const frame of document.frames) {
     if (
+      (frame.videoId === first.videoId || isOpen(frame.videoId)) &&
       compareNs(frame.logTimeNs, first.logTimeNs) >= 0 &&
       compareNs(frame.logTimeNs, last.logTimeNs) <= 0
     ) {

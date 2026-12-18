@@ -81,6 +81,21 @@ describe("framesToDelete", () => {
     expect(result.cameras).toBe(2);
   });
 
+  it("leaves out cameras that are not open for the all-cameras scope", () => {
+    const first = document.frames.find((frame) => frame.id === "frame-5")!;
+    const side = { ...document.frames.find((frame) => frame.id === "side-0")!, id: "side-x" };
+    side.logTimeNs = first.logTimeNs;
+    const withSide = { ...document, frames: [...document.frames, side] };
+    // The side camera's panel was closed: its frames stay in the document but are not deleted.
+    const result = framesToDelete(withSide, "frame-5", 0, 1, "all", (id) => id !== side.videoId);
+    expect(result.frames.map((frame) => frame.id)).toEqual(["frame-5", "frame-6"]);
+    expect(result.cameras).toBe(1);
+    // The current camera stays even when the check says otherwise.
+    expect(
+      framesToDelete(withSide, "frame-5", 0, 1, "all", () => false).frames.map((f) => f.id),
+    ).toEqual(["frame-5", "frame-6"]);
+  });
+
   it("has nothing to delete without a current frame", () => {
     expect(framesToDelete(document, undefined, 1, 1, "all")).toEqual({ frames: [], cameras: 0 });
   });

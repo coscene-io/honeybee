@@ -17,7 +17,7 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 import type { StoreApi } from "zustand";
@@ -152,12 +152,22 @@ export function DeleteFramesDialog({
     };
   }, [open, valid, sourceFrames, store, videoId, currentNs, beforeCount, afterCount, scope]);
 
+  // A camera is open while its panel's frame loader is registered; closing one changes this.
+  const loadersVersion = useSyncExternalStore(sourceFrames.subscribe, sourceFrames.version);
   const span = useMemo(
     () =>
       document && valid
-        ? framesToDelete(document, currentFrameId, beforeCount, afterCount, scope)
+        ? framesToDelete(
+            document,
+            currentFrameId,
+            beforeCount,
+            afterCount,
+            scope,
+            (id) => sourceFrames.get(id) != undefined,
+          )
         : { frames: [], cameras: 0 },
-    [document, valid, currentFrameId, beforeCount, afterCount, scope],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadersVersion changes what `get` answers
+    [document, valid, currentFrameId, beforeCount, afterCount, scope, sourceFrames, loadersVersion],
   );
   const annotationCount = useMemo(
     () =>
@@ -169,7 +179,7 @@ export function DeleteFramesDialog({
   const timeline = timelineStateFor?.([...new Set(span.frames.map((frame) => frame.videoId))]);
   const timelineWarning = timeline?.warning;
   const timelinePending = timeline?.pending === true;
-  // Cameras with no image panel have no frame loader: their frames are not listed, so not counted.
+  // Cameras with no image panel have no frame loader: they are not read, counted or deleted.
   const closedCameras =
     scope === "all" && document
       ? document.videos.filter(

@@ -10,9 +10,10 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 
 import { DeleteFramesDialog } from "../components/SegmentationTree/DeleteFramesDialog";
 import { frameInstanceKey } from "../service";
-import { createSourceFrameLoaders } from "../sourceFrames";
+import { createSourceFrameLoaders, type SourceFrameLoader } from "../sourceFrames";
 import { render } from "../testing/host";
-import { setup } from "./fixtures/tree";
+import { setup, structureDocument } from "./fixtures/tree";
+import { createSeedDocument } from "../testing/mockService";
 import { allowSlowRunner } from "../testing/slowRunner";
 
 allowSlowRunner();
@@ -131,6 +132,66 @@ describe("deleting the annotations of several frames", () => {
         "1 other camera is not open in an image panel, so it is not included.",
       ),
     ).toBeTruthy();
+  });
+
+  it("leaves the frames of a camera whose panel was closed out of an all-cameras delete", async () => {
+    const document = structureDocument();
+    const seed = createSeedDocument();
+    // A side camera frame at the time of frame-0, listed while its panel was open.
+    const side = { ...seed.frames.find((frame) => frame.videoId === "video-side")! };
+    side.logTimeNs = document.frames[0]!.logTimeNs;
+    document.frames = [...document.frames, side];
+    const sideKey = frameInstanceKey(side.id, "I");
+    document.annotations[sideKey] = {
+      ...document.annotations[frameInstanceKey("frame-0", "I")]!,
+      frameId: side.id,
+    };
+    document.annotationSummaries[sideKey] = { polygonCount: 2, pointCount: 6 };
+    const { store } = await setup(document);
+    const sourceFrames = createSourceFrameLoaders();
+    const loader = (videoId: string): SourceFrameLoader => ({
+      videoId,
+      ensureRange: async () => {},
+      ensureFollowing: async () => {},
+      ensurePreceding: async () => {},
+      isLoaded: () => true,
+      subscribe: () => () => {},
+      dispose: () => {},
+    });
+    sourceFrames.register(loader("video-1"));
+    const closeSide = sourceFrames.register(loader("video-side"));
+    const view = render(
+      <DeleteFramesDialog
+        store={store}
+        sourceFrames={sourceFrames}
+        open
+        disabled={false}
+        onClose={() => {}}
+      />,
+    );
+    const dialog = within(view.baseElement).getByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Frames after"), { target: { value: "0" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "All cameras" }));
+    expect(
+      await within(dialog).findByText(/Will delete 5 annotations on 2 frames across 2 cameras/),
+    ).toBeTruthy();
+    // The side camera's panel closes: its frame stays listed but is no longer deleted.
+    act(() => {
+      closeSide();
+    });
+    expect(
+      await within(dialog).findByText(/Will delete 4 annotations on 1 frame across 1 camera/),
+    ).toBeTruthy();
+    expect(
+      within(dialog).getByText(
+        "1 other camera is not open in an image panel, so it is not included.",
+      ),
+    ).toBeTruthy();
+    expect(store.getState().document!.annotationSummaries[sideKey]).toBeDefined();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    const { annotationSummaries } = store.getState().document!;
+    expect(annotationSummaries[frameInstanceKey("frame-0", "I")]).toBeUndefined();
+    expect(annotationSummaries[sideKey]).toBeDefined();
   });
 
   it.each([
