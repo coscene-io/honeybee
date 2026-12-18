@@ -236,6 +236,36 @@ function trimDeleted(
     }
     return to - previous <= maxGap;
   };
+  /**
+   * The first frame with geometry from a deleted end towards `limit`, passing only listed frames
+   * that follow each other: across a gap the unlisted frames may hold annotations, so the end stays.
+   */
+  const nextAlive = (
+    edge: bigint,
+    limit: bigint,
+    ordered: readonly { micros: bigint; alive: boolean }[],
+  ): bigint | undefined => {
+    const forward = limit > edge;
+    let previous = edge;
+    for (const { micros, alive: withGeometry } of ordered) {
+      const distance = forward ? micros - edge : edge - micros;
+      if (distance <= 0n) {
+        continue;
+      }
+      if ((forward ? micros > limit : micros < limit) || framePeriodMicros <= 0n) {
+        return undefined;
+      }
+      const step = forward ? micros - previous : previous - micros;
+      if (step > maxGap) {
+        return undefined;
+      }
+      if (withGeometry) {
+        return micros;
+      }
+      previous = micros;
+    }
+    return undefined;
+  };
   return spans.flatMap((span) => {
     if (span.fromMicros === span.toMicros) {
       return [span];
@@ -250,10 +280,10 @@ function trimDeleted(
       return [];
     }
     const from = deleted.has(fromMicros)
-      ? (alive.find((micros) => micros > fromMicros && micros <= toMicros) ?? fromMicros)
+      ? (nextAlive(fromMicros, toMicros, listed) ?? fromMicros)
       : fromMicros;
     const to = deleted.has(toMicros)
-      ? (alive.filter((micros) => micros < toMicros && micros >= from).at(-1) ?? toMicros)
+      ? (nextAlive(toMicros, from, [...listed].reverse()) ?? toMicros)
       : toMicros;
     return [{ fromMicros: from, toMicros: to }];
   });

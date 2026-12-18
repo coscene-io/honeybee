@@ -224,9 +224,10 @@ describe("annotation coverage", () => {
   it("keeps jumps off frames deleted here from a span the server merged", () => {
     const document = farDocument();
     const videoId = document.videos[0]!.id;
-    document.videos[0]!.fps = 30;
+    document.videos[0]!.fps = 5;
     const start = startMicros(document);
-    // The server holds one span; the first two listed frames of it were deleted here.
+    // The server holds one span; the first two listed frames of it were deleted here. At 5 fps the
+    // listed frames follow each other, so nothing unlisted lies between them.
     const [first, second, third] = document.frames.filter((frame) => frame.videoId === videoId);
     const micros = (frame: typeof first) => truncateToMicros(frame!.logTimeNs);
     for (const frame of [first!, second!]) {
@@ -248,6 +249,41 @@ describe("annotation coverage", () => {
     };
     const { coverage } = jumper(document, timeline);
     expect(coverage.segments[0]!.fromMicros).toBe(micros(third));
+  });
+
+  it("does not move a span's ends across frames that are not listed", () => {
+    const document = farDocument();
+    const videoId = document.videos[0]!.id;
+    document.videos[0]!.fps = 5;
+    const frames = document.frames.filter((frame) => frame.videoId === videoId);
+    const micros = (index: number) => truncateToMicros(frames[index]!.logTimeNs);
+    const span = (deleted: readonly number[], unlisted: readonly number[]) => {
+      const copy = farDocument();
+      copy.videos[0]!.fps = 5;
+      copy.frames = copy.frames.filter(
+        (frame) => !unlisted.some((i) => frames[i]!.id === frame.id),
+      );
+      // Frames after the span hold no annotation, so nothing joins it from there.
+      for (const [index, frame] of frames.entries()) {
+        if (deleted.includes(index) || index > 9) {
+          delete copy.annotationSummaries[frameInstanceKey(frame.id, "instance-1")];
+        }
+      }
+      const timeline: RecordTimeline = {
+        startNs: startMicros(copy) * 1000n,
+        byVideo: new Map([
+          [videoId, new Map([["instance-1", [{ fromMicros: micros(0), toMicros: micros(9) }]]])],
+        ]),
+      };
+      return jumper(copy, timeline).coverage.segments;
+    };
+    // Frames 0 and 1 deleted here and listed: the span starts at frame 2.
+    expect(span([0, 1], [])).toEqual([{ fromMicros: micros(2), toMicros: micros(9) }]);
+    // Frame 1 is not listed, so the server's annotations may be there: the start stays.
+    expect(span([0], [1])).toEqual([{ fromMicros: micros(0), toMicros: micros(9) }]);
+    // The same at the end.
+    expect(span([9, 8], [])).toEqual([{ fromMicros: micros(0), toMicros: micros(7) }]);
+    expect(span([9], [8])).toEqual([{ fromMicros: micros(0), toMicros: micros(9) }]);
   });
 
   it("does not guess a frame count when the server merged frames into spans", () => {
