@@ -442,6 +442,17 @@ describe("semantic action availability", () => {
     });
     expect(notEditingPending.editAction).toEqual({ disabled: true, reasonKey: "waitingForImage" });
 
+    // Deleting several frames needs a current frame and no lock; not a selection or the image.
+    expect(
+      toolbarActionAvailability({ ...base, currentFrameId: "frame-0", editLocked: true })
+        .deleteFramesAction,
+    ).toEqual({ disabled: false });
+    expect(toolbarActionAvailability({ ...base }).deleteFramesAction.disabled).toBe(true);
+    expect(
+      toolbarActionAvailability({ ...base, currentFrameId: "frame-0", hardLocked: true })
+        .deleteFramesAction.disabled,
+    ).toBe(true);
+
     // Empty class selection disables both Merge and Delete with a clear reason.
     const emptyClassSelected = toolbarActionAvailability({
       ...base,

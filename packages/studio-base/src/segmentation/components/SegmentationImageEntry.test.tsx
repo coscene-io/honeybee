@@ -60,9 +60,11 @@ const pipeline = {
   subscribeMessageRange: undefined as SubscribeMessageRange | undefined,
 };
 const getPipeline = () => pipeline;
+const mockSubscribePipeline = () => () => {};
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
   useMessagePipeline: (selector: (state: typeof pipeline) => unknown) => selector(pipeline),
   useMessagePipelineGetter: () => getPipeline,
+  useMessagePipelineSubscribe: () => mockSubscribePipeline,
 }));
 jest.mock("@foxglove/studio-base/context/CoSceneCurrentUserContext", () => ({
   useCurrentUser: (selector: (store: { user?: { userId: string } }) => unknown) =>
@@ -141,6 +143,7 @@ function fixture(frames: "recorded" | "none" = "recorded", service?: Segmentatio
     view,
     canvas,
     capture,
+    bridge,
     setImage: (time: bigint, changes?: Partial<TestImage>) => {
       image = {
         ...image,
@@ -613,6 +616,30 @@ it("entry leaves the native clock and playback alone and binds the displayed log
   expect(state.document?.frames.find((frame) => frame.id === state.currentFrameId)?.logTimeNs).toBe(
     "0",
   );
+});
+
+it("hands the canvas whether the panel's view is zoomed, also when the projection stays the same", async () => {
+  const f = fixture();
+  let modified = false;
+  const viewControls = {
+    ...testSources({ image: f.capture }).viewControls,
+    hasModifiedView: () => modified,
+  };
+  f.bridge.publish(testSources({ image: f.capture, viewControls }));
+  await open();
+  f.event();
+  const fitted = focusedSurface(testHost().session)?.decodedFrame;
+  expect(fitted?.viewModified).toBe(false);
+  // A wheel held at the zoom limit flips the flag without moving the projection.
+  modified = true;
+  f.event();
+  const zoomed = focusedSurface(testHost().session)?.decodedFrame;
+  expect(zoomed?.viewModified).toBe(true);
+  expect(zoomed?.nativeView).toBe(fitted?.nativeView);
+  expect(zoomed?.decodedIdentity).toBe(fitted?.decodedIdentity);
+  // Nothing changed: the canvas is not told again.
+  f.event();
+  expect(focusedSurface(testHost().session)?.decodedFrame).toBe(zoomed);
 });
 
 it("does not annotate a future native image before its timestamp or seek to make it valid", async () => {

@@ -88,7 +88,12 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
     >
       <CanvasToolsPanel
         open={ui.toolsOpen}
-        atFit={ui.zoom === 1 && ui.pan.x === 0 && ui.pan.y === 0}
+        atFit={
+          // Over the Image panel the camera is the panel's; ui.zoom / ui.pan never move.
+          props.decodedFrame?.viewControls
+            ? props.decodedFrame.viewModified !== true
+            : ui.zoom === 1 && ui.pan.x === 0 && ui.pan.y === 0
+        }
         screenScale={ui.screenScale}
         width={ui.size.width}
         height={ui.size.height}

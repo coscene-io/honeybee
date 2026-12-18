@@ -32,9 +32,12 @@ const pipeline = {
   playerState: { activeData: { currentTime: fromNanoSec(1700000000150000000n) } },
 };
 const getPipeline = () => pipeline;
+const mockSubscribePipeline = () => () => {};
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
   useMessagePipeline: (selector: (state: typeof pipeline) => unknown) => selector(pipeline),
   useMessagePipelineGetter: () => getPipeline,
+  // A stable no-op: effects depend on its identity.
+  useMessagePipelineSubscribe: () => mockSubscribePipeline,
 }));
 
 describe("SegmentationPreview", () => {

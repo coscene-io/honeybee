@@ -192,6 +192,8 @@ export type PropagationState = {
   status: "idle" | "running" | "stopping" | "completed" | "cancelled" | "failed";
   processedFrames: number;
   error?: string;
+  /** A failed run's request and why it failed, without the notice around it (that is `error`). */
+  failure?: { requestId: string; reason: string };
   cancellationPending?: boolean;
 };
 export type MockControls = {
@@ -290,6 +292,11 @@ export type SegmentationStore = {
   addInstance: (classId: string, name?: string) => string;
   moveInstance: (instanceId: string, classId: string) => void;
   deleteInstance: (instanceId: string, scope?: "frame" | "all") => void;
+  /**
+   * Removes every instance's annotation on `frameIds` as one staged operation. Returns how many
+   * annotations it removed; with none, nothing is staged.
+   */
+  deleteFrameAnnotations: (frameIds: readonly string[]) => number;
   /**
    * Add one complete polygon (≥ 3 vertices, nonzero area) to the instance on the current frame
    * and end any drawing session. On a mask observation the polygon is rasterized into the mask:

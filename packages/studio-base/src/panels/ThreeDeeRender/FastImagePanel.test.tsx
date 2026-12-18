@@ -50,11 +50,13 @@ import {
 } from "@foxglove/studio-base/players/types";
 import MockCurrentLayoutProvider from "@foxglove/studio-base/providers/CurrentLayoutProvider/MockCurrentLayoutProvider";
 import { PanelStateContextProvider } from "@foxglove/studio-base/providers/PanelStateContextProvider";
-import type {
-  SegmentationImageMetadata,
-  SegmentationPanelBridge,
-  SegmentationRendererSources,
+import {
+  createSegmentationMaskOverlay,
+  type SegmentationImageMetadata,
+  type SegmentationPanelBridge,
+  type SegmentationRendererSources,
 } from "@foxglove/studio-base/segmentation/imageSource";
+import { createSegmentationPanelBridge } from "@foxglove/studio-base/segmentation/panelBridge";
 import type IAnalytics from "@foxglove/studio-base/services/IAnalytics";
 import { AppEvent } from "@foxglove/studio-base/services/IAnalytics";
 import type { IUrdfStorage } from "@foxglove/studio-base/services/IUrdfStorage";
@@ -1078,12 +1080,19 @@ describe("FastImagePanel", () => {
     let publishedSources: SegmentationRendererSources | undefined;
     const unpublish = jest.fn();
     const notifyFrame = jest.fn();
+    const covers = createSegmentationPanelBridge({
+      maskOverlay: createSegmentationMaskOverlay(),
+      maskPlanes: { get: () => ({}) as never, dispose: () => {} },
+    });
     const bridge = {
       publish: jest.fn((sources: SegmentationRendererSources) => {
         publishedSources = sources;
         return unpublish;
       }),
       notifyFrame,
+      coverPanel: covers.coverPanel,
+      overlayCovers: covers.overlayCovers,
+      subscribeOverlayCovers: covers.subscribeOverlayCovers,
       maskOverlay: {
         get: () => undefined,
         set: jest.fn(),
@@ -1168,6 +1177,24 @@ describe("FastImagePanel", () => {
     );
     expect(wheelListener).toHaveBeenCalledTimes(1);
     expect(mouseDownListener).toHaveBeenCalledTimes(1);
+
+    // The editor reads whether the view is zoomed; while its overlay covers the panel, the
+    // overlay draws the reset button and the panel's own (unclickable under it) is left out.
+    viewport.modified = true;
+    expect(publishedSources!.viewControls.hasModifiedView()).toBe(true);
+    act(() => {
+      viewport.callbacks.onViewModifiedChange?.(true);
+    });
+    expect(screen.getByTestId("reset-view")).toBeTruthy();
+    let uncover = () => {};
+    act(() => {
+      uncover = bridge.coverPanel();
+    });
+    expect(screen.queryByTestId("reset-view")).toBeNull();
+    act(() => {
+      uncover();
+    });
+    expect(screen.getByTestId("reset-view")).toBeTruthy();
 
     harness.unmount();
     expect(unpublish).toHaveBeenCalledTimes(1);

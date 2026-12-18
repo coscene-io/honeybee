@@ -54,9 +54,12 @@ const pipeline = {
 const getPipeline = () => pipeline;
 let mockUserId = "native-test-user";
 let mockWithoutCancel = false;
+const mockSubscribePipeline = () => () => {};
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
   useMessagePipeline: (selector: (state: typeof pipeline) => unknown) => selector(pipeline),
   useMessagePipelineGetter: () => getPipeline,
+  // A stable no-op: effects depend on its identity.
+  useMessagePipelineSubscribe: () => mockSubscribePipeline,
 }));
 jest.mock("@foxglove/studio-base/components/PanelToolbar", () => ({
   PANEL_TOOLBAR_MIN_HEIGHT: 30,

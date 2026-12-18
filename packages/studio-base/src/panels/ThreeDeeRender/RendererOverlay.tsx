@@ -160,6 +160,8 @@ type Props = {
   onZoomOut: () => void;
   selectedImageTopic: string | undefined;
   selectedImageTopicMessageFrequency: number | undefined;
+  /** The annotation overlay covers the panel and draws its own reset view button. */
+  segmentationCovers?: boolean;
 };
 
 function formatFrequency(frequency: number | undefined): string {
@@ -374,7 +376,7 @@ function UnMemoedRendererOverlay(props: Props): React.JSX.Element {
     </>
   );
 
-  const resetViewButton = showResetViewButton && (
+  const resetViewButton = showResetViewButton && props.segmentationCovers !== true && (
     <Button
       className={classes.resetViewButton}
       variant="contained"

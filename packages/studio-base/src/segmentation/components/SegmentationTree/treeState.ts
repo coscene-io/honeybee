@@ -24,6 +24,7 @@ function pickTreeState(s: SegmentationStore) {
     addInstance: s.addInstance,
     currentFrameId: s.currentFrameId,
     deleteClass: s.deleteClass,
+    deleteFrameAnnotations: s.deleteFrameAnnotations,
     deleteInstance: s.deleteInstance,
     deletePolygon: s.deletePolygon,
     document: s.document,

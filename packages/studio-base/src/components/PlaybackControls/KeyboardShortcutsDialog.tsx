@@ -80,6 +80,7 @@ export function KeyboardShortcutsDialog(): React.JSX.Element {
             rows: [
               { keys: SHORTCUTS.playPause, labelKey: "shortcutPlayPause" },
               { keys: SHORTCUTS.seekStep, labelKey: "shortcutSeekStep" },
+              { keys: SHORTCUTS.seekToStart, labelKey: "shortcutSeekToStart" },
               { keys: SHORTCUTS.playbackSpeed, labelKey: "shortcutPlaybackSpeed" },
             ],
           },

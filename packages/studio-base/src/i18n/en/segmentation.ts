@@ -81,8 +81,10 @@ export const segmentation = {
   convertedMaskPolygons: "Converted the mask to polygons.",
   coverageFrames_one: "{{count}} frame",
   coverageFrames_other: "{{count}} frames",
+  coverageJumpNext: "{{camera}}: go to the next start or end of annotation",
+  coverageJumpPrevious: "{{camera}}: go to the previous start or end of annotation",
   coverageLabel:
-    "{{camera}}: annotated frames in the whole recording. Click to go to the nearest one.",
+    "{{camera}}: annotated frames in the whole recording. Click to go to the nearest one; the ends of the bar lead to the first and the last.",
   creationTool: "Creation tool",
   currentFrame: "Current frame",
   currentMedia: "Current media",
@@ -92,11 +94,42 @@ export const segmentation = {
   deleteClassAllInstances: "Delete class and all instances",
   deleteClassHint:
     "This removes the class and retires all of its instances across all frames. Other classes remain unchanged.",
+  deleteFrames: "Delete frames…",
+  deleteFramesAfter: "Frames after",
+  deleteFramesAllCameras: "All cameras",
+  deleteFramesAnnotationCount_one: "{{count}} annotation",
+  deleteFramesAnnotationCount_other: "{{count}} annotations",
+  deleteFramesBefore: "Frames before",
+  deleteFramesCameraCount_one: "{{count}} camera",
+  deleteFramesCameraCount_other: "{{count}} cameras",
+  deleteFramesClosedCameras_one:
+    "{{count}} other camera is not open in an image panel, so it is not included.",
+  deleteFramesClosedCameras_other:
+    "{{count}} other cameras are not open in an image panel, so they are not included.",
+  deleteFramesCurrentCamera: "Current camera",
+  deleteFramesFrameCount_one: "{{count}} frame",
+  deleteFramesFrameCount_other: "{{count}} frames",
+  deleteFramesHint:
+    "Deletes the annotations of all instances on the current frame and the frames you choose. Nothing is saved until you submit; {{undo}} undoes it before that.",
+  deleteFramesRangeInvalid: "Enter a whole number of frames from 0 to {{max}}.",
+  deleteFramesReading: "Reading frames…",
+  deleteFramesScope: "Cameras",
+  deleteFramesSummaryAll:
+    "Will delete {{annotations}} on {{frames}} across {{cameras}} open in image panels, from the first to the last frame chosen on the current camera.",
+  deleteFramesSummaryCamera: "Will delete {{annotations}} on {{frames}} of the current camera.",
+  deleteFramesTimelinePending: "Waiting for the annotation timeline to load…",
+  deleteFramesTimelineUnavailable:
+    "Some annotations cannot be counted because the annotation timeline failed to load, so deleting several frames is off for now: {{error}}",
+  deleteFramesTitle: "Delete annotations on several frames",
   deleteInstanceAllFrames: "Delete instance in all frames…",
   deleteInstanceCurrentFrame: "Delete instance in current frame…",
   deleteNode: "Delete {{label}}",
   deletePolygon: "Delete polygon…",
   deleteSelectedAnnotations: "Delete selected annotations",
+  deletedFrameAnnotations_one:
+    "Deleted {{count}} annotation on this frame. Press {{undo}} to undo.",
+  deletedFrameAnnotations_other:
+    "Deleted {{count}} annotations on this frame. Press {{undo}} to undo.",
   deleteSelectionHint:
     "Selected polygons are deleted only in this frame. For classes and instances, choose the deletion scope. Empty classes remain available.",
   deleteUndoable: "Delete (Ctrl+Z undoes)",
@@ -194,6 +227,8 @@ export const segmentation = {
   errorPropagationEndEqualsSeed: "End time must differ from the seed frame",
   errorPropagationMaskSizeMismatch:
     "{{count}} propagated masks do not match the {{width}}×{{height}} source size of {{topic}}; those frames were left unchanged",
+  errorPropagationMultipleSourceFiles:
+    "This recording is made of several files, and this propagation range crosses from one file into another. Propagation cannot yet run across files. Shorten the range, propagate in the other direction, or start from a seed frame further from the file boundary, then try again.",
   errorPropagationRequestFailed:
     "Propagation request {{requestId}} failed: {{error}}. Partial results received so far stay staged locally and are not submitted; the controls are unlocked so you can review and submit or clear the staged changes.",
   errorQuickAnnotationFailed: "Quick annotation failed: {{error}}",
@@ -274,7 +309,7 @@ export const segmentation = {
   loadingAnnotations: "Loading annotations…",
   loadingCapabilities: "Loading the model's propagation capabilities…",
   lockHoldsStart:
-    "The view stays on the start frame and plays the result once done. Everything else is locked until you stop.",
+    "The view stays on the start frame; once done it plays the propagated range once and stops on its last frame. Everything else is locked until you stop.",
   lockPreparing: "Preparing the video and model. The first frame usually takes 10–20 seconds…",
   lockRunning_one: "Propagating live · {{count}} frame received",
   lockRunning_other: "Propagating live · {{count}} frames received",
@@ -317,6 +352,7 @@ export const segmentation = {
   opLabelCreateInstance: "Create instance",
   opLabelMoveInstance: "Move instance",
   opLabelDeleteInstance: "Delete instance",
+  opLabelDeleteFrameAnnotations: "Delete frame annotations",
   opLabelCreatePolygon: "Create polygon",
   opLabelQuickAnnotate: "Quick annotate",
   opLabelBrush: "Brush",
@@ -352,15 +388,24 @@ export const segmentation = {
   presenceAround: "Presence around current frame for {{name}}",
   presentCurrentFrame: "Present in current frame",
   propagate: "Propagate",
+  propagationAllDirectionsFailed:
+    "Propagation failed in both directions. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationBusy: "Propagating. Wait for it to finish or stop it.",
   propagationCancelled: "Stopped",
   propagationCompleted: "Completed",
   propagationDirection: "Propagation direction",
+  propagationDirectionFailed: "[{{direction}}, request {{requestId}}] {{reason}}",
+  propagationDirectionsFailed:
+    "Propagation failed in part. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationFailed: "Failed",
   propagationHint_one:
     "Propagates in the chosen direction for up to {{count}} second; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
   propagationHint_other:
     "Propagates in the chosen direction for up to {{count}} seconds; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
+  propagationHintFrames_one:
+    "Propagates in the chosen direction for up to {{count}} frame; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
+  propagationHintFrames_other:
+    "Propagates in the chosen direction for up to {{count}} frames; results appear frame by frame. Stop at any time from the bar at the top: frames received so far stay as drafts and are saved only when you submit.",
   propagationInstances: "Instances to propagate",
   propagationLock: "Live propagation lock",
   propagationModel: "Propagation model",
@@ -378,6 +423,19 @@ export const segmentation = {
   quickSam: "Quick (SAM)",
   quickSelectsNothing: "These points select nothing; the previous mask is kept.",
   range: "Range",
+  rangeCustom: "Custom",
+  rangeCustomHint: "Per direction, up to {{max}} {{unit}}",
+  rangeCustomUnit: "Range unit",
+  rangeCustomValue: "Custom range",
+  rangeFramesCapped:
+    "At about {{fps}} fps this is about {{estimate}} frames, over the limit of {{max}} frames per direction: each direction propagates only the {{max}} frames nearest the seed.",
+  rangeFramesEstimate_one: "At about {{fps}} fps: about {{count}} frame per direction",
+  rangeFramesEstimate_other: "At about {{fps}} fps: about {{count}} frames per direction",
+  rangeInvalidFrames: "Enter a whole number of frames greater than 0",
+  rangeInvalidSeconds: "Enter seconds greater than 0, with at most 3 decimals",
+  rangeTooLarge: "Too large: at most {{max}} {{unit}} per direction",
+  rangeUnitFrames: "frames",
+  rangeUnitSeconds: "seconds",
   rasterizeHint:
     "Rasterize the polygons into a mask to paint them. Only sub-pixel precision is lost.",
   readingFrames: "Reading the following frames…",
@@ -411,6 +469,8 @@ export const segmentation = {
   referenceUnsubmittedTitle: "The referenced target is not submitted yet",
   renameClass: "Rename class",
   renameInstance: "Rename instance",
+  resetView: "Reset view",
+  resetViewLockedLoading: "Available once the frame finishes loading",
   retryCapabilities: "Retry",
   retryFrameWindow: "Retry this annotation window",
   retryStop: "Retry stop",
@@ -462,6 +522,7 @@ export const segmentation = {
   shortcutColumnTitle: "Spatial annotation",
   shortcutDeleteVertex: "Delete a vertex",
   shortcutDeleteVertices: "Delete selected vertices",
+  shortcutDeleteSelection: "Delete the selected annotation on this frame (no vertex selected)",
   shortcutDrag: "drag",
   shortcutFit: "Fit to canvas",
   shortcutFitSelection: "Fit to selection",
