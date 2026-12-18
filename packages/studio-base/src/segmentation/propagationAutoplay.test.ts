@@ -188,6 +188,26 @@ describe("armPropagationAutoplay", () => {
     expect(session.getState().seek).toHaveBeenCalledWith(END);
   });
 
+  it("still pauses on the end after the panel providing the player closes", () => {
+    const { session, update, land, seek, pause, listeners } = setup();
+    armPropagationAutoplay(session, { startNs: START, endNs: END }).finish("completed");
+    land();
+    // The providing panel unmounts (another may stay mounted without providing them again).
+    session.setState({
+      seek: undefined,
+      play: undefined,
+      pause: undefined,
+      playback: undefined,
+      subscribePlayback: undefined,
+    });
+    expect(pause).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(1);
+    update({ clockNs: END + 30n });
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(seek.mock.calls.at(-1)).toEqual([END]);
+    expect(listeners.size).toBe(0);
+  });
+
   it("ends the previous replay when another starts", () => {
     const { session, update, play, pause, listeners } = setup();
     // The first replay is still waiting for its seek when a second propagation finishes.

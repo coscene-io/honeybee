@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import type { PlaybackSnapshot, SegmentationSession } from "./runtime";
+import type { PlaybackSnapshot, SegmentationSession, SegmentationSessionState } from "./runtime";
 
 /** A replay whose seek or start never shows up in the player stops (paused) after this long. */
 export const REPLAY_START_TIMEOUT_MS = 10_000;
@@ -67,6 +67,7 @@ export function armPropagationAutoplay(
           endNs: range.endNs,
           from: now,
           seeking,
+          player: { seek, play, pause, playback },
           subscribePlayback,
           startTimeoutMs: options.startTimeoutMs ?? REPLAY_START_TIMEOUT_MS,
         });
@@ -96,6 +97,7 @@ function replay(
     endNs,
     from,
     seeking,
+    player,
     subscribePlayback,
     startTimeoutMs,
   }: {
@@ -103,6 +105,8 @@ function replay(
     endNs: bigint;
     from: PlaybackSnapshot;
     seeking: boolean;
+    /** The player functions at the start, used while no panel provides them. */
+    player: Pick<SegmentationSessionState, "seek" | "play" | "pause" | "playback">;
     subscribePlayback: (listener: () => void) => () => void;
     startTimeoutMs: number;
   },
@@ -111,9 +115,13 @@ function replay(
   let phase: ReplayPhase = "seeking";
   let landedSeek: number | undefined;
   let ended = false;
-  // Read the latest functions: the panel that provides them can remount during the replay.
+  // Read the latest functions: the panel that provides them can remount during the replay. When
+  // it closes and no other panel provides them, the ones from the start still drive the shared
+  // player, so the replay keeps watching it and can still pause.
+  const latest = <K extends keyof typeof player>(name: K) =>
+    session.getState()[name] ?? player[name];
   const call = (name: "play" | "pause") => {
-    session.getState()[name]?.();
+    latest(name)?.();
   };
   const end = ({ pause }: { pause: boolean }) => {
     if (ended) {
@@ -144,7 +152,7 @@ function replay(
       return;
     }
     const state = session.getState();
-    const now = state.playback?.();
+    const now = latest("playback")?.();
     if (!now || !state.open || state.runtime !== runtime) {
       // The session or record went away: do not leave the replay running.
       stop();
@@ -170,7 +178,7 @@ function replay(
     if (reachedEnd) {
       // Also when the player stopped by itself there (the end of the recording).
       end({ pause: true });
-      state.seek?.(endNs);
+      latest("seek")?.(endNs);
       return;
     }
     if (now.lastSeekTime !== landedSeek) {
