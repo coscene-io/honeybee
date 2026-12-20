@@ -66,6 +66,7 @@ export function getSegmentationShortcuts(
           { labelKey: "shortcutToggleEditing", keys: ["Enter"] },
           { labelKey: "shortcutCancel", keys: ["Esc"] },
           { labelKey: "shortcutDeleteVertices", keys: ["Delete", "Backspace"] },
+          { labelKey: "shortcutDeleteSelection", keys: ["Delete", "Backspace"] },
           {
             labelKey: "shortcutDeleteVertex",
             keys: [`${mac ? "Option" : "Alt"} + ${words.click}`],
@@ -93,6 +94,13 @@ export function getSegmentationShortcuts(
       },
     ],
   };
+}
+
+/** The undo chord as this platform writes it, for hints such as "press ⌘+Z to undo". */
+export function undoShortcutLabel(
+  currentUserAgent: string = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): string {
+  return isMacUserAgent(currentUserAgent) ? "⌘+Z" : "Ctrl+Z";
 }
 
 export const SEGMENTATION_SHORTCUTS = getSegmentationShortcuts(

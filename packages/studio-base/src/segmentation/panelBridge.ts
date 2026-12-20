@@ -19,6 +19,14 @@ export function createSegmentationPanelBridge(
 ): SegmentationPanelBridge {
   let current: SegmentationRendererSources | undefined;
   const frameListeners = new Set<() => void>();
+  // Overlays covering the panel now; a remount may cover before the previous one uncovers.
+  let covering = 0;
+  const coverListeners = new Set<() => void>();
+  const coverChanged = () => {
+    for (const listener of [...coverListeners]) {
+      listener();
+    }
+  };
   return {
     ...shared,
     createMaskLayer: ({ maxTextureSize, onChange, subscribeContextRestored }) =>
@@ -44,6 +52,30 @@ export function createSegmentationPanelBridge(
       for (const listener of [...frameListeners]) {
         listener();
       }
+    },
+    coverPanel() {
+      covering++;
+      if (covering === 1) {
+        coverChanged();
+      }
+      let covered = true;
+      return () => {
+        if (!covered) {
+          return;
+        }
+        covered = false;
+        covering--;
+        if (covering === 0) {
+          coverChanged();
+        }
+      };
+    },
+    overlayCovers: () => covering > 0,
+    subscribeOverlayCovers(listener) {
+      coverListeners.add(listener);
+      return () => {
+        coverListeners.delete(listener);
+      };
     },
   };
 }

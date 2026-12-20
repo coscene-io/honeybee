@@ -12,6 +12,7 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { createMuiTheme } from "@foxglove/theme";
 
 import { SegmentationPropagateButton } from "../components/SegmentationPropagateButton";
+import { SegmentationError } from "../errors";
 import { frameInstanceKey, propagationTargets } from "../service";
 import { render, testHost, installSegmentationTestHost } from "../testing/host";
 import { createMockSegmentationRuntime } from "../testing/mockRuntime";
@@ -64,14 +65,27 @@ async function setup() {
   act(() => {
     runtime.store.getState().setCurrentFrame(SEED_FRAME);
   });
-  // The player the session drives: a seek moves its clock and counts as a seek.
-  const player = {
-    clockNs: BigInt(
-      runtime.store.getState().document!.frames.find((f) => f.id === SEED_FRAME)!.logTimeNs,
-    ),
-    lastSeekTime: 1,
-    isPlaying: false,
-  };
+  // The player the session drives: a seek moves its clock and counts as a seek, and every
+  // change is reported to the session's playback subscribers.
+  const listeners = new Set<() => void>();
+  const player = new Proxy(
+    {
+      clockNs: BigInt(
+        runtime.store.getState().document!.frames.find((f) => f.id === SEED_FRAME)!.logTimeNs,
+      ),
+      lastSeekTime: 1,
+      isPlaying: false,
+    },
+    {
+      set(target, key, value) {
+        Reflect.set(target, key, value);
+        for (const listener of [...listeners]) {
+          listener();
+        }
+        return true;
+      },
+    },
+  );
   const seek = jest.fn((logTimeNs: bigint) => {
     player.clockNs = logTimeNs;
     player.lastSeekTime++;
@@ -79,10 +93,18 @@ async function setup() {
   const play = jest.fn(() => {
     player.isPlaying = true;
   });
+  const pause = jest.fn(() => {
+    player.isPlaying = false;
+  });
   testHost().session.setState({
     seek,
     play,
+    pause,
     playback: () => ({ ...player }),
+    subscribePlayback: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     runtime,
     open: true,
     panelId: "canvas-a",
@@ -98,7 +120,7 @@ async function setup() {
   const propagate = jest.spyOn(runtime.service, "propagate");
   fireEvent.click(screen.getByRole("button", { name: "Propagate" }));
   fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
-  return { runtime, propagate, original, player, seek, play };
+  return { runtime, propagate, original, player, seek, play, pause };
 }
 
 async function start(runtime: Awaited<ReturnType<typeof setup>>["runtime"]) {
@@ -229,19 +251,114 @@ describe("propagation direction", () => {
     BigInt(runtime.store.getState().document!.frames.find((f) => f.id === frameId)!.logTimeNs);
 
   it.each([
-    ["Forward", SEED_FRAME],
-    ["Backward", "frame-15"],
-    ["Both ways", "frame-15"],
-  ] as const)("plays a completed %s run once from its earliest frame", async (direction, from) => {
-    const { runtime, seek, play, propagate } = await setup();
-    fireEvent.click(screen.getByRole("radio", { name: direction }));
+    ["Forward", SEED_FRAME, "frame-25"],
+    ["Backward", "frame-15", SEED_FRAME],
+    ["Both ways", "frame-15", "frame-25"],
+  ] as const)(
+    "plays a completed %s run once over its range and stops on its last frame",
+    async (direction, from, to) => {
+      const { runtime, seek, play, pause, propagate, player } = await setup();
+      fireEvent.click(screen.getByRole("radio", { name: direction }));
+      await start(runtime);
+      await waitFor(() => {
+        expect(play).toHaveBeenCalledTimes(1);
+      });
+      expect(propagate).toHaveBeenCalledTimes(direction === "Both ways" ? 2 : 1);
+      if (from === SEED_FRAME) {
+        // Already on the start: the player would ignore the seek.
+        expect(seek).not.toHaveBeenCalled();
+      } else {
+        expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
+        expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+      }
+      // Short of the end the replay keeps playing.
+      player.clockNs = logTimeOf(runtime, to) - 1n;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      expect(pause).not.toHaveBeenCalled();
+      // A tick past the last frame: pause, and land exactly on it.
+      player.clockNs = logTimeOf(runtime, to) + 20_000_000n;
+      await waitFor(() => {
+        expect(pause).toHaveBeenCalledTimes(1);
+      });
+      expect(player.isPlaying).toBe(false);
+      expect(seek.mock.calls.at(-1)).toEqual([logTimeOf(runtime, to)]);
+      expect(pause.mock.invocationCallOrder[0]).toBeLessThan(seek.mock.invocationCallOrder.at(-1)!);
+    },
+  );
+
+  it.each(["seek", "pause"] as const)(
+    "leaves the player to the user after a %s during the replay",
+    async (action) => {
+      const { runtime, seek, play, pause, player } = await setup();
+      await start(runtime);
+      await waitFor(() => {
+        expect(play).toHaveBeenCalledTimes(1);
+      });
+      // Let the replay see the player playing before the user acts.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      if (action === "seek") {
+        player.lastSeekTime++;
+      } else {
+        player.isPlaying = false;
+      }
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      player.clockNs = logTimeOf(runtime, "frame-25") + 20_000_000n;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      expect(pause).not.toHaveBeenCalled();
+      expect(seek).not.toHaveBeenCalled();
+    },
+  );
+
+  it("plays only once its own seek has landed, then stops at the end", async () => {
+    const { runtime, seek, play, pause, player } = await setup();
+    // The real player reports a seek only once it has read the new position.
+    let land: (() => void) | undefined;
+    seek.mockImplementation((logTimeNs: bigint) => {
+      land = () => {
+        player.clockNs = logTimeNs;
+        player.lastSeekTime++;
+      };
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Backward" }));
     await start(runtime);
     await waitFor(() => {
-      expect(play).toHaveBeenCalledTimes(1);
+      expect(seek).toHaveBeenCalledTimes(1);
     });
-    expect(propagate).toHaveBeenCalledTimes(direction === "Both ways" ? 2 : 1);
-    expect(seek.mock.calls).toEqual([[logTimeOf(runtime, from)]]);
-    expect(seek.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0]!);
+    expect(play).not.toHaveBeenCalled();
+    act(() => {
+      land!();
+    });
+    expect(play).toHaveBeenCalledTimes(1);
+    act(() => {
+      player.clockNs = seedNs(runtime) + 20_000_000n;
+    });
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(seek.mock.calls.at(-1)).toEqual([seedNs(runtime)]);
+  });
+
+  it("only shows the start of the result when the player cannot pause", async () => {
+    const { runtime, seek, play } = await setup();
+    act(() => {
+      testHost().session.setState({ pause: undefined });
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Backward" }));
+    await start(runtime);
+    await waitFor(() => {
+      expect(seek).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(seek.mock.calls).toEqual([[logTimeOf(runtime, "frame-15")]]);
+    expect(play).not.toHaveBeenCalled();
   });
 
   it.each(["seek", "play"] as const)(
@@ -289,6 +406,205 @@ describe("propagation direction", () => {
     expect(seek).not.toHaveBeenCalled();
     expect(play).not.toHaveBeenCalled();
   });
+
+  /** Picks the custom range and types it in the given unit. */
+  function customRange(value: string, unit: "Seconds" | "Frames" = "Seconds") {
+    fireEvent.click(screen.getByRole("radio", { name: "Custom" }));
+    if (unit === "Frames") {
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Range unit" }));
+      fireEvent.click(screen.getByRole("option", { name: "frames" }));
+    }
+    fireEvent.change(screen.getByRole("textbox", { name: "Custom range" }), {
+      target: { value },
+    });
+  }
+
+  it.each([
+    ["Forward", "3", "Frames", "frame-23"],
+    ["Backward", "3", "Frames", "frame-17"],
+    ["Forward", "0.4", "Seconds", "frame-22"],
+    ["Backward", "0.4", "Seconds", "frame-18"],
+  ] as const)("propagates %s over a custom range of %s %s", async (direction, value, unit, end) => {
+    const { runtime, propagate } = await setup();
+    fireEvent.click(screen.getByRole("radio", { name: direction }));
+    customRange(value, unit);
+    await start(runtime);
+    expect(propagate).toHaveBeenCalledTimes(1);
+    expect(BigInt(propagate.mock.calls[0]![0].endTimeNs)).toBe(logTimeOf(runtime, end));
+  });
+
+  it("runs each side of a both-ways custom frame range over that many frames", async () => {
+    const { runtime, propagate } = await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    customRange("2", "Frames");
+    await start(runtime);
+    await waitFor(() => {
+      expect(propagate).toHaveBeenCalledTimes(2);
+    });
+    expect(propagate.mock.calls.map((call) => BigInt(call[0].endTimeNs))).toEqual([
+      logTimeOf(runtime, "frame-22"),
+      logTimeOf(runtime, "frame-18"),
+    ]);
+  });
+
+  it.each([
+    ["abc", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
+    ["0", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
+    ["1.2345", "Seconds", "Enter seconds greater than 0, with at most 3 decimals"],
+    ["61", "Seconds", "Too large: at most 60 seconds per direction"],
+    ["1.5", "Frames", "Enter a whole number of frames greater than 0"],
+    ["1801", "Frames", "Too large: at most 1800 frames per direction"],
+  ] as const)("rejects a custom range of %s %s", async (value, unit, message) => {
+    await setup();
+    customRange(value, unit);
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+  });
+
+  it("shows how many frames a range of seconds covers, and the cap on a fast camera", async () => {
+    const { runtime } = await setup();
+    // The mock camera runs at 5 fps; the setup picked 1 s.
+    expect(screen.getByText("At about 5 fps: about 5 frames per direction")).toBeTruthy();
+    act(() => {
+      const document = runtime.store.getState().document!;
+      runtime.store.setState({
+        document: { ...document, videos: document.videos.map((video) => ({ ...video, fps: 120 })) },
+      });
+    });
+    customRange("20");
+    expect(
+      screen.getByText(
+        "At about 120 fps this is about 2400 frames, over the limit of 1800 frames per direction: each direction propagates only the 1800 frames nearest the seed.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("starts a unit change from that unit's default instead of reusing the number", async () => {
+    await setup();
+    customRange("7");
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Range unit" }));
+    fireEvent.click(screen.getByRole("option", { name: "frames" }));
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Custom range" }).value).toBe(
+      "300",
+    );
+  });
+
+  it("runs backward after a failed forward side and keeps both outcomes", async () => {
+    const { runtime, propagate, original, play } = await setup();
+    propagate.mockImplementation(async function* (request, signal) {
+      if (BigInt(request.endTimeNs) > seedNs(runtime)) {
+        throw new SegmentationError("errorPropagationMultipleSourceFiles");
+      }
+      yield* original(request, signal);
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    await waitFor(() => {
+      expect(propagate).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(runtime.store.getState().propagation.status).toBe("completed");
+    });
+    // The backward side landed on frame-19 … frame-15.
+    const written = runtime.store
+      .getState()
+      .stagedOperations.filter((op) => op.labelKey === "opLabelPropagateFrame")
+      .flatMap((op) => Object.keys(op.patch.annotations ?? {}));
+    expect(new Set(written)).toEqual(
+      new Set(
+        [19, 18, 17, 16, 15].flatMap((index) =>
+          ["instance-1", "instance-2"].map((id) => frameInstanceKey(`frame-${index}`, id)),
+        ),
+      ),
+    );
+    // The forward failure is still reported, in words the user can act on.
+    await waitFor(() => {
+      expect(runtime.store.getState().error).toMatch(
+        /^Propagation failed in part\. \[Forward, request [\w-]+\] This recording is made of several files/,
+      );
+    });
+    // A partial result is not replayed.
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("names each failed direction once and explains the received frames once", async () => {
+    const { runtime, propagate } = await setup();
+    propagate.mockImplementation(async function* (request) {
+      yield* [];
+      throw new SegmentationError(
+        BigInt(request.endTimeNs) > seedNs(runtime)
+          ? "errorPropagationMultipleSourceFiles"
+          : "errorPropagationEndEqualsSeed",
+      );
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    await waitFor(() => {
+      expect(propagate).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(runtime.store.getState().error).toContain("[Backward, request");
+    });
+    const error = runtime.store.getState().error!;
+    // Both failed: not "in part". Each direction names its own request, for tracing it.
+    expect(error).toMatch(/^Propagation failed in both directions\. /);
+    const requestIds = [...error.matchAll(/request ([\w-]+)\]/g)].map((match) => match[1]);
+    expect(requestIds).toHaveLength(2);
+    expect(new Set(requestIds).size).toBe(2);
+    expect(error).toMatch(/\[Forward, request [\w-]+\] This recording is made of several files/);
+    expect(error).toMatch(/\[Backward, request [\w-]+\] End time must differ from the seed frame/);
+    expect(error.split("Frames received so far stay as local drafts")).toHaveLength(2);
+  });
+
+  it.each([
+    ["acknowledged at once", {}, "cancelled"],
+    ["acknowledged late", { cancelDelayMs: 300 }, "cancelled"],
+    ["not acknowledged", { failCancelNext: true }, "stopping"],
+  ] as const)(
+    "does not run backward after the user stopped forward, the stop %s",
+    async (_case, controls, settled) => {
+      const { runtime, propagate, original } = await setup();
+      setMockControls(runtime.service, controls);
+      const startPropagation = jest.spyOn(runtime.store.getState(), "startPropagation");
+      propagate.mockImplementation(async function* (request, signal) {
+        runtime.store.getState().stopPropagation();
+        yield* original(request, signal);
+      });
+      fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+          "disabled",
+          false,
+        );
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+      await waitFor(() => {
+        expect(runtime.store.getState().propagation.status).toBe(settled);
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      });
+      // Not even tried: while the stop is pending the store would refuse it with an error.
+      expect(startPropagation).toHaveBeenCalledTimes(1);
+      expect(propagate).toHaveBeenCalledTimes(1);
+      expect(runtime.store.getState().propagation.status).toBe(settled);
+    },
+  );
 
   it("both directions run forward, then backward", async () => {
     const { runtime, propagate } = await setup();

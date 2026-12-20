@@ -145,6 +145,7 @@ export function testSources({
     cachedFrames: () => [],
     viewControls: {
       reset: () => {},
+      hasModifiedView: () => false,
       zoom: () => {},
       panBy: () => {},
       wheel: () => {},

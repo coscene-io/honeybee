@@ -409,6 +409,9 @@ describe("<PlaybackControls />", () => {
           shiftKey: true,
         }),
       );
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Home", key: "Home" }),
+      );
     });
 
     expect(seek).not.toHaveBeenCalled();
@@ -719,6 +722,19 @@ describe("<RealtimeVizPlaybackControls />", () => {
       );
       return { seek, playUntil };
     }
+    const pressHome = (target: EventTarget, modifiers: Partial<KeyboardEventInit> = {}) => {
+      act(() => {
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            bubbles: true,
+            cancelable: true,
+            code: "Home",
+            key: "Home",
+            ...modifiers,
+          }),
+        );
+      });
+    };
     const press = (key: "ArrowLeft" | "ArrowRight", modifiers: Partial<KeyboardEventInit> = {}) => {
       act(() => {
         document.dispatchEvent(
@@ -738,6 +754,55 @@ describe("<RealtimeVizPlaybackControls />", () => {
       press("ArrowLeft");
       expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 900_000_000 });
       expect(seek).toHaveBeenCalledTimes(1);
+    });
+
+    it("jumps to the recording start with the button and the Home key", () => {
+      const { seek } = renderStepControls();
+      fireEvent.click(screen.getByRole("button", { name: "Jump to start" }));
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
+      seek.mockClear();
+      pressHome(document);
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
+    });
+
+    it("still jumps to the start on Home inside a tree, which has no Home of its own", () => {
+      const { seek } = renderStepControls();
+      const tree = document.createElement("div");
+      tree.setAttribute("role", "tree");
+      const item = document.createElement("button");
+      tree.appendChild(item);
+      document.body.appendChild(tree);
+      pressHome(item);
+      tree.remove();
+      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 0 });
+    });
+
+    it("leaves Home to modifiers, menus, lists, dialogs and handlers that took it", () => {
+      const { seek } = renderStepControls();
+      for (const modifiers of [
+        { ctrlKey: true },
+        { metaKey: true },
+        { altKey: true },
+        { shiftKey: true },
+      ]) {
+        pressHome(document, modifiers);
+      }
+      for (const role of ["menu", "listbox", "tablist", "grid", "dialog"]) {
+        const owner = document.createElement("div");
+        owner.setAttribute("role", role);
+        const item = document.createElement("button");
+        owner.appendChild(item);
+        document.body.appendChild(owner);
+        pressHome(item);
+        owner.remove();
+      }
+      const prevent = (event: Event) => {
+        event.preventDefault();
+      };
+      document.body.addEventListener("keydown", prevent);
+      pressHome(document.body);
+      document.body.removeEventListener("keydown", prevent);
+      expect(seek).not.toHaveBeenCalled();
     });
 
     it("ignores a deferred frame-step seek after the user seeks elsewhere", () => {

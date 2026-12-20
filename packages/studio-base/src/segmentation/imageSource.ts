@@ -45,6 +45,8 @@ export type SegmentationImageSource = () => SegmentationImage | undefined;
  */
 export type SegmentationViewControls = {
   reset: () => void;
+  /** True once the user zoomed or panned away from the fitted view. */
+  hasModifiedView: () => boolean;
   zoom: (ratio: number, clientX: number, clientY: number) => void;
   panBy: (dx: number, dy: number) => void;
   /** Hands the renderer a wheel gesture made on the canvas laid over it. */
@@ -228,4 +230,14 @@ export type SegmentationPanelBridge = {
   subscribeFrames: (listener: () => void) => () => void;
   /** Renderer side: a frame was drawn. */
   notifyFrame: () => void;
+  /**
+   * Editor side: the annotation overlay now covers this panel; call the returned function when it
+   * stops. While it covers, the panel's own floating view buttons sit under it and cannot be
+   * clicked, so the overlay draws them itself.
+   */
+  coverPanel: () => () => void;
+  /** Renderer side: whether the annotation overlay covers this panel now. */
+  overlayCovers: () => boolean;
+  /** Renderer side: calls `listener` when `overlayCovers()` changes. */
+  subscribeOverlayCovers: (listener: () => void) => () => void;
 };

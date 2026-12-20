@@ -37,6 +37,7 @@ import { useSegmentationHost } from "../segmentationHostContext";
 import { submissionProgress } from "../submissionQueue";
 import type { SegmentationStore, SubmissionBatch } from "../types";
 import { OperationList, OperationScope } from "./OperationScope";
+import { QUEUE_PANEL_WIDTH } from "./floatingLayout";
 
 const statusKeys = {
   queued: "batchQueued",
@@ -82,7 +83,7 @@ const useStyles = makeStyles()((theme) => ({
     position: "absolute",
     inset: "0 0 0 auto",
     zIndex: 12,
-    width: "min(340px, 100%)",
+    width: `min(${QUEUE_PANEL_WIDTH}px, 100%)`,
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",
