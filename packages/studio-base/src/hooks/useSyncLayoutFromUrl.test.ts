@@ -239,8 +239,12 @@ describe("useSyncLayoutFromUrl", () => {
       .mocked(layoutManager.getLayout)
       .mockRejectedValueOnce(new Error("blocked"))
       .mockResolvedValueOnce(linked);
-    renderHook(() => useSyncLayoutFromUrl({ layoutId: linked.id }));
-    await waitFor(() => expect(setSelectedLayoutId).toHaveBeenCalledWith(linked.id));
+    renderHook(() => {
+      useSyncLayoutFromUrl({ layoutId: linked.id });
+    });
+    await waitFor(() => {
+      expect(setSelectedLayoutId).toHaveBeenCalledWith(linked.id);
+    });
     expect(layoutManager.getLayout).toHaveBeenCalledTimes(2);
     expect(layoutManager.getHistory).not.toHaveBeenCalled();
     expect(openLayoutDrawer).not.toHaveBeenCalled();
@@ -248,8 +252,12 @@ describe("useSyncLayoutFromUrl", () => {
 
   it("offers manual selection instead of silently replacing an unreadable URL layout", async () => {
     jest.mocked(layoutManager.getLayout).mockRejectedValue(new Error("blocked"));
-    renderHook(() => useSyncLayoutFromUrl({ layoutId: "users/u/layouts/linked" as LayoutID }));
-    await waitFor(() => expect(openLayoutDrawer).toHaveBeenCalledTimes(1));
+    renderHook(() => {
+      useSyncLayoutFromUrl({ layoutId: "users/u/layouts/linked" as LayoutID });
+    });
+    await waitFor(() => {
+      expect(openLayoutDrawer).toHaveBeenCalledTimes(1);
+    });
     expect(layoutManager.getLayout).toHaveBeenCalledTimes(2);
     expect(layoutManager.getHistory).not.toHaveBeenCalled();
     expect(mockEnqueueSnackbar).toHaveBeenCalledWith(expect.any(String), { variant: "error" });
@@ -266,12 +274,14 @@ describe("useSyncLayoutFromUrl", () => {
       loadLayout: jest.fn().mockResolvedValue(layout("example").baseline.data),
     };
     jest.mocked(layoutManager.getHistory).mockRejectedValue(new Error("blocked"));
-    renderHook(() => useSyncLayoutFromUrl(undefined));
-    await waitFor(() =>
+    renderHook(() => {
+      useSyncLayoutFromUrl(undefined);
+    });
+    await waitFor(() => {
       expect(currentLayoutActions.setCurrentLayout).toHaveBeenCalledWith(
         expect.objectContaining({ id: descriptor.id }),
-      ),
-    );
+      );
+    });
     expect(openLayoutDrawer).not.toHaveBeenCalled();
     expect(console.warn).toHaveBeenCalled();
     jest.mocked(console.warn).mockClear();
@@ -283,9 +293,9 @@ describe("useSyncLayoutFromUrl", () => {
       fail = reject;
     });
     jest.mocked(layoutManager.getLayout).mockReturnValue(pending);
-    const { unmount } = renderHook(() =>
-      useSyncLayoutFromUrl({ layoutId: "users/u/layouts/linked" as LayoutID }),
-    );
+    const { unmount } = renderHook(() => {
+      useSyncLayoutFromUrl({ layoutId: "users/u/layouts/linked" as LayoutID });
+    });
     unmount();
     await act(async () => {
       fail(new Error("blocked"));
