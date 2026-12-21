@@ -55,7 +55,7 @@ export default class FetchReader extends EventEmitter<EventTypes> {
       data = await this.#response;
     } catch (err) {
       this.#controller.abort();
-      this.emit("error", new Error(`GET failed: ${err}`));
+      this.emit("error", err instanceof Error ? err : new Error(`GET failed: ${err}`));
       return undefined;
     }
     if (!data.ok) {

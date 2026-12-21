@@ -14,7 +14,11 @@
 //   found at http://www.apache.org/licenses/LICENSE-2.0
 //   You may not use this file except in compliance with the License.
 
-import { FileReader, FileStream } from "@foxglove/studio-base/util/CachedFilelike";
+import {
+  FileReader,
+  FileStream,
+  InvalidRangeResponseError,
+} from "@foxglove/studio-base/util/CachedFilelike";
 import FetchReader from "@foxglove/studio-base/util/FetchReader";
 import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 
@@ -176,13 +180,13 @@ export default class BrowserHttpReader implements FileReader {
     const reader = new FetchReader(this.#url, { headers }, (response) => {
       // Never interpret the beginning of a full body as bytes from a later offset.
       if (offset > 0 && response.status !== 206) {
-        throw new Error(`Server ignored byte range starting at ${offset}`);
+        throw new InvalidRangeResponseError(`Server ignored byte range starting at ${offset}`);
       }
       const range = response.headers.get("content-range");
       if (response.status === 206 && range != undefined) {
         const start = /^bytes\s+(\d+)-\d+\/(?:\d+|\*)$/i.exec(range.trim())?.[1];
         if (start == undefined || Number(start) !== offset) {
-          throw new Error(`Unexpected Content-Range for offset ${offset}`);
+          throw new InvalidRangeResponseError(`Unexpected Content-Range for offset ${offset}`);
         }
       }
     });

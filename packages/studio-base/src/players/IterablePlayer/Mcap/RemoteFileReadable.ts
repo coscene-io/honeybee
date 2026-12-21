@@ -13,7 +13,9 @@ import { FileReader } from "@foxglove/studio-base/util/CachedFilelike";
 import type { McapIndexedReadOptions } from "./McapIndexedIterableSource";
 
 const MAX_CACHE_ENTRIES = 2048;
-const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
+// Preserve the former per-read limit even when the cache is disabled or tuned separately.
+const MAX_RANGE_BYTES = 200 * 1024 * 1024;
+const DEFAULT_CACHE_SIZE_IN_BYTES = MAX_RANGE_BYTES;
 const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
 
 export class RemoteRangeReadError extends Error {}
@@ -101,6 +103,11 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
     if (offset + size > BigInt(fileSize)) {
       throw new Error(
         `Read past end of remote MCAP file: offset ${offset}, size ${size}, fileSize ${fileSize}`,
+      );
+    }
+    if (size > MAX_RANGE_BYTES) {
+      throw new RemoteRangeReadError(
+        `Remote MCAP range of ${size} bytes exceeds ${MAX_RANGE_BYTES}`,
       );
     }
     if (size === 0n) {

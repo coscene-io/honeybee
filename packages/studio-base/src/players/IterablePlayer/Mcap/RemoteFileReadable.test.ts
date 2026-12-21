@@ -7,7 +7,7 @@
 
 import { FileReader, FileStream } from "@foxglove/studio-base/util/CachedFilelike";
 
-import { RemoteFileReadable } from "./RemoteFileReadable";
+import { RemoteFileReadable, RemoteRangeReadError } from "./RemoteFileReadable";
 
 type ControlledStream = {
   stream: FileStream;
@@ -283,6 +283,15 @@ describe("RemoteFileReadable", () => {
     const fileReader = new MockFileReader(100, { emitEnd: false });
     const readable = new RemoteFileReadable("https://example.com/file.mcap", { fileReader });
     await expect(readable.read(4n, 4n)).resolves.toEqual(Uint8Array.of(4, 5, 6, 7));
+  });
+
+  it("rejects oversized chunk declarations before allocating or fetching the range", async () => {
+    const fileReader = new MockFileReader(1024 * 1024 * 1024);
+    const readable = new RemoteFileReadable("https://example.com/file.mcap", { fileReader });
+    await expect(readable.read(0n, 200n * 1024n * 1024n + 1n)).rejects.toBeInstanceOf(
+      RemoteRangeReadError,
+    );
+    expect(fileReader.requests).toEqual([]);
   });
 
   it("handles 0-byte files and 0-length reads without fetching", async () => {

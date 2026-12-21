@@ -6,6 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import BrowserHttpReader from "./BrowserHttpReader";
+import CachedFilelike, { InvalidRangeResponseError } from "./CachedFilelike";
 
 function createResponse(
   body: Uint8Array | undefined,
@@ -301,6 +302,35 @@ describe("BrowserHttpReader", () => {
       });
       await expect(result).rejects.toThrow(/range/i);
     });
+
+    it.each([200, 206])(
+      "stops remote BAG reconnects on a wrong offset (HTTP %i)",
+      async (status) => {
+        const reconnect = jest.fn();
+        const fetchMock = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+          if (getRangeHeader(init) === "bytes=0-0") {
+            return createResponse(Uint8Array.of(1), {
+              status: 206,
+              headers: { "content-range": "bytes 0-0/500" },
+            }).response;
+          }
+          return createResponse(Uint8Array.of(1, 2), {
+            status,
+            headers: { "content-range": "bytes 0-1/500" },
+          }).response;
+        });
+        globalThis.fetch = fetchMock;
+        const file = new CachedFilelike({
+          fileReader: new BrowserHttpReader("https://example.com/remote.bag"),
+          keepReconnectingCallback: reconnect,
+        });
+        await file.open();
+        await expect(file.read(100, 2)).rejects.toBeInstanceOf(InvalidRangeResponseError);
+        await expect(file.read(200, 2)).rejects.toBeInstanceOf(InvalidRangeResponseError);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(reconnect).not.toHaveBeenCalled();
+      },
+    );
 
     it("requests the exact inclusive byte range and streams the bytes", async () => {
       const payload = Uint8Array.of(10, 11, 12, 13, 14);
