@@ -581,7 +581,11 @@ export class IterablePlayer implements Player {
     }
 
     // We are already at this time, no need to reset seeking
-    if (this.#currentTime && compare(this.#currentTime, targetTime) === 0) {
+    if (
+      this.#currentTime &&
+      compare(this.#currentTime, targetTime) === 0 &&
+      !this.#problemManager.hasProblem("seek-snapshot-timeout")
+    ) {
       log.debug(`Ignoring seek, already at this time`);
       return;
     }
@@ -1207,9 +1211,9 @@ export class IterablePlayer implements Player {
     try {
       this.#abort = new AbortController();
       const abortSignal = this.#abort.signal;
-      const readSnapshot = async (signal: AbortSignal) =>
+      const readSnapshot = async (signal: AbortSignal, topics = this.#allTopics) =>
         await this.#bufferedSource.getBackfillMessages({
-          topics: this.#allTopics,
+          topics,
           time: targetTime,
           abortSignal: signal,
         });
@@ -1229,7 +1233,7 @@ export class IterablePlayer implements Player {
       if (snapshotTimedOut) {
         this.#problemManager.addProblem("seek-snapshot-timeout", {
           severity: "warn",
-          message: "Seek snapshot timed out. Some topics may be missing until playback resumes.",
+          message: "Seek snapshot timed out. Seek again to retry missing topics.",
         });
       } else {
         this.#problemManager.removeProblem("seek-snapshot-timeout");
@@ -1264,7 +1268,29 @@ export class IterablePlayer implements Player {
       // Give cold lookbacks first access to the source, but never block forward
       // prefetch for longer than one attempt, even across consecutive windows.
       const isPaused = () => !this.#isPlaying;
-      if (isPaused() && this.#syncBridge?.isActive() === true) {
+      // A forward iterator cannot recover one-off messages before the seek. Retry only
+      // unmanaged topics while video lookback runs, before any newer messages can arrive.
+      const missing = snapshotTimedOut ? new Map(this.#allTopics) : undefined;
+      if (missing) {
+        for (const topic of this.#syncBridge?.getManagedVideoTopics() ?? []) {
+          missing.delete(topic);
+        }
+      }
+      if (missing && missing.size > 0) {
+        const recovered = await readWithSeekTimeout(
+          async (signal) => await readSnapshot(signal, missing),
+          abortSignal,
+          LOOKBACK_RANGE_READ_TIMEOUT_MS,
+        ).catch((error: unknown) => {
+          log.warn(`Seek snapshot retry failed: ${String(error)}`);
+          return undefined;
+        });
+        if (!seekAborted() && Array.isArray(recovered)) {
+          this.#messages = recovered;
+          this.#problemManager.removeProblem("seek-snapshot-timeout");
+          this.#queueEmitState();
+        }
+      } else if (isPaused() && this.#syncBridge?.isActive() === true) {
         await Promise.resolve();
         await Promise.resolve();
         if (this.#activeCoalescedRangeCount > 0 && isPaused() && !seekAborted()) {

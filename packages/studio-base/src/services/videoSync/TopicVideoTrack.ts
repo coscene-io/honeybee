@@ -3171,9 +3171,7 @@ export class TopicVideoTrack {
           return undefined;
         }
         if (slice == undefined) {
-          if (requestedStart === knownKeyframe) {
-            continue;
-          }
+          // This range exhausted the retry budget. A wider window would repeat the stalled read.
           return undefined;
         }
         if (this.session == undefined && this.diagnostics != undefined) {
