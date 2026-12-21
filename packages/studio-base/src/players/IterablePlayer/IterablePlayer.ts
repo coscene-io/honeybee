@@ -1296,8 +1296,9 @@ export class IterablePlayer implements Player {
         if (!seekAborted() && Array.isArray(recovered)) {
           // A complete forward read would deliver the same static messages a second time.
           needsCompleteState = false;
+          // Video lookback updates the renderer, not ordinary subscribers to the same topic.
+          // Keep same-time seek retry available until a full snapshot succeeds.
           this.#messages = recovered;
-          this.#problemManager.removeProblem("seek-snapshot-timeout");
           this.#queueEmitState();
         }
       } else if (isPaused() && this.#syncBridge?.isActive() === true) {

@@ -906,7 +906,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
 
       it("recovers a static topic sent only before the seek if the full snapshot stalls", async () => {
         const buffered = jest.spyOn(BufferedIterableSource.prototype, "getBackfillMessages");
-        const { delivered, snapshots, forward, draws, stalled, close } = startColdSeek(
+        const { player, delivered, snapshots, forward, draws, stalled, close } = startColdSeek(
           "snapshot",
           true,
         );
@@ -923,6 +923,12 @@ describe("Track 2 100x Video Sync Redesign", () => {
           stalled.resolve();
           await jest.advanceTimersByTimeAsync(100);
           expect(delivered).toEqual(["/map"]);
+
+          // A raw subscriber to a video topic still needs the actual message.
+          player.seekPlayback(fromSec(60));
+          await jest.advanceTimersByTimeAsync(200);
+          expect(snapshots).toHaveLength(3);
+          expect(delivered).toEqual(["/map", ...topics]);
         } finally {
           await close();
         }
