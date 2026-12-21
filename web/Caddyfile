@@ -5,6 +5,19 @@
 }
 
 :8080 {
-  file_server
-  try_files {path} /index.html
+  route {
+    # Honeybee receives the root path after the ingress rewrites its prefix.
+    try_files {path} /index.html
+    header Cache-Control "no-cache"
+
+    @hashedAssets path_regexp ^/(?:.+[./-])?[0-9a-f]{12,}\.(?:js|mjs|css|wasm|ttf|glb|bin|png|jpe?g|gif|woff2?|js\.map|css\.map)$
+    header @hashedAssets Cache-Control "public, max-age=31536000, immutable"
+    header @hashedAssets ?Vary Accept-Encoding
+    # Caddy 2.5 uses the same strong ETag for identity and precompressed variants.
+    header @hashedAssets -ETag
+    file_server @hashedAssets {
+      precompressed br gzip
+    }
+    file_server
+  }
 }

@@ -16,6 +16,7 @@ COPY . ./
 RUN yarn install --immutable
 
 RUN yarn run web:build:prod
+RUN node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON web/precompressAssets.ts /src/web/.webpack
 
 # Release stage
 FROM caddy:2.5.2-alpine
