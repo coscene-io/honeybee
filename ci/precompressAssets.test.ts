@@ -13,7 +13,6 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import {
-  COMPRESSIBLE_EXTENSIONS,
   DEFAULT_BROTLI_QUALITY,
   DEFAULT_GZIP_LEVEL,
   DEFAULT_MIN_BYTES,
@@ -41,7 +40,7 @@ describe("precompressAssets", () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
-  it("creates valid .br and .gz sidecars for JS, CSS, WASM, SVG, JSON, HTML, and source maps", async () => {
+  it("precompresses hashed bundles and skips mutable files outside the Caddy route", async () => {
     const jsPayload = Buffer.from(
       `export const message = ${JSON.stringify("coScene visualization bundle ".repeat(200))};\n`,
     );
@@ -78,18 +77,25 @@ describe("precompressAssets", () => {
       [path.join(tempDir, "main.0123456789abcdef.js"), jsPayload],
       [path.join(tempDir, "styles.0123456789abcdef.css"), cssPayload],
       [path.join(tempDir, "a1b2c3d4e5f67890.wasm"), wasmPayload],
+      [path.join(nestedDir, "main.0123456789abcdef.js.map"), mapPayload],
+    ]);
+    const mutable = new Map<string, Buffer>([
       [path.join(tempDir, "keenon.svg"), svgPayload],
       [path.join(tempDir, "index.html"), htmlPayload],
-      [path.join(tempDir, "main.0123456789abcdef.js.map"), mapPayload],
       [path.join(nestedDir, "manifest.json"), jsonPayload],
+      [path.join(tempDir, "app.js"), jsPayload],
     ]);
 
-    for (const [filePath, payload] of files) {
+    for (const [filePath, payload] of [...files, ...mutable]) {
       await fs.writeFile(filePath, payload);
     }
 
     const summary = await precompressAssets(tempDir);
 
+    for (const filePath of mutable.keys()) {
+      expect(await exists(`${filePath}.br`)).toBe(false);
+      expect(await exists(`${filePath}.gz`)).toBe(false);
+    }
     expect(summary.processedFiles).toBe(files.size);
     expect(summary.brFiles).toBe(files.size);
     expect(summary.gzFiles).toBe(files.size);
@@ -151,7 +157,6 @@ describe("precompressAssets", () => {
     expect(DEFAULT_MIN_BYTES).toBeGreaterThan(0);
     expect(DEFAULT_BROTLI_QUALITY).toBeGreaterThanOrEqual(6);
     expect(DEFAULT_GZIP_LEVEL).toBe(zlib.constants.Z_BEST_COMPRESSION);
-    expect(COMPRESSIBLE_EXTENSIONS.has(".png")).toBe(false);
 
     // _version.json (< minBytes) and preview.png (non-compressible) are skipped.
     // random.js is scanned & attempted, but produces neither .br nor .gz since neither shrinks it.
@@ -164,6 +169,19 @@ describe("precompressAssets", () => {
     expect(await exists(`${pngPath}.gz`)).toBe(false);
     expect(await exists(`${randomJsPath}.br`)).toBe(false);
     expect(await exists(`${randomJsPath}.gz`)).toBe(false);
+  });
+
+  it("removes stale variants when a rebuilt bundle drops below the size threshold", async () => {
+    const file = path.join(tempDir, "bundle.0123456789abcdef.js");
+    await fs.writeFile(file, "export const example = 42;".repeat(200));
+    await precompressAssets(tempDir);
+    expect(await exists(`${file}.br`)).toBe(true);
+    expect(await exists(`${file}.gz`)).toBe(true);
+
+    await fs.writeFile(file, "42;");
+    await precompressAssets(tempDir);
+    expect(await exists(`${file}.br`)).toBe(false);
+    expect(await exists(`${file}.gz`)).toBe(false);
   });
 
   it("runs directly via node CLI as invoked by the Dockerfile", async () => {

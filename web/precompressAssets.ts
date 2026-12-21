@@ -20,23 +20,8 @@ import zlib from "node:zlib";
 const brotliCompressAsync = promisify(zlib.brotliCompress);
 const gzipAsync = promisify(zlib.gzip);
 
-/** File extensions eligible for `.br` and `.gz` precompression. */
-export const COMPRESSIBLE_EXTENSIONS: ReadonlySet<string> = new Set([
-  ".js",
-  ".mjs",
-  ".css",
-  ".wasm",
-  ".svg",
-  ".json",
-  ".html",
-  ".map",
-  ".ico",
-  ".xml",
-  ".txt",
-]);
-
-/** Binary compressible extensions that should use Brotli's generic mode instead of text mode. */
-const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([".wasm", ".ico"]);
+/** Compressible assets on the Caddy hashed-assets route. */
+const HASHED_ASSET = /(?:^|[.-])[0-9a-f]{12,}\.(?:js|mjs|css|wasm|js\.map|css\.map)$/;
 
 /**
  * Filenames that MUST NOT have precompressed sidecars.
@@ -104,36 +89,16 @@ async function processFile(
   gzipLevel: number,
 ): Promise<FileOutcome> {
   const baseName = path.basename(filePath);
-  if (EXCLUDED_FILENAMES.has(baseName)) {
-    // Remove any stale sidecars so runtime-generated files are never shadowed.
-    await Promise.all([
-      fs.rm(`${filePath}.br`, { force: true }),
-      fs.rm(`${filePath}.gz`, { force: true }),
-    ]);
-    return {
-      processed: false,
-      originalBytes: 0,
-      brWritten: false,
-      brBytes: 0,
-      gzWritten: false,
-      gzBytes: 0,
-    };
-  }
-
-  const ext = path.extname(baseName).toLowerCase();
-  if (!COMPRESSIBLE_EXTENSIONS.has(ext)) {
-    return {
-      processed: false,
-      originalBytes: 0,
-      brWritten: false,
-      brBytes: 0,
-      gzWritten: false,
-      gzBytes: 0,
-    };
-  }
-
-  const stat = await fs.stat(filePath);
-  if (stat.size < minBytes) {
+  const eligible = HASHED_ASSET.test(baseName);
+  const excluded = EXCLUDED_FILENAMES.has(baseName);
+  if (excluded || !eligible || (await fs.stat(filePath)).size < minBytes) {
+    // A rerun can replace a previously compressed file with one below the size threshold.
+    if (excluded || eligible) {
+      await Promise.all([
+        fs.rm(`${filePath}.br`, { force: true }),
+        fs.rm(`${filePath}.gz`, { force: true }),
+      ]);
+    }
     return {
       processed: false,
       originalBytes: 0,
@@ -145,7 +110,7 @@ async function processFile(
   }
 
   const source = await fs.readFile(filePath);
-  const brotliMode = BINARY_EXTENSIONS.has(ext)
+  const brotliMode = baseName.endsWith(".wasm")
     ? zlib.constants.BROTLI_MODE_GENERIC
     : zlib.constants.BROTLI_MODE_TEXT;
 
