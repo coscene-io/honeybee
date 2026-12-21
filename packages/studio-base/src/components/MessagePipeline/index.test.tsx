@@ -86,6 +86,36 @@ describe("MessagePipelineProvider", () => {
     ]);
   });
 
+  it.each(["empty", "other", "camera"])(
+    "only hands off messages from the new seek (%s backfill)",
+    async (backfill) => {
+      const { player, pipeline } = await pausedWithOnePanel();
+      const currentTime = { sec: 0, nsec: 0 };
+      const frame = {
+        ...image,
+        topic: backfill === "other" ? "/other" : TOPIC,
+        receiveTime: currentTime,
+      };
+      await act(async () => {
+        await player.emit({
+          activeData: {
+            ...activeData,
+            currentTime,
+            lastSeekTime: 1,
+            messages: backfill === "empty" ? [] : [frame],
+          },
+        });
+      });
+      act(() => {
+        pipeline().setSubscriptions("old", []);
+        pipeline().setSubscriptions("new", [{ topic: TOPIC }]);
+      });
+      expect(pipeline().messageEventsBySubscriberId.get("new")).toEqual(
+        backfill === "camera" ? [frame] : undefined,
+      );
+    },
+  );
+
   it("does not replay a message from before the player dropped the topic", async () => {
     const { player, pipeline } = await pausedWithOnePanel();
     act(() => {

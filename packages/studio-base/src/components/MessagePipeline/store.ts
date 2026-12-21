@@ -576,8 +576,17 @@ function updatePlayerStateAction(
 
   const lastMessageEventByTopic = prevState.lastMessageEventByTopic;
 
+  // A completed seek can have no backfill for this topic. Never hand off a frame
+  // from the previous playhead position, even if the only panel remounts immediately.
+  const previous = prevState.public.playerState.activeData;
+  const active = action.playerState.activeData;
+  const didSeek = active?.lastSeekTime !== previous?.lastSeekTime;
+  if (active == undefined || didSeek) {
+    lastMessageEventByTopic.clear();
+  }
+
   // Put messages into per-subscriber queues
-  if (messages && messages !== prevState.public.playerState.activeData?.messages) {
+  if (messages && (didSeek || messages !== previous?.messages)) {
     for (const messageEvent of messages) {
       // Save the last message on every topic to send the last message
       // to newly subscribed panels.
