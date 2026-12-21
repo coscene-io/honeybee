@@ -987,9 +987,18 @@ export default class CoSceneLayoutManager implements ILayoutManager {
             if (!localLayout) {
               break;
             }
-            if (
-              (options.backupPersonalOnly !== true &&
-                !localLayoutSyncSnapshotMatches(localLayout, operation.localLayout)) ||
+            if (options.backupPersonalOnly === true) {
+              if (
+                localLayout.parent !== this.userName ||
+                localLayout.parent !== operation.localLayout.parent ||
+                localLayout.permission !== "PERSONAL_WRITE" ||
+                localLayout.syncInfo?.status !== "tracked" ||
+                localLayout.working != undefined
+              ) {
+                break;
+              }
+            } else if (
+              !localLayoutSyncSnapshotMatches(localLayout, operation.localLayout) ||
               localLayout.syncInfo?.status === "updated"
             ) {
               break;
@@ -1118,11 +1127,17 @@ export default class CoSceneLayoutManager implements ILayoutManager {
               log.warn(`Deleting layout ${localLayout.id} which was not present in remote storage`);
             }
             return async (local) => {
-              if (abortSignal.aborted) {
-                return false;
-              }
               const currentLayout = await local.get(localLayout.id);
               if (currentLayout?.syncInfo?.status === localLayout.syncInfo?.status) {
+                // A matching offline backup may have survived login. Remove it before the
+                // tombstone so a restart cannot import the deleted layout again.
+                await this.#performBackupLocalSyncOperations(
+                  [{ local: true, type: "delete-local", localLayout }],
+                  abortSignal,
+                );
+                if (abortSignal.aborted) {
+                  return false;
+                }
                 await local.delete(localLayout.id);
                 return true;
               }

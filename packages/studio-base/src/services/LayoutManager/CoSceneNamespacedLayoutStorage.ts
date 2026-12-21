@@ -20,7 +20,7 @@ const log = Logger.getLogger(__filename);
  * A wrapper around ILayoutStorage for a particular namespace.
  */
 export class NamespacedLayoutStorage {
-  #migration: Promise<void>;
+  readonly #ensureMigrated: () => Promise<void>;
 
   public constructor(
     private storage: ILayoutStorageCache,
@@ -31,40 +31,46 @@ export class NamespacedLayoutStorage {
       importFromNamespace,
     }: { migrateUnnamespacedLayouts: boolean; importFromNamespace: string | undefined },
   ) {
-    this.#migration = (async function () {
-      if (migrateUnnamespacedLayouts) {
-        await storage.migrateUnnamespacedLayouts?.(namespace).catch((error: unknown) => {
+    const legacyMigration = migrateUnnamespacedLayouts
+      ? storage.migrateUnnamespacedLayouts?.(namespace).catch((error: unknown) => {
           log.error("Migration failed:", error);
-        });
-      }
+        })
+      : undefined;
 
+    // Never initialize the namespace cache from an empty list after a failed guest import.
+    // Keep successful work shared, but let the next operation retry after the database reopens.
+    let pending: Promise<void> | undefined;
+    this.#ensureMigrated = async () => {
+      await legacyMigration;
       if (importFromNamespace != undefined) {
-        await storage
-          .importLayouts({
-            fromNamespace: importFromNamespace,
-            toNamespace: namespace,
-          })
+        pending ??= storage
+          .importLayouts({ fromNamespace: importFromNamespace, toNamespace: namespace })
           .catch((error: unknown) => {
-            log.error("Import failed:", error);
+            pending = undefined;
+            throw error;
           });
+        await pending;
       }
-    })();
+    };
+    void this.#ensureMigrated().catch((error: unknown) => {
+      log.error("Import failed:", error);
+    });
   }
 
   public async list(): Promise<readonly Layout[]> {
-    await this.#migration;
+    await this.#ensureMigrated();
     return await this.storage.list(this.namespace, this.parents);
   }
   public async get(id: LayoutID): Promise<Layout | undefined> {
-    await this.#migration;
+    await this.#ensureMigrated();
     return await this.storage.get(this.namespace, this.parents, id);
   }
   public async put(layout: Layout): Promise<Layout> {
-    await this.#migration;
+    await this.#ensureMigrated();
     return await this.storage.put(this.namespace, this.parents, layout);
   }
   public async delete(id: LayoutID): Promise<void> {
-    await this.#migration;
+    await this.#ensureMigrated();
     await this.storage.delete(this.namespace, this.parents, id);
   }
 
@@ -75,7 +81,7 @@ export class NamespacedLayoutStorage {
     id: LayoutID;
     parent: string;
   }): Promise<LayoutHistory> {
-    await this.#migration;
+    await this.#ensureMigrated();
     const history: LayoutHistory = {
       id,
       parent,
@@ -85,7 +91,7 @@ export class NamespacedLayoutStorage {
   }
 
   public async getHistory(parent: string): Promise<Layout | undefined> {
-    await this.#migration;
+    await this.#ensureMigrated();
     return await this.storage.getHistory(this.namespace, parent);
   }
 }
