@@ -17,6 +17,7 @@ const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
 const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
 
 export class RemoteRangeReadError extends Error {}
+class RetryableRangeReadError extends RemoteRangeReadError {}
 
 type CacheEntry = {
   start: number;
@@ -229,7 +230,7 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
     try {
       return await this.#fetchRangeOnce(offset, size, signal);
     } catch (error) {
-      if (!(error instanceof RemoteRangeReadError) || this.#disposed || signal.aborted) {
+      if (!(error instanceof RetryableRangeReadError) || this.#disposed || signal.aborted) {
         throw error;
       }
       return await this.#fetchRangeOnce(offset, size, signal);
@@ -278,7 +279,9 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
         }
         if (bytesRead + chunk.byteLength > size) {
           rejectRead(
-            new Error(`Remote MCAP range response exceeded ${size} bytes at offset ${offset}`),
+            new RemoteRangeReadError(
+              `Remote MCAP range response exceeded ${size} bytes at offset ${offset}`,
+            ),
           );
           return;
         }
@@ -298,14 +301,14 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
       stream.on("end", () => {
         if (!settled) {
           rejectRead(
-            new RemoteRangeReadError(
+            new RetryableRangeReadError(
               `Short remote MCAP range read at offset ${offset}: expected ${size}, got ${bytesRead}`,
             ),
           );
         }
       });
       stream.on("error", (err: Error) => {
-        rejectRead(new RemoteRangeReadError(err.message, { cause: err }));
+        rejectRead(new RetryableRangeReadError(err.message, { cause: err }));
       });
     });
   }

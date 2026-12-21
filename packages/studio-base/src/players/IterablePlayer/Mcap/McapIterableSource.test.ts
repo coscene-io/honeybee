@@ -319,6 +319,28 @@ describe("McapIterableSource", () => {
     await source.terminate();
   });
 
+  it("does not download the whole file if the server ignores the header range", async () => {
+    const ranges: (string | null)[] = [];
+    globalThis.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range");
+      ranges.push(range);
+      if (range === "bytes=0-0") {
+        return new Response(Uint8Array.of(0x89), {
+          status: 206,
+          headers: { "content-range": `bytes 0-0/${SIMULATED_FILE_SIZE}` },
+        });
+      }
+      return new Response(new Uint8Array(1024), { status: 200 });
+    });
+    const source = new McapIterableSource({ type: "url", url: "https://example.com/indexed.mcap" });
+    try {
+      await expect(source.initialize()).rejects.toThrow(/exceeded 17 bytes/);
+      expect(ranges).toEqual(["bytes=0-0", "bytes=0-16"]);
+    } finally {
+      await source.terminate();
+    }
+  });
+
   it("retries a failed index range once without starting a full-file download", async () => {
     const ranges: (string | undefined)[] = [];
     globalThis.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
