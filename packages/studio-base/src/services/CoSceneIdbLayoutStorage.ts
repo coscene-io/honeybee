@@ -52,17 +52,44 @@ type UpgradeTransaction = IDB.IDBPTransaction<
   "versionchange"
 >;
 
+function remoteUserParent(namespace: string): string | undefined {
+  const userId = /^remote-([^/]+)$/.exec(namespace)?.[1];
+  return userId == undefined ? undefined : `users/${userId}`;
+}
+
+// Guests used short IDs in V1 and /layouts/<uuid> in V2.
+function resourceLayoutId(parent: string, id: LayoutID): LayoutID | undefined {
+  if (id.startsWith(`${parent}/layouts/`)) {
+    return id;
+  }
+  const shortId = id.replace(/^\/layouts\//, "");
+  return shortId && !shortId.includes("/")
+    ? (`${parent}/layouts/${shortId}` as LayoutID)
+    : undefined;
+}
+
 async function migrateV1LayoutIds(tx: UpgradeTransaction): Promise<void> {
   const layouts = tx.objectStore(OBJECT_STORE_NAME);
   const history = tx.objectStore(HISTORY_STORE_NAME);
   // V1 stored short remote IDs. Keep drafts and sync state under the resource names used today.
   const replacement = async ([namespace, parent, id]: LayoutsDB["layouts"]["key"]) => {
-    if (id.includes("/") || !(parent.startsWith("users/") || parent.startsWith("warehouses/"))) {
+    // makePersonalCopy used an empty parent even for signed-in users.
+    const targetParent = parent === "" ? remoteUserParent(namespace) : parent;
+    if (
+      targetParent == undefined ||
+      !(targetParent.startsWith("users/") || targetParent.startsWith("warehouses/"))
+    ) {
       return undefined;
     }
-    const fullId = `${parent}/layouts/${id}` as LayoutID;
+    const fullId = resourceLayoutId(targetParent, id);
+    if (fullId == undefined || (fullId === id && parent === targetParent)) {
+      return undefined;
+    }
     // Never overwrite a distinct layout that already uses the full ID.
-    return (await layouts.getKey([namespace, parent, fullId])) == undefined ? fullId : undefined;
+    if ((await layouts.getKey([namespace, targetParent, fullId])) != undefined) {
+      return undefined;
+    }
+    return { parent: targetParent, id: fullId };
   };
 
   // History may be scoped to a project while pointing to a personal layout. Resolve all
@@ -72,20 +99,20 @@ async function migrateV1LayoutIds(tx: UpgradeTransaction): Promise<void> {
     const key =
       (await layouts.getKey([namespace, entry.parent, entry.id])) ??
       (await layouts.index("namespace_id").getKey([namespace, entry.id]));
-    const id = key && (await replacement(key));
-    const updated = { ...entry, id: id ?? entry.id };
+    const target = key && (await replacement(key));
+    const updated = { ...entry, id: target?.id ?? entry.id };
     if (entry.parent === "local" && (await history.getKey([namespace, ""])) == undefined) {
       await history.add({ namespace, history: { ...updated, parent: "" } });
       await cursor.delete();
-    } else if (id != undefined) {
+    } else if (target != undefined) {
       await cursor.update({ namespace, history: updated });
     }
   }
   for await (const cursor of layouts.iterate()) {
-    const id = await replacement(cursor.primaryKey);
-    if (id != undefined) {
+    const target = await replacement(cursor.primaryKey);
+    if (target != undefined) {
       const { namespace, layout } = cursor.value;
-      await layouts.add({ namespace, layout: { ...layout, id } });
+      await layouts.add({ namespace, layout: { ...layout, ...target } });
       await cursor.delete();
     }
   }
@@ -305,20 +332,36 @@ export class IdbLayoutStorage implements ILayoutStorage {
     if (fromNamespace === toNamespace) {
       return;
     }
-    const tx = (await this.#getDb()).transaction("layouts", "readwrite");
+    const parent = remoteUserParent(toNamespace);
+    if (parent == undefined) {
+      return;
+    }
+    const tx = (await this.#getDb()).transaction(["layouts", "history"], "readwrite");
     const store = tx.objectStore("layouts");
+    const history = tx.objectStore("history");
 
     try {
+      const guestHistory = await history.get([fromNamespace, ""]);
       for await (const cursor of store.index("namespace").iterate(fromNamespace)) {
-        if (cursor.value.layout.parent === "") {
-          cursor.value.layout.parent = `users/${toNamespace}`;
-        }
-
         const { layout } = cursor.value;
-        if ((await store.getKey([toNamespace, layout.parent, layout.id])) != undefined) {
+        // The local namespace also contains offline backups belonging to other accounts.
+        if (
+          layout.permission !== "PERSONAL_WRITE" ||
+          (layout.parent !== "" && layout.parent !== parent)
+        ) {
           continue;
         }
-        await store.add({ namespace: toNamespace, layout });
+        const id = resourceLayoutId(parent, layout.id);
+        if (id == undefined || (await store.getKey([toNamespace, parent, id])) != undefined) {
+          continue;
+        }
+        await store.add({ namespace: toNamespace, layout: { ...layout, parent, id } });
+        if (guestHistory?.history.id === layout.id) {
+          if ((await history.getKey([toNamespace, ""])) == undefined) {
+            await history.add({ namespace: toNamespace, history: { ...guestHistory.history, id } });
+          }
+          await history.delete([fromNamespace, ""]);
+        }
         await cursor.delete();
       }
       await tx.done;

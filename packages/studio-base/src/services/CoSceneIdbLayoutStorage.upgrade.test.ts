@@ -11,6 +11,7 @@ import * as IDB from "idb";
 import type { LayoutID } from "@foxglove/studio-base/context/CurrentLayoutContext";
 
 import { IdbLayoutStorage } from "./CoSceneIdbLayoutStorage";
+import CoSceneLayoutManager from "./LayoutManager/CoSceneLayoutManager";
 
 const name = "coScene-layouts";
 const parent = "users/alice";
@@ -33,6 +34,24 @@ const layout = {
   working: { data: { ...data, globalVariables: { unsaved: true } }, savedAt: "2025-01-02" },
   syncInfo: { status: "updated" },
 };
+
+function signedInManager() {
+  const remote = {
+    namespace: "alice",
+    userName: parent,
+    projectName: project,
+    getLayouts: jest.fn(),
+    getLayout: jest.fn(),
+    saveNewLayout: jest.fn(),
+    updateLayout: jest.fn(),
+    deleteLayout: jest.fn(),
+  };
+  const local = new IdbLayoutStorage();
+  // This Node test has IndexedDB but no browser localStorage.
+  jest.spyOn(local, "migrateUnnamespacedLayouts").mockResolvedValue(undefined);
+  const manager = new CoSceneLayoutManager({ local, remote, currentUser: undefined });
+  return { manager, remote };
+}
 
 describe("existing layout databases", () => {
   beforeEach(() => {
@@ -70,6 +89,112 @@ describe("existing layout databases", () => {
       );
       await storage.putHistory("alice", { id: fullId, parent, savedAt: undefined });
       expect((await storage.getHistory("alice", parent))?.working).toEqual(layout.working);
+    },
+  );
+
+  it.each([
+    { namespace: "remote-alice", sourceId: id, historyParent: project, status: "new" },
+    { namespace: "local", sourceId: id, historyParent: "local", status: "updated" },
+    { namespace: "local", sourceId: "/layouts/old", historyParent: "", status: undefined },
+  ])(
+    "opens a $namespace copy of $sourceId from history after login",
+    async ({ namespace, sourceId, historyParent, status }) => {
+      const old = await IDB.openDB(name, 1, {
+        upgrade(db) {
+          db.createObjectStore("layouts", { keyPath: ["namespace", "layout.parent", "layout.id"] });
+          db.createObjectStore("history", { keyPath: ["namespace", "history.parent"] });
+        },
+      });
+      const syncInfo = status == undefined ? undefined : { status };
+      await old.put("layouts", {
+        namespace,
+        layout: { ...layout, parent: "", id: sourceId, syncInfo },
+      });
+      await old.put("history", { namespace, history: { parent: historyParent, id: sourceId } });
+      old.close();
+
+      const { manager } = signedInManager();
+      const fullId = `${parent}/layouts/${id}` as LayoutID;
+      const recovered = await manager.getHistory();
+      expect(recovered).toMatchObject({ ...layout, id: fullId, syncInfo });
+      expect(await manager.getLayout({ id: fullId })).toEqual(recovered);
+      expect(await manager.getLayouts()).toEqual([recovered]);
+    },
+  );
+
+  it("keeps guest history and both drafts when the destination already exists", async () => {
+    const storage = new IdbLayoutStorage();
+    await storage.list("local");
+    const db = await IDB.openDB(name);
+    const guest = { ...layout, parent: "" };
+    const existing = { ...layout, name: "Existing", id: `${parent}/layouts/${id}` as LayoutID };
+    await db.put("layouts", { namespace: "local", layout: guest });
+    await db.put("history", { namespace: "local", history: { parent: "", id } });
+    await db.put("layouts", { namespace: "remote-alice", layout: existing });
+    db.close();
+
+    const { manager } = signedInManager();
+    expect(await manager.getLayout({ id: existing.id })).toMatchObject(existing);
+    expect(await storage.getHistory("local", "")).toMatchObject(guest);
+  });
+
+  it.each([
+    { status: "tracked", working: undefined, removed: true, cancel: false },
+    { status: "tracked", working: undefined, removed: true, cancel: true },
+    { status: "tracked", working: layout.working, removed: false, cancel: false },
+    { status: "new", working: undefined, removed: false, cancel: false },
+    { status: "updated", working: undefined, removed: false, cancel: false },
+  ])(
+    "cleans up only a disposable $status backup (removed=$removed, cancel=$cancel)",
+    async ({ status, working, removed, cancel }) => {
+      const storage = new IdbLayoutStorage();
+      await storage.list("local");
+      const db = await IDB.openDB(name);
+      const fullId = `${parent}/layouts/${id}` as LayoutID;
+      const primary = {
+        ...layout,
+        id: fullId,
+        working: undefined,
+        syncInfo: { status: "tracked" },
+      };
+      const backup = { ...primary, name: "Offline", working, syncInfo: { status } };
+      const other = { ...primary, id: "users/bob/layouts/old", parent: "users/bob" };
+      await db.put("layouts", { namespace: "remote-alice", layout: primary });
+      await db.put("layouts", { namespace: "local", layout: backup });
+      await db.put("layouts", { namespace: "local", layout: other });
+      db.close();
+
+      const { manager, remote } = signedInManager();
+      expect(await manager.getLayout({ id: fullId })).toMatchObject(primary);
+      await manager.deleteLayout({ id: fullId });
+      remote.getLayouts.mockResolvedValueOnce([{ id: fullId }]);
+      manager.setOnline(true);
+      const controller = new AbortController();
+      remote.deleteLayout.mockImplementationOnce(async () => {
+        if (cancel) {
+          controller.abort();
+        }
+        return true;
+      });
+      await manager.syncWithRemote(controller.signal);
+      if (cancel) {
+        expect((await storage.get("remote-alice", fullId))?.syncInfo?.status).toBe(
+          "locally-deleted",
+        );
+        expect(await storage.get("local", fullId)).toMatchObject(backup);
+        remote.getLayouts.mockResolvedValueOnce([]);
+        await manager.syncWithRemote(new AbortController().signal);
+      }
+      expect(remote.deleteLayout).toHaveBeenCalledTimes(1);
+      expect(await storage.get("remote-alice", fullId)).toBeUndefined();
+      expect(await storage.get("local", other.id as LayoutID)).toMatchObject(other);
+
+      const restarted = signedInManager().manager;
+      if (removed) {
+        expect(await restarted.getLayout({ id: fullId })).toBeUndefined();
+      } else {
+        expect(await restarted.getLayout({ id: fullId })).toMatchObject(backup);
+      }
     },
   );
 
