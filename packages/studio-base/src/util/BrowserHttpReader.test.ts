@@ -294,7 +294,9 @@ describe("BrowserHttpReader", () => {
       );
       const stream = new BrowserHttpReader("https://example.com/test.mcap").fetch(100, 2);
       const result = new Promise<void>((resolve, reject) => {
-        stream.on("data", () => resolve());
+        stream.on("data", () => {
+          resolve();
+        });
         stream.on("error", reject);
       });
       await expect(result).rejects.toThrow(/range/i);

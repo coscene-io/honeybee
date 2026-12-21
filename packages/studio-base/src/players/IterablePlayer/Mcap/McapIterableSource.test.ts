@@ -403,19 +403,19 @@ describe("McapIterableSource", () => {
       const reading = new Promise<void>((resolve) => {
         entered = resolve;
       });
-      let stalled: AbortSignal | null | undefined;
-      let range: string | null = null;
+      let stalled: AbortSignal | undefined;
+      let range: string | undefined;
       globalThis.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (stalled != undefined) {
           return await fetchRange(input, init);
         }
-        stalled = init?.signal;
-        range = new Headers(init?.headers).get("range");
+        stalled = init?.signal ?? undefined;
+        range = new Headers(init?.headers).get("range") ?? undefined;
         entered();
         return await new Promise<Response>((_, reject) => {
-          stalled?.addEventListener("abort", () =>
-            reject(new DOMException("cancelled", "AbortError")),
-          );
+          stalled?.addEventListener("abort", () => {
+            reject(new DOMException("cancelled", "AbortError"));
+          });
         });
       });
       const read = async (abortSignal?: AbortSignal) => {

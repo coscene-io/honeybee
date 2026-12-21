@@ -195,7 +195,9 @@ export default class BrowserHttpReader implements FileReader {
     signal?: AbortSignal,
     headers?: Headers,
   ): Promise<Response> {
-    const abort = () => controller.abort();
+    const abort = () => {
+      controller.abort();
+    };
     if (signal?.aborted === true) {
       abort();
     } else {

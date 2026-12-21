@@ -259,11 +259,13 @@ describe("RemoteFileReadable", () => {
 
   it("cancels the HTTP size probe on disposal", async () => {
     const original = globalThis.fetch;
-    let observed: AbortSignal | null | undefined;
+    let observed: AbortSignal | undefined;
     globalThis.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-      observed = init?.signal;
+      observed = init?.signal ?? undefined;
       return await new Promise<Response>((_, reject) => {
-        observed?.addEventListener("abort", () => reject(new Error("cancelled")));
+        observed?.addEventListener("abort", () => {
+          reject(new Error("cancelled"));
+        });
       });
     });
     try {
