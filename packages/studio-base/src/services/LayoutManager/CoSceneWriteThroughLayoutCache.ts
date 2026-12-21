@@ -29,10 +29,17 @@ export default class CoSceneWriteThroughLayoutCache implements ILayoutStorageCac
     let cache = this.#cacheByNamespace.get(namespace);
     if (!cache) {
       cache = new LazilyInitialized(async () => {
-        const layouts = await Promise.all(
-          parents.map(async (parent) => await this.storage.listByParent(namespace, parent)),
-        );
-        return new Map(layouts.flat().map((layout) => [layout.id, layout]));
+        try {
+          const layouts = await Promise.all(
+            parents.map(async (parent) => await this.storage.listByParent(namespace, parent)),
+          );
+          return new Map(layouts.flat().map((layout) => [layout.id, layout]));
+        } catch (error) {
+          if (this.#cacheByNamespace.get(namespace) === cache) {
+            this.#cacheByNamespace.delete(namespace);
+          }
+          throw error;
+        }
       });
       this.#cacheByNamespace.set(namespace, cache);
     }

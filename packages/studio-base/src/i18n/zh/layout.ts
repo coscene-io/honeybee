@@ -99,6 +99,7 @@ export const layout: Partial<TypeOptions["resources"]["layout"]> = {
   recommendedLayoutReadOnlyPrompt:
     "推荐布局不可修改。当前布局内容（包括临时调整）将保存为新建的个人布局副本。",
   recommendedLayoutCopyFailed: "创建个人布局副本失败：{{message}}",
+  storedLayoutLoadFailed: "无法读取链接中的布局。请刷新页面重试，或选择其他布局。",
   recommendedLayoutLoadFailed: "加载推荐布局失败：{{message}}",
   discardRecommendedChangesTitle: "放弃推荐布局的临时修改？",
   discardRecommendedChangesPrompt: "切换布局后，当前临时修改将丢失且无法恢复。",

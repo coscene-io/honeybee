@@ -100,6 +100,8 @@ export const layout = {
   recommendedLayoutReadOnlyPrompt:
     "Recommended layouts cannot be modified. Your current layout, including temporary changes, will be saved as a new personal copy.",
   recommendedLayoutCopyFailed: "Could not create a personal layout copy: {{message}}",
+  storedLayoutLoadFailed:
+    "Could not load the linked layout. Reload this page to try again or choose a layout.",
   recommendedLayoutLoadFailed: "Could not load the recommended layout: {{message}}",
   discardRecommendedChangesTitle: "Discard changes to the recommended layout?",
   discardRecommendedChangesPrompt:
