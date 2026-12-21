@@ -767,7 +767,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
         };
       }
 
-      function startColdSeek(stall: "snapshot" | "lookback", withMap = false) {
+      function startColdSeek(stall: "snapshot" | "lookback", { withMap = false } = {}) {
         const { coordinator, draws, fallback, lockCount } = setupCameras();
         const stalled = signal();
         const subscribed = withMap ? [...topics, "/map"] : topics;
@@ -908,7 +908,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
         const buffered = jest.spyOn(BufferedIterableSource.prototype, "getBackfillMessages");
         const { player, delivered, snapshots, forward, draws, stalled, close } = startColdSeek(
           "snapshot",
-          true,
+          { withMap: true },
         );
         try {
           await jest.advanceTimersByTimeAsync(15200);

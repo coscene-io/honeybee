@@ -320,9 +320,9 @@ describe("McapIterableSource", () => {
   });
 
   it("does not download the whole file if the server ignores the header range", async () => {
-    const ranges: (string | null)[] = [];
+    const ranges: (string | undefined)[] = [];
     globalThis.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const range = new Headers(init?.headers).get("range");
+      const range = new Headers(init?.headers).get("range") ?? undefined;
       ranges.push(range);
       if (range === "bytes=0-0") {
         return new Response(Uint8Array.of(0x89), {
