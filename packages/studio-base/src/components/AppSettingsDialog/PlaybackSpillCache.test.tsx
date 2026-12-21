@@ -35,7 +35,9 @@ describe("PlaybackSpillCache", () => {
     });
     expect(screen.getByRole("button", { name: "On" }).getAttribute("aria-pressed")).toBe("true");
     expect(
-      screen.getByText("Setting updated. It will take effect the next time visualization starts."),
+      await screen.findByText(
+        "Setting updated. It will take effect the next time visualization starts.",
+      ),
     ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Apply now" }));

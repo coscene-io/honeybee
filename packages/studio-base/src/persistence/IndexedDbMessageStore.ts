@@ -35,10 +35,18 @@ export const indexedDbMessageCacheApi = {
 const log = Log.getLogger(__filename);
 
 export const LEGACY_MESSAGE_CACHE_DB_NAME = "studio-realtime-cache";
-export const REALTIME_MESSAGE_CACHE_DB_NAME = "studio-realtime-history-v1";
-export const PLAYBACK_MESSAGE_CACHE_DB_NAME = "studio-playback-spill-v1";
-const DB_VERSION = 1;
+export const LEGACY_REALTIME_MESSAGE_CACHE_V1_DB_NAME = "studio-realtime-history-v1";
+export const LEGACY_PLAYBACK_MESSAGE_CACHE_V1_DB_NAME = "studio-playback-spill-v1";
+export const REALTIME_MESSAGE_CACHE_DB_NAME = "studio-realtime-history-v2";
+export const PLAYBACK_MESSAGE_CACHE_DB_NAME = "studio-playback-spill-v2";
+const LEGACY_MESSAGE_CACHE_DB_NAMES = [
+  LEGACY_MESSAGE_CACHE_DB_NAME,
+  LEGACY_REALTIME_MESSAGE_CACHE_V1_DB_NAME,
+  LEGACY_PLAYBACK_MESSAGE_CACHE_V1_DB_NAME,
+] as const;
+const DB_VERSION = 2;
 const STORE = "messages";
+const CHUNK_META_STORE = "chunkMeta";
 const DATATYPES_STORE = "datatypes";
 const SESSIONS_STORE = "sessions";
 const TOPICS_STORE = "topics";
@@ -51,11 +59,11 @@ const GIBIBYTE = 1024 * 1024 * 1024;
 const MEBIBYTE = 1024 * 1024;
 const PLAYBACK_BUDGET_RATIO = 0.1;
 const PLAYBACK_BUDGET_MAX_BYTES = 8 * GIBIBYTE;
-const PLAYBACK_BUDGET_FALLBACK_BYTES = 2 * GIBIBYTE;
+export const PLAYBACK_BUDGET_FALLBACK_BYTES = 2 * GIBIBYTE;
 const PLAYBACK_BUDGET_MIN_BYTES = 256 * MEBIBYTE;
 const REALTIME_BUDGET_RATIO = 0.05;
 const REALTIME_BUDGET_MAX_BYTES = 2 * GIBIBYTE;
-const REALTIME_BUDGET_FALLBACK_BYTES = 512 * MEBIBYTE;
+export const REALTIME_BUDGET_FALLBACK_BYTES = 512 * MEBIBYTE;
 const STORAGE_PRESSURE_HIGH_WATERMARK = 0.8;
 const STORAGE_PRESSURE_LOW_WATERMARK = 0.7;
 const STORAGE_PRESSURE_LATCH_KEY = "studio-message-cache-storage-pressure-v1";
@@ -63,19 +71,24 @@ const GLOBAL_BUDGET_LOW_WATERMARK = 0.8;
 const GLOBAL_BUDGET_CHECK_INTERVAL_MS = 30 * 1000;
 const GLOBAL_BUDGET_CHECK_BYTES = 64 * MEBIBYTE;
 const STORAGE_ESTIMATE_TIMEOUT_MS = 1_000;
+const DATABASE_LIST_TIMEOUT_MS = 1_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const DEFAULT_MAINTENANCE_TIMEOUT_MS = 30_000;
 const RESET_WRITE_RETRY_TIMEOUT_MS = 30_000;
 const RESET_WRITE_RETRY_DELAY_MS = 25;
 const MAX_SHUTDOWN_STATUS_RESERVE_MS = 500;
+const DEFAULT_APPEND_BATCH_MAX_SIZE = 4096;
 const DEFAULT_APPEND_BATCH_MAX_BYTES = 64 * MEBIBYTE;
 export const DEFAULT_APPEND_QUEUE_MAX_MESSAGES = 50_000;
 export const DEFAULT_APPEND_QUEUE_MAX_BYTES = 128 * MEBIBYTE;
-const CLEANUP_BATCH_MAX_MESSAGES = 1000;
-const CLEANUP_BATCH_MAX_BYTES = 8 * MEBIBYTE;
-// Preserve the previous 64 MiB foreground cleanup capacity while yielding every 8 MiB.
+const CHUNK_MAX_MESSAGES = 512;
+const CHUNK_MAX_BYTES = 2 * MEBIBYTE;
+const CLEANUP_BATCH_MAX_CHUNKS = 256;
+const READ_BATCH_MAX_CHUNKS = 32;
+// Preserve foreground cleanup yield cadence while deleting up to 256 packed chunks per batch.
 const FOREGROUND_PRUNE_MAX_BATCHES = 8;
 const MESSAGE_READ_PAGE_MAX_SCANNED_RECORDS = 10_000;
+const DEFAULT_STARTUP_MAINTENANCE_DELAY_MS = 10_000;
 
 class StorageEstimateTimeoutError extends Error {}
 class ShutdownTimeoutError extends Error {}
@@ -140,11 +153,44 @@ export type MessagePage = {
   complete: boolean;
 };
 
-type StoredMessageEvent = Omit<MessageEvent, "originalMessageEvent"> & {
-  sessionId: string;
+type StoredChunkMessage = Omit<MessageEvent, "originalMessageEvent"> & {
   seq: number;
   estimatedCacheBytes: number;
 };
+
+type ChunkKey = [sessionId: string, minSec: number, minNsec: number, firstSeq: number];
+
+type StoredMessageChunk = {
+  sessionId: string;
+  minSec: number;
+  minNsec: number;
+  maxSec: number;
+  maxNsec: number;
+  firstSeq: number;
+  messages: StoredChunkMessage[];
+};
+
+type StoredChunkMeta = {
+  sessionId: string;
+  minSec: number;
+  minNsec: number;
+  maxSec: number;
+  maxNsec: number;
+  firstSeq: number;
+  lastSeq: number;
+  count: number;
+  estimatedBytes: number;
+  topics: string[];
+  topicMaxTimes: Record<string, [sec: number, nsec: number]>;
+};
+
+type LoadedRangeKey = [
+  sessionId: string,
+  topicFingerprint: string,
+  startSec: number,
+  startNsec: number,
+  id: string,
+];
 
 type QueuedMessage = {
   event: MessageEvent;
@@ -161,12 +207,14 @@ type CleanupBatchResult = { deletedAny: boolean; stillOwner: boolean };
 
 interface MessagesDB extends IDB.DBSchema {
   [STORE]: {
-    key: [sessionId: string, sec: number, nsec: number, seq: number];
-    value: StoredMessageEvent;
+    key: ChunkKey;
+    value: StoredMessageChunk;
+  };
+  [CHUNK_META_STORE]: {
+    key: ChunkKey;
+    value: StoredChunkMeta;
     indexes: {
-      bySessionTime: [sessionId: string, sec: number, nsec: number];
-      bySessionTopicTime: [sessionId: string, topic: string, sec: number, nsec: number];
-      bySession: string;
+      bySessionMaxTime: [sessionId: string, maxSec: number, maxNsec: number];
     };
   };
   [DATATYPES_STORE]: {
@@ -196,43 +244,307 @@ interface MessagesDB extends IDB.DBSchema {
       topicStats?: TopicStats;
       updatedAt: number;
     };
-    indexes: {
-      bySession: string;
-    };
   };
   [LOADED_RANGES_STORE]: {
-    key: string;
+    key: LoadedRangeKey;
     value: LoadedRange;
-    indexes: {
-      bySession: string;
-      bySessionFingerprintStart: [
-        sessionId: string,
-        topicFingerprint: string,
-        sec: number,
-        nsec: number,
-      ];
-    };
   };
 }
 
-function sanitizeEvent(
-  sessionId: string,
+function sanitizeChunkMessage(
   seq: number,
   event: MessageEvent,
   estimatedCacheBytes: number,
-): StoredMessageEvent {
+): StoredChunkMessage {
   const { originalMessageEvent: _drop, ...rest } = event;
-  return { ...rest, sessionId, seq, estimatedCacheBytes };
+  return { ...rest, seq, estimatedCacheBytes };
 }
 
-function restoreEvent(event: StoredMessageEvent): MessageEvent {
-  const {
-    sessionId: _sessionId,
-    seq: _seq,
-    estimatedCacheBytes: _estimatedCacheBytes,
-    ...rest
-  } = event;
+function restoreEvent(event: StoredChunkMessage): MessageEvent {
+  const { seq: _seq, estimatedCacheBytes: _estimatedCacheBytes, ...rest } = event;
   return rest;
+}
+
+function compareSecNsec(secA: number, nsecA: number, secB: number, nsecB: number): number {
+  return secA === secB ? nsecA - nsecB : secA - secB;
+}
+
+function compareTimeSeq(
+  secA: number,
+  nsecA: number,
+  seqA: number,
+  secB: number,
+  nsecB: number,
+  seqB: number,
+): number {
+  const timeDiff = compareSecNsec(secA, nsecA, secB, nsecB);
+  return timeDiff !== 0 ? timeDiff : seqA - seqB;
+}
+
+function chunkKeyOf(item: {
+  sessionId: string;
+  minSec: number;
+  minNsec: number;
+  firstSeq: number;
+}): ChunkKey {
+  return [item.sessionId, item.minSec, item.minNsec, item.firstSeq];
+}
+
+function sessionChunkRange(sessionId: string): IDBKeyRange {
+  return IDBKeyRange.bound(
+    [sessionId, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+    [sessionId, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+  );
+}
+
+function sessionTopicRange(sessionId: string): IDBKeyRange {
+  return IDBKeyRange.bound([sessionId, ""], [sessionId, []], false, true);
+}
+
+function sessionLoadedRangeBounds(sessionId: string, topicFingerprint?: string): IDBKeyRange {
+  if (topicFingerprint == undefined) {
+    return IDBKeyRange.bound(
+      [sessionId, "", Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, ""],
+      [sessionId, []],
+      false,
+      true,
+    );
+  }
+  return IDBKeyRange.bound(
+    [sessionId, topicFingerprint, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, ""],
+    [sessionId, topicFingerprint, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, []],
+    false,
+    true,
+  );
+}
+
+function loadedRangeKeyOf(range: LoadedRange): LoadedRangeKey {
+  return [range.sessionId, range.topicFingerprint, range.start.sec, range.start.nsec, range.id];
+}
+
+function hasOwnTopicKey(
+  record: Record<string, [sec: number, nsec: number]>,
+  topic: string,
+): boolean {
+  return Object.prototype.hasOwnProperty.call(record, topic);
+}
+
+function buildChunkPair(
+  sessionId: string,
+  messages: StoredChunkMessage[],
+): { chunk: StoredMessageChunk; meta: StoredChunkMeta } {
+  const first = messages[0]!;
+  const last = messages[messages.length - 1]!;
+  let estimatedBytes = 0;
+  const topicMaxTimes: Record<string, [sec: number, nsec: number]> = {};
+  const topics: string[] = [];
+
+  for (const msg of messages) {
+    estimatedBytes += storedEventSize(msg);
+    const topic = msg.topic;
+    if (!hasOwnTopicKey(topicMaxTimes, topic)) {
+      topics.push(topic);
+      Object.defineProperty(topicMaxTimes, topic, {
+        value: [msg.receiveTime.sec, msg.receiveTime.nsec],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      const entry = topicMaxTimes[topic]!;
+      entry[0] = msg.receiveTime.sec;
+      entry[1] = msg.receiveTime.nsec;
+    }
+  }
+
+  return {
+    chunk: {
+      sessionId,
+      minSec: first.receiveTime.sec,
+      minNsec: first.receiveTime.nsec,
+      maxSec: last.receiveTime.sec,
+      maxNsec: last.receiveTime.nsec,
+      firstSeq: first.seq,
+      messages,
+    },
+    meta: {
+      sessionId,
+      minSec: first.receiveTime.sec,
+      minNsec: first.receiveTime.nsec,
+      maxSec: last.receiveTime.sec,
+      maxNsec: last.receiveTime.nsec,
+      firstSeq: first.seq,
+      lastSeq: last.seq,
+      count: messages.length,
+      estimatedBytes,
+      topics,
+      topicMaxTimes,
+    },
+  };
+}
+
+function packSortedMessagesIntoChunks(
+  sessionId: string,
+  sortedMessages: StoredChunkMessage[],
+): { chunk: StoredMessageChunk; meta: StoredChunkMeta }[] {
+  const pairs: { chunk: StoredMessageChunk; meta: StoredChunkMeta }[] = [];
+  let currentMessages: StoredChunkMessage[] = [];
+  let currentBytes = 0;
+
+  for (const msg of sortedMessages) {
+    const msgBytes = storedEventSize(msg);
+    if (
+      currentMessages.length > 0 &&
+      (currentMessages.length >= CHUNK_MAX_MESSAGES || currentBytes + msgBytes > CHUNK_MAX_BYTES)
+    ) {
+      pairs.push(buildChunkPair(sessionId, currentMessages));
+      currentMessages = [];
+      currentBytes = 0;
+    }
+    currentMessages.push(msg);
+    currentBytes += msgBytes;
+    if (currentMessages.length >= CHUNK_MAX_MESSAGES || currentBytes >= CHUNK_MAX_BYTES) {
+      pairs.push(buildChunkPair(sessionId, currentMessages));
+      currentMessages = [];
+      currentBytes = 0;
+    }
+  }
+  if (currentMessages.length > 0) {
+    pairs.push(buildChunkPair(sessionId, currentMessages));
+  }
+  return pairs;
+}
+
+type ChunkStores = typeof STORE | typeof CHUNK_META_STORE | typeof SESSIONS_STORE;
+type ChunkTransaction<M extends IDBTransactionMode> = Pick<
+  IDB.IDBPTransaction<MessagesDB, ChunkStores[], M>,
+  "objectStore"
+>;
+
+function eventKey(sessionId: string, event: StoredChunkMessage): ChunkKey {
+  return [sessionId, event.receiveTime.sec, event.receiveTime.nsec, event.seq];
+}
+
+function lastChunkKey(meta: StoredChunkMeta): ChunkKey {
+  return [meta.sessionId, meta.maxSec, meta.maxNsec, meta.lastSeq];
+}
+
+// Chunks are disjoint in (receiveTime, seq) order. Only the immediate predecessor can
+// straddle the start. Both the lookup and the ensuing scan stay inside this session.
+async function chunkRange<M extends IDBTransactionMode>(
+  tx: ChunkTransaction<M>,
+  lower: ChunkKey,
+  upper: ChunkKey,
+): Promise<IDBKeyRange> {
+  const predecessor = await tx
+    .objectStore(CHUNK_META_STORE)
+    .openCursor(IDBKeyRange.bound([lower[0]], lower, false, true), "prev");
+  const start =
+    predecessor && indexedDB.cmp(lastChunkKey(predecessor.value), lower) >= 0
+      ? predecessor.key
+      : lower;
+  return IDBKeyRange.bound(start, upper);
+}
+
+async function insertOrderedMessages<
+  S extends IDB.StoreNames<MessagesDB>[],
+  M extends "readwrite" | "versionchange",
+>(
+  payloads: IDB.IDBPObjectStore<MessagesDB, S, typeof STORE, M>,
+  metadata: IDB.IDBPObjectStore<MessagesDB, S, typeof CHUNK_META_STORE, M>,
+  sessionId: string,
+  messages: StoredChunkMessage[],
+  options: { orderedSuffixOnly?: boolean } = {},
+): Promise<void> {
+  const lower =
+    options.orderedSuffixOnly === true ? eventKey(sessionId, messages[0]!) : [sessionId];
+  const write = async (events: StoredChunkMessage[]) => {
+    const pairs = packSortedMessagesIntoChunks(sessionId, events);
+    await Promise.all(
+      pairs.map(async ({ chunk, meta }) => {
+        await payloads.put(chunk);
+        await metadata.put(meta);
+      }),
+    );
+  };
+
+  // Work backwards from the newest remaining input. A key seek skips any number of
+  // untouched chunks between late arrivals. In-order appends need only one seek.
+  let remaining = messages.length;
+  while (remaining > 0) {
+    const last = eventKey(sessionId, messages[remaining - 1]!);
+    const cursor = await metadata.openCursor(IDBKeyRange.bound(lower, last), "prev");
+    if (!cursor) {
+      await write(messages.slice(0, remaining));
+      break;
+    }
+    const { minSec, minNsec, firstSeq, maxSec, maxNsec, lastSeq } = cursor.value;
+    let gap = remaining;
+    while (gap > 0) {
+      const { receiveTime, seq } = messages[gap - 1]!;
+      if (compareTimeSeq(receiveTime.sec, receiveTime.nsec, seq, maxSec, maxNsec, lastSeq) <= 0) {
+        break;
+      }
+      gap--;
+    }
+    if (gap < remaining) {
+      await write(messages.slice(gap, remaining));
+    }
+    let overlap = gap;
+    while (overlap > 0) {
+      const { receiveTime, seq } = messages[overlap - 1]!;
+      if (compareTimeSeq(receiveTime.sec, receiveTime.nsec, seq, minSec, minNsec, firstSeq) < 0) {
+        break;
+      }
+      overlap--;
+    }
+    if (overlap < gap) {
+      const chunk = await payloads.get(cursor.primaryKey);
+      if (!chunk) {
+        throw new Error("Missing message chunk during ordered insert");
+      }
+      const merged = chunk.messages.concat(messages.slice(overlap, gap));
+      merged.sort((a, b) =>
+        compareTimeSeq(
+          a.receiveTime.sec,
+          a.receiveTime.nsec,
+          a.seq,
+          b.receiveTime.sec,
+          b.receiveTime.nsec,
+          b.seq,
+        ),
+      );
+      // The first message keeps its key, so the first put replaces the old chunk.
+      await write(merged);
+    }
+    remaining = overlap;
+  }
+}
+
+// Earlier builds of the v2 cache allowed overlapping chunks. Normalize them atomically,
+// keeping message sequences, sizes, loaded ranges, session revisions and reader leases intact.
+async function orderExistingChunks(
+  tx: IDB.IDBPTransaction<MessagesDB, IDB.StoreNames<MessagesDB>[], "versionchange">,
+): Promise<void> {
+  const metadata = tx.objectStore(CHUNK_META_STORE);
+  const payloads = tx.objectStore(STORE);
+  let next: ChunkKey | undefined;
+  for await (const cursor of metadata.iterate(undefined, "prev")) {
+    const meta = cursor.value;
+    const key = cursor.primaryKey;
+    if (next?.[0] === meta.sessionId && indexedDB.cmp(lastChunkKey(meta), next) >= 0) {
+      const chunk = await payloads.get(key);
+      if (!chunk) {
+        throw new Error("Missing message chunk during cache upgrade");
+      }
+      await Promise.all([cursor.delete(), payloads.delete(key)]);
+      // Only the suffix is ordered so far. All replacement keys are >= the current cursor.
+      await insertOrderedMessages(payloads, metadata, meta.sessionId, chunk.messages, {
+        orderedSuffixOnly: true,
+      });
+    }
+    next = key;
+  }
 }
 
 function validatedSize(size: number, fieldName: string): number {
@@ -352,7 +664,137 @@ async function clearStoragePressureLatchIfUnchanged(
 }
 
 const CACHE_MAINTENANCE_LOCK_NAME = "studio-message-cache-maintenance-v1";
+const CACHE_MAINTENANCE_LEASE_KEY = "studio-message-cache-maintenance-lease-v1";
+const CACHE_MAINTENANCE_LEASE_TTL_MS = 45_000;
+const CACHE_MAINTENANCE_LEASE_RENEW_MS = 15_000;
 let cacheMaintenanceInProgress = false;
+
+type LocalStorageMaintenanceLease = {
+  owner: string;
+  expiresAt: number;
+};
+
+function getSafeLocalStorage(): Storage | undefined {
+  try {
+    return (globalThis as { localStorage?: Storage }).localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function readLocalStorageMaintenanceLease(): LocalStorageMaintenanceLease | undefined {
+  const storage = getSafeLocalStorage();
+  if (storage == undefined) {
+    return undefined;
+  }
+  const raw = storage.getItem(CACHE_MAINTENANCE_LEASE_KEY);
+  if (raw == undefined) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<LocalStorageMaintenanceLease>;
+    if (
+      typeof parsed.owner === "string" &&
+      typeof parsed.expiresAt === "number" &&
+      Number.isFinite(parsed.expiresAt)
+    ) {
+      return { owner: parsed.owner, expiresAt: parsed.expiresAt };
+    }
+  } catch {
+    // Ignore malformed lease payloads from corrupted storage.
+  }
+  return undefined;
+}
+
+function serializeMaintenanceLease(lease: LocalStorageMaintenanceLease): string {
+  return String(JSON.stringify(lease));
+}
+
+function tryAcquireLocalStorageMaintenanceLease(
+  ownerId: string,
+): "acquired" | "busy" | "unavailable" {
+  const storage = getSafeLocalStorage();
+  if (storage == undefined) {
+    return "unavailable";
+  }
+  try {
+    const now = Date.now();
+    const existing = readLocalStorageMaintenanceLease();
+    if (existing != undefined && existing.expiresAt > now && existing.owner !== ownerId) {
+      return "busy";
+    }
+    storage.setItem(
+      CACHE_MAINTENANCE_LEASE_KEY,
+      serializeMaintenanceLease({
+        owner: ownerId,
+        expiresAt: now + CACHE_MAINTENANCE_LEASE_TTL_MS,
+      }),
+    );
+    const verified = readLocalStorageMaintenanceLease();
+    return verified?.owner === ownerId ? "acquired" : "busy";
+  } catch {
+    return "unavailable";
+  }
+}
+
+function renewLocalStorageMaintenanceLease(ownerId: string): void {
+  const storage = getSafeLocalStorage();
+  if (storage == undefined) {
+    return;
+  }
+  try {
+    const existing = readLocalStorageMaintenanceLease();
+    if (existing?.owner !== ownerId) {
+      return;
+    }
+    storage.setItem(
+      CACHE_MAINTENANCE_LEASE_KEY,
+      serializeMaintenanceLease({
+        owner: ownerId,
+        expiresAt: Date.now() + CACHE_MAINTENANCE_LEASE_TTL_MS,
+      }),
+    );
+  } catch {
+    // Best-effort lease renewal.
+  }
+}
+
+function releaseLocalStorageMaintenanceLease(ownerId: string): void {
+  const storage = getSafeLocalStorage();
+  if (storage == undefined) {
+    return;
+  }
+  try {
+    const existing = readLocalStorageMaintenanceLease();
+    if (existing?.owner === ownerId) {
+      storage.removeItem(CACHE_MAINTENANCE_LEASE_KEY);
+    }
+  } catch {
+    // Best-effort lease release.
+  }
+}
+
+async function runWithLocalStorageMaintenanceLease<T>(
+  operation: () => Promise<T>,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  const ownerId = createConnectionOwnerId();
+  const status = tryAcquireLocalStorageMaintenanceLease(ownerId);
+  if (status === "busy") {
+    return { acquired: false };
+  }
+  if (status === "unavailable") {
+    return { acquired: true, value: await operation() };
+  }
+  const renewTimer = setInterval(() => {
+    renewLocalStorageMaintenanceLease(ownerId);
+  }, CACHE_MAINTENANCE_LEASE_RENEW_MS);
+  try {
+    return { acquired: true, value: await operation() };
+  } finally {
+    clearInterval(renewTimer);
+    releaseLocalStorageMaintenanceLease(ownerId);
+  }
+}
 
 class CacheMaintenanceOperationError extends Error {
   public constructor(public readonly originalError: unknown) {
@@ -370,7 +812,7 @@ async function runWithCacheMaintenanceLock<T>(
   try {
     const locks = getBrowserLockManager();
     if (locks == undefined) {
-      return { acquired: true, value: await operation() };
+      return await runWithLocalStorageMaintenanceLease(operation);
     }
     try {
       return await locks.request(
@@ -391,13 +833,51 @@ async function runWithCacheMaintenanceLock<T>(
       if (error instanceof CacheMaintenanceOperationError) {
         throw error.originalError;
       }
-      // Preserve best-effort maintenance on browsers that expose but deny Web Locks. Per-session
-      // cleanup tokens and atomic metadata updates remain the fallback arbitration mechanism.
-      return { acquired: true, value: await operation() };
+      // Preserve best-effort maintenance on browsers that expose but deny Web Locks. Fall back to
+      // localStorage cross-tab leases, then per-session cleanup tokens and atomic metadata updates.
+      return await runWithLocalStorageMaintenanceLease(operation);
     }
   } finally {
     cacheMaintenanceInProgress = false;
   }
+}
+
+async function getExistingIndexedDbDatabaseNames(): Promise<Set<string> | undefined> {
+  const idb = (
+    globalThis as { indexedDB?: IDBFactory & { databases?: () => Promise<IDBDatabaseInfo[]> } }
+  ).indexedDB;
+  if (typeof idb?.databases !== "function") {
+    return undefined;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const databases = await race([
+      idb.databases(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("Timed out listing IndexedDB databases"));
+        }, DATABASE_LIST_TIMEOUT_MS);
+      }),
+    ]);
+    const names = new Set<string>();
+    for (const info of databases) {
+      if (typeof info.name === "string" && info.name.length > 0) {
+        names.add(info.name);
+      }
+    }
+    return names;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer != undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function doesIndexedDbDatabaseExist(dbName: string): Promise<boolean | undefined> {
+  const existingNames = await getExistingIndexedDbDatabaseNames();
+  return existingNames == undefined ? undefined : existingNames.has(dbName);
 }
 
 type IdleSchedulingGlobal = {
@@ -409,7 +889,7 @@ function getIdleSchedulingGlobal(): IdleSchedulingGlobal {
   return globalThis;
 }
 
-function storedEventSize(event: StoredMessageEvent): number {
+function storedEventSize(event: StoredChunkMessage): number {
   const estimated = event.estimatedCacheBytes;
   if (Number.isFinite(estimated) && estimated >= 0) {
     return estimated;
@@ -499,17 +979,16 @@ interface IndexedDbMessageStoreOptions {
 }
 
 function createMessageStores(db: IDB.IDBPDatabase<MessagesDB>): void {
-  const store = db.createObjectStore(STORE, {
-    keyPath: ["sessionId", "receiveTime.sec", "receiveTime.nsec", "seq"],
+  db.createObjectStore(STORE, {
+    keyPath: ["sessionId", "minSec", "minNsec", "firstSeq"],
   });
-  store.createIndex("bySessionTime", ["sessionId", "receiveTime.sec", "receiveTime.nsec"]);
-  store.createIndex("bySessionTopicTime", [
-    "sessionId",
-    "topic",
-    "receiveTime.sec",
-    "receiveTime.nsec",
-  ]);
-  store.createIndex("bySession", "sessionId");
+}
+
+function createChunkMetaStore(db: IDB.IDBPDatabase<MessagesDB>): void {
+  const store = db.createObjectStore(CHUNK_META_STORE, {
+    keyPath: ["sessionId", "minSec", "minNsec", "firstSeq"],
+  });
+  store.createIndex("bySessionMaxTime", ["sessionId", "maxSec", "maxNsec"]);
 }
 
 function createDatatypesStore(db: IDB.IDBPDatabase<MessagesDB>): void {
@@ -522,24 +1001,21 @@ function createSessionsStore(db: IDB.IDBPDatabase<MessagesDB>): void {
 }
 
 function createTopicsStore(db: IDB.IDBPDatabase<MessagesDB>): void {
-  const store = db.createObjectStore(TOPICS_STORE, { keyPath: ["sessionId", "name"] });
-  store.createIndex("bySession", "sessionId");
+  db.createObjectStore(TOPICS_STORE, { keyPath: ["sessionId", "name"] });
 }
 
 function createLoadedRangesStore(db: IDB.IDBPDatabase<MessagesDB>): void {
-  const store = db.createObjectStore(LOADED_RANGES_STORE, { keyPath: "id" });
-  store.createIndex("bySession", "sessionId");
-  store.createIndex("bySessionFingerprintStart", [
-    "sessionId",
-    "topicFingerprint",
-    "start.sec",
-    "start.nsec",
-  ]);
+  db.createObjectStore(LOADED_RANGES_STORE, {
+    keyPath: ["sessionId", "topicFingerprint", "start.sec", "start.nsec", "id"],
+  });
 }
 
 function ensureBaseStores(db: IDB.IDBPDatabase<MessagesDB>): void {
   if (!db.objectStoreNames.contains(STORE)) {
     createMessageStores(db);
+  }
+  if (!db.objectStoreNames.contains(CHUNK_META_STORE)) {
+    createChunkMetaStore(db);
   }
   if (!db.objectStoreNames.contains(DATATYPES_STORE)) {
     createDatatypesStore(db);
@@ -587,7 +1063,6 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
   #appendQueueEstimatedBytes = 0;
   #appendFlushTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #appendFlushInFlight: Promise<void> | undefined = undefined;
-  #activeAppendTransaction: { abort(): void } | undefined;
   #activeTransactions = new Set<ActiveTransaction>();
   #resourceClosePromise: Promise<void> | undefined;
   #requestedShutdownStatus: "closed" | "abandoned" | "pending-delete" | undefined;
@@ -597,7 +1072,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
   #budgetEnforcementPromise: Promise<void> | undefined;
   #storageEstimateGeneration = 0;
 
-  #appendBatchMaxSize = 1000;
+  #appendBatchMaxSize = DEFAULT_APPEND_BATCH_MAX_SIZE;
   #appendBatchMaxBytes: number;
   #appendBatchMaxDelayMs = 200;
   #maxQueuedMessages: number;
@@ -618,7 +1093,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
       sourceId,
       topicFingerprint,
       maxQueuedMessages = DEFAULT_APPEND_QUEUE_MAX_MESSAGES,
-      appendBatchMaxSize = 1000,
+      appendBatchMaxSize = DEFAULT_APPEND_BATCH_MAX_SIZE,
       appendBatchMaxBytes = DEFAULT_APPEND_BATCH_MAX_BYTES,
       maxQueuedBytes = DEFAULT_APPEND_QUEUE_MAX_BYTES,
       openTimeoutMs = DEFAULT_OPEN_TIMEOUT_MS,
@@ -695,6 +1170,16 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         }
         if (!db.objectStoreNames.contains(LOADED_RANGES_STORE)) {
           createLoadedRangesStore(db);
+        }
+        if (oldVersion === 1) {
+          void orderExistingChunks(transaction).catch((error: unknown) => {
+            log.error("Failed to order existing message chunks", error);
+            try {
+              transaction.abort();
+            } catch {
+              // An IndexedDB request may already have aborted the upgrade.
+            }
+          });
         }
         void transaction.done.then(
           () => {
@@ -1146,10 +1631,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         }
         const db = await this.#dbPromise;
         const tx = this.#trackTransaction(db.transaction(SESSIONS_STORE, "readonly"));
-        const sessions: CacheSessionMetadata[] = [];
-        for await (const cursor of tx.store.index("byKind").iterate(this.#kind)) {
-          sessions.push(cursor.value);
-        }
+        const sessions = await tx.store.index("byKind").getAll(this.#kind);
         await tx.done;
         const totalBytes = sessions.reduce(
           (total, session) => total + normalizedStoredSize(session.approximateSizeBytes),
@@ -1426,12 +1908,17 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         return;
       }
       const db = await this.#dbPromise;
-      const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readonly"));
-      const messageIndex = tx.objectStore(STORE).index("bySession");
+      const tx = this.#trackTransaction(
+        db.transaction([CHUNK_META_STORE, SESSIONS_STORE], "readonly"),
+      );
+      const chunkMetaStore = tx.objectStore(CHUNK_META_STORE);
       const sessionMetadata = await tx.objectStore(SESSIONS_STORE).get(this.#currentSessionId);
       this.#assertReplaySnapshot(sessionMetadata);
-      const count =
-        sessionMetadata?.messageCount ?? (await messageIndex.count(this.#currentSessionId));
+      let count = sessionMetadata?.messageCount;
+      if (count == undefined) {
+        const metas = await chunkMetaStore.getAll(sessionChunkRange(this.#currentSessionId));
+        count = metas.reduce((total, meta) => total + meta.count, 0);
+      }
       const approximateSizeBytes = normalizedStoredSize(sessionMetadata?.approximateSizeBytes);
       const contentRevision = normalizedContentRevision(sessionMetadata?.contentRevision);
       await tx.done;
@@ -1565,7 +2052,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
       ),
       nextSeq: Math.max(existing?.nextSeq ?? 0, 0),
       approximateSizeBytes: normalizedStoredSize(existing?.approximateSizeBytes),
-      messageCount: existing?.messageCount,
+      messageCount: existing == undefined ? 0 : existing.messageCount,
     };
 
     this.#approximateSizeBytes = metadata.approximateSizeBytes;
@@ -1645,10 +2132,11 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
       const db = await this.#dbPromise;
       const sessionsTx = this.#trackTransaction(db.transaction(SESSIONS_STORE, "readonly"));
       const sessionsStore = sessionsTx.objectStore(SESSIONS_STORE);
+      const allSessions = await sessionsStore.index("byKind").getAll(kind);
+      await sessionsTx.done;
       const candidates: CacheSessionMetadata[] = [];
 
-      for await (const cursor of sessionsStore.index("byKind").iterate(kind)) {
-        const session = cursor.value;
+      for (const session of allSessions) {
         if (
           session.status === "pending-delete" ||
           session.status === "abandoned" ||
@@ -1659,7 +2147,6 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
           candidates.push(session);
         }
       }
-      await sessionsTx.done;
       candidateCount = candidates.length;
 
       if (candidates.length === 0) {
@@ -1879,39 +2366,41 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     cleanupStatus: "active" | "pending-delete",
   ): Promise<CleanupBatchResult> {
     const db = await this.#dbPromise;
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readwrite"));
+    const tx = this.#trackTransaction(
+      db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readwrite"),
+    );
     const messageStore = tx.objectStore(STORE);
+    const chunkMetaStore = tx.objectStore(CHUNK_META_STORE);
     const sessionsStore = tx.objectStore(SESSIONS_STORE);
     const metadata = await sessionsStore.get(sessionId);
     if (metadata?.status !== cleanupStatus || metadata.cleanupToken !== cleanupToken) {
       await tx.done;
       return { deletedAny: false, stillOwner: false };
     }
-    const keys: [sessionId: string, sec: number, nsec: number, seq: number][] = [];
+    const metas = await chunkMetaStore.getAll(
+      sessionChunkRange(sessionId),
+      CLEANUP_BATCH_MAX_CHUNKS,
+    );
+    if (metas.length === 0) {
+      await tx.done;
+      return { deletedAny: false, stillOwner: true };
+    }
+
+    let deletedMessages = 0;
     let deletedBytes = 0;
-
-    for await (const cursor of messageStore.index("bySession").iterate(sessionId)) {
-      const messageBytes = storedEventSize(cursor.value);
-      if (
-        keys.length > 0 &&
-        (keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-          deletedBytes + messageBytes > CLEANUP_BATCH_MAX_BYTES)
-      ) {
-        break;
-      }
-      keys.push(cursor.primaryKey);
-      deletedBytes += messageBytes;
-      if (keys.length >= CLEANUP_BATCH_MAX_MESSAGES || deletedBytes >= CLEANUP_BATCH_MAX_BYTES) {
-        break;
-      }
+    for (const meta of metas) {
+      deletedMessages += meta.count;
+      deletedBytes += meta.estimatedBytes;
     }
 
-    for (const key of keys) {
-      await messageStore.delete(key);
-    }
-
-    if (keys.length > 0) {
-      await sessionsStore.put({
+    const deleteRange = IDBKeyRange.bound(
+      chunkKeyOf(metas[0]!),
+      chunkKeyOf(metas[metas.length - 1]!),
+    );
+    await Promise.all([
+      messageStore.delete(deleteRange),
+      chunkMetaStore.delete(deleteRange),
+      sessionsStore.put({
         ...metadata,
         approximateSizeBytes: Math.max(
           0,
@@ -1920,11 +2409,11 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         messageCount:
           metadata.messageCount == undefined
             ? undefined
-            : Math.max(0, metadata.messageCount - keys.length),
-      });
-    }
+            : Math.max(0, metadata.messageCount - deletedMessages),
+      }),
+    ]);
     await tx.done;
-    return { deletedAny: keys.length > 0, stillOwner: true };
+    return { deletedAny: true, stillOwner: true };
   }
 
   async #deleteSessionTopicBatch(
@@ -1942,36 +2431,15 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
 
     const topicsStore = tx.objectStore(TOPICS_STORE);
-    const keys: [sessionId: string, name: string][] = [];
-    let estimatedBytes = 0;
-    for await (const cursor of topicsStore.index("bySession").iterate(sessionId)) {
-      const value = cursor.value;
-      const topicBytes =
-        512 +
-        (value.name.length +
-          (value.schemaName?.length ?? 0) +
-          (value.messageEncoding?.length ?? 0) +
-          (value.schemaEncoding?.length ?? 0)) *
-          2 +
-        (value.schemaData?.byteLength ?? 0);
-      if (
-        keys.length > 0 &&
-        (keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-          estimatedBytes + topicBytes > CLEANUP_BATCH_MAX_BYTES)
-      ) {
-        break;
-      }
-      keys.push(cursor.primaryKey);
-      estimatedBytes += topicBytes;
-      if (keys.length >= CLEANUP_BATCH_MAX_MESSAGES || estimatedBytes >= CLEANUP_BATCH_MAX_BYTES) {
-        break;
-      }
+    const range = sessionTopicRange(sessionId);
+    const firstKey = await topicsStore.openKeyCursor(range);
+    if (firstKey == undefined) {
+      await tx.done;
+      return { deletedAny: false, stillOwner: true };
     }
-    for (const key of keys) {
-      await topicsStore.delete(key);
-    }
+    await topicsStore.delete(range);
     await tx.done;
-    return { deletedAny: keys.length > 0, stillOwner: true };
+    return { deletedAny: true, stillOwner: true };
   }
 
   async #deleteSessionLoadedRangeBatch(
@@ -1991,28 +2459,15 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
 
     const rangesStore = tx.objectStore(LOADED_RANGES_STORE);
-    const keys: string[] = [];
-    let estimatedBytes = 0;
-    for await (const cursor of rangesStore.index("bySession").iterate(sessionId)) {
-      const rangeBytes = 512 + cursor.value.topicFingerprint.length * 2;
-      if (
-        keys.length > 0 &&
-        (keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-          estimatedBytes + rangeBytes > CLEANUP_BATCH_MAX_BYTES)
-      ) {
-        break;
-      }
-      keys.push(cursor.primaryKey);
-      estimatedBytes += rangeBytes;
-      if (keys.length >= CLEANUP_BATCH_MAX_MESSAGES || estimatedBytes >= CLEANUP_BATCH_MAX_BYTES) {
-        break;
-      }
+    const range = sessionLoadedRangeBounds(sessionId);
+    const firstKey = await rangesStore.openKeyCursor(range);
+    if (firstKey == undefined) {
+      await tx.done;
+      return { deletedAny: false, stillOwner: true };
     }
-    for (const key of keys) {
-      await rangesStore.delete(key);
-    }
+    await rangesStore.delete(range);
     await tx.done;
-    return { deletedAny: keys.length > 0, stillOwner: true };
+    return { deletedAny: true, stillOwner: true };
   }
 
   public async init(): Promise<void> {
@@ -2388,10 +2843,12 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
   async #appendBatch(batch: QueuedMessage[]): Promise<Time | undefined> {
     const db = await this.#dbPromise;
 
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readwrite"), {
-      allowWhileClosing: true,
-    });
-    this.#activeAppendTransaction = tx;
+    const tx = this.#trackTransaction(
+      db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readwrite"),
+      {
+        allowWhileClosing: true,
+      },
+    );
     let latestTime: Time | undefined;
     let approximateSizeBytesAdded = 0;
     let seq = 0;
@@ -2399,7 +2856,6 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     let committedApproximateSizeBytes = this.#approximateSizeBytes;
 
     try {
-      const store = tx.objectStore(STORE);
       const sessionsStore = tx.objectStore(SESSIONS_STORE);
       const sessionId = this.#currentSessionId;
       const sessionData = await sessionsStore.get(sessionId);
@@ -2418,38 +2874,69 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
           ? sessionData.nextSeq
           : 0;
 
-      const putPromises: Promise<unknown>[] = [];
-      for (const queued of batch) {
-        const { event: ev, estimatedCacheBytes } = queued;
+      const storedMessages: StoredChunkMessage[] = new Array(batch.length);
+      let isSorted = true;
+      let prevSec = Number.MIN_SAFE_INTEGER;
+      let prevNsec = Number.MIN_SAFE_INTEGER;
+      for (let i = 0; i < batch.length; i++) {
+        const { event: ev, estimatedCacheBytes } = batch[i]!;
+        const { sec, nsec } = ev.receiveTime;
+        if (i > 0 && compareSecNsec(sec, nsec, prevSec, prevNsec) < 0) {
+          isSorted = false;
+        }
+        prevSec = sec;
+        prevNsec = nsec;
         latestTime =
           latestTime == undefined || isGreaterThan(ev.receiveTime, latestTime)
             ? ev.receiveTime
             : latestTime;
         approximateSizeBytesAdded += estimatedCacheBytes;
-        putPromises.push(store.put(sanitizeEvent(sessionId, seq++, ev, estimatedCacheBytes)));
+        storedMessages[i] = sanitizeChunkMessage(seq++, ev, estimatedCacheBytes);
       }
+
+      if (!isSorted) {
+        storedMessages.sort((a, b) =>
+          compareTimeSeq(
+            a.receiveTime.sec,
+            a.receiveTime.nsec,
+            a.seq,
+            b.receiveTime.sec,
+            b.receiveTime.nsec,
+            b.seq,
+          ),
+        );
+      }
+
+      await insertOrderedMessages(
+        tx.objectStore(STORE),
+        tx.objectStore(CHUNK_META_STORE),
+        sessionId,
+        storedMessages,
+      );
 
       committedMessageCount = Math.max(0, (sessionData.messageCount ?? 0) + batch.length);
       committedApproximateSizeBytes = Math.max(
         0,
         normalizedStoredSize(sessionData.approximateSizeBytes) + approximateSizeBytesAdded,
       );
-      putPromises.push(
-        sessionsStore.put({
-          ...sessionData,
-          lastActiveAt: Date.now(),
-          nextSeq: seq,
-          messageCount: committedMessageCount,
-          approximateSizeBytes: committedApproximateSizeBytes,
-        }),
-      );
-
-      await Promise.all(putPromises);
+      await sessionsStore.put({
+        ...sessionData,
+        lastActiveAt: Date.now(),
+        nextSeq: seq,
+        messageCount: committedMessageCount,
+        approximateSizeBytes: committedApproximateSizeBytes,
+      });
       await tx.done;
-    } finally {
-      if (this.#activeAppendTransaction === tx) {
-        this.#activeAppendTransaction = undefined;
+    } catch (error) {
+      if (this.#activeTransactions.has(tx)) {
+        try {
+          tx.abort();
+        } catch {
+          // An IndexedDB request may already have aborted the transaction.
+        }
       }
+      await tx.done.catch(() => undefined);
+      throw error;
     }
 
     this.#messageCount = committedMessageCount;
@@ -2573,10 +3060,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
 
     const db = await this.#dbPromise;
     const tx = this.#trackTransaction(db.transaction(SESSIONS_STORE, "readonly"));
-    const sessions: CacheSessionMetadata[] = [];
-    for await (const cursor of tx.store.index("byKind").iterate(this.#kind)) {
-      sessions.push(cursor.value);
-    }
+    const sessions = await tx.store.index("byKind").getAll(this.#kind);
     await tx.done;
 
     let totalBytes = sessions.reduce(
@@ -2660,10 +3144,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     // Cleanup and appends from another connection may have changed the snapshot. Re-read before
     // pruning the current session so stale totals cannot over-reclaim or overwrite its metadata.
     const refreshedTx = this.#trackTransaction(db.transaction(SESSIONS_STORE, "readonly"));
-    const refreshedSessions: CacheSessionMetadata[] = [];
-    for await (const cursor of refreshedTx.store.index("byKind").iterate(this.#kind)) {
-      refreshedSessions.push(cursor.value);
-    }
+    const refreshedSessions = await refreshedTx.store.index("byKind").getAll(this.#kind);
     await refreshedTx.done;
     totalBytes = refreshedSessions.reduce(
       (total, session) => total + normalizedStoredSize(session.approximateSizeBytes),
@@ -2705,11 +3186,12 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
 
     const finalTx = this.#trackTransaction(db.transaction(SESSIONS_STORE, "readonly"));
-    let finalTotalBytes = 0;
-    for await (const cursor of finalTx.store.index("byKind").iterate(this.#kind)) {
-      finalTotalBytes += normalizedStoredSize(cursor.value.approximateSizeBytes);
-    }
+    const finalSessions = await finalTx.store.index("byKind").getAll(this.#kind);
     await finalTx.done;
+    const finalTotalBytes = finalSessions.reduce(
+      (total, session) => total + normalizedStoredSize(session.approximateSizeBytes),
+      0,
+    );
     if (finalTotalBytes > this.#globalBudgetBytes) {
       this.#writesDisabled = true;
       log.warn(
@@ -2738,67 +3220,127 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
 
     while (!this.#closing && completedBatches < (options.maxBatches ?? Number.POSITIVE_INFINITY)) {
       const db = await this.#dbPromise;
-      const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readwrite"));
+      const tx = this.#trackTransaction(
+        db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readwrite"),
+      );
       const messageStore = tx.objectStore(STORE);
+      const chunkMetaStore = tx.objectStore(CHUNK_META_STORE);
       const sessionsStore = tx.objectStore(SESSIONS_STORE);
       const session = await sessionsStore.get(sessionId);
       if (session == undefined) {
         await tx.done;
         break;
       }
-      const index = messageStore.index("bySessionTime");
-      const range = IDBKeyRange.bound(
-        [sessionId, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
-        [sessionId, cutoff.sec, cutoff.nsec],
+
+      const candidateRange = IDBKeyRange.bound(
+        [sessionId, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+        [sessionId, cutoff.sec, cutoff.nsec, Number.MAX_SAFE_INTEGER],
       );
-      const keys: [sessionId: string, sec: number, nsec: number, seq: number][] = [];
-      let batchBytes = 0;
-      hasMore = false;
-      for await (const cursor of index.iterate(range)) {
-        const messageBytes = storedEventSize(cursor.value);
-        if (
-          keys.length > 0 &&
-          (keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-            batchBytes + messageBytes > CLEANUP_BATCH_MAX_BYTES)
+      const rawMetas = await chunkMetaStore.getAll(candidateRange, CLEANUP_BATCH_MAX_CHUNKS + 1);
+      hasMore = rawMetas.length > CLEANUP_BATCH_MAX_CHUNKS;
+      const metas = hasMore ? rawMetas.slice(0, CLEANUP_BATCH_MAX_CHUNKS) : rawMetas;
+
+      const fullDeleteRuns: { start: ChunkKey; end: ChunkKey }[] = [];
+      const straddlingMetas: StoredChunkMeta[] = [];
+      let batchDeletedCount = 0;
+      let batchDeletedBytes = 0;
+      let currentRunStart: ChunkKey | undefined;
+      let currentRunEnd: ChunkKey | undefined;
+
+      for (const meta of metas) {
+        const key = chunkKeyOf(meta);
+        if (compareSecNsec(meta.maxSec, meta.maxNsec, cutoff.sec, cutoff.nsec) <= 0) {
+          currentRunStart ??= key;
+          currentRunEnd = key;
+          batchDeletedCount += meta.count;
+          batchDeletedBytes += meta.estimatedBytes;
+        } else {
+          if (currentRunStart != undefined && currentRunEnd != undefined) {
+            fullDeleteRuns.push({ start: currentRunStart, end: currentRunEnd });
+            currentRunStart = undefined;
+            currentRunEnd = undefined;
+          }
+          straddlingMetas.push(meta);
+        }
+      }
+      if (currentRunStart != undefined && currentRunEnd != undefined) {
+        fullDeleteRuns.push({ start: currentRunStart, end: currentRunEnd });
+      }
+
+      const straddlingChunks =
+        straddlingMetas.length > 0
+          ? await Promise.all(
+              straddlingMetas.map(async (meta) => await messageStore.get(chunkKeyOf(meta))),
+            )
+          : [];
+
+      const writeOps: Promise<unknown>[] = [];
+      for (const run of fullDeleteRuns) {
+        const deleteRange = IDBKeyRange.bound(run.start, run.end);
+        writeOps.push(messageStore.delete(deleteRange));
+        writeOps.push(chunkMetaStore.delete(deleteRange));
+      }
+
+      for (let i = 0; i < straddlingMetas.length; i++) {
+        const meta = straddlingMetas[i]!;
+        const chunk = straddlingChunks[i];
+        const oldKey = chunkKeyOf(meta);
+        if (chunk == undefined) {
+          writeOps.push(chunkMetaStore.delete(oldKey));
+          continue;
+        }
+        let firstKeptIndex = 0;
+        let removedBytes = 0;
+        while (
+          firstKeptIndex < chunk.messages.length &&
+          compareTime(chunk.messages[firstKeptIndex]!.receiveTime, cutoff) <= 0
         ) {
-          hasMore = true;
-          break;
+          removedBytes += storedEventSize(chunk.messages[firstKeptIndex]!);
+          firstKeptIndex++;
         }
-        keys.push(cursor.primaryKey);
-        batchBytes += messageBytes;
-        if (keys.length >= CLEANUP_BATCH_MAX_MESSAGES || batchBytes >= CLEANUP_BATCH_MAX_BYTES) {
-          hasMore = true;
-          break;
+        if (firstKeptIndex === 0) {
+          continue;
+        }
+        batchDeletedCount += firstKeptIndex;
+        batchDeletedBytes += removedBytes;
+        writeOps.push(messageStore.delete(oldKey));
+        writeOps.push(chunkMetaStore.delete(oldKey));
+        if (firstKeptIndex < chunk.messages.length) {
+          const remaining = chunk.messages.slice(firstKeptIndex);
+          const rebuilt = buildChunkPair(sessionId, remaining);
+          writeOps.push(messageStore.put(rebuilt.chunk));
+          writeOps.push(chunkMetaStore.put(rebuilt.meta));
         }
       }
-      for (const key of keys) {
-        await messageStore.delete(key);
-      }
-      const nextMessageCount = Math.max(0, (session.messageCount ?? 0) - keys.length);
+
+      const nextMessageCount = Math.max(0, (session.messageCount ?? 0) - batchDeletedCount);
       const nextApproximateSizeBytes = Math.max(
         0,
-        normalizedStoredSize(session.approximateSizeBytes) - batchBytes,
+        normalizedStoredSize(session.approximateSizeBytes) - batchDeletedBytes,
       );
       const nextContentRevision =
-        normalizedContentRevision(session.contentRevision) + (keys.length > 0 ? 1 : 0);
-      if (keys.length > 0) {
-        await sessionsStore.put({
-          ...session,
-          messageCount: nextMessageCount,
-          approximateSizeBytes: nextApproximateSizeBytes,
-          contentRevision: nextContentRevision,
-        });
+        normalizedContentRevision(session.contentRevision) + (batchDeletedCount > 0 ? 1 : 0);
+      if (batchDeletedCount > 0) {
+        writeOps.push(
+          sessionsStore.put({
+            ...session,
+            messageCount: nextMessageCount,
+            approximateSizeBytes: nextApproximateSizeBytes,
+            contentRevision: nextContentRevision,
+          }),
+        );
       }
+      await Promise.all(writeOps);
       await tx.done;
 
-      totalCount += keys.length;
+      totalCount += batchDeletedCount;
       completedBatches++;
       if (sessionId === this.#currentSessionId) {
         this.#messageCount = nextMessageCount;
         this.#approximateSizeBytes = nextApproximateSizeBytes;
         this.#contentRevision = Math.max(this.#contentRevision, nextContentRevision);
       }
-      if (keys.length === 0) {
+      if (!hasMore || batchDeletedCount === 0) {
         hasMore = false;
         break;
       }
@@ -2821,8 +3363,11 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
 
     while (!this.#closing && completedBatches < (options.maxBatches ?? Number.POSITIVE_INFINITY)) {
       const db = await this.#dbPromise;
-      const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readwrite"));
+      const tx = this.#trackTransaction(
+        db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readwrite"),
+      );
       const messageStore = tx.objectStore(STORE);
+      const chunkMetaStore = tx.objectStore(CHUNK_META_STORE);
       const sessionsStore = tx.objectStore(SESSIONS_STORE);
       const session = await sessionsStore.get(sessionId);
       if (session == undefined) {
@@ -2838,55 +3383,83 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         }
         break;
       }
-      const index = messageStore.index("bySessionTime");
-      const range = IDBKeyRange.bound(
-        [sessionId, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
-        [sessionId, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+
+      const metas = await chunkMetaStore.getAll(
+        sessionChunkRange(sessionId),
+        CLEANUP_BATCH_MAX_CHUNKS,
       );
-
-      const keys: [sessionId: string, sec: number, nsec: number, seq: number][] = [];
-      let batchDeletedBytes = 0;
       const bytesToDelete = Math.max(0, currentApproximateSize - targetSize);
+      const fullDeleteMetas: StoredChunkMeta[] = [];
+      let partialMeta: StoredChunkMeta | undefined;
+      let batchDeletedCount = 0;
+      let batchDeletedBytes = 0;
 
-      for await (const cursor of index.iterate(range)) {
-        const messageBytes = storedEventSize(cursor.value);
-        if (
-          keys.length > 0 &&
-          (keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-            batchDeletedBytes >= bytesToDelete ||
-            batchDeletedBytes + messageBytes > CLEANUP_BATCH_MAX_BYTES)
-        ) {
+      for (const meta of metas) {
+        if (batchDeletedBytes >= bytesToDelete) {
           break;
         }
-        keys.push(cursor.primaryKey);
-        batchDeletedBytes += messageBytes;
         if (
-          keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-          batchDeletedBytes >= bytesToDelete ||
-          batchDeletedBytes >= CLEANUP_BATCH_MAX_BYTES
+          targetSize === 0 ||
+          meta.count <= 1 ||
+          batchDeletedBytes + meta.estimatedBytes <= bytesToDelete
         ) {
+          fullDeleteMetas.push(meta);
+          batchDeletedCount += meta.count;
+          batchDeletedBytes += meta.estimatedBytes;
+        } else {
+          partialMeta = meta;
           break;
         }
       }
 
-      for (const key of keys) {
-        await messageStore.delete(key);
+      const writeOps: Promise<unknown>[] = [];
+      if (fullDeleteMetas.length > 0) {
+        const deleteRange = IDBKeyRange.bound(
+          chunkKeyOf(fullDeleteMetas[0]!),
+          chunkKeyOf(fullDeleteMetas[fullDeleteMetas.length - 1]!),
+        );
+        writeOps.push(messageStore.delete(deleteRange));
+        writeOps.push(chunkMetaStore.delete(deleteRange));
       }
 
-      const nextMessageCount = Math.max(0, (session.messageCount ?? 0) - keys.length);
+      if (partialMeta != undefined) {
+        const oldKey = chunkKeyOf(partialMeta);
+        const chunk = await messageStore.get(oldKey);
+        writeOps.push(messageStore.delete(oldKey));
+        writeOps.push(chunkMetaStore.delete(oldKey));
+        if (chunk != undefined) {
+          let dropIdx = 0;
+          while (dropIdx < chunk.messages.length && batchDeletedBytes < bytesToDelete) {
+            batchDeletedBytes += storedEventSize(chunk.messages[dropIdx]!);
+            batchDeletedCount++;
+            dropIdx++;
+          }
+          if (dropIdx < chunk.messages.length) {
+            const rebuilt = buildChunkPair(sessionId, chunk.messages.slice(dropIdx));
+            writeOps.push(messageStore.put(rebuilt.chunk));
+            writeOps.push(chunkMetaStore.put(rebuilt.meta));
+          }
+        }
+      }
+
+      const nextMessageCount =
+        metas.length === 0 ? 0 : Math.max(0, (session.messageCount ?? 0) - batchDeletedCount);
       const nextApproximateSizeBytes =
-        keys.length === 0 ? 0 : Math.max(0, currentApproximateSize - batchDeletedBytes);
+        metas.length === 0 ? 0 : Math.max(0, currentApproximateSize - batchDeletedBytes);
       const nextContentRevision =
-        normalizedContentRevision(session.contentRevision) + (keys.length > 0 ? 1 : 0);
-      if (keys.length > 0 || currentApproximateSize > 0 || (session.messageCount ?? 0) > 0) {
-        await sessionsStore.put({
-          ...session,
-          messageCount: nextMessageCount,
-          approximateSizeBytes: nextApproximateSizeBytes,
-          contentRevision: nextContentRevision,
-        });
+        normalizedContentRevision(session.contentRevision) + (batchDeletedCount > 0 ? 1 : 0);
+      if (batchDeletedCount > 0 || currentApproximateSize > 0 || (session.messageCount ?? 0) > 0) {
+        writeOps.push(
+          sessionsStore.put({
+            ...session,
+            messageCount: nextMessageCount,
+            approximateSizeBytes: nextApproximateSizeBytes,
+            contentRevision: nextContentRevision,
+          }),
+        );
       }
 
+      await Promise.all(writeOps);
       await tx.done;
 
       if (sessionId === this.#currentSessionId) {
@@ -2895,13 +3468,16 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         this.#contentRevision = Math.max(this.#contentRevision, nextContentRevision);
       }
 
-      if (keys.length === 0) {
+      if (batchDeletedCount === 0) {
         break;
       }
 
-      totalDeletedCount += keys.length;
+      totalDeletedCount += batchDeletedCount;
       totalDeletedBytes += batchDeletedBytes;
       completedBatches++;
+      if (nextApproximateSizeBytes <= targetSize) {
+        break;
+      }
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 0);
       });
@@ -2963,55 +3539,75 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
 
     const sessionId = this.#currentSessionId;
     const db = await this.#dbPromise;
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readonly"));
+    const tx = this.#trackTransaction(
+      db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readonly"),
+    );
     const session = await tx.objectStore(SESSIONS_STORE).get(sessionId);
     this.#assertReplaySnapshot(session);
     if (session?.status !== "active") {
       await tx.done;
       return undefined;
     }
+    if (compareTime(params.start, params.end) > 0) {
+      await tx.done;
+      return { messages: [], complete: true };
+    }
 
-    const lowerKey: [string, number, number, number] = params.after
-      ? [sessionId, params.after.receiveTime.sec, params.after.receiveTime.nsec, params.after.seq]
-      : [sessionId, params.start.sec, params.start.nsec, Number.MIN_SAFE_INTEGER];
-    const upperKey: [string, number, number, number] = [
-      sessionId,
-      params.end.sec,
-      params.end.nsec,
-      Number.MAX_SAFE_INTEGER,
-    ];
-    const range = IDBKeyRange.bound(lowerKey, upperKey, params.after != undefined, false);
+    const { after, start, end } = params;
+    const useAfter = after != undefined && compareTime(after.receiveTime, start) >= 0;
+    const lowerTime = useAfter ? after.receiveTime : start;
+    if (compareTime(lowerTime, end) > 0) {
+      await tx.done;
+      return { messages: [], complete: true };
+    }
+    const range = await chunkRange(
+      tx,
+      [sessionId, lowerTime.sec, lowerTime.nsec, useAfter ? after.seq : -1],
+      [sessionId, end.sec, end.nsec, Number.MAX_SAFE_INTEGER],
+    );
     const topicSet = params.topics ? new Set(params.topics) : undefined;
     const messages: MessageEvent[] = [];
     let estimatedBytes = 0;
     let scannedRecords = 0;
     let nextCursor: MessagePageCursor | undefined;
     let complete = true;
-
-    for await (const cursor of tx.objectStore(STORE).iterate(range)) {
-      const value = cursor.value;
-      const currentCursor: MessagePageCursor = {
-        receiveTime: value.receiveTime,
-        seq: value.seq,
-      };
-      scannedRecords++;
-
-      if (topicSet == undefined || topicSet.has(value.topic)) {
-        const messageBytes = storedEventSize(value);
-        // Always make progress for one indivisible message, even when that message alone is larger
-        // than the requested page budget.
-        if (messages.length > 0 && estimatedBytes + messageBytes > maxEstimatedBytes) {
-          complete = false;
-          break;
-        }
-        messages.push(restoreEvent(value));
-        estimatedBytes += messageBytes;
+    // Keep at most one extra chunk resident, even for disordered input or a tiny page.
+    scan: for await (const cursor of tx.objectStore(CHUNK_META_STORE).iterate(range)) {
+      const meta = cursor.value;
+      if (
+        topicSet &&
+        !meta.topics.some((topic) => topicSet.has(topic)) &&
+        compareSecNsec(meta.minSec, meta.minNsec, lowerTime.sec, lowerTime.nsec) > 0 &&
+        compareSecNsec(meta.maxSec, meta.maxNsec, end.sec, end.nsec) <= 0 &&
+        scannedRecords + meta.count < MESSAGE_READ_PAGE_MAX_SCANNED_RECORDS
+      ) {
+        scannedRecords += meta.count;
+        nextCursor = { receiveTime: { sec: meta.maxSec, nsec: meta.maxNsec }, seq: meta.lastSeq };
+        continue;
       }
-
-      nextCursor = currentCursor;
-      if (scannedRecords >= MESSAGE_READ_PAGE_MAX_SCANNED_RECORDS) {
-        complete = false;
-        break;
+      const chunk = await tx.objectStore(STORE).get(cursor.primaryKey);
+      for (const value of chunk?.messages ?? []) {
+        const cmp = compareTime(value.receiveTime, lowerTime);
+        if (cmp < 0 || (cmp === 0 && useAfter && value.seq <= after.seq)) {
+          continue;
+        }
+        if (compareTime(value.receiveTime, end) > 0) {
+          break scan;
+        }
+        if (!topicSet || topicSet.has(value.topic)) {
+          const bytes = storedEventSize(value);
+          if (messages.length > 0 && estimatedBytes + bytes > maxEstimatedBytes) {
+            complete = false;
+            break scan;
+          }
+          messages.push(restoreEvent(value));
+          estimatedBytes += bytes;
+        }
+        nextCursor = { receiveTime: value.receiveTime, seq: value.seq };
+        if (++scannedRecords >= MESSAGE_READ_PAGE_MAX_SCANNED_RECORDS) {
+          complete = false;
+          break scan;
+        }
       }
     }
     await tx.done;
@@ -3045,7 +3641,9 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     const sessionId = this.#currentSessionId;
     const db = await this.#dbPromise;
 
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readonly"));
+    const tx = this.#trackTransaction(
+      db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readonly"),
+    );
     if (options.requireActiveSession === true || this.#accessMode === "reader") {
       const session = await tx.objectStore(SESSIONS_STORE).get(sessionId);
       this.#assertReplaySnapshot(session);
@@ -3054,33 +3652,97 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
         return undefined;
       }
     }
-    const index = tx.objectStore(STORE).index("bySessionTime");
-    const range = IDBKeyRange.bound(
-      [sessionId, start.sec, start.nsec],
-      [sessionId, end.sec, end.nsec],
-    );
+    if (compareTime(start, end) > 0 || (limit != undefined && limit <= 0)) {
+      await tx.done;
+      return [];
+    }
 
+    const range = await chunkRange(
+      tx,
+      [sessionId, start.sec, start.nsec, -1],
+      [sessionId, end.sec, end.nsec, Number.MAX_SAFE_INTEGER],
+    );
+    const messageStore = tx.objectStore(STORE);
     const topicSet = topics ? new Set(topics) : undefined;
     const out: MessageEvent[] = [];
     let estimatedBytes = 0;
-    let exceededSizeLimit = false;
-    for await (const cursor of index.iterate(range)) {
-      const value = cursor.value;
-      if (topicSet && !topicSet.has(value.topic)) {
-        continue;
+    let consumeStatus: "continue" | "limit" | "size-exceeded" = "continue";
+
+    const consumeMessages = (
+      chunkMessages: readonly StoredChunkMessage[],
+    ): "continue" | "limit" | "size-exceeded" => {
+      for (const value of chunkMessages) {
+        if (compareTime(value.receiveTime, start) < 0) {
+          continue;
+        }
+        if (compareTime(value.receiveTime, end) > 0) {
+          break;
+        }
+        if (topicSet != undefined && !topicSet.has(value.topic)) {
+          continue;
+        }
+        estimatedBytes += storedEventSize(value);
+        if (maxEstimatedBytes != undefined && estimatedBytes > maxEstimatedBytes) {
+          return "size-exceeded";
+        }
+        out.push(restoreEvent(value));
+        if (limit != undefined && out.length >= limit) {
+          return "limit";
+        }
       }
-      estimatedBytes += storedEventSize(value);
-      if (maxEstimatedBytes != undefined && estimatedBytes > maxEstimatedBytes) {
-        exceededSizeLimit = true;
-        break;
+      return "continue";
+    };
+
+    const metadata = tx.objectStore(CHUNK_META_STORE);
+    if (limit == undefined && maxEstimatedBytes == undefined) {
+      if (topicSet == undefined) {
+        for (const chunk of await messageStore.getAll(range)) {
+          consumeMessages(chunk.messages);
+        }
+      } else {
+        const matching = (await metadata.getAll(range)).filter((meta) =>
+          meta.topics.some((topic) => topicSet.has(topic)),
+        );
+        for (let i = 0; i < matching.length; i += READ_BATCH_MAX_CHUNKS) {
+          const chunks = await Promise.all(
+            matching
+              .slice(i, i + READ_BATCH_MAX_CHUNKS)
+              .map(async (meta) => await messageStore.get(chunkKeyOf(meta))),
+          );
+          for (const chunk of chunks) {
+            if (chunk) {
+              consumeMessages(chunk.messages);
+            }
+          }
+        }
       }
-      out.push(restoreEvent(value));
-      if (limit != undefined && out.length >= limit) {
-        break;
+    } else {
+      for await (const cursor of metadata.iterate(range)) {
+        const meta = cursor.value;
+        if (topicSet && !meta.topics.some((topic) => topicSet.has(topic))) {
+          continue;
+        }
+        if (
+          maxEstimatedBytes != undefined &&
+          estimatedBytes + meta.estimatedBytes > maxEstimatedBytes &&
+          (topicSet == undefined || meta.topics.every((topic) => topicSet.has(topic))) &&
+          compareSecNsec(meta.minSec, meta.minNsec, start.sec, start.nsec) >= 0 &&
+          compareSecNsec(meta.maxSec, meta.maxNsec, end.sec, end.nsec) <= 0
+        ) {
+          consumeStatus = "size-exceeded";
+          break;
+        }
+        const chunk = await messageStore.get(cursor.primaryKey);
+        if (chunk) {
+          consumeStatus = consumeMessages(chunk.messages);
+          if (consumeStatus !== "continue") {
+            break;
+          }
+        }
       }
     }
     await tx.done;
-    return exceededSizeLimit ? undefined : out;
+    return consumeStatus === "size-exceeded" ? undefined : out;
   }
 
   public async deleteMessages(params: {
@@ -3094,55 +3756,132 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
 
     const { start, end, topics } = params;
+    if (compareTime(start, end) > 0) {
+      return;
+    }
     const sessionId = this.#currentSessionId;
     const db = await this.#dbPromise;
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readwrite"));
-    const index = tx.objectStore(STORE).index("bySessionTime");
-    const range = IDBKeyRange.bound(
-      [sessionId, start.sec, start.nsec],
-      [sessionId, end.sec, end.nsec],
+    const tx = this.#trackTransaction(
+      db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readwrite"),
     );
-    const topicSet = topics ? new Set(topics) : undefined;
-    const keys: [sessionId: string, sec: number, nsec: number, seq: number][] = [];
-    let bytes = 0;
+    const messageStore = tx.objectStore(STORE);
+    const chunkMetaStore = tx.objectStore(CHUNK_META_STORE);
+    const range = await chunkRange(
+      tx,
+      [sessionId, start.sec, start.nsec, -1],
+      [sessionId, end.sec, end.nsec, Number.MAX_SAFE_INTEGER],
+    );
+    const overlappingMetas = await chunkMetaStore.getAll(range);
 
-    for await (const cursor of index.iterate(range)) {
-      const value = cursor.value;
-      if (topicSet && !topicSet.has(value.topic)) {
-        continue;
+    const topicSet = topics ? new Set(topics) : undefined;
+    const fullDeleteRuns: { start: ChunkKey; end: ChunkKey }[] = [];
+    const partialMetas: StoredChunkMeta[] = [];
+    let deletedCount = 0;
+    let deletedBytes = 0;
+    let currentRunStart: ChunkKey | undefined;
+    let currentRunEnd: ChunkKey | undefined;
+
+    for (const meta of overlappingMetas) {
+      const fullyInsideRange =
+        topicSet == undefined &&
+        compareSecNsec(meta.minSec, meta.minNsec, start.sec, start.nsec) >= 0 &&
+        compareSecNsec(meta.maxSec, meta.maxNsec, end.sec, end.nsec) <= 0;
+      if (fullyInsideRange) {
+        const key = chunkKeyOf(meta);
+        currentRunStart ??= key;
+        currentRunEnd = key;
+        deletedCount += meta.count;
+        deletedBytes += meta.estimatedBytes;
+      } else {
+        if (currentRunStart != undefined && currentRunEnd != undefined) {
+          fullDeleteRuns.push({ start: currentRunStart, end: currentRunEnd });
+          currentRunStart = undefined;
+          currentRunEnd = undefined;
+        }
+        if (topicSet == undefined || meta.topics.some((topic) => topicSet.has(topic))) {
+          partialMetas.push(meta);
+        }
       }
-      keys.push(cursor.primaryKey);
-      bytes += storedEventSize(value);
+    }
+    if (currentRunStart != undefined && currentRunEnd != undefined) {
+      fullDeleteRuns.push({ start: currentRunStart, end: currentRunEnd });
     }
 
-    const messageStore = tx.objectStore(STORE);
-    for (const key of keys) {
-      await messageStore.delete(key);
+    const partialChunks =
+      partialMetas.length > 0
+        ? await Promise.all(
+            partialMetas.map(async (meta) => await messageStore.get(chunkKeyOf(meta))),
+          )
+        : [];
+
+    const writeOps: Promise<unknown>[] = [];
+    for (const run of fullDeleteRuns) {
+      const deleteRange = IDBKeyRange.bound(run.start, run.end);
+      writeOps.push(messageStore.delete(deleteRange));
+      writeOps.push(chunkMetaStore.delete(deleteRange));
+    }
+
+    for (let i = 0; i < partialMetas.length; i++) {
+      const meta = partialMetas[i]!;
+      const chunk = partialChunks[i];
+      const oldKey = chunkKeyOf(meta);
+      if (chunk == undefined) {
+        continue;
+      }
+      const remaining: StoredChunkMessage[] = [];
+      let removedInChunk = 0;
+      let removedBytesInChunk = 0;
+      for (const msg of chunk.messages) {
+        const inTimeRange =
+          compareTime(msg.receiveTime, start) >= 0 && compareTime(msg.receiveTime, end) <= 0;
+        const matchesTopic = topicSet == undefined || topicSet.has(msg.topic);
+        if (inTimeRange && matchesTopic) {
+          removedInChunk++;
+          removedBytesInChunk += storedEventSize(msg);
+        } else {
+          remaining.push(msg);
+        }
+      }
+      if (removedInChunk === 0) {
+        continue;
+      }
+      deletedCount += removedInChunk;
+      deletedBytes += removedBytesInChunk;
+      writeOps.push(messageStore.delete(oldKey));
+      writeOps.push(chunkMetaStore.delete(oldKey));
+      if (remaining.length > 0) {
+        const rebuilt = buildChunkPair(sessionId, remaining);
+        writeOps.push(messageStore.put(rebuilt.chunk));
+        writeOps.push(chunkMetaStore.put(rebuilt.meta));
+      }
     }
 
     const sessionsStore = tx.objectStore(SESSIONS_STORE);
     const sessionData = await sessionsStore.get(sessionId);
-    if (sessionData != undefined && keys.length > 0) {
-      const messageCount = Math.max(0, (sessionData.messageCount ?? 0) - keys.length);
+    if (sessionData != undefined && deletedCount > 0) {
+      const messageCount = Math.max(0, (sessionData.messageCount ?? 0) - deletedCount);
       const approximateSizeBytes = Math.max(
         0,
-        normalizedStoredSize(sessionData.approximateSizeBytes) - bytes,
+        normalizedStoredSize(sessionData.approximateSizeBytes) - deletedBytes,
       );
       const contentRevision = normalizedContentRevision(sessionData.contentRevision) + 1;
-      await sessionsStore.put({
-        ...sessionData,
-        lastActiveAt: Date.now(),
-        messageCount,
-        approximateSizeBytes,
-        contentRevision,
-      });
+      writeOps.push(
+        sessionsStore.put({
+          ...sessionData,
+          lastActiveAt: Date.now(),
+          messageCount,
+          approximateSizeBytes,
+          contentRevision,
+        }),
+      );
       this.#messageCount = messageCount;
       this.#approximateSizeBytes = approximateSizeBytes;
       this.#contentRevision = Math.max(this.#contentRevision, contentRevision);
     }
 
+    await Promise.all(writeOps);
     await tx.done;
-    if (keys.length > 0) {
+    if (deletedCount > 0) {
       await this.#deleteLoadedRangesAfterPrune();
     }
   }
@@ -3161,35 +3900,70 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     const sessionId = this.#currentSessionId;
     const db = await this.#dbPromise;
 
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readonly"));
+    const tx = this.#trackTransaction(
+      db.transaction([STORE, CHUNK_META_STORE, SESSIONS_STORE], "readonly"),
+    );
     if (this.#accessMode === "reader") {
       this.#assertReplaySnapshot(await tx.objectStore(SESSIONS_STORE).get(this.#currentSessionId));
     }
-    const index = tx.objectStore(STORE).index("bySessionTopicTime");
+    if (topics.length === 0 || (start != undefined && compareTime(start, time) > 0)) {
+      await tx.done;
+      return [];
+    }
 
-    const results: MessageEvent[] = [];
-    for (const topic of topics) {
-      const upper = IDBKeyRange.upperBound([sessionId, topic, time.sec, time.nsec]);
-      let found: StoredMessageEvent | undefined;
-      for await (const cursor of index.iterate(upper, "prev")) {
-        const v = cursor.value;
-        if (v.sessionId !== sessionId || v.topic !== topic) {
-          break;
+    const upper: ChunkKey = [sessionId, time.sec, time.nsec, Number.MAX_SAFE_INTEGER];
+    const range =
+      start == undefined
+        ? IDBKeyRange.bound([sessionId], upper)
+        : await chunkRange(tx, [sessionId, start.sec, start.nsec, -1], upper);
+    const remaining = new Set(topics);
+    const bestByTopic = new Map<string, MessageEvent>();
+    const messageStore = tx.objectStore(STORE);
+
+    // Chunks are disjoint in (receiveTime, seq) order. The first in-range match wins,
+    // even when a single timestamp spans many chunks.
+    // Batch metadata so a missing topic does not require an IndexedDB round trip per chunk.
+    const metas = await tx.objectStore(CHUNK_META_STORE).getAll(range);
+    scan: for (let index = metas.length - 1; index >= 0; index--) {
+      const meta = metas[index]!;
+      const matches = meta.topics.some((topic) => {
+        if (!remaining.has(topic)) {
+          return false;
         }
-        if (start != undefined && compareTime(v.receiveTime, start) < 0) {
-          break;
-        }
-        if (!isGreaterThan(v.receiveTime, time)) {
-          found = v;
-          break;
-        }
+        const [sec, nsec] = meta.topicMaxTimes[topic]!;
+        return start == undefined || compareSecNsec(sec, nsec, start.sec, start.nsec) >= 0;
+      });
+      if (!matches) {
+        continue;
       }
-      if (found) {
-        results.push(restoreEvent(found));
+      const chunk = await messageStore.get(chunkKeyOf(meta));
+      if (chunk == undefined) {
+        continue;
+      }
+      for (let i = chunk.messages.length - 1; i >= 0; i--) {
+        const msg = chunk.messages[i]!;
+        if (start != undefined && compareTime(msg.receiveTime, start) < 0) {
+          break scan;
+        }
+        if (compareTime(msg.receiveTime, time) > 0 || !remaining.delete(msg.topic)) {
+          continue;
+        }
+        bestByTopic.set(msg.topic, restoreEvent(msg));
+        if (remaining.size === 0) {
+          break scan;
+        }
       }
     }
 
     await tx.done;
+
+    const results: MessageEvent[] = [];
+    for (const topic of topics) {
+      const found = bestByTopic.get(topic);
+      if (found != undefined) {
+        results.push(found);
+      }
+    }
     return results;
   }
 
@@ -3251,15 +4025,25 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     const db = await this.#dbPromise;
     const tx = this.#trackTransaction(
       db.transaction(
-        [STORE, DATATYPES_STORE, SESSIONS_STORE, TOPICS_STORE, LOADED_RANGES_STORE],
+        [
+          STORE,
+          CHUNK_META_STORE,
+          DATATYPES_STORE,
+          SESSIONS_STORE,
+          TOPICS_STORE,
+          LOADED_RANGES_STORE,
+        ],
         "readwrite",
       ),
     );
-    await tx.objectStore(STORE).clear();
-    await tx.objectStore(DATATYPES_STORE).clear();
-    await tx.objectStore(SESSIONS_STORE).clear();
-    await tx.objectStore(TOPICS_STORE).clear();
-    await tx.objectStore(LOADED_RANGES_STORE).clear();
+    await Promise.all([
+      tx.objectStore(STORE).clear(),
+      tx.objectStore(CHUNK_META_STORE).clear(),
+      tx.objectStore(DATATYPES_STORE).clear(),
+      tx.objectStore(SESSIONS_STORE).clear(),
+      tx.objectStore(TOPICS_STORE).clear(),
+      tx.objectStore(LOADED_RANGES_STORE).clear(),
+    ]);
     await tx.done;
     this.#clearAppendQueue();
     this.#messageCount = 0;
@@ -3270,14 +4054,11 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
   public async clearSessionsByKind(kind: CacheSessionKind): Promise<void> {
     const db = await this.#dbPromise;
     const tx = this.#trackTransaction(db.transaction(SESSIONS_STORE, "readonly"));
-    const sessionIds: string[] = [];
-    for await (const cursor of tx.store.index("byKind").iterate(kind)) {
-      sessionIds.push(cursor.value.sessionId);
-    }
+    const sessions = await tx.store.index("byKind").getAll(kind);
     await tx.done;
 
-    for (const sessionId of sessionIds) {
-      await this.#cleanupSessionData(sessionId);
+    for (const session of sessions) {
+      await this.#cleanupSessionData(session.sessionId);
     }
   }
 
@@ -3531,29 +4312,28 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     const sessionId = this.#currentSessionId;
     const db = await this.#dbPromise;
 
-    const tx = this.#trackTransaction(db.transaction([STORE, SESSIONS_STORE], "readonly"));
+    const tx = this.#trackTransaction(
+      db.transaction([CHUNK_META_STORE, SESSIONS_STORE], "readonly"),
+    );
     if (this.#accessMode === "reader") {
       this.#assertReplaySnapshot(await tx.objectStore(SESSIONS_STORE).get(this.#currentSessionId));
     }
-    const index = tx.objectStore(STORE).index("bySessionTime");
-    const range = IDBKeyRange.bound(
+    const metaStore = tx.objectStore(CHUNK_META_STORE);
+    const minRange = sessionChunkRange(sessionId);
+    const maxRange = IDBKeyRange.bound(
       [sessionId, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
       [sessionId, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
     );
 
-    let earliest: Time | undefined;
-    let latest: Time | undefined;
-
-    // Only the indexed timestamps are needed; avoid cloning large message payloads.
-    const firstCursor = await index.openKeyCursor(range);
-    if (firstCursor != undefined) {
-      earliest = { sec: firstCursor.key[1], nsec: firstCursor.key[2] };
-    }
-
-    const lastCursor = await index.openKeyCursor(range, "prev");
-    if (lastCursor != undefined) {
-      latest = { sec: lastCursor.key[1], nsec: lastCursor.key[2] };
-    }
+    // Only the indexed chunk bounds are needed; avoid cloning large message payloads.
+    const [firstCursor, lastCursor] = await Promise.all([
+      metaStore.openKeyCursor(minRange),
+      metaStore.index("bySessionMaxTime").openKeyCursor(maxRange, "prev"),
+    ]);
+    const earliest: Time | undefined =
+      firstCursor != undefined ? { sec: firstCursor.key[1], nsec: firstCursor.key[2] } : undefined;
+    const latest: Time | undefined =
+      lastCursor != undefined ? { sec: lastCursor.key[1], nsec: lastCursor.key[2] } : undefined;
 
     await tx.done;
 
@@ -3776,27 +4556,32 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
     const now = Date.now();
     const topicNames = new Set(topics.map((topic) => topic.name));
+    const existingKeys = await store.getAllKeys(sessionTopicRange(this.#currentSessionId));
 
-    for await (const cursor of store.index("bySession").iterate(this.#currentSessionId)) {
-      if (!topicNames.has(cursor.value.name)) {
-        await cursor.delete();
+    const writeOps: Promise<unknown>[] = [];
+    for (const key of existingKeys) {
+      if (!topicNames.has(key[1])) {
+        writeOps.push(store.delete(key));
       }
     }
 
     for (const topic of topics) {
-      await store.put({
-        sessionId: this.#currentSessionId,
-        name: topic.name,
-        schemaName: topic.schemaName,
-        messageEncoding: topic.messageEncoding,
-        schemaEncoding: topic.schemaEncoding,
-        schemaData: topic.schemaData,
-        topicStats: topicStats?.get(topic.name),
-        updatedAt: now,
-      });
+      writeOps.push(
+        store.put({
+          sessionId: this.#currentSessionId,
+          name: topic.name,
+          schemaName: topic.schemaName,
+          messageEncoding: topic.messageEncoding,
+          schemaEncoding: topic.schemaEncoding,
+          schemaData: topic.schemaData,
+          topicStats: topicStats?.get(topic.name),
+          updatedAt: now,
+        }),
+      );
     }
 
-    await sessionStore.put({ ...session, lastActiveAt: now });
+    writeOps.push(sessionStore.put({ ...session, lastActiveAt: now }));
+    await Promise.all(writeOps);
     await tx.done;
   }
 
@@ -3810,23 +4595,18 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     if (this.#accessMode === "reader") {
       this.#assertReplaySnapshot(await tx.objectStore(SESSIONS_STORE).get(this.#currentSessionId));
     }
-    const out: TopicMetadata[] = [];
-    for await (const cursor of tx
+    const storedTopics = await tx
       .objectStore(TOPICS_STORE)
-      .index("bySession")
-      .iterate(this.#currentSessionId)) {
-      const value = cursor.value;
-      out.push({
-        name: value.name,
-        schemaName: value.schemaName,
-        messageEncoding: value.messageEncoding,
-        schemaEncoding: value.schemaEncoding,
-        schemaData: value.schemaData,
-        topicStats: value.topicStats,
-      });
-    }
+      .getAll(sessionTopicRange(this.#currentSessionId));
     await tx.done;
-    return out;
+    return storedTopics.map((value) => ({
+      name: value.name,
+      schemaName: value.schemaName,
+      messageEncoding: value.messageEncoding,
+      schemaEncoding: value.schemaEncoding,
+      schemaData: value.schemaData,
+      topicStats: value.topicStats,
+    }));
   }
 
   public async putLoadedRange(
@@ -3870,50 +4650,60 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
     let startNs = toNanoSec(range.start);
     let endNs = toNanoSec(range.end);
-    const obsoleteKeys = new Set<string>();
-    const rangeIndex = store.index("bySessionFingerprintStart");
+    const obsoleteKeys = new Map<string, LoadedRangeKey>();
 
     // Find only the immediate predecessor. Existing ranges are normalized, so no earlier range can
     // overlap unless this one does. This avoids rescanning every historical seek range on insert.
-    const predecessor = await rangeIndex.openCursor(
-      IDBKeyRange.upperBound([
-        range.sessionId,
-        range.topicFingerprint,
-        range.start.sec,
-        range.start.nsec,
-      ]),
+    const predecessor = await store.openCursor(
+      IDBKeyRange.bound(
+        [
+          range.sessionId,
+          range.topicFingerprint,
+          Number.MIN_SAFE_INTEGER,
+          Number.MIN_SAFE_INTEGER,
+          "",
+        ],
+        [range.sessionId, range.topicFingerprint, range.start.sec, range.start.nsec, []],
+        false,
+        true,
+      ),
       "prev",
     );
-    if (
-      predecessor?.value.sessionId === range.sessionId &&
-      predecessor.value.topicFingerprint === range.topicFingerprint
-    ) {
+    if (predecessor != undefined) {
       if (
         normalizedContentRevision(predecessor.value.contentRevision) !== persistedContentRevision
       ) {
-        obsoleteKeys.add(predecessor.primaryKey);
+        obsoleteKeys.set(predecessor.value.id, loadedRangeKeyOf(predecessor.value));
       } else {
         const predecessorStartNs = toNanoSec(predecessor.value.start);
         const predecessorEndNs = toNanoSec(predecessor.value.end);
         if (predecessorEndNs + 1n >= startNs) {
           startNs = startNs < predecessorStartNs ? startNs : predecessorStartNs;
           endNs = endNs > predecessorEndNs ? endNs : predecessorEndNs;
-          obsoleteKeys.add(predecessor.primaryKey);
+          obsoleteKeys.set(predecessor.value.id, loadedRangeKeyOf(predecessor.value));
         }
       }
     }
 
     const forwardRange = IDBKeyRange.bound(
-      [range.sessionId, range.topicFingerprint, range.start.sec, range.start.nsec],
-      [range.sessionId, range.topicFingerprint, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+      [range.sessionId, range.topicFingerprint, range.start.sec, range.start.nsec, ""],
+      [
+        range.sessionId,
+        range.topicFingerprint,
+        Number.MAX_SAFE_INTEGER,
+        Number.MAX_SAFE_INTEGER,
+        [],
+      ],
+      false,
+      true,
     );
-    for await (const cursor of rangeIndex.iterate(forwardRange)) {
-      if (obsoleteKeys.has(cursor.primaryKey)) {
+    for await (const cursor of store.iterate(forwardRange)) {
+      const value = cursor.value;
+      if (obsoleteKeys.has(value.id)) {
         continue;
       }
-      const value = cursor.value;
       if (normalizedContentRevision(value.contentRevision) !== persistedContentRevision) {
-        obsoleteKeys.add(cursor.primaryKey);
+        obsoleteKeys.set(value.id, loadedRangeKeyOf(value));
         continue;
       }
       const valueStartNs = toNanoSec(value.start);
@@ -3926,11 +4716,12 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
       }
       startNs = startNs < valueStartNs ? startNs : valueStartNs;
       endNs = endNs > valueEndNs ? endNs : valueEndNs;
-      obsoleteKeys.add(cursor.primaryKey);
+      obsoleteKeys.set(value.id, loadedRangeKeyOf(value));
     }
 
-    for (const key of obsoleteKeys) {
-      await store.delete(key);
+    const writeOps: Promise<unknown>[] = [];
+    for (const key of obsoleteKeys.values()) {
+      writeOps.push(store.delete(key));
     }
 
     const mergedRange = {
@@ -3940,17 +4731,22 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     };
     const id = `${mergedRange.sessionId}:${mergedRange.topicFingerprint}:${mergedRange.start.sec}:${mergedRange.start.nsec}:${mergedRange.end.sec}:${mergedRange.end.nsec}`;
     const now = Date.now();
-    await store.put({
-      ...mergedRange,
-      id,
-      updatedAt: now,
-      contentRevision: persistedContentRevision,
-    });
-    await sessionsStore.put({
-      ...existingSession,
-      lastActiveAt: now,
-      contentRevision: persistedContentRevision,
-    });
+    writeOps.push(
+      store.put({
+        ...mergedRange,
+        id,
+        updatedAt: now,
+        contentRevision: persistedContentRevision,
+      }),
+    );
+    writeOps.push(
+      sessionsStore.put({
+        ...existingSession,
+        lastActiveAt: now,
+        contentRevision: persistedContentRevision,
+      }),
+    );
+    await Promise.all(writeOps);
     await tx.done;
     if (expectedContentRevision != undefined && expectedContentRevision !== this.#contentRevision) {
       await this.#deleteLoadedRangesAfterPrune();
@@ -3974,21 +4770,13 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
     const persistedContentRevision = normalizedContentRevision(session.contentRevision);
     this.#contentRevision = Math.max(this.#contentRevision, persistedContentRevision);
-    const keyRange = IDBKeyRange.bound(
-      [this.#currentSessionId, topicFingerprint, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
-      [this.#currentSessionId, topicFingerprint, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
-    );
-    const out: LoadedRange[] = [];
-    for await (const cursor of tx
+    const allRanges = await tx
       .objectStore(LOADED_RANGES_STORE)
-      .index("bySessionFingerprintStart")
-      .iterate(keyRange)) {
-      if (normalizedContentRevision(cursor.value.contentRevision) === persistedContentRevision) {
-        out.push(cursor.value);
-      }
-    }
+      .getAll(sessionLoadedRangeBounds(this.#currentSessionId, topicFingerprint));
     await tx.done;
-    return out;
+    return allRanges.filter(
+      (item) => normalizedContentRevision(item.contentRevision) === persistedContentRevision,
+    );
   }
 
   public async hasLoadedRange(params: {
@@ -4006,140 +4794,142 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
     }
 
     const db = await this.#dbPromise;
-    for (;;) {
-      const tx = this.#trackTransaction(db.transaction(LOADED_RANGES_STORE, "readwrite"));
-      const keys: string[] = [];
-      let estimatedBytes = 0;
-      const cursorIterable =
-        topicFingerprint == undefined
-          ? tx.store.index("bySession").iterate(this.#currentSessionId)
-          : tx.store
-              .index("bySessionFingerprintStart")
-              .iterate(
-                IDBKeyRange.bound(
-                  [
-                    this.#currentSessionId,
-                    topicFingerprint,
-                    Number.MIN_SAFE_INTEGER,
-                    Number.MIN_SAFE_INTEGER,
-                  ],
-                  [
-                    this.#currentSessionId,
-                    topicFingerprint,
-                    Number.MAX_SAFE_INTEGER,
-                    Number.MAX_SAFE_INTEGER,
-                  ],
-                ),
-              );
-      for await (const cursor of cursorIterable) {
-        const rangeBytes = 512 + cursor.value.topicFingerprint.length * 2;
-        if (
-          keys.length > 0 &&
-          (keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-            estimatedBytes + rangeBytes > CLEANUP_BATCH_MAX_BYTES)
-        ) {
-          break;
-        }
-        keys.push(cursor.primaryKey);
-        estimatedBytes += rangeBytes;
-        if (
-          keys.length >= CLEANUP_BATCH_MAX_MESSAGES ||
-          estimatedBytes >= CLEANUP_BATCH_MAX_BYTES
-        ) {
-          break;
-        }
-      }
-
-      for (const key of keys) {
-        await tx.store.delete(key);
-      }
-      await tx.done;
-      if (keys.length === 0) {
-        return;
-      }
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 0);
-      });
-    }
+    const tx = this.#trackTransaction(db.transaction(LOADED_RANGES_STORE, "readwrite"));
+    await tx.store.delete(sessionLoadedRangeBounds(this.#currentSessionId, topicFingerprint));
+    await tx.done;
   }
 }
 
-const scheduledJanitors = new Map<CacheSessionKind, { token: symbol; dueAt: number }>();
-const runningJanitors = new Set<CacheSessionKind>();
-const queuedJanitorReruns = new Set<CacheSessionKind>();
+const scheduledJanitors = new Map<
+  CacheSessionKind,
+  { token: symbol; dueAt: number; cancel: () => void }
+>();
+let activeJanitorKind: CacheSessionKind | undefined;
+const pendingJanitorQueue: CacheSessionKind[] = [];
 const queuedJanitorMetricSinks = new Map<CacheSessionKind, MessageCacheMetricSink>();
 
-function scheduleJanitorTimer(callback: () => void, delayMs: number): void {
+function scheduleJanitorTimer(callback: () => void, delayMs: number): () => void {
   if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
-    window.setTimeout(callback, delayMs);
-  } else {
-    setTimeout(callback, delayMs);
+    const id = window.setTimeout(callback, delayMs);
+    return () => {
+      if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+        window.clearTimeout(id);
+      }
+    };
   }
+  const id = setTimeout(callback, delayMs);
+  return () => {
+    clearTimeout(id);
+  };
+}
+
+function enqueuePendingJanitorKind(
+  kind: CacheSessionKind,
+  metricSink?: MessageCacheMetricSink,
+): void {
+  if (metricSink != undefined) {
+    queuedJanitorMetricSinks.set(kind, metricSink);
+  }
+  if (!pendingJanitorQueue.includes(kind)) {
+    pendingJanitorQueue.push(kind);
+  }
+}
+
+function startNextQueuedJanitor(): void {
+  if (activeJanitorKind != undefined) {
+    return;
+  }
+  const nextKind = pendingJanitorQueue.shift();
+  if (nextKind == undefined) {
+    return;
+  }
+  const metricSink = queuedJanitorMetricSinks.get(nextKind);
+  queuedJanitorMetricSinks.delete(nextKind);
+  runJanitorKind(nextKind, metricSink);
+}
+
+function runJanitorKind(kind: CacheSessionKind, metricSink?: MessageCacheMetricSink): void {
+  if (activeJanitorKind != undefined) {
+    enqueuePendingJanitorKind(kind, metricSink);
+    return;
+  }
+  activeJanitorKind = kind;
+  void (async () => {
+    let janitor: IndexedDbMessageStore | undefined;
+    let retryDelayMs: number | undefined;
+    try {
+      const dbExists = await doesIndexedDbDatabaseExist(databaseNameForKind(kind));
+      if (dbExists === false) {
+        return;
+      }
+      janitor = new IndexedDbMessageStore({ kind, accessMode: "maintenance", metricSink });
+      await janitor.init();
+      retryDelayMs = await janitor.runMaintenance();
+    } catch (error) {
+      log.warn("Idle IndexedDbMessageStore janitor failed", { kind, error });
+    } finally {
+      try {
+        await janitor?.close();
+      } catch (error) {
+        log.debug("Failed to close idle IndexedDbMessageStore janitor", { kind, error });
+      }
+      activeJanitorKind = undefined;
+      if (retryDelayMs != undefined && !pendingJanitorQueue.includes(kind)) {
+        scheduleMessageCacheJanitor(kind, metricSink, retryDelayMs);
+      }
+      startNextQueuedJanitor();
+    }
+  })();
 }
 
 function scheduleMessageCacheJanitor(
   kind: CacheSessionKind,
   metricSink?: MessageCacheMetricSink,
   delayMs = 0,
-): void {
-  const { requestIdleCallback } = getIdleSchedulingGlobal();
+): () => void {
+  const { requestIdleCallback, cancelIdleCallback } = getIdleSchedulingGlobal();
   // Node tests and workers have no layout lifecycle to protect. The browser main thread uses a
   // timer fallback when requestIdleCallback is unavailable.
   const canUseTimerFallback =
     typeof window !== "undefined" && typeof window.setTimeout === "function";
   if (requestIdleCallback == undefined && !canUseTimerFallback) {
-    return;
+    return () => undefined;
   }
 
-  if (runningJanitors.has(kind)) {
-    queuedJanitorReruns.add(kind);
+  if (activeJanitorKind === kind) {
+    enqueuePendingJanitorKind(kind, metricSink);
+    return () => undefined;
+  }
+
+  const normalizedDelayMs = Math.max(0, delayMs);
+  const dueAt = Date.now() + normalizedDelayMs;
+  const existing = scheduledJanitors.get(kind);
+  if (existing != undefined && existing.dueAt <= dueAt) {
     if (metricSink != undefined) {
       queuedJanitorMetricSinks.set(kind, metricSink);
     }
-    return;
+    return () => undefined;
   }
-
-  const dueAt = Date.now() + Math.max(0, delayMs);
-  const existing = scheduledJanitors.get(kind);
-  if (existing != undefined && existing.dueAt <= dueAt) {
-    return;
-  }
+  existing?.cancel();
 
   const token = Symbol(kind);
-  scheduledJanitors.set(kind, { token, dueAt });
+  let cancelPending: () => void = () => undefined;
+  const cancel = () => {
+    if (scheduledJanitors.get(kind)?.token === token) {
+      scheduledJanitors.delete(kind);
+    }
+    cancelPending();
+  };
+  scheduledJanitors.set(kind, { token, dueAt, cancel });
 
   const run = () => {
     if (scheduledJanitors.get(kind)?.token !== token) {
       return;
     }
-    // Allow a discard that happens during this pass to queue the next pass immediately.
     scheduledJanitors.delete(kind);
-    runningJanitors.add(kind);
-    void (async () => {
-      let janitor: IndexedDbMessageStore | undefined;
-      let retryDelayMs: number | undefined;
-      try {
-        janitor = new IndexedDbMessageStore({ kind, accessMode: "maintenance", metricSink });
-        await janitor.init();
-        retryDelayMs = await janitor.runMaintenance();
-      } catch (error) {
-        log.warn("Idle IndexedDbMessageStore janitor failed", { kind, error });
-      } finally {
-        try {
-          await janitor?.close();
-        } catch (error) {
-          log.debug("Failed to close idle IndexedDbMessageStore janitor", { kind, error });
-        }
-        runningJanitors.delete(kind);
-        if (queuedJanitorReruns.delete(kind)) {
-          const queuedMetricSink = queuedJanitorMetricSinks.get(kind) ?? metricSink;
-          queuedJanitorMetricSinks.delete(kind);
-          scheduleMessageCacheJanitor(kind, queuedMetricSink);
-        } else if (retryDelayMs != undefined) {
-          scheduleMessageCacheJanitor(kind, metricSink, retryDelayMs);
-        }
-      }
-    })();
+    const effectiveSink = queuedJanitorMetricSinks.get(kind) ?? metricSink;
+    queuedJanitorMetricSinks.delete(kind);
+    runJanitorKind(kind, effectiveSink);
   };
 
   const requestRunWhenIdle = () => {
@@ -4147,35 +4937,94 @@ function scheduleMessageCacheJanitor(
       return;
     }
     const idleScheduler = getIdleSchedulingGlobal().requestIdleCallback;
+    const idleCanceller = getIdleSchedulingGlobal().cancelIdleCallback;
     if (idleScheduler != undefined) {
-      idleScheduler.call(globalThis, run, { timeout: 5_000 });
+      const idleId = idleScheduler.call(globalThis, run, { timeout: 5_000 });
+      cancelPending = () => {
+        idleCanceller?.call(globalThis, idleId);
+      };
+    } else if (normalizedDelayMs > 0) {
+      run();
     } else {
-      scheduleJanitorTimer(run, 5_000);
+      cancelPending = scheduleJanitorTimer(run, 5_000);
+    }
+  };
+
+  if (normalizedDelayMs > 0) {
+    cancelPending = scheduleJanitorTimer(requestRunWhenIdle, normalizedDelayMs);
+  } else if (requestIdleCallback != undefined && cancelIdleCallback != undefined) {
+    requestRunWhenIdle();
+  } else {
+    cancelPending = scheduleJanitorTimer(run, 5_000);
+  }
+
+  return cancel;
+}
+
+/**
+ * Schedule sequential maintenance for both physical cache databases well after initial layout and
+ * extension startup. Running databases sequentially avoids cross-kind lock contention and 1s retry
+ * storms, and checking `indexedDB.databases()` avoids opening or creating unused databases.
+ */
+export function scheduleMessageCacheMaintenance(
+  metricSink?: MessageCacheMetricSink,
+  options: { delayMs?: number } = {},
+): () => void {
+  const { requestIdleCallback } = getIdleSchedulingGlobal();
+  const canUseTimerFallback =
+    typeof window !== "undefined" && typeof window.setTimeout === "function";
+  if (requestIdleCallback == undefined && !canUseTimerFallback) {
+    return () => undefined;
+  }
+
+  const delayMs = Math.max(0, options.delayMs ?? DEFAULT_STARTUP_MAINTENANCE_DELAY_MS);
+  let cancelled = false;
+  let cancelPending: () => void = () => undefined;
+
+  const triggerSequentialPass = () => {
+    if (cancelled) {
+      return;
+    }
+    enqueuePendingJanitorKind("playback-spill", metricSink);
+    enqueuePendingJanitorKind("realtime-viz", metricSink);
+    startNextQueuedJanitor();
+  };
+
+  const scheduleIdleOrRun = () => {
+    if (cancelled) {
+      return;
+    }
+    const idleScheduler = getIdleSchedulingGlobal().requestIdleCallback;
+    const idleCanceller = getIdleSchedulingGlobal().cancelIdleCallback;
+    if (idleScheduler != undefined) {
+      const idleId = idleScheduler.call(globalThis, triggerSequentialPass, { timeout: 5_000 });
+      cancelPending = () => {
+        idleCanceller?.call(globalThis, idleId);
+      };
+    } else {
+      triggerSequentialPass();
     }
   };
 
   if (delayMs > 0) {
-    scheduleJanitorTimer(requestRunWhenIdle, delayMs);
+    cancelPending = scheduleJanitorTimer(scheduleIdleOrRun, delayMs);
   } else {
-    requestRunWhenIdle();
+    scheduleIdleOrRun();
   }
-}
 
-/**
- * Schedule maintenance for both physical cache databases after the application layout commits.
- * This intentionally does not depend on the playback writer setting: a disabled writer must
- * not strand sessions left behind by a previous rollout or browser crash.
- */
-export function scheduleMessageCacheMaintenance(metricSink?: MessageCacheMetricSink): void {
-  scheduleMessageCacheJanitor("playback-spill", metricSink);
-  scheduleMessageCacheJanitor("realtime-viz", metricSink);
+  return () => {
+    cancelled = true;
+    cancelPending();
+  };
 }
 
 export async function clearIndexedDbMessageStoreDatabase(): Promise<void> {
   await Promise.all([
     indexedDbMessageCacheApi.deleteDB(REALTIME_MESSAGE_CACHE_DB_NAME),
     indexedDbMessageCacheApi.deleteDB(PLAYBACK_MESSAGE_CACHE_DB_NAME),
-    indexedDbMessageCacheApi.deleteDB(LEGACY_MESSAGE_CACHE_DB_NAME),
+    ...LEGACY_MESSAGE_CACHE_DB_NAMES.map(async (dbName) => {
+      await indexedDbMessageCacheApi.deleteDB(dbName);
+    }),
   ]);
 }
 
@@ -4195,72 +5044,94 @@ let legacyDeletionTask: LegacyDeletionTask | undefined;
 export function scheduleLegacyMessageCacheDatabaseDeletion(
   options: {
     onBlocked?: () => void;
+    delayMs?: number;
   } = {},
 ): () => void {
   const subscriber: LegacyDeletionSubscriber = { onBlocked: options.onBlocked };
-  let task = legacyDeletionTask;
-  if (task?.phase === "settled") {
+  if (legacyDeletionTask?.phase === "settled") {
     return () => undefined;
   }
-  if (task == undefined) {
-    task = {
-      phase: "scheduled",
-      blocked: false,
-      subscribers: new Set(),
-    };
+  const task: LegacyDeletionTask = legacyDeletionTask ?? {
+    phase: "scheduled",
+    blocked: false,
+    subscribers: new Set(),
+  };
+  if (legacyDeletionTask == undefined) {
     legacyDeletionTask = task;
 
     const deleteLegacyDatabase = () => {
-      if (task?.phase !== "scheduled") {
+      if (task.phase !== "scheduled") {
         return;
       }
       task.phase = "running";
       task.cancelSchedule = undefined;
-      void indexedDbMessageCacheApi
-        .deleteDB(LEGACY_MESSAGE_CACHE_DB_NAME, {
-          blocked(currentVersion) {
-            task!.blocked = true;
-            log.warn("Legacy message cache deletion is blocked by another tab", {
-              dbName: LEGACY_MESSAGE_CACHE_DB_NAME,
-              currentVersion,
-            });
-            for (const currentSubscriber of task!.subscribers) {
-              currentSubscriber.onBlocked?.();
-            }
-          },
-        })
-        .then(
-          () => {
-            task!.phase = "settled";
-            task!.subscribers.clear();
-            log.info("Legacy message cache database deleted", {
-              dbName: LEGACY_MESSAGE_CACHE_DB_NAME,
-            });
-          },
-          (error: unknown) => {
-            task!.phase = "settled";
-            task!.subscribers.clear();
-            log.warn("Legacy message cache database deletion failed", {
-              dbName: LEGACY_MESSAGE_CACHE_DB_NAME,
-              error,
-            });
-          },
-        );
+      // V1 tabs close their connections on versionchange without blocking deletion.
+      // Leave those databases to explicit cache resets so old writers keep working.
+      const dbName = LEGACY_MESSAGE_CACHE_DB_NAME;
+      void (async () => {
+        try {
+          if ((await doesIndexedDbDatabaseExist(dbName)) === false) {
+            return;
+          }
+          await indexedDbMessageCacheApi.deleteDB(dbName, {
+            blocked(currentVersion) {
+              task.blocked = true;
+              log.warn("Legacy message cache deletion is blocked by another tab", {
+                dbName,
+                currentVersion,
+              });
+              for (const currentSubscriber of task.subscribers) {
+                currentSubscriber.onBlocked?.();
+              }
+            },
+          });
+          log.info("Legacy message cache database deleted", { dbName });
+        } catch (error) {
+          log.warn("Legacy message cache database deletion failed", { dbName, error });
+        } finally {
+          task.phase = "settled";
+          task.subscribers.clear();
+        }
+      })();
     };
 
-    const { requestIdleCallback, cancelIdleCallback } = getIdleSchedulingGlobal();
-    if (requestIdleCallback != undefined && cancelIdleCallback != undefined) {
-      const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabase, {
-        timeout: 10_000,
-      });
-      task.cancelSchedule = () => {
-        cancelIdleCallback.call(globalThis, idleCallbackId);
-      };
-    } else {
-      const timeoutId = setTimeout(deleteLegacyDatabase, 1_000);
+    const scheduleIdleOrImmediate = () => {
+      if (task.phase !== "scheduled") {
+        return;
+      }
+      const { requestIdleCallback, cancelIdleCallback } = getIdleSchedulingGlobal();
+      if (requestIdleCallback != undefined && cancelIdleCallback != undefined) {
+        const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabase, {
+          timeout: 10_000,
+        });
+        task.cancelSchedule = () => {
+          cancelIdleCallback.call(globalThis, idleCallbackId);
+        };
+      } else {
+        deleteLegacyDatabase();
+      }
+    };
+
+    if (options.delayMs != undefined && options.delayMs > 0) {
+      const timeoutId = setTimeout(scheduleIdleOrImmediate, options.delayMs);
       task.cancelSchedule = () => {
         clearTimeout(timeoutId);
       };
+    } else {
+      const { requestIdleCallback, cancelIdleCallback } = getIdleSchedulingGlobal();
+      if (requestIdleCallback != undefined && cancelIdleCallback != undefined) {
+        const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabase, {
+          timeout: 10_000,
+        });
+        task.cancelSchedule = () => {
+          cancelIdleCallback.call(globalThis, idleCallbackId);
+        };
+      } else {
+        const timeoutId = setTimeout(deleteLegacyDatabase, 1_000);
+        task.cancelSchedule = () => {
+          clearTimeout(timeoutId);
+        };
+      }
     }
   }
 

@@ -206,11 +206,12 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
   const { AppBarComponent = AppBar } = props;
 
   useEffect(() => {
-    // Effects run after the full workspace commit, so the layout is already visible and usable
-    // before cache databases perform idle maintenance.
-    scheduleMessageCacheMaintenance((metric, data) => {
-      logMessageCacheMetric(analytics, metric, data);
-    });
+    return scheduleMessageCacheMaintenance(
+      (metric, data) => {
+        logMessageCacheMetric(analytics, metric, data);
+      },
+      { delayMs: 10_000 },
+    );
   }, [analytics]);
 
   useEffect(() => {
@@ -221,6 +222,7 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
 
   useEffect(() => {
     return scheduleLegacyMessageCacheDatabaseDeletion({
+      delayMs: 15_000,
       onBlocked: () => {
         // i18n is stable across language changes and resolves the current language on demand.
         toast.error(i18n.t("legacyMessageCacheDeleteBlocked", { ns: "workspace" }), {
