@@ -57,7 +57,7 @@ export type FileStream = {
   destroy: () => void;
 };
 export interface FileReader {
-  open(): Promise<{ size: number }>;
+  open(signal?: AbortSignal): Promise<{ size: number }>;
   fetch(offset: number, length: number): FileStream;
 }
 
