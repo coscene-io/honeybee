@@ -3096,7 +3096,7 @@ describe("IndexedDbMessageStore", () => {
     await store.close();
   });
 
-  it("reads just the newest chunk for backfill across 16 chunks at the same time", async () => {
+  it("batches metadata for missing topics and reads just the newest matching payload", async () => {
     const store = new IndexedDbMessageStore({ sessionId: "equal-time", kind: "playback-spill" });
     try {
       await store.init();
@@ -3113,10 +3113,13 @@ describe("IndexedDbMessageStore", () => {
 
       const get = jest.spyOn(IDBObjectStore.prototype, "get");
       const getAll = jest.spyOn(IDBObjectStore.prototype, "getAll");
-      const result = await store.getBackfillMessages({ time, topics: ["/topic", "/topic"] });
+      const result = await store.getBackfillMessages({
+        time,
+        topics: ["/topic", "/missing", "/topic"],
+      });
       expect(result).toEqual([messages[63], messages[63]]);
       expect(get.mock.contexts.filter((target) => target.name === "messages")).toHaveLength(1);
-      expect(getAll.mock.contexts.filter((target) => target.name === "chunkMeta")).toHaveLength(0);
+      expect(getAll.mock.contexts.filter((target) => target.name === "chunkMeta")).toHaveLength(1);
     } finally {
       await store.close();
     }

@@ -105,7 +105,7 @@ Iteration:
 Backfill:
 
 - delegates to `IndexedDbMessageStore.getBackfillMessages()`;
-- scans chunks and their messages in reverse order, stopping once each selected topic has a
+- reads metadata in one batch and scans matching chunks in reverse order, stopping once each selected topic has a
   message in the requested time range. For equal timestamps, the highest sequence wins.
 
 Termination:

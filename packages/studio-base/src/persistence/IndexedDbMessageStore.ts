@@ -3922,8 +3922,10 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
 
     // Chunks are disjoint in (receiveTime, seq) order. The first in-range match wins,
     // even when a single timestamp spans many chunks.
-    scan: for await (const cursor of tx.objectStore(CHUNK_META_STORE).iterate(range, "prev")) {
-      const meta = cursor.value;
+    // Batch metadata so a missing topic does not require an IndexedDB round trip per chunk.
+    const metas = await tx.objectStore(CHUNK_META_STORE).getAll(range);
+    scan: for (let index = metas.length - 1; index >= 0; index--) {
+      const meta = metas[index]!;
       const matches = meta.topics.some((topic) => {
         if (!remaining.has(topic)) {
           return false;
@@ -3934,7 +3936,7 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
       if (!matches) {
         continue;
       }
-      const chunk = await messageStore.get(cursor.primaryKey);
+      const chunk = await messageStore.get(chunkKeyOf(meta));
       if (chunk == undefined) {
         continue;
       }
