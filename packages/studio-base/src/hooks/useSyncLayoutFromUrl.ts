@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { useSnackbar } from "notistack";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAsync } from "react-use";
 
@@ -54,6 +54,12 @@ export function useSyncLayoutFromUrl(
 
   const isLayoutIdProcessed = useRef(false);
   const syncRunIdRef = useRef(0);
+  useLayoutEffect(() => {
+    return () => {
+      // Invalidate outstanding work before this workspace is detached.
+      ++syncRunIdRef.current;
+    };
+  }, []);
   const appliedRemoteMp4TopicRef = useRef<string | undefined>(undefined);
   const hasSeenDataSourceRef = useRef(false);
   if (dataSource != undefined) {

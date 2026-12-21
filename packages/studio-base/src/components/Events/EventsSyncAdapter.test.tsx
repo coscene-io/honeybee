@@ -1051,6 +1051,38 @@ describe("<EventsSyncAdapter />", () => {
     },
   );
 
+  it("orders reverse shortcut marks with indistinguishable timeline positions", async () => {
+    const sec = 1_800_000_000;
+    const eventsStore = makeEventsStore({ events: [], setEventMarks: jest.fn() });
+    const timelineInteractionStore = makeTimelineInteractionStore();
+    const content = (nsec: number) => (
+      <Wrapper
+        currentTime={{ sec, nsec }}
+        startTime={{ sec: sec - 1, nsec: 0 }}
+        endTime={{ sec: sec + 1, nsec: 0 }}
+        eventsStore={eventsStore}
+        timelineInteractionStore={timelineInteractionStore}
+      >
+        <EventsSyncAdapter />
+      </Wrapper>
+    );
+    const { rerender } = render(content(100));
+    const shortcut = { key: "1", code: "Digit1", altKey: true };
+    await act(async () => {
+      fireEvent.keyDown(document, shortcut);
+    });
+    rerender(content(1));
+    await act(async () => {
+      fireEvent.keyDown(document, shortcut);
+    });
+    const [first, second] = eventsStore.getState().eventMarks;
+    expect(first?.position).toBe(second?.position);
+    expect([first?.time, second?.time]).toEqual([
+      { sec, nsec: 1 },
+      { sec, nsec: 100 },
+    ]);
+  });
+
   it("does not re-check event permissions when only playback time changes", async () => {
     const startTime = { sec: 0, nsec: 0 };
     const endTime = { sec: 10, nsec: 0 };

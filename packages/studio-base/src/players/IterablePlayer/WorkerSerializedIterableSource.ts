@@ -65,7 +65,19 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
       throw new Error(`WorkerIterableSource is not initialized`);
     }
 
-    const cursor = new PrefetchingMessageCursor(this.getMessageCursor(args));
+    const { abortSignal, ...rest } = args;
+    const cursorAbortController = new AbortController();
+    const abortCursor = () => {
+      cursorAbortController.abort();
+    };
+    if (abortSignal?.aborted === true) {
+      abortCursor();
+    } else {
+      abortSignal?.addEventListener("abort", abortCursor, { once: true });
+    }
+    const cursor = new PrefetchingMessageCursor(
+      this.getMessageCursor({ ...rest, abort: cursorAbortController.signal }),
+    );
     try {
       for (;;) {
         const results = await cursor.nextBatch(WORKER_CURSOR_BATCH_DURATION_MS);
@@ -75,6 +87,8 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
         yield* results;
       }
     } finally {
+      abortSignal?.removeEventListener("abort", abortCursor);
+      abortCursor();
       await cursor.end();
     }
   }
@@ -100,8 +114,8 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
       throw new Error(`WorkerIterableSource is not initialized`);
     }
 
-    // An AbortSignal is not clonable, so we remove it from the args and send it as a separate argumet
-    // to our worker getBackfillMessages call. Our installed Comlink handler for AbortSignal handles
+    // An AbortSignal is not clonable, so we remove it from the args and send it as a separate argument
+    // to our worker getMessageCursor call. Our installed Comlink handler for AbortSignal handles
     // making the abort signal available within the worker.
     const { abort, abortSignal, ...rest } = args;
     const messageCursorPromise = this.#sourceWorkerRemote.getMessageCursor(
