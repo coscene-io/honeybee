@@ -2100,13 +2100,27 @@ describe("IndexedDbMessageStore", () => {
     }
   });
 
-  it("reports a legacy database deletion blocked by another tab connection", async () => {
+  it("reports blocked legacy cleanup while keeping both V1 writers connected", async () => {
     jest.useFakeTimers();
     const blocker = await IDB.openDB(LEGACY_MESSAGE_CACHE_DB_NAME, 1, {
       upgrade: (db) => {
         db.createObjectStore("messages");
       },
     });
+    const v1Writers = await Promise.all(
+      [LEGACY_REALTIME_MESSAGE_CACHE_V1_DB_NAME, LEGACY_PLAYBACK_MESSAGE_CACHE_V1_DB_NAME].map(
+        async (name) =>
+          await IDB.openDB(name, 1, {
+            upgrade(db) {
+              db.createObjectStore("messages");
+            },
+            // V1 tabs close on versionchange, so deletion would never report a blocked request.
+            blocking(_currentVersion, _blockedVersion, event) {
+              (event.target as IDBDatabase).close();
+            },
+          }),
+      ),
+    );
     let markBlocked = () => {};
     const blocked = new Promise<void>((resolve) => {
       markBlocked = resolve;
@@ -2123,11 +2137,7 @@ describe("IndexedDbMessageStore", () => {
       cancelFirst();
       expect(onBlocked).toHaveBeenCalledTimes(1);
       expect(secondOnBlocked).toHaveBeenCalledTimes(1);
-      expect(
-        deleteDBSpy.mock.calls.filter(
-          ([databaseName]) => databaseName === LEGACY_MESSAGE_CACHE_DB_NAME,
-        ),
-      ).toHaveLength(1);
+      expect(deleteDBSpy.mock.calls.map(([name]) => name)).toEqual([LEGACY_MESSAGE_CACHE_DB_NAME]);
       expect(console.warn).toHaveBeenCalled();
       jest.mocked(console.warn).mockClear();
 
@@ -2136,13 +2146,15 @@ describe("IndexedDbMessageStore", () => {
       await jest.advanceTimersByTimeAsync(0);
       scheduleLegacyMessageCacheDatabaseDeletion();
       await jest.advanceTimersByTimeAsync(1_000);
-      expect(
-        deleteDBSpy.mock.calls.filter(
-          ([databaseName]) => databaseName === LEGACY_MESSAGE_CACHE_DB_NAME,
-        ),
-      ).toHaveLength(1);
+      expect(deleteDBSpy.mock.calls.map(([name]) => name)).toEqual([LEGACY_MESSAGE_CACHE_DB_NAME]);
+      for (const writer of v1Writers) {
+        await writer.put("messages", messageEvent(1), 1);
+      }
     } finally {
       blocker.close();
+      for (const writer of v1Writers) {
+        writer.close();
+      }
       await jest.advanceTimersByTimeAsync(0);
       deleteDBSpy.mockRestore();
       jest.useRealTimers();
@@ -3084,6 +3096,53 @@ describe("IndexedDbMessageStore", () => {
     await store.close();
   });
 
+  it("reads just the newest chunk for backfill across 16 chunks at the same time", async () => {
+    const store = new IndexedDbMessageStore({ sessionId: "equal-time", kind: "playback-spill" });
+    try {
+      await store.init();
+      const time = { sec: 10, nsec: 1 };
+      const messages = Array.from({ length: 64 }, (_, seq) => messageEvent(seq, "/topic", time));
+      await store.append(messages, { estimatedSizeBytes: messages.map(() => 512 * 1024) });
+      await store.flush();
+      const db = await IDB.openDB(PLAYBACK_MESSAGE_CACHE_DB_NAME);
+      try {
+        expect(await db.count("messages", sessionChunkKeyRange(store.getSessionId()))).toBe(16);
+      } finally {
+        db.close();
+      }
+
+      const get = jest.spyOn(IDBObjectStore.prototype, "get");
+      const getAll = jest.spyOn(IDBObjectStore.prototype, "getAll");
+      const result = await store.getBackfillMessages({ time, topics: ["/topic", "/topic"] });
+      expect(result).toEqual([messages[63], messages[63]]);
+      expect(get.mock.contexts.filter((target) => target.name === "messages")).toHaveLength(1);
+      expect(getAll.mock.contexts.filter((target) => target.name === "chunkMeta")).toHaveLength(0);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("backfills from a chunk crossing start when a later chunk has only a future match", async () => {
+    const store = new IndexedDbMessageStore({ sessionId: "crossing", kind: "playback-spill" });
+    try {
+      await store.init();
+      const start = { sec: 10, nsec: 1 };
+      const time = { sec: 10, nsec: 2 };
+      const first = messageEvent(1, "/a", start);
+      const second = messageEvent(2, "/b", time);
+      await store.append([messageEvent(0, "/old", { sec: 10, nsec: 0 }), first]);
+      await store.flush();
+      await store.append([second, messageEvent(3, "/a", { sec: 10, nsec: 3 })]);
+      await store.flush();
+
+      await expect(
+        store.getBackfillMessages({ start, time, topics: ["/a", "/old", "/b", "/a"] }),
+      ).resolves.toEqual([first, second, first]);
+    } finally {
+      await store.close();
+    }
+  });
+
   it("handles out-of-order appends, overlapping pagination, straddling prunes, and topic-filtered deletes across chunks", async () => {
     const store = new IndexedDbMessageStore({
       sessionId: "chunk-edge-cases",
@@ -3380,6 +3439,9 @@ describe("IndexedDbMessageStore", () => {
       expect(events.map((event) => event.message)).toEqual(
         [10, 20, 30, 50].map((seq) => ({ seq })),
       );
+      await expect(
+        reader.getBackfillMessages({ time: { sec: 50, nsec: 0 }, topics: ["/topic"] }),
+      ).resolves.toEqual([messageEvent(50, "/topic", { sec: 50, nsec: 0 })]);
       expect(await reader.getSessionMetadata()).toMatchObject({
         contentRevision: 7,
         nextSeq: 4,
@@ -3453,7 +3515,7 @@ describe("IndexedDbMessageStore", () => {
     }
   });
 
-  it("skips opening non-existent cache databases during startup maintenance and cleans v1 legacy DBs", async () => {
+  it("skips absent databases during maintenance and clears both V1 caches on explicit reset", async () => {
     const v1Realtime = await IDB.openDB(LEGACY_REALTIME_MESSAGE_CACHE_V1_DB_NAME, 1, {
       upgrade(db) {
         db.createObjectStore("messages");

@@ -3911,115 +3911,45 @@ export class IndexedDbMessageStore implements PersistentMessageCache {
       return [];
     }
 
-    const chunkMetaStore = tx.objectStore(CHUNK_META_STORE);
-    const messageStore = tx.objectStore(STORE);
-    const candidateMetas = await chunkMetaStore.getAll(
-      IDBKeyRange.bound(
-        [sessionId, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
-        [sessionId, time.sec, time.nsec, Number.MAX_SAFE_INTEGER],
-      ),
-    );
-
-    const uniqueTopics = Array.from(new Set(topics));
-    const perTopicMetas = new Map<string, StoredChunkMeta[]>();
-    const chunksToFetchByFirstSeq = new Map<number, StoredChunkMeta>();
-
-    for (const topic of uniqueTopics) {
-      let bestBeforeSec = Number.MIN_SAFE_INTEGER;
-      let bestBeforeNsec = Number.MIN_SAFE_INTEGER;
-      let bestBeforeMetas: StoredChunkMeta[] = [];
-      const straddlingMetas: StoredChunkMeta[] = [];
-
-      for (const meta of candidateMetas) {
-        if (
-          start != undefined &&
-          compareSecNsec(meta.maxSec, meta.maxNsec, start.sec, start.nsec) < 0
-        ) {
-          continue;
-        }
-        if (!hasOwnTopicKey(meta.topicMaxTimes, topic)) {
-          continue;
-        }
-        const topicMax = meta.topicMaxTimes[topic]!;
-        const tSec = topicMax[0];
-        const tNsec = topicMax[1];
-        if (start != undefined && compareSecNsec(tSec, tNsec, start.sec, start.nsec) < 0) {
-          continue;
-        }
-        if (compareSecNsec(tSec, tNsec, time.sec, time.nsec) <= 0) {
-          const cmp = compareSecNsec(tSec, tNsec, bestBeforeSec, bestBeforeNsec);
-          if (bestBeforeMetas.length === 0 || cmp > 0) {
-            bestBeforeSec = tSec;
-            bestBeforeNsec = tNsec;
-            bestBeforeMetas = [meta];
-          } else if (cmp === 0) {
-            bestBeforeMetas.push(meta);
-          }
-        } else {
-          straddlingMetas.push(meta);
-        }
-      }
-
-      const selected = [...bestBeforeMetas, ...straddlingMetas];
-      if (selected.length > 0) {
-        perTopicMetas.set(topic, selected);
-        for (const meta of selected) {
-          chunksToFetchByFirstSeq.set(meta.firstSeq, meta);
-        }
-      }
-    }
-
-    const metasToFetch = Array.from(chunksToFetchByFirstSeq.values());
-    const fetchedChunks = await Promise.all(
-      metasToFetch.map(async (meta) => await messageStore.get(chunkKeyOf(meta))),
-    );
-    const chunkByFirstSeq = new Map<number, StoredMessageChunk>();
-    for (let i = 0; i < metasToFetch.length; i++) {
-      const chunk = fetchedChunks[i];
-      if (chunk != undefined) {
-        chunkByFirstSeq.set(metasToFetch[i]!.firstSeq, chunk);
-      }
-    }
-
+    const upper: ChunkKey = [sessionId, time.sec, time.nsec, Number.MAX_SAFE_INTEGER];
+    const range =
+      start == undefined
+        ? IDBKeyRange.bound([sessionId], upper)
+        : await chunkRange(tx, [sessionId, start.sec, start.nsec, -1], upper);
+    const remaining = new Set(topics);
     const bestByTopic = new Map<string, MessageEvent>();
-    for (const [topic, selectedMetas] of perTopicMetas) {
-      let bestMessage: StoredChunkMessage | undefined;
-      for (const meta of selectedMetas) {
-        const chunk = chunkByFirstSeq.get(meta.firstSeq);
-        if (chunk == undefined) {
+    const messageStore = tx.objectStore(STORE);
+
+    // Chunks are disjoint in (receiveTime, seq) order. The first in-range match wins,
+    // even when a single timestamp spans many chunks.
+    scan: for await (const cursor of tx.objectStore(CHUNK_META_STORE).iterate(range, "prev")) {
+      const meta = cursor.value;
+      const matches = meta.topics.some((topic) => {
+        if (!remaining.has(topic)) {
+          return false;
+        }
+        const [sec, nsec] = meta.topicMaxTimes[topic]!;
+        return start == undefined || compareSecNsec(sec, nsec, start.sec, start.nsec) >= 0;
+      });
+      if (!matches) {
+        continue;
+      }
+      const chunk = await messageStore.get(cursor.primaryKey);
+      if (chunk == undefined) {
+        continue;
+      }
+      for (let i = chunk.messages.length - 1; i >= 0; i--) {
+        const msg = chunk.messages[i]!;
+        if (start != undefined && compareTime(msg.receiveTime, start) < 0) {
+          break scan;
+        }
+        if (compareTime(msg.receiveTime, time) > 0 || !remaining.delete(msg.topic)) {
           continue;
         }
-        for (let i = chunk.messages.length - 1; i >= 0; i--) {
-          const msg = chunk.messages[i]!;
-          if (msg.topic !== topic) {
-            continue;
-          }
-          if (compareTime(msg.receiveTime, time) > 0) {
-            continue;
-          }
-          if (start != undefined && compareTime(msg.receiveTime, start) < 0) {
-            break;
-          }
-          if (
-            bestMessage == undefined ||
-            compareTimeSeq(
-              msg.receiveTime.sec,
-              msg.receiveTime.nsec,
-              msg.seq,
-              bestMessage.receiveTime.sec,
-              bestMessage.receiveTime.nsec,
-              bestMessage.seq,
-            ) > 0
-          ) {
-            bestMessage = msg;
-          }
-          // Messages inside a chunk are sorted ascending by (receiveTime, seq), so the first
-          // match walking backwards is the latest match in this chunk.
-          break;
+        bestByTopic.set(msg.topic, restoreEvent(msg));
+        if (remaining.size === 0) {
+          break scan;
         }
-      }
-      if (bestMessage != undefined) {
-        bestByTopic.set(topic, restoreEvent(bestMessage));
       }
     }
 
@@ -5116,55 +5046,46 @@ export function scheduleLegacyMessageCacheDatabaseDeletion(
   } = {},
 ): () => void {
   const subscriber: LegacyDeletionSubscriber = { onBlocked: options.onBlocked };
-  let task = legacyDeletionTask;
-  if (task?.phase === "settled") {
+  if (legacyDeletionTask?.phase === "settled") {
     return () => undefined;
   }
-  if (task == undefined) {
-    task = {
-      phase: "scheduled",
-      blocked: false,
-      subscribers: new Set(),
-    };
+  const task: LegacyDeletionTask = legacyDeletionTask ?? {
+    phase: "scheduled",
+    blocked: false,
+    subscribers: new Set(),
+  };
+  if (legacyDeletionTask == undefined) {
     legacyDeletionTask = task;
 
-    const deleteLegacyDatabases = () => {
-      if (task?.phase !== "scheduled") {
+    const deleteLegacyDatabase = () => {
+      if (task.phase !== "scheduled") {
         return;
       }
       task.phase = "running";
       task.cancelSchedule = undefined;
+      // V1 tabs close their connections on versionchange without blocking deletion.
+      // Leave those databases to explicit cache resets so old writers keep working.
+      const dbName = LEGACY_MESSAGE_CACHE_DB_NAME;
       void (async () => {
         try {
-          const existingNames = await getExistingIndexedDbDatabaseNames();
-          const targets =
-            existingNames == undefined
-              ? LEGACY_MESSAGE_CACHE_DB_NAMES
-              : LEGACY_MESSAGE_CACHE_DB_NAMES.filter((name) => existingNames.has(name));
-          await Promise.allSettled(
-            targets.map(async (dbName) => {
-              try {
-                await indexedDbMessageCacheApi.deleteDB(dbName, {
-                  blocked(currentVersion) {
-                    const wasBlocked = task!.blocked;
-                    task!.blocked = true;
-                    log.warn("Legacy message cache deletion is blocked by another tab", {
-                      dbName,
-                      currentVersion,
-                    });
-                    if (!wasBlocked) {
-                      for (const currentSubscriber of task!.subscribers) {
-                        currentSubscriber.onBlocked?.();
-                      }
-                    }
-                  },
-                });
-                log.info("Legacy message cache database deleted", { dbName });
-              } catch (error) {
-                log.warn("Legacy message cache database deletion failed", { dbName, error });
+          if ((await doesIndexedDbDatabaseExist(dbName)) === false) {
+            return;
+          }
+          await indexedDbMessageCacheApi.deleteDB(dbName, {
+            blocked(currentVersion) {
+              task.blocked = true;
+              log.warn("Legacy message cache deletion is blocked by another tab", {
+                dbName,
+                currentVersion,
+              });
+              for (const currentSubscriber of task.subscribers) {
+                currentSubscriber.onBlocked?.();
               }
-            }),
-          );
+            },
+          });
+          log.info("Legacy message cache database deleted", { dbName });
+        } catch (error) {
+          log.warn("Legacy message cache database deletion failed", { dbName, error });
         } finally {
           task.phase = "settled";
           task.subscribers.clear();
@@ -5173,19 +5094,19 @@ export function scheduleLegacyMessageCacheDatabaseDeletion(
     };
 
     const scheduleIdleOrImmediate = () => {
-      if (task?.phase !== "scheduled") {
+      if (task.phase !== "scheduled") {
         return;
       }
       const { requestIdleCallback, cancelIdleCallback } = getIdleSchedulingGlobal();
       if (requestIdleCallback != undefined && cancelIdleCallback != undefined) {
-        const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabases, {
+        const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabase, {
           timeout: 10_000,
         });
         task.cancelSchedule = () => {
           cancelIdleCallback.call(globalThis, idleCallbackId);
         };
       } else {
-        deleteLegacyDatabases();
+        deleteLegacyDatabase();
       }
     };
 
@@ -5197,14 +5118,14 @@ export function scheduleLegacyMessageCacheDatabaseDeletion(
     } else {
       const { requestIdleCallback, cancelIdleCallback } = getIdleSchedulingGlobal();
       if (requestIdleCallback != undefined && cancelIdleCallback != undefined) {
-        const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabases, {
+        const idleCallbackId = requestIdleCallback.call(globalThis, deleteLegacyDatabase, {
           timeout: 10_000,
         });
         task.cancelSchedule = () => {
           cancelIdleCallback.call(globalThis, idleCallbackId);
         };
       } else {
-        const timeoutId = setTimeout(deleteLegacyDatabases, 1_000);
+        const timeoutId = setTimeout(deleteLegacyDatabase, 1_000);
         task.cancelSchedule = () => {
           clearTimeout(timeoutId);
         };

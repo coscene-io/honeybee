@@ -20,10 +20,10 @@ must not clear unrelated origin storage.
 ## IndexedDB storage
 
 `IndexedDbMessageStore` uses `studio-realtime-history-v2` for realtime history and
-`studio-playback-spill-v2` for temporary playback data. After startup, idle cleanup may delete
-`studio-realtime-cache`, `studio-realtime-history-v1`, and `studio-playback-spill-v1`. Historical
-messages in those databases are disposable. An old tab can lose its cache when it closes its
-connection for deletion. Layouts, drafts, settings and extensions are outside this cleanup.
+`studio-playback-spill-v2` for temporary playback data. Idle cleanup after startup only deletes
+the original `studio-realtime-cache` database. Older tabs may still be writing to
+`studio-realtime-history-v1` and `studio-playback-spill-v1`, so only an explicit cache reset
+deletes those databases. Layouts, drafts, settings and extensions are outside this cleanup.
 
 Both V2 databases use the same schema.
 
@@ -105,7 +105,8 @@ Iteration:
 Backfill:
 
 - delegates to `IndexedDbMessageStore.getBackfillMessages()`;
-- returns the latest message at or before the requested time for each selected topic.
+- scans chunks and their messages in reverse order, stopping once each selected topic has a
+  message in the requested time range. For equal timestamps, the highest sequence wins.
 
 Termination:
 
