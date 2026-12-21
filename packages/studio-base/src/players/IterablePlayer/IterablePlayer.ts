@@ -1211,9 +1211,9 @@ export class IterablePlayer implements Player {
     try {
       this.#abort = new AbortController();
       const abortSignal = this.#abort.signal;
-      const readSnapshot = async (signal: AbortSignal, topics = this.#allTopics) =>
+      const readSnapshot = async (signal: AbortSignal) =>
         await this.#bufferedSource.getBackfillMessages({
-          topics,
+          topics: this.#allTopics,
           time: targetTime,
           abortSignal: signal,
         });
@@ -1276,9 +1276,16 @@ export class IterablePlayer implements Player {
           missing.delete(topic);
         }
       }
-      if (missing && missing.size > 0) {
+      // Passing a subscription subset to the buffered source would reset the full topic cache.
+      const rangeSource = this.#messageRangeSource;
+      if (missing && missing.size > 0 && rangeSource) {
         const recovered = await readWithSeekTimeout(
-          async (signal) => await readSnapshot(signal, missing),
+          async (signal) =>
+            await rangeSource.getBackfillMessages({
+              topics: missing,
+              time: targetTime,
+              abortSignal: signal,
+            }),
           abortSignal,
           LOOKBACK_RANGE_READ_TIMEOUT_MS,
         ).catch((error: unknown) => {

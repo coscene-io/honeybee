@@ -7,7 +7,7 @@
 
 import { FileReader, FileStream } from "@foxglove/studio-base/util/CachedFilelike";
 
-import { RemoteFileReadable, RemoteRangeReadError } from "./RemoteFileReadable";
+import { RemoteFileReadable } from "./RemoteFileReadable";
 
 type ControlledStream = {
   stream: FileStream;
@@ -285,13 +285,21 @@ describe("RemoteFileReadable", () => {
     await expect(readable.read(4n, 4n)).resolves.toEqual(Uint8Array.of(4, 5, 6, 7));
   });
 
-  it("rejects oversized chunk declarations before allocating or fetching the range", async () => {
-    const fileReader = new MockFileReader(1024 * 1024 * 1024);
+  it("does not preallocate a huge range from untrusted chunk metadata", async () => {
+    const pending = createControlledStream();
+    const fileReader: FileReader = {
+      open: async () => ({ size: 2 ** 48 }),
+      fetch: () => pending.stream,
+    };
     const readable = new RemoteFileReadable("https://example.com/file.mcap", { fileReader });
-    await expect(readable.read(0n, 200n * 1024n * 1024n + 1n)).rejects.toBeInstanceOf(
-      RemoteRangeReadError,
-    );
-    expect(fileReader.requests).toEqual([]);
+    const stop = new AbortController();
+    const read = readable.read(0n, 2n ** 48n, { abortSignal: stop.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    pending.emitData(Uint8Array.of(1, 2));
+    pending.emitData(Uint8Array.of(3));
+    stop.abort();
+    await expect(read).rejects.toMatchObject({ name: "AbortError" });
+    expect(pending.destroySpy).toHaveBeenCalledTimes(1);
   });
 
   it("handles 0-byte files and 0-length reads without fetching", async () => {

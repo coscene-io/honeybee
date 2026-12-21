@@ -13,9 +13,7 @@ import { FileReader } from "@foxglove/studio-base/util/CachedFilelike";
 import type { McapIndexedReadOptions } from "./McapIndexedIterableSource";
 
 const MAX_CACHE_ENTRIES = 2048;
-// Preserve the former per-read limit even when the cache is disabled or tuned separately.
-const MAX_RANGE_BYTES = 200 * 1024 * 1024;
-const DEFAULT_CACHE_SIZE_IN_BYTES = MAX_RANGE_BYTES;
+const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
 const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
 
 export class RemoteRangeReadError extends Error {}
@@ -103,11 +101,6 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
     if (offset + size > BigInt(fileSize)) {
       throw new Error(
         `Read past end of remote MCAP file: offset ${offset}, size ${size}, fileSize ${fileSize}`,
-      );
-    }
-    if (size > MAX_RANGE_BYTES) {
-      throw new RemoteRangeReadError(
-        `Remote MCAP range of ${size} bytes exceeds ${MAX_RANGE_BYTES}`,
       );
     }
     if (size === 0n) {
@@ -247,7 +240,9 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
   async #fetchRangeOnce(offset: number, size: number, signal: AbortSignal): Promise<Uint8Array> {
     this.#throwIfDisposed();
     return await new Promise((resolve, reject) => {
-      const data = new Uint8Array(size);
+      // Large chunk lengths come from remote metadata. Grow only as bytes arrive,
+      // without rejecting valid chunks that exceed the normal cache budget.
+      let data = new Uint8Array(size <= DEFAULT_CACHE_SIZE_IN_BYTES ? size : 0);
       const stream = this.#fileReader.fetch(offset, size);
       let bytesRead = 0;
       let settled = false;
@@ -293,6 +288,12 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
           return;
         }
 
+        const required = bytesRead + chunk.byteLength;
+        if (required > data.length) {
+          const grown = new Uint8Array(Math.min(size, Math.max(required, data.length * 2)));
+          grown.set(data);
+          data = grown;
+        }
         data.set(chunk, bytesRead);
         bytesRead += chunk.byteLength;
         if (bytesRead === size) {
