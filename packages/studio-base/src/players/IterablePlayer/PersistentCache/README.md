@@ -19,25 +19,18 @@ must not clear unrelated origin storage.
 
 ## IndexedDB storage
 
-`IndexedDbMessageStore` owns two version-1 IndexedDB databases:
+`IndexedDbMessageStore` uses `studio-realtime-history-v2` for realtime history and
+`studio-playback-spill-v2` for temporary playback data. After startup, idle cleanup may delete
+`studio-realtime-cache`, `studio-realtime-history-v1`, and `studio-playback-spill-v1`. Historical
+messages in those databases are disposable. An old tab can lose its cache when it closes its
+connection for deletion. Layouts, drafts, settings and extensions are outside this cleanup.
 
-- `studio-realtime-history-v1` for `realtime-viz` sessions;
-- `studio-playback-spill-v1` for `playback-spill` sessions.
+Both V2 databases use the same schema.
 
-The old `studio-realtime-cache` database is never opened or upgraded on the startup-critical path.
-After the application layout becomes interactive, an idle task attempts to delete it. Deletion is
-best-effort: if another Honeybee tab still has the old database open, the user is prompted to close
-other tabs. The browser may finish the pending deletion after those blockers close; otherwise a later
-startup or explicit action retries it. This cleanup must not delete extension databases, user layouts,
-settings, or authentication state.
-
-For temporary recovery on an affected web profile, close every other Honeybee tab, delete only the
-`studio-realtime-cache` IndexedDB database in browser developer tools, and reload the page. Do not
-clear all site data and do not delete `foxglove-extensions-org` or `foxglove-extensions-local`.
-
-Each new cache database uses the same low-level schema and CRUD operations:
-
-- `messages`: message events keyed by `[sessionId, receiveTime.sec, receiveTime.nsec, seq]`.
+- `messages` stores chunks keyed by session and the first message's receive time and sequence.
+  Within a session the chunks cover disjoint intervals in that order, including after late appends.
+- `chunkMeta` records each chunk's bounds, topics, message count and size. A bounded time query
+  also checks the previous chunk in case it crosses the start of the interval.
 - `sessions`: session metadata, including `kind`, a non-sensitive source id, retention settings,
   lifecycle status, `nextSeq`, approximate byte size, and message count. Signed source URLs and
   query parameters are never persisted.
