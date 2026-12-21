@@ -35,7 +35,7 @@ const layout = {
   syncInfo: { status: "updated" },
 };
 
-function signedInManager() {
+function signedInManager(local = new IdbLayoutStorage()) {
   const remote = {
     namespace: "alice",
     userName: parent,
@@ -46,7 +46,6 @@ function signedInManager() {
     updateLayout: jest.fn(),
     deleteLayout: jest.fn(),
   };
-  const local = new IdbLayoutStorage();
   // This Node test has IndexedDB but no browser localStorage.
   jest.spyOn(local, "migrateUnnamespacedLayouts").mockResolvedValue(undefined);
   const manager = new CoSceneLayoutManager({ local, remote, currentUser: undefined });
@@ -121,6 +120,26 @@ describe("existing layout databases", () => {
       expect(await manager.getLayouts()).toEqual([recovered]);
     },
   );
+
+  it("retries a failed guest import before caching the signed-in layout list", async () => {
+    const storage = new IdbLayoutStorage();
+    await storage.list("local");
+    const db = await IDB.openDB(name);
+    await db.put("layouts", { namespace: "local", layout: { ...layout, parent: "" } });
+    await db.put("history", { namespace: "local", history: { parent: "", id } });
+    db.close();
+
+    const failure = new Error("Timed out opening layout database coScene-layouts");
+    jest.spyOn(storage, "importLayouts").mockRejectedValueOnce(failure);
+    const { manager } = signedInManager(storage);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(console.error).toHaveBeenCalled();
+    jest.mocked(console.error).mockClear();
+    const fullId = `${parent}/layouts/${id}` as LayoutID;
+    expect(await manager.getLayouts()).toMatchObject([{ ...layout, id: fullId }]);
+    expect(await manager.getHistory()).toMatchObject({ ...layout, id: fullId });
+    expect(await storage.get("local", id)).toBeUndefined();
+  });
 
   it("keeps guest history and both drafts when the destination already exists", async () => {
     const storage = new IdbLayoutStorage();

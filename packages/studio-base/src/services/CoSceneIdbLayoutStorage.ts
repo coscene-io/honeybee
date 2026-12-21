@@ -366,7 +366,9 @@ export class IdbLayoutStorage implements ILayoutStorage {
       }
       await tx.done;
     } catch (error) {
-      log.error(error);
+      // A rejected request also rejects tx.done. Surface the import failure to the namespace.
+      await tx.done.catch(() => undefined);
+      throw error;
     }
   }
 
