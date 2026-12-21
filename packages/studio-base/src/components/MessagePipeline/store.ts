@@ -526,10 +526,14 @@ function updateSubscriberAction(
 
   // Inject the last message on new topics for this subscriber
   const messagesForSubscriber = [];
-  for (const topic of newTopicsForId) {
-    const msgEvent = lastMessageEventByTopic.get(topic);
-    if (msgEvent) {
-      messagesForSubscriber.push(msgEvent);
+  // During the buffering acknowledgement the playhead has moved but the cache still
+  // belongs to the previous seek. New subscribers will receive the pending backfill.
+  if (prevState.public.playerState.activeData?.acceptedSeek?.backfillPending !== true) {
+    for (const topic of newTopicsForId) {
+      const msgEvent = lastMessageEventByTopic.get(topic);
+      if (msgEvent) {
+        messagesForSubscriber.push(msgEvent);
+      }
     }
   }
 

@@ -86,7 +86,7 @@ describe("MessagePipelineProvider", () => {
     ]);
   });
 
-  it.each(["empty", "other", "camera"])(
+  it.each(["pending", "empty", "other", "camera"])(
     "only hands off messages from the new seek (%s backfill)",
     async (backfill) => {
       const { player, pipeline } = await pausedWithOnePanel();
@@ -101,8 +101,12 @@ describe("MessagePipelineProvider", () => {
           activeData: {
             ...activeData,
             currentTime,
-            lastSeekTime: 1,
-            messages: backfill === "empty" ? [] : [frame],
+            lastSeekTime: backfill === "pending" ? 0 : 1,
+            acceptedSeek:
+              backfill === "pending"
+                ? { sequence: 1, started: 0, target: currentTime, backfillPending: true }
+                : undefined,
+            messages: backfill === "empty" || backfill === "pending" ? [] : [frame],
           },
         });
       });
