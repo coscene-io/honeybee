@@ -335,7 +335,7 @@ describe("McapIterableSource", () => {
     const source = new McapIterableSource({ type: "url", url: "https://example.com/indexed.mcap" });
     try {
       await expect(source.initialize()).rejects.toThrow(/exceeded 17 bytes/);
-      expect(ranges).toEqual(["bytes=0-0", "bytes=0-16"]);
+      expect(ranges).toStrictEqual(["bytes=0-0", "bytes=0-16"]);
     } finally {
       await source.terminate();
     }
@@ -357,7 +357,7 @@ describe("McapIterableSource", () => {
     const source = new McapIterableSource({ type: "url", url: "https://example.com/indexed.mcap" });
     try {
       await expect(source.initialize()).rejects.toThrow(/connection lost/);
-      expect(ranges).toEqual(["bytes=0-0", "bytes=0-16", "bytes=0-16"]);
+      expect(ranges).toStrictEqual(["bytes=0-0", "bytes=0-16", "bytes=0-16"]);
     } finally {
       await source.terminate();
     }
