@@ -46,6 +46,91 @@ class TestSource implements IDeserializedIterableSource {
 const consoleErrorMock = console.error as ReturnType<typeof jest.fn>;
 
 describe("BlockLoader", () => {
+  it("forwards the stop signal to an in-flight preload source without a native cursor", async () => {
+    const source = new TestSource();
+    let entered!: () => void;
+    const reading = new Promise<void>((r) => {
+      entered = r;
+    });
+    let release!: () => void;
+    const blocked = new Promise<void>((r) => {
+      release = r;
+    });
+    let signal: AbortSignal | undefined;
+    source.messageIterator = async function* (
+      args: MessageIteratorArgs,
+    ): AsyncIterableIterator<Readonly<IteratorResult>> {
+      signal = args.abortSignal;
+      entered();
+      await blocked;
+      yield { type: "stamp", stamp: { sec: 1, nsec: 0 } };
+    };
+    const loader = new BlockLoader({
+      maxBlocks: 2,
+      cacheSizeBytes: 100,
+      minBlockDurationNs: 1,
+      source,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 1, nsec: 0 },
+      problemManager: new PlayerProblemManager(),
+    });
+    loader.setTopics(mockTopicSelection("a"));
+    const loading = loader.startLoading({ progress: async () => {} });
+    await reading;
+    await loader.stopLoading();
+    const abortedWhileReading = signal?.aborted;
+    release();
+    await loading;
+    expect(abortedWhileReading).toBe(true);
+  });
+
+  it.each([
+    { changeTopics: true, failWith: "AbortError", shouldReload: true },
+    { changeTopics: true, failWith: "NetworkError", shouldReload: false },
+    { changeTopics: false, failWith: "AbortError", shouldReload: false },
+  ])(
+    "handles $failWith from the active read when changeTopics=$changeTopics",
+    async ({ changeTopics, failWith, shouldReload }) => {
+      const source = new TestSource();
+      const loader = new BlockLoader({
+        maxBlocks: 1,
+        cacheSizeBytes: 100,
+        minBlockDurationNs: 1,
+        source,
+        start: { sec: 0, nsec: 0 },
+        end: { sec: 1, nsec: 0 },
+        problemManager: new PlayerProblemManager(),
+      });
+      const topicsRead: string[][] = [];
+      const error = new DOMException("source read failed", failWith);
+      source.messageIterator = async function* ({ topics, abortSignal }: MessageIteratorArgs) {
+        topicsRead.push([...topics.keys()]);
+        if (topics.has("first")) {
+          if (changeTopics) {
+            loader.setTopics(mockTopicSelection("next"));
+          }
+          expect(abortSignal?.aborted).toBe(changeTopics);
+          throw error;
+        }
+        yield { type: "stamp" as const, stamp: { sec: 1, nsec: 0 } };
+      };
+      loader.setTopics(mockTopicSelection("first"));
+      const loading = loader.startLoading({
+        progress: async () => {
+          if (topicsRead.at(-1)?.[0] === "next") {
+            await loader.stopLoading();
+          }
+        },
+      });
+      if (shouldReload) {
+        await loading;
+        expect(topicsRead).toEqual([["first"], ["next"]]);
+      } else {
+        await expect(loading).rejects.toBe(error);
+      }
+    },
+  );
+
   it("should make an empty block loader", async () => {
     const loader = new BlockLoader({
       maxBlocks: 4,
