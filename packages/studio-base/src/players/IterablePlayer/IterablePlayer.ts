@@ -1230,6 +1230,7 @@ export class IterablePlayer implements Player {
       // A stalled snapshot also holds all seek locks. Recover video from the
       // lookback and request complete topic state on the first forward read.
       const snapshotTimedOut = snapshot === "timeout";
+      let needsCompleteState = snapshotTimedOut;
       if (snapshotTimedOut) {
         this.#problemManager.addProblem("seek-snapshot-timeout", {
           severity: "warn",
@@ -1293,6 +1294,8 @@ export class IterablePlayer implements Player {
           return undefined;
         });
         if (!seekAborted() && Array.isArray(recovered)) {
+          // A complete forward read would deliver the same static messages a second time.
+          needsCompleteState = false;
           this.#messages = recovered;
           this.#problemManager.removeProblem("seek-snapshot-timeout");
           this.#queueEmitState();
@@ -1318,7 +1321,7 @@ export class IterablePlayer implements Player {
         return;
       }
 
-      await this.#resetPlaybackIterator(snapshotTimedOut ? "complete" : undefined);
+      await this.#resetPlaybackIterator(needsCompleteState ? "complete" : undefined);
       // Only transition to idle/play if no external action (e.g. setSubscriptions,
       // seekPlayback) has set a nextState during resetPlaybackIterator's async work.
       // The await above yields control, so #nextState may have been set externally.

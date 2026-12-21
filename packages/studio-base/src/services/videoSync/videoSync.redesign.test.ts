@@ -906,13 +906,18 @@ describe("Track 2 100x Video Sync Redesign", () => {
 
       it("recovers a static topic sent only before the seek if the full snapshot stalls", async () => {
         const buffered = jest.spyOn(BufferedIterableSource.prototype, "getBackfillMessages");
-        const { delivered, snapshots, draws, stalled, close } = startColdSeek("snapshot", true);
+        const { delivered, snapshots, forward, draws, stalled, close } = startColdSeek(
+          "snapshot",
+          true,
+        );
         try {
           await jest.advanceTimersByTimeAsync(15200);
           jest.mocked(console.warn).mockClear();
           expect(snapshots).toHaveLength(2);
           // A second buffered request with fewer topics would discard previously loaded ranges.
           expect(buffered).toHaveBeenCalledTimes(1);
+          expect(forward).toHaveLength(1);
+          expect(forward[0]?.fetchCompleteTopicState).not.toBe("complete");
           expect(draws).toEqual(topics);
           expect(delivered).toEqual(["/map"]);
           stalled.resolve();
