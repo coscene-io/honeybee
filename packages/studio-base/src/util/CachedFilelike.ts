@@ -50,6 +50,9 @@ import { Range } from "./ranges";
 // possible into memory, with a preference given to ranges immediately following the last requested
 // byte range. If the cache spans the entire file size, we try to download the entire file.
 
+// Retrying the same range cannot correct a server that returned a different offset.
+export class InvalidRangeResponseError extends Error {}
+
 export type FileStream = {
   on<T>(event: "data", listener: (chunk: T) => void): void;
   on(event: "end", listener: () => void): void;
@@ -57,7 +60,7 @@ export type FileStream = {
   destroy: () => void;
 };
 export interface FileReader {
-  open(): Promise<{ size: number }>;
+  open(signal?: AbortSignal): Promise<{ size: number }>;
   fetch(offset: number, length: number): FileStream;
 }
 
@@ -81,7 +84,7 @@ export default class CachedFilelike implements Filelike {
   #fileSize?: number;
   #virtualBuffer: VirtualLRUBuffer;
   #log: ILogger;
-  #closed: boolean = false;
+  #terminalError?: Error;
   // eslint-disable-next-line @coscene-io/no-boolean-parameters
   #keepReconnectingCallback?: (reconnecting: boolean) => void;
 
@@ -168,6 +171,10 @@ export default class CachedFilelike implements Filelike {
     return new Promise((resolve, reject) => {
       this.open()
         .then(() => {
+          if (this.#terminalError) {
+            reject(this.#terminalError);
+            return;
+          }
           const size = this.size();
           if (range.end > size) {
             reject(new Error(`CachedFilelike#read past size`));
@@ -185,7 +192,7 @@ export default class CachedFilelike implements Filelike {
 
   // Gets called any time our connection or read requests change.
   #updateState(): void {
-    if (this.#closed) {
+    if (this.#terminalError) {
       return;
     }
 
@@ -244,29 +251,21 @@ export default class CachedFilelike implements Filelike {
         return; // Ignore errors from old streams.
       }
 
-      if (this.#keepReconnectingCallback) {
-        // If this callback is set, just keep retrying.
-        if (this.#lastErrorTime == undefined) {
-          // And if this is the first error, let the callback know.
-          this.#keepReconnectingCallback(true);
+      const repeatedError =
+        !this.#keepReconnectingCallback &&
+        this.#lastErrorTime != undefined &&
+        Date.now() - this.#lastErrorTime < 100;
+      if (error instanceof InvalidRangeResponseError || repeatedError) {
+        this.#terminalError = error;
+        this.#currentConnection = undefined;
+        stream.destroy();
+        for (const request of this.#readRequests.splice(0)) {
+          request.reject(error);
         }
-      } else {
-        // Otherwise, if we get two errors in a short timespan (100ms) then there is probably a
-        // serious error, we resolve all remaining callbacks with errors and close out.
-        const lastErrorTime = this.#lastErrorTime;
-        if (lastErrorTime != undefined && Date.now() - lastErrorTime < 100) {
-          this.#log.error(
-            `Connection @ ${rangeToString(
-              range,
-            )} threw another error; closing: ${error.toString()}`,
-          );
-
-          this.#closed = true;
-          for (const request of this.#readRequests) {
-            request.reject(error);
-          }
-          return;
-        }
+        return;
+      }
+      if (this.#lastErrorTime == undefined) {
+        this.#keepReconnectingCallback?.(true);
       }
 
       // When we encounter an error there is usually a bad connection or timeout or so, so just

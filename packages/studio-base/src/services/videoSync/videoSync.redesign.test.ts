@@ -767,9 +767,11 @@ describe("Track 2 100x Video Sync Redesign", () => {
         };
       }
 
-      function startColdSeek(stall: "snapshot" | "lookback") {
+      function startColdSeek(stall: "snapshot" | "lookback", { withMap = false } = {}) {
         const { coordinator, draws, fallback, lockCount } = setupCameras();
         const stalled = signal();
+        const subscribed = withMap ? [...topics, "/map"] : topics;
+        const delivered: string[] = [];
         const lookbacks: Immutable<MessageIteratorArgs>[] = [];
         const forward: Immutable<MessageIteratorArgs>[] = [];
         const snapshots: (AbortSignal | undefined)[] = [];
@@ -779,7 +781,10 @@ describe("Track 2 100x Video Sync Redesign", () => {
             return {
               start: fromSec(0),
               end: fromSec(120),
-              topics: topics.map((name) => ({ name, schemaName: "foxglove.CompressedVideo" })),
+              topics: subscribed.map((name) => ({
+                name,
+                schemaName: name === "/map" ? "nav_msgs/OccupancyGrid" : "foxglove.CompressedVideo",
+              })),
               topicStats: new Map(),
               datatypes: new Map(),
               publishersByTopic: new Map(),
@@ -787,8 +792,11 @@ describe("Track 2 100x Video Sync Redesign", () => {
               problems: [],
             };
           },
-          async getBackfillMessages({ abortSignal }) {
+          async getBackfillMessages({ abortSignal, topics: requested }) {
             snapshots.push(abortSignal);
+            if (requested.size === 1 && requested.has("/map")) {
+              return [{ ...makePacket("/map", 1000, "key"), schemaName: "nav_msgs/OccupancyGrid" }];
+            }
             if (stall === "snapshot") {
               await stalled;
             }
@@ -811,8 +819,12 @@ describe("Track 2 100x Video Sync Redesign", () => {
         };
         const player = new IterablePlayer({ source, sourceId: "test", enablePreload: false });
         player.setPlaybackSyncBridge(coordinator);
-        player.setListener(async () => {});
-        player.setSubscriptions(topics.map((topic) => ({ topic })));
+        player.setListener(async (state) => {
+          for (const event of state.activeData?.messages ?? []) {
+            delivered.push(event.topic);
+          }
+        });
+        player.setSubscriptions(subscribed.map((topic) => ({ topic })));
         player.seekPlayback(fromSec(60));
         const close = async () => {
           stalled.resolve();
@@ -825,6 +837,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
           fallback,
           lockCount,
           snapshots,
+          delivered,
           lookbacks,
           forward,
           stalled,
@@ -891,6 +904,36 @@ describe("Track 2 100x Video Sync Redesign", () => {
         }
       });
 
+      it("recovers a static topic sent only before the seek if the full snapshot stalls", async () => {
+        const buffered = jest.spyOn(BufferedIterableSource.prototype, "getBackfillMessages");
+        const { player, delivered, snapshots, forward, draws, stalled, close } = startColdSeek(
+          "snapshot",
+          { withMap: true },
+        );
+        try {
+          await jest.advanceTimersByTimeAsync(15200);
+          jest.mocked(console.warn).mockClear();
+          expect(snapshots).toHaveLength(2);
+          // A second buffered request with fewer topics would discard previously loaded ranges.
+          expect(buffered).toHaveBeenCalledTimes(1);
+          expect(forward).toHaveLength(1);
+          expect(forward[0]?.fetchCompleteTopicState).not.toBe("complete");
+          expect(draws).toEqual(topics);
+          expect(delivered).toEqual(["/map"]);
+          stalled.resolve();
+          await jest.advanceTimersByTimeAsync(100);
+          expect(delivered).toEqual(["/map"]);
+
+          // A raw subscriber to a video topic still needs the actual message.
+          player.seekPlayback(fromSec(60));
+          await jest.advanceTimersByTimeAsync(200);
+          expect(snapshots).toHaveLength(3);
+          expect(delivered).toEqual(["/map", ...topics]);
+        } finally {
+          await close();
+        }
+      });
+
       it("closes while an outstanding range iterator ignores cancellation", async () => {
         const { player, lookbacks, lockCount, close } = startColdSeek("lookback");
         try {
@@ -906,25 +949,44 @@ describe("Track 2 100x Video Sync Redesign", () => {
         }
       });
 
-      it("releases locks after a permanently stalled batch without per-camera retries", async () => {
-        const { coordinator, fallback, lockCount } = setupCameras();
-        const attempts: AbortSignal[] = [];
-        coordinator.setMultiTopicRangeReader(async (args) => {
-          attempts.push(args.abortSignal);
-          return await signal<MessageEvent[]>();
-        });
-        try {
-          const epoch = coordinator.onDiscontinuity("seek", 60000n * MS);
-          coordinator.onSeekBackfill(epoch, 60000n * MS, []);
-          await jest.advanceTimersByTimeAsync(21301);
-          expect(attempts).toHaveLength(4);
-          expect(attempts.every((attempt) => attempt.aborted)).toBe(true);
-          expect(lockCount()).toBe(0);
-          expect(fallback).not.toHaveBeenCalled();
-        } finally {
-          coordinator.dispose();
-        }
-      });
+      it.each([false, true])(
+        "releases locks after one stalled batch retry budget (known keyframe: %s)",
+        async (knownKeyframe) => {
+          const { coordinator, fallback, lockCount } = setupCameras();
+          const attempts: AbortSignal[] = [];
+          coordinator.setMultiTopicRangeReader(async (args) => {
+            attempts.push(args.abortSignal);
+            return await signal<MessageEvent[]>();
+          });
+          try {
+            if (knownKeyframe) {
+              coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+              const previous = coordinator.onDiscontinuity("reset-iterator", 59000n * MS);
+              coordinator.pushLookaheadMessages({
+                epoch: previous,
+                videoMessages: topics.map((topic) => makePacket(topic, 59000, "key")),
+                sourceWatermarkNs: 59000n * MS,
+                sourceExhausted: false,
+              });
+              await flushMicrotasks();
+              coordinator.onPlaybackStateChange({ isPlaying: false, speed: 1 });
+            }
+            const epoch = coordinator.onDiscontinuity("seek", 60000n * MS);
+            coordinator.onSeekBackfill(
+              epoch,
+              60000n * MS,
+              knownKeyframe ? topics.map((topic) => makePacket(topic, 60000, "ref-p")) : [],
+            );
+            await jest.advanceTimersByTimeAsync(21301);
+            expect(attempts).toHaveLength(4);
+            expect(attempts.every((attempt) => attempt.aborted)).toBe(true);
+            expect(lockCount()).toBe(0);
+            expect(fallback).not.toHaveBeenCalled();
+          } finally {
+            coordinator.dispose();
+          }
+        },
+      );
 
       it.each([100, 5010])(
         "does not retry a superseded seek at %i ms or present its late result",

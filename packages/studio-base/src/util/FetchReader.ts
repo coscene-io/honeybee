@@ -30,11 +30,18 @@ export default class FetchReader extends EventEmitter<EventTypes> {
   #aborted: boolean = false;
   #url: string;
 
-  public constructor(url: string, options?: RequestInit) {
+  public constructor(url: string, options?: RequestInit, validate?: (response: Response) => void) {
     super();
     this.#url = url;
     this.#controller = new AbortController();
-    this.#response = fetch(url, { ...options, signal: this.#controller.signal });
+    this.#response = fetch(url, { ...options, signal: this.#controller.signal }).then(
+      (response) => {
+        if (response.ok) {
+          validate?.(response);
+        }
+        return response;
+      },
+    );
   }
 
   // you can only call getReader once on a response body
@@ -47,7 +54,8 @@ export default class FetchReader extends EventEmitter<EventTypes> {
     try {
       data = await this.#response;
     } catch (err) {
-      this.emit("error", new Error(`GET <${this.#url}> failed: ${err}`));
+      this.#controller.abort();
+      this.emit("error", err instanceof Error ? err : new Error(`GET failed: ${err}`));
       return undefined;
     }
     if (!data.ok) {

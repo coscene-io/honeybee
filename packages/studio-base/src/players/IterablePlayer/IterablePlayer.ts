@@ -581,7 +581,11 @@ export class IterablePlayer implements Player {
     }
 
     // We are already at this time, no need to reset seeking
-    if (this.#currentTime && compare(this.#currentTime, targetTime) === 0) {
+    if (
+      this.#currentTime &&
+      compare(this.#currentTime, targetTime) === 0 &&
+      !this.#problemManager.hasProblem("seek-snapshot-timeout")
+    ) {
       log.debug(`Ignoring seek, already at this time`);
       return;
     }
@@ -1226,10 +1230,11 @@ export class IterablePlayer implements Player {
       // A stalled snapshot also holds all seek locks. Recover video from the
       // lookback and request complete topic state on the first forward read.
       const snapshotTimedOut = snapshot === "timeout";
+      let needsCompleteState = snapshotTimedOut;
       if (snapshotTimedOut) {
         this.#problemManager.addProblem("seek-snapshot-timeout", {
           severity: "warn",
-          message: "Seek snapshot timed out. Some topics may be missing until playback resumes.",
+          message: "Seek snapshot timed out. Seek again to retry missing topics.",
         });
       } else {
         this.#problemManager.removeProblem("seek-snapshot-timeout");
@@ -1264,7 +1269,39 @@ export class IterablePlayer implements Player {
       // Give cold lookbacks first access to the source, but never block forward
       // prefetch for longer than one attempt, even across consecutive windows.
       const isPaused = () => !this.#isPlaying;
-      if (isPaused() && this.#syncBridge?.isActive() === true) {
+      // A forward iterator cannot recover one-off messages before the seek. Retry only
+      // unmanaged topics while video lookback runs, before any newer messages can arrive.
+      const missing = snapshotTimedOut ? new Map(this.#allTopics) : undefined;
+      if (missing) {
+        for (const topic of this.#syncBridge?.getManagedVideoTopics() ?? []) {
+          missing.delete(topic);
+        }
+      }
+      // Passing a subscription subset to the buffered source would reset the full topic cache.
+      const rangeSource = this.#messageRangeSource;
+      if (missing && missing.size > 0 && rangeSource) {
+        const recovered = await readWithSeekTimeout(
+          async (signal) =>
+            await rangeSource.getBackfillMessages({
+              topics: missing,
+              time: targetTime,
+              abortSignal: signal,
+            }),
+          abortSignal,
+          LOOKBACK_RANGE_READ_TIMEOUT_MS,
+        ).catch((error: unknown) => {
+          log.warn(`Seek snapshot retry failed: ${String(error)}`);
+          return undefined;
+        });
+        if (!seekAborted() && Array.isArray(recovered)) {
+          // A complete forward read would deliver the same static messages a second time.
+          needsCompleteState = false;
+          // Video lookback updates the renderer, not ordinary subscribers to the same topic.
+          // Keep same-time seek retry available until a full snapshot succeeds.
+          this.#messages = recovered;
+          this.#queueEmitState();
+        }
+      } else if (isPaused() && this.#syncBridge?.isActive() === true) {
         await Promise.resolve();
         await Promise.resolve();
         if (this.#activeCoalescedRangeCount > 0 && isPaused() && !seekAborted()) {
@@ -1285,7 +1322,7 @@ export class IterablePlayer implements Player {
         return;
       }
 
-      await this.#resetPlaybackIterator(snapshotTimedOut ? "complete" : undefined);
+      await this.#resetPlaybackIterator(needsCompleteState ? "complete" : undefined);
       // Only transition to idle/play if no external action (e.g. setSubscriptions,
       // seekPlayback) has set a nextState during resetPlaybackIterator's async work.
       // The await above yields control, so #nextState may have been set externally.

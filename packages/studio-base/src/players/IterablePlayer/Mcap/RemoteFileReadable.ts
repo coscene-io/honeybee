@@ -5,31 +5,381 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { McapTypes } from "@mcap/core";
+
 import BrowserHttpReader from "@foxglove/studio-base/util/BrowserHttpReader";
-import CachedFilelike from "@foxglove/studio-base/util/CachedFilelike";
+import { FileReader } from "@foxglove/studio-base/util/CachedFilelike";
 
-export class RemoteFileReadable {
-  #remoteReader: CachedFilelike;
+import type { McapIndexedReadOptions } from "./McapIndexedIterableSource";
 
-  public constructor(url: string) {
-    const fileReader = new BrowserHttpReader(url);
-    this.#remoteReader = new CachedFilelike({
-      fileReader,
-      cacheSizeInBytes: 1024 * 1024 * 200, // 200MiB
-    });
+const MAX_CACHE_ENTRIES = 2048;
+const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
+const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
+
+export class RemoteRangeReadError extends Error {}
+class RetryableRangeReadError extends RemoteRangeReadError {}
+
+type CacheEntry = {
+  start: number;
+  end: number;
+  data: Uint8Array;
+};
+
+type PendingRead = {
+  start: number;
+  end: number;
+  controller: AbortController;
+  waiters: Set<(result: Uint8Array | Error) => void>;
+};
+
+export type RemoteFileReadableOptions = {
+  fileReader?: FileReader;
+  cacheSizeInBytes?: number;
+};
+
+/**
+ * An exact-range HTTP reader for MCAP files with a bounded LRU cache and in-flight request
+ * deduplication. Unlike CachedFilelike, it never launches background read-ahead streams after
+ * satisfying a read.
+ */
+export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOptions> {
+  readonly #fileReader: FileReader;
+  readonly #cacheSizeInBytes: number;
+  readonly #pendingReads = new Set<PendingRead>();
+  readonly #cancelPendingOps = new Set<() => void>();
+  #fileSize?: number;
+  #openPromise?: Promise<void>;
+  #cacheEntries: CacheEntry[] = [];
+  #cachedBytes = 0;
+  #disposed = false;
+
+  public constructor(url: string, options: RemoteFileReadableOptions = {}) {
+    this.#fileReader = options.fileReader ?? new BrowserHttpReader(url);
+    this.#cacheSizeInBytes = options.cacheSizeInBytes ?? DEFAULT_CACHE_SIZE_IN_BYTES;
+    if (!Number.isSafeInteger(this.#cacheSizeInBytes) || this.#cacheSizeInBytes < 0) {
+      throw new Error(`Invalid remote MCAP cache size: ${this.#cacheSizeInBytes}`);
+    }
   }
 
   public async open(): Promise<void> {
-    await this.#remoteReader.open(); // Important that we call this first, because it might throw an error if the file can't be read.
+    this.#throwIfDisposed();
+    if (this.#fileSize != undefined) {
+      return;
+    }
+    if (!this.#openPromise) {
+      this.#openPromise = this.#openOnce().finally(() => {
+        this.#openPromise = undefined;
+      });
+    }
+    await this.#openPromise;
+    this.#throwIfDisposed();
   }
 
   public async size(): Promise<bigint> {
-    return BigInt(this.#remoteReader.size());
+    await this.open();
+    return BigInt(this.#requireFileSize());
   }
-  public async read(offset: bigint, size: bigint): Promise<Uint8Array> {
-    if (offset + size > Number.MAX_SAFE_INTEGER) {
+
+  public async read(
+    offset: bigint,
+    size: bigint,
+    options?: McapIndexedReadOptions,
+  ): Promise<Uint8Array> {
+    await this.open();
+    const signal = options?.abortSignal;
+    if (signal?.aborted === true) {
+      throw new DOMException("MCAP range cancelled", "AbortError");
+    }
+    this.#throwIfDisposed();
+    if (offset < 0n || size < 0n) {
+      throw new Error(`Invalid remote MCAP read: offset ${offset}, size ${size}`);
+    }
+    if (offset + size > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(`Read too large: offset ${offset}, size ${size}`);
     }
-    return await this.#remoteReader.read(Number(offset), Number(size));
+    const fileSize = this.#requireFileSize();
+    if (offset + size > BigInt(fileSize)) {
+      throw new Error(
+        `Read past end of remote MCAP file: offset ${offset}, size ${size}, fileSize ${fileSize}`,
+      );
+    }
+    if (size === 0n) {
+      return new Uint8Array();
+    }
+
+    const numberOffset = Number(offset);
+    const numberSize = Number(size);
+    const cached = this.#getCached(numberOffset, numberSize);
+    if (cached) {
+      return cached;
+    }
+
+    const end = numberOffset + numberSize;
+    const existing = this.#findPendingRead(numberOffset, end);
+    const pending: PendingRead = existing ?? {
+      start: numberOffset,
+      end,
+      controller: new AbortController(),
+      waiters: new Set(),
+    };
+    const result = new Promise<Uint8Array>((resolve, reject) => {
+      const finish = (data: Uint8Array | Error) => {
+        signal?.removeEventListener("abort", cancel);
+        pending.waiters.delete(finish);
+        if (data instanceof Error) {
+          reject(data);
+        } else {
+          resolve(data.subarray(numberOffset - pending.start, end - pending.start));
+        }
+      };
+      const cancel = () => {
+        // A retry must not rejoin a stalled fetch. Existing consumers can still finish.
+        this.#pendingReads.delete(pending);
+        signal?.removeEventListener("abort", cancel);
+        pending.waiters.delete(finish);
+        reject(new DOMException("MCAP range cancelled", "AbortError"));
+        if (pending.waiters.size === 0) {
+          pending.controller.abort();
+        }
+      };
+      pending.waiters.add(finish);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
+    if (!existing) {
+      this.#pendingReads.add(pending);
+      void this.#loadRange(pending);
+    }
+    return await result;
+  }
+
+  async #loadRange(pending: PendingRead): Promise<void> {
+    let result: Uint8Array | Error;
+    try {
+      const { start, end, controller } = pending;
+      result = await this.#fetchRange(start, end - start, controller.signal);
+      this.#throwIfDisposed();
+    } catch (error) {
+      result = error instanceof Error ? error : new Error(String(error));
+    }
+    this.#pendingReads.delete(pending);
+    for (const finish of pending.waiters) {
+      finish(result);
+    }
+  }
+
+  public dispose(): void {
+    if (this.#disposed) {
+      return;
+    }
+    this.#disposed = true;
+    for (const cancelOp of [...this.#cancelPendingOps]) {
+      cancelOp();
+    }
+    this.#pendingReads.clear();
+    this.#cacheEntries = [];
+    this.#cachedBytes = 0;
+  }
+
+  async #openOnce(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const controller = new AbortController();
+      const cancelOpen = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.#cancelPendingOps.delete(cancelOpen);
+        controller.abort();
+        reject(new Error(DISPOSED_ERROR_MESSAGE));
+      };
+      this.#cancelPendingOps.add(cancelOpen);
+
+      this.#fileReader
+        .open(controller.signal)
+        .then(({ size }) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          this.#cancelPendingOps.delete(cancelOpen);
+          if (this.#disposed) {
+            reject(new Error(DISPOSED_ERROR_MESSAGE));
+            return;
+          }
+          if (!Number.isSafeInteger(size) || size < 0) {
+            reject(new Error(`Invalid remote MCAP file size: ${size}`));
+            return;
+          }
+          this.#fileSize = size;
+          resolve();
+        })
+        .catch((err: unknown) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          this.#cancelPendingOps.delete(cancelOpen);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        });
+    });
+  }
+
+  async #fetchRange(offset: number, size: number, signal: AbortSignal): Promise<Uint8Array> {
+    try {
+      return await this.#fetchRangeOnce(offset, size, signal);
+    } catch (error) {
+      if (!(error instanceof RetryableRangeReadError) || this.#disposed || signal.aborted) {
+        throw error;
+      }
+      return await this.#fetchRangeOnce(offset, size, signal);
+    }
+  }
+
+  async #fetchRangeOnce(offset: number, size: number, signal: AbortSignal): Promise<Uint8Array> {
+    this.#throwIfDisposed();
+    return await new Promise((resolve, reject) => {
+      // Large chunk lengths come from remote metadata. Grow only as bytes arrive,
+      // without rejecting valid chunks that exceed the normal cache budget.
+      let data = new Uint8Array(size <= DEFAULT_CACHE_SIZE_IN_BYTES ? size : 0);
+      const stream = this.#fileReader.fetch(offset, size);
+      let bytesRead = 0;
+      let settled = false;
+
+      const settle = ({ destroyStream }: { destroyStream: boolean }): boolean => {
+        if (settled) {
+          return false;
+        }
+        settled = true;
+        signal.removeEventListener("abort", cancelRead);
+        this.#cancelPendingOps.delete(cancelRead);
+        if (destroyStream) {
+          stream.destroy();
+        }
+        return true;
+      };
+
+      const rejectRead = (error: Error): void => {
+        if (!settle({ destroyStream: true })) {
+          return;
+        }
+        reject(error);
+      };
+
+      const cancelRead = () => {
+        rejectRead(new Error(DISPOSED_ERROR_MESSAGE));
+      };
+      this.#cancelPendingOps.add(cancelRead);
+      signal.addEventListener("abort", cancelRead, { once: true });
+
+      stream.on("data", (chunk: Uint8Array) => {
+        if (settled) {
+          // If a misbehaving server continues streaming bytes past the requested range, abort it.
+          stream.destroy();
+          return;
+        }
+        if (bytesRead + chunk.byteLength > size) {
+          rejectRead(
+            new RemoteRangeReadError(
+              `Remote MCAP range response exceeded ${size} bytes at offset ${offset}`,
+            ),
+          );
+          return;
+        }
+
+        const required = bytesRead + chunk.byteLength;
+        if (required > data.length) {
+          const grown = new Uint8Array(Math.min(size, Math.max(required, data.length * 2)));
+          grown.set(data);
+          data = grown;
+        }
+        data.set(chunk, bytesRead);
+        bytesRead += chunk.byteLength;
+        if (bytesRead === size) {
+          // Let FetchReader reach EOF naturally instead of calling AbortController.abort() on a
+          // completed exact-range 206 response.
+          if (!settle({ destroyStream: false })) {
+            return;
+          }
+          this.#storeCached(offset, data);
+          resolve(data);
+        }
+      });
+      stream.on("end", () => {
+        if (!settled) {
+          rejectRead(
+            new RetryableRangeReadError(
+              `Short remote MCAP range read at offset ${offset}: expected ${size}, got ${bytesRead}`,
+            ),
+          );
+        }
+      });
+      stream.on("error", (err: Error) => {
+        rejectRead(new RetryableRangeReadError(err.message, { cause: err }));
+      });
+    });
+  }
+
+  #findPendingRead(start: number, end: number): PendingRead | undefined {
+    for (const pending of this.#pendingReads) {
+      if (pending.start <= start && pending.end >= end) {
+        return pending;
+      }
+    }
+    return undefined;
+  }
+
+  #getCached(offset: number, size: number): Uint8Array | undefined {
+    const end = offset + size;
+    for (let index = this.#cacheEntries.length - 1; index >= 0; index--) {
+      const entry = this.#cacheEntries[index]!;
+      if (entry.start <= offset && entry.end >= end) {
+        this.#cacheEntries.splice(index, 1);
+        this.#cacheEntries.push(entry);
+        return entry.data.subarray(offset - entry.start, end - entry.start);
+      }
+    }
+    return undefined;
+  }
+
+  #storeCached(offset: number, data: Uint8Array): void {
+    if (data.byteLength === 0 || data.byteLength > this.#cacheSizeInBytes) {
+      return;
+    }
+    const end = offset + data.byteLength;
+    for (let index = this.#cacheEntries.length - 1; index >= 0; index--) {
+      const entry = this.#cacheEntries[index]!;
+      if (entry.start >= offset && entry.end <= end) {
+        this.#cacheEntries.splice(index, 1);
+        this.#cachedBytes -= entry.data.byteLength;
+      }
+    }
+
+    this.#cacheEntries.push({ start: offset, end, data });
+    this.#cachedBytes += data.byteLength;
+    while (
+      this.#cachedBytes > this.#cacheSizeInBytes ||
+      this.#cacheEntries.length > MAX_CACHE_ENTRIES
+    ) {
+      const evicted = this.#cacheEntries.shift();
+      if (!evicted) {
+        break;
+      }
+      this.#cachedBytes -= evicted.data.byteLength;
+    }
+  }
+
+  #requireFileSize(): number {
+    if (this.#fileSize == undefined) {
+      throw new Error("Remote MCAP reader is not open");
+    }
+    return this.#fileSize;
+  }
+
+  #throwIfDisposed(): void {
+    if (this.#disposed) {
+      throw new Error(DISPOSED_ERROR_MESSAGE);
+    }
   }
 }
