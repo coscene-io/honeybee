@@ -206,7 +206,13 @@ const viewKey: KeyHandler = (c, event) => {
     c.ui.setPanTool((v) => !v);
   } else {
     cancelGesture(c.ui);
-    c.ui.setPeekOriginal(true);
+    if (event.shiftKey) {
+      if (!event.repeat) {
+        c.store.getState().toggleOriginal();
+      }
+    } else {
+      c.ui.setPeekOriginal(true);
+    }
   }
   return true;
 };

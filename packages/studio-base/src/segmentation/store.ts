@@ -497,6 +497,7 @@ export function createSegmentationStore(
     function exitEditing() {
       set({ editing: false, drawing: undefined });
     }
+    let previousOverlay: "all" | "instance" = "all";
     function assertNavigation() {
       if (["running", "stopping"].includes(get().propagation.status)) {
         throw new SegmentationError("errorStopPropagationBeforeContext");
@@ -873,8 +874,16 @@ export function createSegmentationStore(
           void get().loadFrameWindow(frame.videoId, startSec, endSec);
         }
       },
+      toggleOriginal() {
+        const { viewMode, focus, setViewMode } = get();
+        setViewMode(viewMode === "original" ? (focus ? previousOverlay : "all") : "original");
+      },
       setViewMode(mode) {
         assertNavigation();
+        const current = get().viewMode;
+        if (mode === "original" && current !== "original") {
+          previousOverlay = current;
+        }
         set({ viewMode: mode });
       },
       setFocus(focus) {

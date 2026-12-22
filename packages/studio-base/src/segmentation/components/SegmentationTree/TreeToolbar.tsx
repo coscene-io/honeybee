@@ -135,7 +135,9 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
         }}
         disabled={disabled}
       >
-        <ToggleButton value="original">{t("original")}</ToggleButton>
+        <ToggleButton value="original" title={`${t("toggleOriginal")} (Shift + O)`}>
+          {t("original")}
+        </ToggleButton>
         <ToggleButton
           value="instance"
           disabled={!hasFocus}
@@ -148,6 +150,11 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
       {!hasFocus && (
         <Typography id={hintId} variant="caption" color="text.secondary">
           {t("instanceViewNeedsSelection")}
+        </Typography>
+      )}
+      {!editing && !disabled && viewMode !== "original" && (
+        <Typography variant="caption" color="text.secondary">
+          {t("maskEditHint")}
         </Typography>
       )}
       <Box className={classes.toolRow}>

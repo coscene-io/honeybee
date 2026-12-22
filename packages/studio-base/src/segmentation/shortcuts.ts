@@ -57,6 +57,7 @@ export function getSegmentationShortcuts(
           { labelKey: "shortcutZoom", keys: [...byAction.zoomIn, ...byAction.zoomOut] },
           { labelKey: "shortcutPanTool", keys: byAction.panTool },
           { labelKey: "shortcutTemporaryPan", keys: [`Space + ${words.drag}`] },
+          { labelKey: "toggleOriginal", keys: ["Shift + O"] },
           { labelKey: "shortcutViewOriginal", keys: ["O"] },
         ],
       },

@@ -106,7 +106,33 @@ describe("mask edit", () => {
     ).toBeUndefined();
   });
 
-  it("paints and erases the mask with brush strokes, one undo step each", async () => {
+  it("toggles the original without losing a stroke, the frame or instance scope", async () => {
+    const { document } = withMask([[100, 400, 100, 300]]);
+    const { store } = await editor(document);
+    expect(screen.getByText(/Double-click a mask/)).toBeDefined();
+    pointer(canvas(), "dblclick", 200, 200);
+    act(() => {
+      store.getState().setViewMode("instance");
+    });
+    pointer(canvas(), "pointerdown", 600, 400);
+    pointer(canvas(), "pointerup", 600, 400);
+    const { currentFrameId, stagedOperations, document: painted } = store.getState();
+    expect(stagedOperations).toHaveLength(1);
+    const toggle = { key: "O", shiftKey: true };
+    fireEvent.keyDown(canvas(), toggle);
+    fireEvent.keyDown(canvas(), { ...toggle, repeat: true });
+    fireEvent.keyUp(canvas(), toggle);
+    expect(store.getState().viewMode).toBe("original");
+    expect(screen.queryByTestId("edit-tools")).toBeNull();
+    fireEvent.keyDown(canvas(), toggle);
+    expect(store.getState().viewMode).toBe("instance");
+    expect(screen.getByTestId("edit-tools")).toBeDefined();
+    expect(store.getState().currentFrameId).toBe(currentFrameId);
+    expect(store.getState().document).toBe(painted);
+    expect(store.getState().stagedOperations).toBe(stagedOperations);
+  });
+
+  it("paints and erases after moving the toolbar and resizing, one undo step each", async () => {
     const { document, counts } = withMask([[100, 400, 100, 300]]);
     const { store } = await editor(document);
     act(() => {
@@ -114,6 +140,23 @@ describe("mask edit", () => {
     });
     const area = () => maskArea(maskOf(store.getState().document!.annotations[key])!.counts);
     const before = area();
+    const handle = screen.getByTitle("Move brush toolbar");
+    Object.defineProperty(handle, "setPointerCapture", { value: jest.fn() });
+    const drag = (type: string, clientX: number, clientY: number) => {
+      const event = new MouseEvent(type, { clientX, clientY, bubbles: true });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      fireEvent(handle, event);
+    };
+    drag("pointerdown", 10, 20);
+    drag("pointermove", 110, 220);
+    drag("pointerup", 110, 220);
+    fireEvent.lostPointerCapture(handle);
+    drag("pointermove", 210, 320);
+    expect(screen.getByTestId("edit-tools").style.transform).toMatch(/100px.*200px/);
+    fireEvent.change(screen.getByRole("slider", { name: "Brush size" }), {
+      target: { value: "18" },
+    });
+    expect(screen.getByText("18px")).toBeDefined();
 
     pointer(canvas(), "pointerdown", 600, 400);
     pointer(canvas(), "pointermove", 650, 400);
@@ -124,7 +167,7 @@ describe("mask edit", () => {
     expect(store.getState().stagedOperations).toHaveLength(1);
     expect(store.getState().document!.annotations[key]!.kind).toBe("mask");
 
-    fireEvent.keyDown(canvas(), { key: "e" });
+    fireEvent.click(screen.getByRole("button", { name: /Eraser/ }));
     pointer(canvas(), "pointerdown", 200, 200);
     pointer(canvas(), "pointerup", 200, 200);
     expect(area()).toBeLessThan(painted);

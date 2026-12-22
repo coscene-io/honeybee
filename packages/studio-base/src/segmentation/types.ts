@@ -273,6 +273,7 @@ export type SegmentationStore = {
    */
   prefetchFrameWindow: (videoId: string, startSec: number, endSec: number) => Promise<void>;
   setCurrentFrame: (frameId: string) => void;
+  toggleOriginal: () => void;
   setViewMode: (mode: "original" | "instance" | "all") => void;
   setFocus: (focus: SegmentationNodeRef | undefined) => void;
   setSelection: (selection: SegmentationNodeRef[]) => void;
