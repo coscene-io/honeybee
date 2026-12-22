@@ -20,10 +20,9 @@ import {
   ISharedRootContext,
   SharedRootContext,
 } from "@foxglove/studio-base/context/SharedRootContext";
+import { initializePostHog } from "@foxglove/studio-base/services/initializePostHog";
 import { initializeSentryErrorReporting } from "@foxglove/studio-base/services/initializeSentryErrorReporting";
-import { sanitizePrivacySafeCaptureResult } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
 import { getAppConfig } from "@foxglove/studio-base/util/appConfig";
-import isDesktopApp from "@foxglove/studio-base/util/isDesktopApp";
 
 import { ColorSchemeThemeProvider } from "./components/ColorSchemeThemeProvider";
 import CssBaseline from "./components/CssBaseline";
@@ -52,36 +51,7 @@ export function SharedRoot(
 
   const appConfig = getAppConfig();
 
-  if (
-    appConfig.VITE_APP_PROJECT_ENV !== "aws" &&
-    appConfig.VITE_APP_PROJECT_ENV !== "gcp" &&
-    appConfig.POSTHOG?.token &&
-    appConfig.POSTHOG.api_host
-  ) {
-    posthog.init(appConfig.POSTHOG.token, {
-      api_host: appConfig.POSTHOG.api_host,
-      // Keep the existing capture/storage behavior; do not opt into newer SDK defaults.
-      defaults: "unset",
-      autocapture: true,
-      capture_pageview: true,
-      capture_pageleave: "if_capture_pageview",
-      persistence: "localStorage+cookie",
-      disable_conversations: true,
-      disable_product_tours: true,
-      session_recording: { streamNetworkBody: false, captureJsonLd: false },
-      person_profiles: "always",
-      before_send: sanitizePrivacySafeCaptureResult,
-    });
-  }
-
-  posthog.register_once({
-    platform: isDesktopApp() ? "coStudio" : "honeybee",
-    environment: appConfig.VITE_APP_PROJECT_ENV,
-  });
-  // Release changes across upgrades, so refresh it on every startup instead of preserving the
-  // first value stored in PostHog persistence.
-  posthog.register({ release: appConfig.RELEASE_TAG });
-
+  initializePostHog(appConfig);
   initializeSentryErrorReporting(appConfig);
 
   const adapterLocale = i18n.language === "zh" ? "zh-cn" : i18n.language === "ja" ? "ja" : "en";
