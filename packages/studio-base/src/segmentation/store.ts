@@ -248,15 +248,16 @@ export function createSegmentationStore(
         return;
       }
       const protectedFrames = framesWithUnsavedEdits();
+      // A background read can finish after the user has paused or sought elsewhere.
+      if (current) {
+        protectedFrames.add(current.id);
+      }
       const candidates = frames
         .filter((frame) => loadedFrames.has(frame.id) && !protectedFrames.has(frame.id))
         .sort((a, b) => Math.abs(b.timestampSec - anchor) - Math.abs(a.timestampSec - anchor));
       const evicted = new Set<string>();
       for (const frame of candidates) {
-        if (
-          loadedFrames.size - evicted.size <= limit ||
-          (anchorSec == undefined && frame.id === current?.id)
-        ) {
+        if (loadedFrames.size - evicted.size <= limit) {
           break;
         }
         evicted.add(frame.id);

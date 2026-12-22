@@ -250,11 +250,25 @@ describe("quick segment canvas", () => {
       expect(canvas.querySelector('[data-testid="quick-annotation"] image')).not.toBeNull();
     });
     service.segmentFrame = async () => await Promise.resolve({ mask: undefined, score: 0 });
-    pointer(canvas, "pointerdown", 400, 300);
+    fireEvent(
+      canvas,
+      new MouseEvent("pointerdown", {
+        clientX: 400,
+        clientY: 300,
+        button: 0,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
     await waitFor(() => {
       expect(screen.getByText(/select nothing.*positive point/)).not.toBeNull();
     });
     expect(canvas.querySelector('[data-testid="quick-annotation"] image')).not.toBeNull();
+    fireEvent.keyDown(canvas, { key: "Enter" });
+    const merged =
+      store.getState().document!.annotations[frameInstanceKey("frame-0", "instance-1")];
+    expect(maskOf(merged)?.counts).toBeDefined();
+    expect(maskOf(merged)?.counts).not.toBe(rect(960, 540, 100, 300, 50, 150));
   });
 
   it("explains that quick annotation needs a cloud record when the service cannot segment", async () => {

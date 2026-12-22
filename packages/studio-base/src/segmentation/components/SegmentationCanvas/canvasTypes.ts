@@ -115,6 +115,7 @@ export type Brush = { mode: "paint" | "erase"; radius: number };
 
 /** The SAM result shown while the quick tool is active. */
 export type QuickResult = {
+  hasNegativePoint: boolean;
   mask: SegmentationMask;
   score: number;
   url: string;

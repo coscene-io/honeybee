@@ -16,7 +16,7 @@ import type { QuickPoint } from "../../quickSegment";
 import type { SegmentationMask } from "../../types";
 
 /** The mask drawn as a translucent PNG data URL, with its bounding bitmap. */
-export function quickPreview(mask: SegmentationMask, score: number): QuickResult {
+function quickPreview(mask: SegmentationMask, score: number, points: QuickPoint[]): QuickResult {
   const bitmap = bitmapOfRuns(runsOfMask(mask));
   const canvas = globalThis.document.createElement("canvas");
   canvas.width = Math.max(bitmap.w, 1);
@@ -31,7 +31,13 @@ export function quickPreview(mask: SegmentationMask, score: number): QuickResult
     }
     context.putImageData(pixels, 0, 0);
   }
-  return { mask, score, url: canvas.toDataURL(), ...bitmap };
+  return {
+    hasNegativePoint: points.some((point) => !point.positive),
+    mask,
+    score,
+    url: canvas.toDataURL(),
+    ...bitmap,
+  };
 }
 
 /** Asks the segmentation service for a mask from the clicked points; the newest request wins. */
@@ -73,7 +79,7 @@ export function requestQuickMask(c: CanvasContext, points: QuickPoint[]): void {
         // The contract: no foreground selected, keep the previous result.
         ui.setNotice(c.t("quickSelectsNothing"));
       } else {
-        ui.setQuickResult(quickPreview(result.mask, result.score));
+        ui.setQuickResult(quickPreview(result.mask, result.score, points));
       }
       ui.setError(undefined);
     })

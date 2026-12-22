@@ -468,7 +468,6 @@ export function SegmentationImageEntry({
     }
     const epoch = ++previewGeneration.current;
     const gate = { stop: false };
-    const listing = new AbortController();
     const superseded = () =>
       gate.stop || epoch !== previewGeneration.current || host.session.getState().open;
     void (async () => {
@@ -587,7 +586,6 @@ export function SegmentationImageEntry({
     })();
     return () => {
       gate.stop = true;
-      listing.abort();
     };
   }, [
     previewLoaderFor,

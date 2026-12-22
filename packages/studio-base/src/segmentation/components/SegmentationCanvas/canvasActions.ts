@@ -329,7 +329,8 @@ export function finishDrawing(c: CanvasContext): void {
     const mask = { ...quickResult.mask, source: "quick" as const };
     // Negative points carve SAM's result; a union with the frame's existing mask would put the
     // carved pixels back, so such a session replaces the observation instead.
-    const replace = c.ui.quickPointsRef.current.some((point) => !point.positive);
+    // An empty or failed refinement keeps the preceding preview and its merge mode.
+    const replace = quickResult.hasNegativePoint;
     run(c, () => {
       c.state.addMask(drawing.instanceId, mask, replace ? "replace" : "union");
       c.ui.quickRequest.current?.abort();

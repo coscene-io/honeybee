@@ -164,7 +164,9 @@ describe("loaded frame geometry", () => {
     // The prefetched window [20, 24] stays loaded while distant earlier frames near frame-0 evict.
     expect(store.getState().isFrameReady("frame-110")).toBe(true);
     expect(geometryOf(store, "frame-110")).toBeGreaterThan(0);
-    expect(store.getState().isFrameReady("frame-0")).toBe(false);
+    // A late prefetch must leave the paused frame editable without another seek.
+    expect(store.getState().isFrameReady("frame-0")).toBe(true);
+    expect(store.getState().isFrameReady("frame-1")).toBe(false);
   });
 });
 
