@@ -1125,17 +1125,19 @@ export function createSegmentationStore(
         set({ focus: { type: "instance", id: instanceId }, editing: true, drawing: undefined });
         return id;
       },
-      addMask(instanceId, mask, labelKey = "opLabelQuickAnnotate") {
+      addMask(instanceId, mask, mode = "union") {
         assertMaskFitsFrame(mask);
         const added = maskObservation(frameId(), instanceId, cloneSegmentation(mask));
         if (!added) {
           throw new SegmentationError("errorEmptyMask");
         }
         stageObservation(
-          labelKey,
+          "opLabelQuickAnnotate",
           frameId(),
           instanceId,
-          mergeObservations(observation(instanceId), added, instanceId),
+          mode === "replace"
+            ? added
+            : mergeObservations(observation(instanceId), added, instanceId),
         );
         set({ focus: { type: "instance", id: instanceId }, editing: true, drawing: undefined });
       },
