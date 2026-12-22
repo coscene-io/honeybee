@@ -43,6 +43,7 @@ export function useTreeIndex(state: TreeState): TreeIndex {
     previewFrames,
     frameById: index?.frameById,
     currentFrameId: state.currentFrameId,
+    videoOrder: document?.videos.map((video) => video.id),
   });
   const overview = sessionOpen || Object.keys(previewFrames).length > 0;
   const selection: SegmentationNodeRef[] = document

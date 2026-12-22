@@ -70,6 +70,33 @@ describe("tree frame listing", () => {
     ).toEqual(["f1"]);
   });
 
+  it("orders cameras by the document, whatever order the panels published them in", () => {
+    const camera = (id: string, videoId: string) => ({ id, videoId }) as SegmentationFrame;
+    const frames = new Map(
+      [camera("head-1", "head"), camera("head-2", "head"), camera("wrist-1", "wrist")].map(
+        (item) => [item.id, item],
+      ),
+    );
+    const list = (previewFrames: Record<string, string>, currentFrameId?: string) =>
+      treeFrameIdsOf({
+        sessionOpen: false,
+        surfaces: {},
+        previewFrames,
+        frameById: frames,
+        currentFrameId,
+        videoOrder: ["head", "wrist"],
+      });
+    // A panel re-publishing its frame moves to the end of the record: the rows must not swap.
+    expect(list({ head: "head-1", wrist: "wrist-1" })).toEqual(["head-1", "wrist-1"]);
+    expect(list({ wrist: "wrist-1", head: "head-2" })).toEqual(["head-2", "wrist-1"]);
+    // Two panels on one camera list it once (row keys are per camera), the current frame first.
+    expect(list({ a: "head-1", b: "head-2", wrist: "wrist-1" })).toEqual(["head-1", "wrist-1"]);
+    expect(list({ a: "head-1", b: "head-2", wrist: "wrist-1" }, "head-2")).toEqual([
+      "head-2",
+      "wrist-1",
+    ]);
+  });
+
   it("lists the preview frames while no session is open", () => {
     expect(
       treeFrameIdsOf({
