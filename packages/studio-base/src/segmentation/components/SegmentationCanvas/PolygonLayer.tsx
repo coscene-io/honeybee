@@ -14,7 +14,7 @@ import type { HoverTarget, Preview, VertexRef } from "./canvasTypes";
 import { polygonPath } from "../../editorGeometry";
 import type { EditorPoint } from "../../editorGeometry";
 import { polygonsOf } from "../../maskGeometry";
-import { OVERLAY_COLORS } from "../../overlayColors";
+import { OVERLAY_COLORS, instanceStyles } from "../../overlayColors";
 import { focusContains } from "../../polygonEdit";
 import { frameInstanceKey } from "../../service";
 import type {
@@ -193,6 +193,7 @@ const InstanceShapes = memo(function InstanceShapes(props: InstanceShapesProps):
 /** Every instance's polygons on the shown frame. */
 export function PolygonLayer(props: PolygonLayerProps): React.JSX.Element {
   const { document } = props;
+  const styles = instanceStyles(document);
   return (
     <>
       {document.instances.map((instance) => (
@@ -201,10 +202,7 @@ export function PolygonLayer(props: PolygonLayerProps): React.JSX.Element {
           {...props}
           document={document}
           instance={instance}
-          color={
-            document.classes.find((item) => item.id === instance.classId)?.color ??
-            OVERLAY_COLORS.unclassified
-          }
+          color={styles.get(instance.id)?.color ?? OVERLAY_COLORS.unclassified}
         />
       ))}
     </>

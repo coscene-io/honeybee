@@ -19,7 +19,7 @@ import {
 import { polygonPath } from "../editorGeometry";
 import { polygonsOnFrame, videoFrameAt } from "../frameIndex";
 import type { SegmentationImageMetadata, SegmentationPanelBridge } from "../imageSource";
-import { OVERLAY_COLORS } from "../overlayColors";
+import { OVERLAY_COLORS, instanceStyles } from "../overlayColors";
 import type { SegmentationRuntime } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 
@@ -144,9 +144,10 @@ function PreviewPolygons({
     };
   }, [bridge, containerRef, hasPolygons, captured]);
   const view = captured?.nativeView;
-  if (!box || !view || !hasPolygons) {
+  if (!box || !view || !hasPolygons || !document) {
     return undefined;
   }
+  const styles = instanceStyles(document);
   return (
     <svg
       className={classes.preview}
@@ -156,15 +157,20 @@ function PreviewPolygons({
       style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
     >
       <g transform={`matrix(${view.matrix.join(" ")})`}>
-        {polygons.map((polygon) => (
-          <path
-            key={polygon.id}
-            d={polygonPath(polygon.points, view.imageWidth, view.imageHeight)}
-            fill={OVERLAY_COLORS.previewFill}
-            stroke={OVERLAY_COLORS.previewStroke}
-            strokeWidth={2}
-          />
-        ))}
+        {polygons.map(({ polygon, instanceId }) => {
+          const style = styles.get(instanceId);
+          const color = style?.sharedClass === true ? style.color : OVERLAY_COLORS.previewStroke;
+          return (
+            <path
+              key={polygon.id}
+              d={polygonPath(polygon.points, view.imageWidth, view.imageHeight)}
+              fill={color}
+              fillOpacity={0.28}
+              stroke={color}
+              strokeWidth={2}
+            />
+          );
+        })}
       </g>
     </svg>
   );

@@ -141,8 +141,11 @@ export function observationsOnFrame(
 export function polygonsOnFrame(
   doc: Pick<SegmentationDocument, "instances" | "annotations">,
   frameId: string,
-): SegmentationPolygon[] {
+): { polygon: SegmentationPolygon; instanceId: string }[] {
   return doc.instances.flatMap((instance) =>
-    polygonsOf(doc.annotations[frameInstanceKey(frameId, instance.id)]),
+    polygonsOf(doc.annotations[frameInstanceKey(frameId, instance.id)]).map((polygon) => ({
+      polygon,
+      instanceId: instance.id,
+    })),
   );
 }

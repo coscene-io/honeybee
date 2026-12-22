@@ -28,6 +28,37 @@ describe("mask overlay source", () => {
     host.dispose();
   });
 
+  it("shades by class position even when the sibling is off camera and restores a singleton's color", () => {
+    const document = createSeedDocument();
+    const frame = document.frames.find((item) => item.videoId === "video-side")!;
+    const topic = document.videos.find((item) => item.id === frame.videoId)!.topic!;
+    const sibling = document.instances.find((item) => item.id === "instance-side")!;
+    sibling.classId = "class-2";
+    document.annotations[frameInstanceKey(frame.id, sibling.id)] = {
+      frameId: frame.id,
+      instanceId: sibling.id,
+      kind: "mask",
+      mask: synthesizeMockMask(DEFAULT_MOCK_MASK_PROFILE, 0, 0, 0, 1280, 720),
+    };
+    const runtime = createMockSegmentationRuntime(document);
+    runtime.store.setState({ document });
+    host.session.setState({ previewRuntime: runtime, open: false });
+    const source = overlaySource();
+    const color = () =>
+      source
+        .frame(topic, frame.logTimeNs)!
+        .style.colors[0]!.map((channel) => Math.round(channel * 255));
+    expect(color()).toEqual([130, 94, 49]);
+    runtime.store.setState({
+      document: {
+        ...document,
+        instances: document.instances.filter((item) => item.id !== "instance-2"),
+      },
+    });
+    expect(color()).toEqual([237, 170, 89]);
+    runtime.dispose();
+  });
+
   it("binds masks to exact topic + log time, keeps geometry ids across style changes", async () => {
     const document = createSeedDocument();
     const frame = document.frames.find((item) => item.videoId === "video-side")!;

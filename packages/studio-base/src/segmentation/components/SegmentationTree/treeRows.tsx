@@ -16,6 +16,7 @@ import { hasAnnotationCoverage, type RecordTimeline } from "../../annotationCove
 import { segmentationCameraLabel } from "../../cameraLabels";
 import { nodeWithinFocus, selectionStatus } from "../../editorTree";
 import { polygonsOf, summaryHasGeometry } from "../../maskGeometry";
+import { instanceStyles } from "../../overlayColors";
 import type { FrameIndex } from "../../segmentationTreeIndex";
 import { instancesByClass } from "../../segmentationTreeIndex";
 import { frameInstanceKey } from "../../service";
@@ -106,18 +107,14 @@ function hasGeometryOf(document: SegmentationDocument) {
 }
 
 /** The instance's geometry summary and the presence-around-this-frame strip (single video). */
-function instanceSpec(
-  ctx: RowContext,
-  category: SegmentationClass,
-  instance: SegmentationInstance,
-): RowSpec {
+function instanceSpec(ctx: RowContext, color: string, instance: SegmentationInstance): RowSpec {
   const { document, index, t, treeFrameIds, currentFrameId } = ctx;
   const hasGeometry = hasGeometryOf(document);
   const isPresent = treeFrameIds.some((id) => hasGeometry(id, instance.id));
   const base = {
     node: { type: "instance", id: instance.id } as const,
     label: `${isPresent ? "●" : "○"} ${instance.name || instance.id}`,
-    color: category.color,
+    color,
     level: 2,
     presence: isPresent ? ("present" as const) : ("absent" as const),
   };
@@ -169,7 +166,7 @@ function instanceSpec(
 function pushFrameRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
-  category: SegmentationClass,
+  color: string,
   instance: SegmentationInstance,
   owner: { classRow: number; instanceRow: number },
 ): void {
@@ -198,7 +195,7 @@ function pushFrameRows(
                 ? t("cameraPolygonLabel", { camera, positionNumber: position + 1 })
                 : t("polygonLabel", { positionNumber: position + 1 }),
             labelTitle: treeFrameIds.length > 1 ? topic : undefined,
-            color: category.color,
+            color,
             detail: t("vertexCount", { pointsCount: polygon.points.length }),
             level: 3,
           }),
@@ -220,7 +217,7 @@ function pushFrameRows(
             frameId={id}
             camera={camera}
             topic={topic}
-            color={category.color}
+            color={color}
             disabled={ctx.disabled || ctx.drawing}
             sourceFrames={ctx.sourceFrames}
           />
@@ -234,7 +231,7 @@ function pushFrameRows(
 function pushCoverageRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
-  category: SegmentationClass,
+  color: string,
   instance: SegmentationInstance,
   owner: { classRow: number; instanceRow: number },
 ): void {
@@ -269,7 +266,7 @@ function pushCoverageRows(
           currentFrameId={currentFrameId}
           camera={segmentationCameraLabel(topic, topics)}
           topic={topic}
-          color={category.color}
+          color={color}
           disabled={ctx.disabled || ctx.drawing}
         />
       ),
@@ -280,7 +277,7 @@ function pushCoverageRows(
 function pushInstanceRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
-  category: SegmentationClass,
+  color: string,
   instance: SegmentationInstance,
   classRow: number,
 ): void {
@@ -292,13 +289,13 @@ function pushInstanceRows(
     level: 2,
     classRow,
     instanceRow,
-    render: () => rowElement(ctx, instanceSpec(ctx, category, instance)),
+    render: () => rowElement(ctx, instanceSpec(ctx, color, instance)),
   });
   if (ctx.collapsed.includes(instanceKey)) {
     return;
   }
-  pushFrameRows(ctx, rows, category, instance, { classRow, instanceRow });
-  pushCoverageRows(ctx, rows, category, instance, { classRow, instanceRow });
+  pushFrameRows(ctx, rows, color, instance, { classRow, instanceRow });
+  pushCoverageRows(ctx, rows, color, instance, { classRow, instanceRow });
   // A mask is presence too; only an instance with neither on any shown frame is absent.
   const camerasPresent = ctx.treeFrameIds.filter(
     (id) => ctx.document.annotations[frameInstanceKey(id, instance.id)] != undefined,
@@ -354,8 +351,15 @@ function pushClassRows(
       render: () => <TreeNote kind="emptyClass" text={t("noInstancesUseAddOne")} />,
     });
   }
+  const styles = instanceStyles(document);
   for (const instance of instances) {
-    pushInstanceRows(ctx, rows, category, instance, classRow);
+    pushInstanceRows(
+      ctx,
+      rows,
+      styles.get(instance.id)?.color ?? category.color,
+      instance,
+      classRow,
+    );
   }
 }
 

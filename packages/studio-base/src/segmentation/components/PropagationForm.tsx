@@ -24,6 +24,7 @@ import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
 
 import { segmentationErrorText } from "../errors";
+import { instanceStyles } from "../overlayColors";
 import { armPropagationAutoplay } from "../propagationAutoplay";
 import {
   MAX_PROPAGATION_RANGE,
@@ -215,12 +216,12 @@ export function PropagationForm({
   const seeds = allSeeds.filter((seed) => chosen.has(seed.instanceId));
   const firstSeed = seeds[0];
   const hasSeed = seeds.length > 0;
-  /** Class color and name plus instance name, as the instance tree shows them. */
+  const styles = document && instanceStyles(document);
   const instanceLabel = (id: string) => {
     const instance = document?.instances.find((item) => item.id === id);
     const category = document?.classes.find((item) => item.id === instance?.classId);
     return {
-      color: category?.color ?? "transparent",
+      color: styles?.get(id)?.color ?? "transparent",
       className: category?.name,
       name: instance?.name ?? id,
     };
