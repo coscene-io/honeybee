@@ -109,6 +109,9 @@ export const segmentation = {
   deleteFramesCurrentCamera: "Current camera",
   deleteFramesFrameCount_one: "{{count}} frame",
   deleteFramesFrameCount_other: "{{count}} frames",
+  nearbyFrames: "Nearby frames",
+  deleteSelectedFramesHint:
+    "Delete only the selected instances’ annotations on the current frame and the frames before and after it. Undo with {{undo}} before submitting.",
   deleteFramesHint:
     "Deletes the annotations of all instances on the current frame and the frames you choose. Nothing is saved until you submit; {{undo}} undoes it before that.",
   deleteFramesRangeInvalid: "Enter a whole number of frames from 0 to {{max}}.",

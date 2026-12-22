@@ -12,7 +12,7 @@ import { DeleteFramesDialog } from "../components/SegmentationTree/DeleteFramesD
 import { frameInstanceKey } from "../service";
 import { createSourceFrameLoaders, type SourceFrameLoader } from "../sourceFrames";
 import { render } from "../testing/host";
-import { setup, structureDocument } from "./fixtures/tree";
+import { confirm, setup, structureDocument } from "./fixtures/tree";
 import { createSeedDocument } from "../testing/mockService";
 import { allowSlowRunner } from "../testing/slowRunner";
 
@@ -24,6 +24,58 @@ function openDialog(): HTMLElement {
 }
 
 describe("deleting the annotations of several frames", () => {
+  it("counts only frames with the selected instance, clamping at both ends, and undoes once", async () => {
+    const { store, submit } = await setup();
+    act(() => {
+      store.getState().setCurrentFrame("frame-1");
+      store.getState().setSelection([{ type: "instance", id: "J" }]);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Nearby frames" }));
+    // J is missing on the current frame. The default reaches the last frame only.
+    expect(
+      await dialog.findByText("Will delete 1 annotation on 1 frame of the current camera."),
+    ).toBeTruthy();
+    fireEvent.change(dialog.getByLabelText("Frames before"), { target: { value: "10" } });
+    expect(
+      await dialog.findByText("Will delete 2 annotations on 2 frames of the current camera."),
+    ).toBeTruthy();
+    const before = store.getState().document!;
+    await confirm("Delete");
+    const after = store.getState().document!;
+    for (const id of ["frame-0", "frame-2"]) {
+      expect(after.annotations[frameInstanceKey(id, "J")]).toBeUndefined();
+      expect(after.annotations[frameInstanceKey(id, "I")]).toEqual(
+        before.annotations[frameInstanceKey(id, "I")],
+      );
+    }
+    expect(after.instances).toEqual(before.instances);
+    expect(store.getState().stagedOperations).toHaveLength(1);
+    expect(submit).not.toHaveBeenCalled();
+    act(() => {
+      store.getState().undo();
+    });
+    expect(store.getState().document!.annotations).toEqual(before.annotations);
+  });
+
+  it("includes the current frame, skips later frames and never stages on cancel", async () => {
+    const { store } = await setup();
+    act(() => {
+      store.getState().setCurrentFrame("frame-1");
+      store.getState().setSelection([{ type: "instance", id: "I" }]);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Nearby frames" }));
+    fireEvent.change(dialog.getByLabelText("Frames after"), { target: { value: "0" } });
+    expect(
+      await dialog.findByText("Will delete 1 annotation on 1 frame of the current camera."),
+    ).toBeTruthy();
+    await confirm("Cancel");
+    expect(store.getState().stagedOperations).toHaveLength(0);
+  });
+
   it("shows what a frame span removes and stages one undoable operation", async () => {
     const { store, submit } = await setup();
     const dialog = openDialog();

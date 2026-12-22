@@ -661,6 +661,25 @@ describe("one geometry per observation", () => {
     };
   }
 
+  it("limits a range deletion to selected instances on both loaded masks and unloaded frames", async () => {
+    const { store } = await setup();
+    store.getState().addMask("instance-1", rectangleMask(100, 100, 200, 200), "replace");
+    const before = store.getState().document!;
+    const frames = ["frame-0", "frame-119"];
+    expect(store.getState().deleteFrameAnnotations(frames, new Set())).toBe(0);
+    expect(store.getState().deleteFrameAnnotations(frames, new Set(["instance-1"]))).toBe(2);
+    const after = store.getState().document!;
+    for (const frame of frames) {
+      expect(after.annotationSummaries[frameInstanceKey(frame, "instance-1")]).toBeUndefined();
+      expect(after.annotationSummaries[frameInstanceKey(frame, "instance-2")]).toBeDefined();
+    }
+    expect(after.annotations[frameInstanceKey("frame-0", "instance-1")]).toBeUndefined();
+    expect(after.annotations[frameInstanceKey("frame-1", "instance-1")]).toBeDefined();
+    store.getState().undo();
+    expect(store.getState().document!.annotations).toEqual(before.annotations);
+    expect(store.getState().document!.annotationSummaries).toEqual(before.annotationSummaries);
+  });
+
   it("unions a positive-only quick mask with polygons into one mask, and undo restores the polygons", async () => {
     const { store } = await setup();
     const before = store.getState().document!.annotations[key]!;

@@ -26,6 +26,7 @@ import { memo, useId } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import { DeleteFramesForm, type DeleteFramesDialogProps } from "./DeleteFramesDialog";
 import {
   affectedInstancesOf,
   deleteFrameScopeAvailability,
@@ -36,7 +37,7 @@ import {
   moveTargetsOf,
 } from "./treeLogic";
 import type { ActionAvailability } from "./treeLogic";
-import type { TreeDialog } from "./treeTypes";
+import type { DeleteScope, TreeDialog } from "./treeTypes";
 import { compactSelection } from "../../editorTree";
 import type { SegmentationDocument, SegmentationNodeRef } from "../../types";
 
@@ -125,10 +126,10 @@ type FieldsProps = {
   dragged: SegmentationNodeRef | undefined;
   name: string;
   target: string;
-  scope: "frame" | "all";
+  scope: DeleteScope;
   onName: (value: string) => void;
   onTarget: (value: string) => void;
-  onScope: (value: "frame" | "all") => void;
+  onScope: (value: DeleteScope) => void;
 };
 
 type TargetSelectProps = Pick<
@@ -179,7 +180,11 @@ function TargetSelect({
 }
 
 function DialogFields(
-  props: FieldsProps & { frameScope: ActionAvailability; onSubmit: () => void },
+  props: FieldsProps & {
+    frameScope: ActionAvailability;
+    rangeDisabled: boolean;
+    onSubmit: () => void;
+  },
 ): React.JSX.Element {
   const { dialog, document, focus, dragged, name, scope, frameScope, onName, onScope, onSubmit } =
     props;
@@ -230,12 +235,12 @@ function DialogFields(
       {dialog?.type === "delete-class" && <Typography>{t("deleteClassHint")}</Typography>}
       {dialog?.type === "delete" && (
         <>
-          <Typography>{t("deleteSelectionHint")}</Typography>
+          {scope !== "range" && <Typography>{t("deleteSelectionHint")}</Typography>}
           <ToggleButtonGroup
             exclusive
             size="small"
             value={scope}
-            onChange={(_event, value: "frame" | "all" | ReactNull) => {
+            onChange={(_event, value: DeleteScope | ReactNull) => {
               if (value) {
                 onScope(value);
               }
@@ -250,8 +255,13 @@ function DialogFields(
               {t("currentFrame")}
             </ToggleButton>
             <ToggleButton value="all">{t("allFrames")}</ToggleButton>
+            {dialog.nodes.every((node) => node.type === "instance") && (
+              <ToggleButton value="range" disabled={props.rangeDisabled}>
+                {t("nearbyFrames")}
+              </ToggleButton>
+            )}
           </ToggleButtonGroup>
-          {frameReason && (
+          {scope !== "range" && frameReason && (
             <Typography
               id={frameReasonId}
               variant="caption"
@@ -267,14 +277,15 @@ function DialogFields(
   );
 }
 
-type TreeDialogViewProps = FieldsProps & {
-  currentFrameId: string | undefined;
-  error: string | undefined;
-  hardLocked: boolean;
-  editLocked: boolean;
-  onClose: () => void;
-  onConfirm: () => void;
-};
+type TreeDialogViewProps = FieldsProps &
+  Pick<DeleteFramesDialogProps, "store" | "sourceFrames" | "timelineStateFor"> & {
+    currentFrameId: string | undefined;
+    error: string | undefined;
+    hardLocked: boolean;
+    editLocked: boolean;
+    onClose: () => void;
+    onConfirm: (frameIds?: readonly string[]) => void;
+  };
 
 /** The rename, merge, move and delete confirmation dialog. */
 export const TreeDialogView = memo(function TreeDialogView(
@@ -317,32 +328,56 @@ export const TreeDialogView = memo(function TreeDialogView(
     (dialog?.type === "delete" && scope === "frame" && frameScope.disabled) ||
     ((dialog?.type === "merge" || dialog?.type === "move") && !target) ||
     (dialog?.type === "rename" && !name.trim());
+  const fields = (
+    <>
+      {error && <Alert severity="error">{error}</Alert>}
+      {dialog && (
+        <AffectedSummary dialog={dialog} document={document} affected={{ compact, instances }} />
+      )}
+      <DialogFields
+        {...props}
+        frameScope={frameScope}
+        rangeDisabled={editLocked || !currentFrameId}
+        onSubmit={() => {
+          if (!confirmDisabled) {
+            onConfirm();
+          }
+        }}
+      />
+    </>
+  );
   return (
     <Dialog open={dialog != undefined} onClose={onClose} fullWidth maxWidth="xs">
       <DialogTitle>{t(dialogTitleKey(dialog))}</DialogTitle>
-      <DialogContent>
-        {error && <Alert severity="error">{error}</Alert>}
-        {dialog && (
-          <AffectedSummary dialog={dialog} document={document} affected={{ compact, instances }} />
-        )}
-        <DialogFields
-          {...props}
-          frameScope={frameScope}
-          onSubmit={() => {
-            if (!confirmDisabled) {
-              onConfirm();
-            }
-          }}
-        />
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose}>{t("cancel")}</Button>
-        <Button disabled={confirmDisabled} onClick={onConfirm}>
-          {dialog?.type === "delete" || dialog?.type === "delete-class"
-            ? t("delete")
-            : t("confirm")}
-        </Button>
-      </DialogActions>
+      {dialog?.type === "delete" && scope === "range" ? (
+        <DeleteFramesForm
+          store={props.store}
+          sourceFrames={props.sourceFrames}
+          timelineStateFor={props.timelineStateFor}
+          disabled={confirmDisabled || !currentFrameId}
+          selection={{ instanceIds: instances, onConfirm }}
+          onClose={onClose}
+        >
+          {fields}
+        </DeleteFramesForm>
+      ) : (
+        <>
+          <DialogContent>{fields}</DialogContent>
+          <DialogActions>
+            <Button onClick={onClose}>{t("cancel")}</Button>
+            <Button
+              disabled={confirmDisabled}
+              onClick={() => {
+                onConfirm();
+              }}
+            >
+              {dialog?.type === "delete" || dialog?.type === "delete-class"
+                ? t("delete")
+                : t("confirm")}
+            </Button>
+          </DialogActions>
+        </>
+      )}
     </Dialog>
   );
 });

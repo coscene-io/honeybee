@@ -31,7 +31,7 @@ import {
   type DeleteFramesScope,
 } from "./deleteFramesLogic";
 import { segmentationErrorText } from "../../errors";
-import { frameAnnotationKeys } from "../../frameWindows";
+import { frameAnnotationKeys, frameOfKey } from "../../frameWindows";
 import { undoShortcutLabel } from "../../shortcuts";
 import type { SourceFrameLoaders } from "../../sourceFrames";
 import type { SegmentationStore } from "../../types";
@@ -46,7 +46,7 @@ const DEFAULT_AFTER = "10";
 /** Typing waits this long before frames are read, so one number is not many reads. */
 const READ_DELAY_MS = 300;
 
-type DeleteFramesDialogProps = {
+export type DeleteFramesDialogProps = {
   store: StoreApi<SegmentationStore>;
   sourceFrames: SourceFrameLoaders;
   open: boolean;
@@ -75,14 +75,28 @@ export function DeleteFramesDialog(props: DeleteFramesDialogProps): React.JSX.El
   return <DeleteFramesDialogContent {...props} />;
 }
 
-function DeleteFramesDialogContent({
+function DeleteFramesDialogContent(props: DeleteFramesDialogProps): React.JSX.Element {
+  const { t } = useTranslation("segmentation");
+  return (
+    <Dialog open onClose={props.onClose} fullWidth maxWidth="xs">
+      <DialogTitle>{t("deleteFramesTitle")}</DialogTitle>
+      <DeleteFramesForm {...props} />
+    </Dialog>
+  );
+}
+
+export function DeleteFramesForm({
   store,
   sourceFrames,
-  open,
   disabled,
   timelineStateFor,
   onClose,
-}: DeleteFramesDialogProps): React.JSX.Element {
+  children,
+  selection,
+}: Omit<DeleteFramesDialogProps, "open"> & {
+  children?: React.ReactNode;
+  selection?: { instanceIds: readonly string[]; onConfirm: (frameIds: readonly string[]) => void };
+}): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
   const document = useStore(store, (state) => state.document);
@@ -99,20 +113,10 @@ function DeleteFramesDialogContent({
   const videoId = current?.videoId;
   const currentNs = current?.logTimeNs;
 
-  // Each opening starts from the defaults: the span is about the frame the user is on now.
-  useEffect(() => {
-    if (open) {
-      setBefore(DEFAULT_BEFORE);
-      setAfter(DEFAULT_AFTER);
-      setScope("camera");
-      setError(undefined);
-    }
-  }, [open]);
-
   // The document lists only the frames read so far: read the wanted span (and, for all cameras,
   // the same time span of the other cameras) so every frame is listed and counted.
   useEffect(() => {
-    if (!open || !valid || videoId == undefined || currentNs == undefined) {
+    if (!valid || videoId == undefined || currentNs == undefined) {
       return;
     }
     let cancelled = false;
@@ -158,7 +162,7 @@ function DeleteFramesDialogContent({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, valid, sourceFrames, store, videoId, currentNs, beforeCount, afterCount, scope]);
+  }, [valid, sourceFrames, store, videoId, currentNs, beforeCount, afterCount, scope]);
 
   // A camera is open while its panel's frame loader is registered; closing one changes this.
   const loadersVersion = useSyncExternalStore(sourceFrames.subscribe, sourceFrames.version);
@@ -177,13 +181,20 @@ function DeleteFramesDialogContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- loadersVersion changes what `get` answers
     [document, valid, currentFrameId, beforeCount, afterCount, scope, sourceFrames, loadersVersion],
   );
-  const annotationCount = useMemo(
+  const instanceIds = selection?.instanceIds;
+  const keys = useMemo(
     () =>
       document
-        ? frameAnnotationKeys(document, new Set(span.frames.map((frame) => frame.id))).length
-        : 0,
-    [document, span],
+        ? frameAnnotationKeys(
+            document,
+            new Set(span.frames.map((frame) => frame.id)),
+            instanceIds && new Set(instanceIds),
+          )
+        : [],
+    [document, span, instanceIds],
   );
+  const annotationCount = keys.length;
+  const frameCount = selection ? new Set(keys.map(frameOfKey)).size : span.frames.length;
   const timeline = timelineStateFor?.([...new Set(span.frames.map((frame) => frame.videoId))]);
   const timelineWarning = timeline?.warning;
   const timelinePending = timeline?.pending === true;
@@ -200,7 +211,12 @@ function DeleteFramesDialogContent({
   };
   const confirm = () => {
     try {
-      store.getState().deleteFrameAnnotations(span.frames.map((frame) => frame.id));
+      const frameIds = span.frames.map((frame) => frame.id);
+      if (selection) {
+        selection.onConfirm(frameIds);
+        return;
+      }
+      store.getState().deleteFrameAnnotations(frameIds);
       close();
     } catch (err) {
       setError(segmentationErrorText(err));
@@ -226,13 +242,13 @@ function DeleteFramesDialogContent({
   );
   const counts = {
     annotations: t("deleteFramesAnnotationCount", { count: annotationCount }),
-    frames: t("deleteFramesFrameCount", { count: span.frames.length }),
+    frames: t("deleteFramesFrameCount", { count: frameCount }),
     cameras: t("deleteFramesCameraCount", { count: span.cameras }),
   };
   return (
-    <Dialog open={open} onClose={close} fullWidth maxWidth="xs">
-      <DialogTitle>{t("deleteFramesTitle")}</DialogTitle>
+    <>
       <DialogContent>
+        {children}
         {error && <Alert severity="error">{error}</Alert>}
         {timelineWarning != undefined && (
           <Alert severity="warning">
@@ -240,7 +256,9 @@ function DeleteFramesDialogContent({
           </Alert>
         )}
         <Typography variant="body2">
-          {t("deleteFramesHint", { undo: undoShortcutLabel() })}
+          {t(selection ? "deleteSelectedFramesHint" : "deleteFramesHint", {
+            undo: undoShortcutLabel(),
+          })}
         </Typography>
         <div className={classes.fields}>
           {field(t("deleteFramesBefore"), before, setBefore)}
@@ -302,6 +320,6 @@ function DeleteFramesDialogContent({
           {t("delete")}
         </Button>
       </DialogActions>
-    </Dialog>
+    </>
   );
 }

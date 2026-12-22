@@ -1095,8 +1095,8 @@ export function createSegmentationStore(
           { exitEditing: true },
         );
       },
-      deleteFrameAnnotations(frameIds) {
-        const keys = new Set(frameAnnotationKeys(document(), new Set(frameIds)));
+      deleteFrameAnnotations(frameIds, instanceIds) {
+        const keys = new Set(frameAnnotationKeys(document(), new Set(frameIds), instanceIds));
         if (keys.size === 0) {
           return 0;
         }

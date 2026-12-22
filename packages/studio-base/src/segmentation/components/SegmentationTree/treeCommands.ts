@@ -176,7 +176,11 @@ export function dropNode(
 }
 
 /** Applies the open dialog. Rejects it when the view or its targets changed meanwhile. */
-export function confirmDialog(env: TreeEnv, dlg: TreeDialogState): void {
+export function confirmDialog(
+  env: TreeEnv,
+  dlg: TreeDialogState,
+  frameIds?: readonly string[],
+): void {
   const { dialog, name, target, scope } = dlg;
   const { document, state } = env;
   if (
@@ -237,7 +241,15 @@ export function confirmDialog(env: TreeEnv, dlg: TreeDialogState): void {
         state.setEditing(false);
       }
       if (dialog.type === "delete") {
-        removeNodes(env, dialog.nodes, scope);
+        if (scope === "range") {
+          if (!frameIds || !dialog.nodes.every((node) => node.type === "instance")) {
+            throw new Error(env.t("actionViewChanged"));
+          }
+          state.deleteFrameAnnotations(frameIds, new Set(dialog.nodes.map((node) => node.id)));
+          state.setSelection([]);
+        } else {
+          removeNodes(env, dialog.nodes, scope);
+        }
       }
       if (dialog.type === "delete-class") {
         state.deleteClass(dialog.id);

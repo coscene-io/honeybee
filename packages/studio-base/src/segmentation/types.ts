@@ -294,10 +294,13 @@ export type SegmentationStore = {
   moveInstance: (instanceId: string, classId: string) => void;
   deleteInstance: (instanceId: string, scope?: "frame" | "all") => void;
   /**
-   * Removes every instance's annotation on `frameIds` as one staged operation. Returns how many
+   * Removes annotations on `frameIds` for the given instances (all if omitted). Returns how many
    * annotations it removed; with none, nothing is staged.
    */
-  deleteFrameAnnotations: (frameIds: readonly string[]) => number;
+  deleteFrameAnnotations: (
+    frameIds: readonly string[],
+    instanceIds?: ReadonlySet<string>,
+  ) => number;
   /**
    * Add one complete polygon (≥ 3 vertices, nonzero area) to the instance on the current frame
    * and end any drawing session. On a mask observation the polygon is rasterized into the mask:

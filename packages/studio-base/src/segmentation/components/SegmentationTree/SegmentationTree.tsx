@@ -121,8 +121,8 @@ export function SegmentationTree({
     hintId,
     actions: rowActions,
   });
-  const confirm = useStableCallback(() => {
-    confirmDialog(env, dlg);
+  const confirm = useStableCallback((frameIds?: readonly string[]) => {
+    confirmDialog(env, dlg, frameIds);
   });
   const closeDialog = useStableCallback(() => {
     dlg.setDialog(undefined);
@@ -210,6 +210,9 @@ export function SegmentationTree({
       </Box>
       <TreeContextMenu menu={dlg.menu} availability={menuAvailability} actions={menuActions} />
       <TreeDialogView
+        store={store}
+        sourceFrames={env.host.sourceFrames}
+        timelineStateFor={timelineSource?.timelineStateFor}
         dialog={dlg.dialog}
         document={document}
         currentFrameId={state.currentFrameId}

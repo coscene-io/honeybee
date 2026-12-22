@@ -7,7 +7,7 @@
 
 import type { WindowedView } from "@foxglove/studio-base/components/Events/WindowedList";
 
-import type { TreeDialog } from "./treeTypes";
+import type { DeleteScope, TreeDialog } from "./treeTypes";
 import { canDropNode, compactSelection, nodeInstances, polygonInstance } from "../../editorTree";
 import { polygonsOf, summaryHasGeometry } from "../../maskGeometry";
 import type { SegmentationSurface } from "../../runtime";
@@ -339,7 +339,7 @@ export function nodesHaveCurrentFrameAnnotation(
 export function dialogRequiresImage(
   document: SegmentationDocument | undefined,
   dialog: TreeDialog | undefined,
-  scope: "frame" | "all",
+  scope: DeleteScope,
 ): boolean {
   if (!document || !dialog) {
     return false;
@@ -348,7 +348,7 @@ export function dialogRequiresImage(
     return compactSelection(document, dialog.nodes).polygons.length > 0;
   }
   if (dialog.type === "delete") {
-    return scope === "frame" || compactSelection(document, dialog.nodes).polygons.length > 0;
+    return scope !== "all" || compactSelection(document, dialog.nodes).polygons.length > 0;
   }
   return false;
 }

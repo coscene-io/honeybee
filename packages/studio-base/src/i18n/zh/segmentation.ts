@@ -98,6 +98,9 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   deleteFramesClosedCameras_other: "另有 {{count}} 路相机没有在图像面板中打开，未计入。",
   deleteFramesCurrentCamera: "当前相机",
   deleteFramesFrameCount_other: "{{count}} 帧",
+  nearbyFrames: "前后帧",
+  deleteSelectedFramesHint:
+    "仅删除选中实例在当前帧及前后指定帧上的标注。提交前可用 {{undo}} 撤销。",
   deleteFramesHint:
     "删除当前帧及所选帧范围内所有实例的标注。提交后才会生效，提交前可用 {{undo}} 撤销。",
   deleteFramesRangeInvalid: "请输入 0 到 {{max}} 的整数帧数。",
