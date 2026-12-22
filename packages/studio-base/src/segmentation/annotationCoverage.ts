@@ -43,6 +43,43 @@ export type AnnotationCoverage = {
 /** Enough cells for a sidebar-wide bar; more would be thinner than a pixel. */
 const CELLS = 160;
 
+type TimelinePointBase = {
+  /** Point timestamps from the server timeline, deduplicated and ascending. */
+  times: bigint[];
+  timeSet: Set<bigint>;
+  /** Cached full AnnotationCoverage when no local edits differ from the server timeline. */
+  cached?: {
+    startMicros: bigint;
+    durationMicros: number;
+    framePeriodMicros: bigint;
+    coverage: AnnotationCoverage;
+  };
+};
+
+const pointBases = new WeakMap<readonly TimelineSpan[], TimelinePointBase | "merged">();
+
+function pointBaseOf(serverSpans: readonly TimelineSpan[]): TimelinePointBase | undefined {
+  const cached = pointBases.get(serverSpans);
+  if (cached === "merged") {
+    return undefined;
+  }
+  if (cached) {
+    return cached;
+  }
+  const timeSet = new Set<bigint>();
+  for (const { fromMicros, toMicros } of serverSpans) {
+    if (fromMicros !== toMicros) {
+      pointBases.set(serverSpans, "merged");
+      return undefined;
+    }
+    timeSet.add(fromMicros);
+  }
+  const times = [...timeSet].sort(compareMicros);
+  const base: TimelinePointBase = { times, timeSet };
+  pointBases.set(serverSpans, base);
+  return base;
+}
+
 /**
  * The server's timeline with local edits on top: on a listed frame the document knows better, as
  * it has what was drawn or deleted since.
@@ -54,17 +91,87 @@ export function annotationCoverage(
   instanceId: string,
 ): AnnotationCoverage {
   const index = frameIndexOf(document);
+  const listedFrames = index.framesByVideo.get(videoId) ?? [];
+  const durationMicros = (index.videoById.get(videoId)?.durationSec ?? 0) * 1e6;
+  const startMicros = truncateToMicros(startNs);
+  const framePeriodMicros = framePeriodOf(
+    index.videoById.get(videoId)?.fps ?? 0,
+    listedFrames,
+    durationMicros,
+  );
+  const serverSpans = byVideo.get(videoId)?.get(instanceId);
+  const pointBase = serverSpans ? pointBaseOf(serverSpans) : undefined;
+  if (pointBase) {
+    // Fast path for point-range timelines (the live backend): check whether any listed frame's
+    // summary actually disagrees with the server timeline before rebuilding and sorting all spans.
+    let differs = false;
+    for (const frame of listedFrames) {
+      const micros = truncateToMicros(frame.logTimeNs);
+      const hasHere = summaryHasGeometry(
+        document.annotationSummaries[frameInstanceKey(frame.id, instanceId)],
+      );
+      if (hasHere !== pointBase.timeSet.has(micros)) {
+        differs = true;
+        break;
+      }
+    }
+    if (!differs) {
+      if (
+        pointBase.cached?.startMicros === startMicros &&
+        pointBase.cached.durationMicros === durationMicros &&
+        pointBase.cached.framePeriodMicros === framePeriodMicros
+      ) {
+        return pointBase.cached.coverage;
+      }
+      const cells = new Set<number>();
+      const cellOf = (micros: bigint) =>
+        Math.min(
+          CELLS - 1,
+          Math.max(
+            0,
+            Math.floor((Number(micros - startMicros) / Math.max(1, durationMicros)) * CELLS),
+          ),
+        );
+      const maxGap = framePeriodMicros > 0n ? (framePeriodMicros * 3n) / 2n : undefined;
+      const segments: TimelineSpan[] = [];
+      for (const micros of pointBase.times) {
+        cells.add(cellOf(micros));
+        const last = segments.at(-1);
+        if (last && (maxGap == undefined || micros - last.toMicros <= maxGap)) {
+          last.toMicros = micros;
+        } else {
+          segments.push({ fromMicros: micros, toMicros: micros });
+        }
+      }
+      const runs: AnnotationCoverage["runs"] = [];
+      for (const cell of [...cells].sort((a, b) => a - b)) {
+        const last = runs.at(-1);
+        if (last?.to === cell / CELLS) {
+          last.to = (cell + 1) / CELLS;
+        } else {
+          runs.push({ from: cell / CELLS, to: (cell + 1) / CELLS });
+        }
+      }
+      const coverage: AnnotationCoverage = {
+        runs,
+        times: pointBase.times,
+        segments,
+        framePeriodMicros,
+        frameCount: pointBase.times.length,
+      };
+      pointBase.cached = { startMicros, durationMicros, framePeriodMicros, coverage };
+      return coverage;
+    }
+  }
   const times = new Set<bigint>();
   const listed = new Set<bigint>();
-  for (const frame of index.framesByVideo.get(videoId) ?? []) {
+  for (const frame of listedFrames) {
     const micros = truncateToMicros(frame.logTimeNs);
     listed.add(micros);
     if (summaryHasGeometry(document.annotationSummaries[frameInstanceKey(frame.id, instanceId)])) {
       times.add(micros);
     }
   }
-  const durationMicros = (index.videoById.get(videoId)?.durationSec ?? 0) * 1e6;
-  const startMicros = truncateToMicros(startNs);
   const cells = new Set<number>();
   const cellOf = (micros: bigint) =>
     Math.min(
@@ -80,7 +187,7 @@ export function annotationCoverage(
   /** Starts of merged spans: in `times` to seek to, but the span itself covers them. */
   const spanStarts = new Set<bigint>();
   let merged = false;
-  for (const { fromMicros, toMicros } of byVideo.get(videoId)?.get(instanceId) ?? []) {
+  for (const { fromMicros, toMicros } of serverSpans ?? []) {
     if (fromMicros !== toMicros) {
       merged = true;
       times.add(fromMicros);
@@ -97,12 +204,6 @@ export function annotationCoverage(
     }
     mark(micros, micros);
   }
-  const listedFrames = index.framesByVideo.get(videoId) ?? [];
-  const framePeriodMicros = framePeriodOf(
-    index.videoById.get(videoId)?.fps ?? 0,
-    listedFrames,
-    durationMicros,
-  );
   const segments = segmentSpans(
     merged
       ? trimDeleted(

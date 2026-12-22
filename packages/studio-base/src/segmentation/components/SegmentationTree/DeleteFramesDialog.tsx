@@ -67,7 +67,15 @@ type DeleteFramesDialogProps = {
  * after it, on the current camera or on all cameras. It stages one operation, so undo restores
  * them all and nothing is saved before the user submits.
  */
-export function DeleteFramesDialog({
+export function DeleteFramesDialog(props: DeleteFramesDialogProps): React.JSX.Element | ReactNull {
+  // Skip subscribing to the store and scanning annotationSummaries while the dialog is closed.
+  if (!props.open) {
+    return ReactNull;
+  }
+  return <DeleteFramesDialogContent {...props} />;
+}
+
+function DeleteFramesDialogContent({
   store,
   sourceFrames,
   open,

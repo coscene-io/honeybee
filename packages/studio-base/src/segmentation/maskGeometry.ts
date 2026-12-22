@@ -162,6 +162,13 @@ export function maskArea(counts: string): number {
   return area;
 }
 
+/** Seeds the foreground-area cache when a caller already decoded `counts` during validation. */
+export function primeMaskAreaCache(counts: string, area: number): void {
+  if (areaCache.get(counts) == undefined) {
+    areaCache.set(counts, area);
+  }
+}
+
 /** The polygons of a polygon observation; a mask (or no observation) has none. */
 export function polygonsOf(
   annotation: ObservationGeometry | undefined,

@@ -402,52 +402,60 @@ export function WindowedList({
       anchorSnapshot.current = { anchorIndex, anchorKey: anchor?.key, withinRow, offset };
     };
   }, [bounds.width, resetKey, indices, items, horizontal, hasStickyRows, offsets]);
-  const measure = useCallback(
-    (index: number, size: number) => {
-      const item = items[index];
-      if (item == undefined) {
-        return;
+  // Keep `measure` referentially stable so Row's ResizeObserver layout effect does not tear down
+  // and force synchronous getBoundingClientRect() reflows on every list item update (e.g. 30fps playback).
+  const measureContext = useRef({ items, offsets, indices, hasStickyRows, horizontal });
+  measureContext.current = { items, offsets, indices, hasStickyRows, horizontal };
+  const measure = useCallback((index: number, size: number) => {
+    const {
+      items: currentItems,
+      offsets: currentOffsets,
+      indices: currentIndices,
+      hasStickyRows: currentHasStickyRows,
+      horizontal: currentHorizontal,
+    } = measureContext.current;
+    const item = currentItems[index];
+    if (item == undefined) {
+      return;
+    }
+    const old = sizes.current.get(item.key) ?? item.estimatedSize;
+    if (old === size) {
+      return;
+    }
+    sizes.current.set(item.key, size);
+    currentOffsets.resetAfter(index);
+    if (currentHasStickyRows) {
+      setMeasurementVersion((version) => version + 1);
+    }
+    list.current?.resetAfterIndex(index);
+    const targetIndex =
+      scrollTarget.current == undefined ? undefined : currentIndices.get(scrollTarget.current.key);
+    if (targetIndex != undefined) {
+      // Newly mounted rows can move a target far beyond its estimated position.
+      // Keep aligning while measurements settle, until the user scrolls away.
+      pendingScrollOffset.current = undefined;
+      list.current?.scrollToItem(targetIndex, "center");
+      return;
+    }
+    const currentOffset =
+      pendingScrollOffset.current ??
+      (outer.current != undefined
+        ? clampedScrollOffset(outer.current, currentHorizontal ? "horizontal" : "vertical")
+        : scrollOffset.current);
+    if (currentOffset <= 0) {
+      return;
+    }
+    // Child layout effects run before react-window's onScroll/onItemsRendered callbacks,
+    // so determine whether this row sits above the viewport from live offsets.
+    if (currentOffsets.of(index) + old <= currentOffset) {
+      const next = Math.max(0, currentOffset + size - old);
+      if (next !== currentOffset) {
+        scrollOffset.current = next;
+        pendingScrollOffset.current = next;
+        list.current?.scrollTo(next);
       }
-      const old = sizes.current.get(item.key) ?? item.estimatedSize;
-      if (old === size) {
-        return;
-      }
-      sizes.current.set(item.key, size);
-      offsets.resetAfter(index);
-      if (hasStickyRows) {
-        setMeasurementVersion((version) => version + 1);
-      }
-      list.current?.resetAfterIndex(index);
-      const targetIndex =
-        scrollTarget.current == undefined ? undefined : indices.get(scrollTarget.current.key);
-      if (targetIndex != undefined) {
-        // Newly mounted rows can move a target far beyond its estimated position.
-        // Keep aligning while measurements settle, until the user scrolls away.
-        pendingScrollOffset.current = undefined;
-        list.current?.scrollToItem(targetIndex, "center");
-        return;
-      }
-      const currentOffset =
-        pendingScrollOffset.current ??
-        (outer.current != undefined
-          ? clampedScrollOffset(outer.current, horizontal ? "horizontal" : "vertical")
-          : scrollOffset.current);
-      if (currentOffset <= 0) {
-        return;
-      }
-      // Child layout effects run before react-window's onScroll/onItemsRendered callbacks,
-      // so determine whether this row sits above the viewport from live offsets.
-      if (offsets.of(index) + old <= currentOffset) {
-        const next = Math.max(0, currentOffset + size - old);
-        if (next !== currentOffset) {
-          scrollOffset.current = next;
-          pendingScrollOffset.current = next;
-          list.current?.scrollTo(next);
-        }
-      }
-    },
-    [hasStickyRows, horizontal, indices, items, offsets],
-  );
+    }
+  }, []);
   const onNativeScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
       const nextOffset = clampedScrollOffset(
