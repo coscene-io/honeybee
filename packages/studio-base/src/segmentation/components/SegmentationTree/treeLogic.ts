@@ -39,7 +39,7 @@ export function nodeExists(document: SegmentationDocument, node: SegmentationNod
 
 /**
  * The frames the tree lists: every camera surface of an open session (or the preview frames),
- * else the current frame alone. One frame per camera, in the document's camera order: panels
+ * else the current frame alone. One frame per camera, in the given camera order: panels
  * publish their frames in whatever order their effects run, and the tree's rows must not
  * reorder (or share a key) when that order changes from one frame to the next.
  */
@@ -49,7 +49,7 @@ export function treeFrameIdsOf(input: {
   previewFrames: Record<string, string | undefined>;
   frameById: ReadonlyMap<string, SegmentationFrame> | undefined;
   currentFrameId: string | undefined;
-  /** Video ids in document order; cameras missing from it sort last, by id. */
+  /** Video ids in the tree's camera order (see `cameraOrderOf`); others sort last, by id. */
   videoOrder?: readonly string[];
 }): string[] {
   const { sessionOpen, surfaces, previewFrames, frameById, currentFrameId } = input;

@@ -105,6 +105,7 @@ export function SegmentationTree({
     index: shell.index,
     t,
     treeFrameIds: shell.treeFrameIds,
+    cameraOrder: shell.cameraOrder,
     overview: shell.overview,
     collapsed,
     currentFrameId: state.currentFrameId,
