@@ -58,8 +58,8 @@ const POLYGON_PROBLEMS: Record<NormalizedPolygonProblem, SegmentationErrorCode> 
   area: "errorPolygonArea",
 };
 
-/** Loaded frame geometry kept in memory (a few tens of KB per mask frame at most). */
-const MAX_LOADED_FRAMES = 1500;
+/** Loaded frame geometry kept in memory (a few KB per mask frame at most). */
+const MAX_LOADED_FRAMES = 3000;
 
 /** A stored polygon is complete: at least three vertices enclosing a nonzero area. */
 function validateCompletePolygon(points: NormalizedPoint[]) {
@@ -232,31 +232,31 @@ export function createSegmentationStore(
       return frames;
     }
     /**
-     * Keeps the geometry of at most `maxLoadedFrames` frames: the ones nearest the current frame in
-     * time. Frames with unsaved edits stay. Without this a long recording played through with masks
-     * would hold all of its RLE geometry.
+     * Keeps the geometry of at most `maxLoadedFrames` frames: the ones nearest `anchorSec` (or the
+     * current frame in time when omitted). Frames with unsaved edits stay. Without this a long
+     * recording played through with masks would hold all of its RLE geometry.
      */
-    function evictDistantFrames(): void {
+    function evictDistantFrames(anchorSec?: number): void {
       const limit = options.maxLoadedFrames ?? MAX_LOADED_FRAMES;
       if (!base || loadedFrames.size <= limit) {
         return;
       }
       const frames = sourceFrames();
       const current = frames.find((frame) => frame.id === get().currentFrameId);
-      if (!current) {
+      const anchor = anchorSec ?? current?.timestampSec;
+      if (anchor == undefined) {
         return;
       }
       const protectedFrames = framesWithUnsavedEdits();
       const candidates = frames
         .filter((frame) => loadedFrames.has(frame.id) && !protectedFrames.has(frame.id))
-        .sort(
-          (a, b) =>
-            Math.abs(b.timestampSec - current.timestampSec) -
-            Math.abs(a.timestampSec - current.timestampSec),
-        );
+        .sort((a, b) => Math.abs(b.timestampSec - anchor) - Math.abs(a.timestampSec - anchor));
       const evicted = new Set<string>();
       for (const frame of candidates) {
-        if (loadedFrames.size - evicted.size <= limit || frame.id === current.id) {
+        if (
+          loadedFrames.size - evicted.size <= limit ||
+          (anchorSec == undefined && frame.id === current?.id)
+        ) {
           break;
         }
         evicted.add(frame.id);
@@ -781,7 +781,10 @@ export function createSegmentationStore(
             for (const id of filled) {
               loadedFrames.add(id);
             }
-            evictDistantFrames();
+            // Anchor eviction on the prefetched window boundary rather than a paused currentFrameId
+            // frozen at playback start, so playing forward evicts past windows instead of the
+            // active and prefetched windows.
+            evictDistantFrames(windowStartSec);
             rebuild();
           } catch {
             // Playback keeps going; the foreground load on pause reports any error.

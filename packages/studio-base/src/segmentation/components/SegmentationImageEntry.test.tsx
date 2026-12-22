@@ -10,7 +10,7 @@
 import { act, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 
-import { fromNanoSec } from "@foxglove/rostime";
+import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import type { Progress, SubscribeMessageRange } from "@foxglove/studio-base/players/types";
 
 import { reloadWithSearch } from "../reloadWithSearch";
@@ -238,6 +238,56 @@ it("skips frame enumeration and geometry in empty preview windows and still open
     expect(runtime.store.getState().currentFrameId).toBeDefined();
   });
   expect(geometry).toHaveBeenCalled();
+});
+
+it("prefetches the next 10s preview window before playback crosses its boundary", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = createMockSegmentationService({
+    document: {
+      record: { id: "source", name: "test" },
+      videos: [],
+      frames: [],
+      classes: [],
+      instances: [],
+      annotations: {},
+      annotationSummaries: {},
+    },
+    controls: { delayMs: 0, streamDelayMs: 0 },
+  });
+  const geometry = jest.spyOn(service, "loadFrameWindow");
+  pipeline.subscribeMessageRange = ({ timeRange, onNewRangeIterator }) => {
+    const startNs = timeRange?.start ? toNanoSec(timeRange.start) : 0n;
+    const sampleNs = startNs + 500_000_000n;
+    void onNewRangeIterator(
+      (async function* () {
+        yield [
+          {
+            topic: "/camera",
+            schemaName: "sensor_msgs/CompressedImage",
+            receiveTime: fromNanoSec(sampleNs),
+            message: { timestamp: fromNanoSec(sampleNs) },
+            sizeInBytes: 1,
+          },
+        ];
+      })(),
+    );
+    return () => {};
+  };
+  pipeline.playerState.activeData.endTime = fromNanoSec(30_000_000_000n);
+  pipeline.playerState.activeData.currentTime = fromNanoSec(2_000_000_000n);
+  pipeline.playerState.activeData.isPlaying = true;
+  const f = fixture("recorded", service);
+  await waitFor(() => {
+    expect(geometry).toHaveBeenCalledWith(expect.any(String), 0, 10, expect.anything());
+  });
+  geometry.mockClear();
+
+  // At t=6s (within 5s of the 10s boundary) while playing, prefetch [10, 20] ahead of time.
+  pipeline.playerState.activeData.currentTime = fromNanoSec(6_000_000_000n);
+  f.rerender(f.view());
+  await waitFor(() => {
+    expect(geometry).toHaveBeenCalledWith(expect.any(String), 10, 20, expect.anything());
+  });
 });
 
 it("uses the sparse presentation index and actual decoded first/last frame, without a duration+1 phantom", async () => {

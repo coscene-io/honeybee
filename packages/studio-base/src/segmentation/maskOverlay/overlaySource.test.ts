@@ -312,6 +312,35 @@ describe("mask overlay source", () => {
     expect(next.map((item) => item.logTimeNs)).toContain(sideFrames[1]!.logTimeNs);
     runtime.dispose();
   });
+
+  it("preserves geometry id when a frame is evicted and later reloaded with identical masks", () => {
+    const seed = createSeedDocument();
+    const side = seed.videos.find((item) => item.id === "video-side")!;
+    const frame = seed.frames.find((item) => item.videoId === side.id)!;
+    const key = frameInstanceKey(frame.id, "instance-side");
+    const observation = {
+      frameId: frame.id,
+      instanceId: "instance-side",
+      kind: "mask" as const,
+      mask: synthesizeMockMask(DEFAULT_MOCK_MASK_PROFILE, 0, 0, 3, 1280, 720),
+    };
+    const withMask = applySegmentationPatch(seed, { annotations: { [key]: observation } });
+    const withoutMask = applySegmentationPatch(withMask, { annotations: { [key]: undefined } });
+    const reloaded = applySegmentationPatch(withoutMask, { annotations: { [key]: observation } });
+    const runtime = createMockSegmentationRuntime(seed);
+    runtime.store.setState({ document: withMask });
+    host.session.setState({ previewRuntime: runtime, open: false });
+    const source = createMaskOverlaySource({ session: host.session });
+
+    const before = source.frame(side.topic!, frame.logTimeNs);
+    expect(before).toBeDefined();
+    runtime.store.setState({ document: withoutMask });
+    expect(source.frame(side.topic!, frame.logTimeNs)).toBeUndefined();
+    runtime.store.setState({ document: reloaded });
+    const after = source.frame(side.topic!, frame.logTimeNs);
+    expect(after?.geometry.id).toBe(before!.geometry.id);
+    runtime.dispose();
+  });
 });
 
 describe("installed mask overlay source", () => {

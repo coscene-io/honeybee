@@ -210,6 +210,22 @@ export function SegmentationImageEntry({
       data ? Number(toNanoSec(data.currentTime) - toNanoSec(data.startTime)) / 1e9 : Number.NaN,
     );
   });
+  const previewPrefetchWindowStart = useMessagePipeline((state) => {
+    const data = state.playerState.activeData;
+    if (data?.isPlaying !== true) {
+      return undefined;
+    }
+    const offsetSec = Number(toNanoSec(data.currentTime) - toNanoSec(data.startTime)) / 1e9;
+    const durationSec = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
+    const current = previewWindowStartSec(offsetSec);
+    if (current == undefined) {
+      return undefined;
+    }
+    const next = current + SEGMENTATION_WINDOW_SEC;
+    return offsetSec >= next - 5 && next < durationSec ? next : undefined;
+  });
+  const previewListedWindows = useRef(new Set<string>());
+  const previewPrefetchControllers = useRef(new Map<string, AbortController>());
   const cachedBlocks = useMessagePipeline(
     (state) => state.playerState.progress.messageCache?.blocks.length ?? 0,
   );
@@ -474,7 +490,8 @@ export function SegmentationImageEntry({
         // source (message times only), as an annotation session does. Without them, a camera whose
         // window was never opened in a session has no frame identity, and so no masks.
         const subscribeMessageRange = pipeline.subscribeMessageRange;
-        if (subscribeMessageRange != undefined) {
+        const listedKey = `${videoId}\u0000${previewWindowStart}`;
+        if (subscribeMessageRange != undefined && !previewListedWindows.current.has(listedKey)) {
           const endNs = toNanoSec(data.endTime);
           const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
           const toNs = fromNs + SOURCE_FRAME_WINDOW_NS - 1n;
@@ -492,6 +509,7 @@ export function SegmentationImageEntry({
                 stamps.set(key, item);
               }
             }
+            previewListedWindows.current.add(listedKey);
           } catch {
             // Cancelled or unsupported: the cached and displayed frames still register.
           }
@@ -548,6 +566,119 @@ export function SegmentationImageEntry({
     userKey,
     createSourceRuntime,
     backendKey,
+  ]);
+
+  // Abort any in-flight preview prefetches when switching records/topics, entering edit mode, or unmounting.
+  useEffect(
+    () => () => {
+      for (const controller of previewPrefetchControllers.current.values()) {
+        controller.abort();
+      }
+      previewPrefetchControllers.current.clear();
+    },
+    [bindingKey, sessionOpen],
+  );
+
+  // Prefetch the next 10s preview window before playback crosses its boundary so masks do not
+  // disappear for several frames while stamps and ListFrames load. Keep an in-flight prefetch
+  // running even after the playhead crosses into that window (only abort on session open/unmount).
+  useEffect(() => {
+    if (
+      !annotatable ||
+      topic == undefined ||
+      sessionOpen ||
+      previewPrefetchWindowStart == undefined
+    ) {
+      return;
+    }
+    const pipeline = getPipeline();
+    const data = pipeline.playerState.activeData;
+    const runtime = host.session.getState().previewRuntime;
+    if (!data || !runtime) {
+      return;
+    }
+    const stableRecordId = segmentationSourceKey({
+      dataAssetName,
+      filename: pipeline.playerState.name,
+      urlState: pipeline.playerState.urlState,
+      playerId: pipeline.playerState.playerId,
+    });
+    const videoId = JSON.stringify([stableRecordId, mediaIdentity, topic])!;
+    const listedKey = `${videoId}\u0000${previewPrefetchWindowStart}`;
+    if (previewPrefetchControllers.current.has(listedKey)) {
+      return;
+    }
+    const listing = new AbortController();
+    const isAborted = () => listing.signal.aborted || host.session.getState().open;
+    previewPrefetchControllers.current.set(listedKey, listing);
+    void (async () => {
+      try {
+        const startNs = toNanoSec(data.startTime);
+        const endNs = toNanoSec(data.endTime);
+        const durationSec = Number(endNs - startNs) / 1e9;
+        const { startSec, endSec } = segmentationWindow(previewPrefetchWindowStart, durationSec);
+        const mayHaveAnnotations = await runtime.service.previewWindowMayHaveAnnotations?.(
+          videoId,
+          startSec,
+          endSec,
+        );
+        if (isAborted() || mayHaveAnnotations === false) {
+          return;
+        }
+        const subscribeMessageRange = pipeline.subscribeMessageRange;
+        if (subscribeMessageRange != undefined && !previewListedWindows.current.has(listedKey)) {
+          const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
+          const toNs = fromNs + SOURCE_FRAME_WINDOW_NS - 1n;
+          const listed = await readStamps(
+            subscribeMessageRange,
+            topic,
+            fromNanoSec(fromNs),
+            fromNanoSec(toNs < endNs ? toNs : endNs),
+            listing.signal,
+          );
+          if (isAborted()) {
+            return;
+          }
+          previewListedWindows.current.add(listedKey);
+          if (listed.length > 0) {
+            runtime.registerSource({
+              videos: [],
+              frames: framesFromStamps(videoId, startNs, listed),
+            });
+          }
+        }
+        if (isAborted()) {
+          return;
+        }
+        const state = runtime.store.getState();
+        const frames = state.document?.frames.filter((item) => item.videoId === videoId) ?? [];
+        if (
+          previewWindowNeedsLoad(
+            frames,
+            (frame) => state.isFrameReady(frame.id),
+            previewPrefetchWindowStart,
+            durationSec,
+          )
+        ) {
+          await state.prefetchFrameWindow(videoId, startSec, endSec);
+        }
+      } catch {
+        // Best-effort prefetch; the window effect will retry on boundary crossing.
+      } finally {
+        if (previewPrefetchControllers.current.get(listedKey) === listing) {
+          previewPrefetchControllers.current.delete(listedKey);
+        }
+      }
+    })();
+  }, [
+    annotatable,
+    dataAssetName,
+    getPipeline,
+    host,
+    mediaIdentity,
+    previewPrefetchWindowStart,
+    sessionOpen,
+    topic,
   ]);
 
   const close = useCallback(() => {
@@ -738,11 +869,31 @@ export function SegmentationImageEntry({
       frame.timestampSec;
     const windowStart = segmentationWindow(frame.timestampSec, durationSec).startSec;
     const nextWindowStart = windowStart + SEGMENTATION_WINDOW_SEC;
-    const prefetch = (offsetSec: number) => {
-      if (offsetSec < durationSec) {
-        const { startSec, endSec } = segmentationWindow(offsetSec, durationSec);
-        void state.prefetchFrameWindow(frame.videoId, startSec, endSec);
+    const prefetch = (offsetSec: number, { skipEmpty = false }: { skipEmpty?: boolean } = {}) => {
+      if (offsetSec >= durationSec) {
+        return;
       }
+      const { startSec, endSec } = segmentationWindow(offsetSec, durationSec);
+      const maybeHas = skipEmpty
+        ? binding.runtime.service.previewWindowMayHaveAnnotations?.(frame.videoId, startSec, endSec)
+        : undefined;
+      if (maybeHas) {
+        void maybeHas
+          .then((mayHave) => {
+            if (mayHave && active.current?.runtime === binding.runtime) {
+              void binding.runtime.store
+                .getState()
+                .prefetchFrameWindow(frame.videoId, startSec, endSec);
+            }
+          })
+          .catch(() => {
+            void binding.runtime.store
+              .getState()
+              .prefetchFrameWindow(frame.videoId, startSec, endSec);
+          });
+        return;
+      }
+      void state.prefetchFrameWindow(frame.videoId, startSec, endSec);
     };
     // Playing stays on the live decoder. Loading a window here aborts the picture on every frame.
     if (!data.isPlaying && !propagationLocksContext(state.propagation.status)) {
@@ -757,21 +908,24 @@ export function SegmentationImageEntry({
     } else if (data.isPlaying && !propagationLocksContext(state.propagation.status)) {
       // Masks show during playback too: read windows in the background, never touching the picture.
       if (!state.isFrameReady(frame.id)) {
-        prefetch(windowStart);
+        prefetch(windowStart, { skipEmpty: true });
       }
-      if (frame.timestampSec >= nextWindowStart - 3) {
+      if (frame.timestampSec >= nextWindowStart - 4) {
         // List the next window's frames first, so its read covers every one of them.
         const nextNs = toNanoSec(data.startTime) + BigInt(Math.round(nextWindowStart * 1e9));
-        void (
-          binding.frames?.ensureRange(nextNs, nextNs + SOURCE_FRAME_WINDOW_NS - 1n) ??
-          Promise.resolve()
-        )
-          .then(() => {
-            prefetch(nextWindowStart);
-          })
-          .catch(() => {
-            prefetch(nextWindowStart);
-          });
+        const nextEndNs = nextNs + SOURCE_FRAME_WINDOW_NS - 1n;
+        if (binding.frames == undefined || binding.frames.isLoaded(nextNs, nextEndNs)) {
+          prefetch(nextWindowStart, { skipEmpty: true });
+        } else {
+          void binding.frames
+            .ensureRange(nextNs, nextEndNs)
+            .then(() => {
+              prefetch(nextWindowStart, { skipEmpty: true });
+            })
+            .catch(() => {
+              prefetch(nextWindowStart, { skipEmpty: true });
+            });
+        }
       }
     }
     const currentMatches = binding.runtime.store.getState().currentFrameId === frame.id;

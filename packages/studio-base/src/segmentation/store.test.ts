@@ -155,6 +155,17 @@ describe("loaded frame geometry", () => {
     await roomy.getState().loadFrameWindow("video-1", 20, 24);
     expect(geometryOf(roomy, "frame-0")).toBeGreaterThan(0);
   });
+
+  it("anchors eviction on the prefetched window during playback instead of a stale paused frame", async () => {
+    // currentFrameId stays at frame-0 (t=0s) while playback advances and prefetches [20, 24].
+    const store = await limited(30);
+    expect(store.getState().currentFrameId).toBe("frame-0");
+    await store.getState().prefetchFrameWindow("video-1", 20, 24);
+    // The prefetched window [20, 24] stays loaded while distant earlier frames near frame-0 evict.
+    expect(store.getState().isFrameReady("frame-110")).toBe(true);
+    expect(geometryOf(store, "frame-110")).toBeGreaterThan(0);
+    expect(store.getState().isFrameReady("frame-0")).toBe(false);
+  });
 });
 
 describe("segmentation state", () => {
