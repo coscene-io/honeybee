@@ -18,12 +18,13 @@ export const REPLAY_START_TIMEOUT_MS = 10_000;
 const replays = new WeakMap<SegmentationSession, (reason?: "manualSeek") => void>();
 
 /** Disarm even a pending replay before the manual seek can land. */
-export function pauseForAnnotationSeek(
-  session: SegmentationSession,
-  pause = session.getState().pause,
-): void {
+export function cancelPropagationReplay(session: SegmentationSession): void {
   replays.get(session)?.("manualSeek");
-  pause?.();
+}
+
+export function pauseForAnnotationSeek(session: SegmentationSession): void {
+  cancelPropagationReplay(session);
+  session.getState().pause?.();
 }
 
 /**

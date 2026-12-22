@@ -87,7 +87,8 @@ export type LeftSidebarSlotItem = { key: LeftSidebarItemKey; item: SidebarItem }
 export type Slots = {
   appBarItems: Readonly<Record<string, React.ComponentType>>;
   leftSidebarItems: Readonly<Record<string, LeftSidebarSlotItem>>;
-  beforeScrub: Readonly<Record<string, (pause: () => void) => void>>;
+  /** Request a pause before scrubbing. Each owner cancels its pending playback first. */
+  pauseOnScrub: Readonly<Record<string, () => void>>;
   playbackStep: Readonly<Record<string, PlaybackStepOverride>>;
   shortcutColumns: Readonly<Record<string, ShortcutColumn>>;
   momentValueRenderers: Readonly<Record<string, MomentValueRenderer>>;
@@ -103,7 +104,7 @@ export function createWorkspaceSlotsStore(): StoreApi<Slots> {
   return createStore<Slots>(() => ({
     appBarItems: {},
     leftSidebarItems: {},
-    beforeScrub: {},
+    pauseOnScrub: {},
     playbackStep: {},
     shortcutColumns: {},
     momentValueRenderers: {},

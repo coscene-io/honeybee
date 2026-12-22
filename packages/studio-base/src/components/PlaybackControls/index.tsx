@@ -318,15 +318,20 @@ export default function PlaybackControls(props: {
     [isKeyframeSearchActive, seek],
   );
 
-  const beforeScrub = useWorkspaceSlotValues("beforeScrub")[0];
+  const pauseOnScrub = useWorkspaceSlotValues("pauseOnScrub");
   const scrub = useCallback(
     (time: Time) => {
       if (!isKeyframeSearchActive) {
-        beforeScrub?.(pause);
+        if (pauseOnScrub.length > 0) {
+          for (const cancel of pauseOnScrub) {
+            cancel();
+          }
+          pause();
+        }
         seekIfAllowed(time);
       }
     },
-    [beforeScrub, isKeyframeSearchActive, pause, seekIfAllowed],
+    [pauseOnScrub, isKeyframeSearchActive, pause, seekIfAllowed],
   );
 
   const togglePlayPause = useCallback(() => {
