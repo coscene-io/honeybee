@@ -87,18 +87,25 @@ function PreviewPolygons({
     captured && document
       ? videoFrameAt(document, videoId, toNanoSec(captured.receiveTime).toString())
       : undefined;
+  // Update this panel's entry in place on every frame and remove it only when the panel goes:
+  // deleting and re-adding it per frame moved it to the end and reordered the cameras.
   useLayoutEffect(() => {
-    host.session.setState((session) => ({
-      previewFrames: { ...session.previewFrames, [panelId]: shown?.id },
-    }));
-    return () => {
+    host.session.setState((session) =>
+      panelId in session.previewFrames && session.previewFrames[panelId] === shown?.id
+        ? session
+        : { previewFrames: { ...session.previewFrames, [panelId]: shown?.id } },
+    );
+  }, [host, panelId, shown?.id]);
+  useLayoutEffect(
+    () => () => {
       host.session.setState((session) => {
         const previewFrames = { ...session.previewFrames };
         delete previewFrames[panelId];
         return { previewFrames };
       });
-    };
-  }, [host, panelId, shown?.id]);
+    },
+    [host, panelId],
+  );
   const polygons = document && shown ? polygonsOnFrame(document, shown.id) : [];
   const hasPolygons = polygons.length > 0;
   // Only read DOM layout (getBoundingClientRect) when polygons actually need an SVG overlay;
