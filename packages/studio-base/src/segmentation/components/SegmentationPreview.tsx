@@ -76,21 +76,6 @@ function PreviewPolygons({
           ? previous
           : next,
       );
-      if (!sources) {
-        return;
-      }
-      const parent = container.getBoundingClientRect();
-      const rect = sources.bounds();
-      const left = rect.left - parent.left;
-      const top = rect.top - parent.top;
-      setBox((previous) =>
-        previous?.left === left &&
-        previous.top === top &&
-        previous.width === rect.width &&
-        previous.height === rect.height
-          ? previous
-          : { left, top, width: rect.width, height: rect.height },
-      );
     };
     sync();
     return bridge.subscribeFrames(sync);
@@ -115,8 +100,44 @@ function PreviewPolygons({
     };
   }, [host, panelId, shown?.id]);
   const polygons = document && shown ? polygonsOnFrame(document, shown.id) : [];
+  const hasPolygons = polygons.length > 0;
+  // Only read DOM layout (getBoundingClientRect) when polygons actually need an SVG overlay;
+  // mask-only playback would otherwise force two synchronous layout reflows per camera per frame.
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!hasPolygons || !container) {
+      return;
+    }
+    const measure = () => {
+      const sources = bridge.sources();
+      if (!sources) {
+        return;
+      }
+      const parent = container.getBoundingClientRect();
+      const rect = sources.bounds();
+      const left = rect.left - parent.left;
+      const top = rect.top - parent.top;
+      setBox((previous) =>
+        previous?.left === left &&
+        previous.top === top &&
+        previous.width === rect.width &&
+        previous.height === rect.height
+          ? previous
+          : { left, top, width: rect.width, height: rect.height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+    };
+  }, [bridge, containerRef, hasPolygons, captured]);
   const view = captured?.nativeView;
-  if (!box || !view || polygons.length === 0) {
+  if (!box || !view || !hasPolygons) {
     return undefined;
   }
   return (

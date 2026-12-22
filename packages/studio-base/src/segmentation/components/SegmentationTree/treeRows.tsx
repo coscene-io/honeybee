@@ -203,8 +203,11 @@ function pushFrameRows(
       });
     });
     if (ctx.overview && cameraStripVisible(document, instance.id, id, ctx.sourceFrames)) {
+      const videoId = index.frameById.get(id)?.videoId ?? id;
       rows.push({
-        key: `strip:${instance.id}:${id}`,
+        // Keyed by camera (videoId), not frameId, so playback updates the strip in place instead
+        // of unmounting/remounting 41 buttons and forcing WindowedList height reflows at 30fps.
+        key: `strip:${instance.id}:${videoId}`,
         kind: "strip",
         level: 3,
         ...owner,

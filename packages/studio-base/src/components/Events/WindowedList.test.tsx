@@ -264,6 +264,7 @@ describe("resize delivery", () => {
   let notifications: Map<Element, () => void>;
   let frames: Map<number, FrameRequestCallback>;
   let rectangles: Map<Element, { width: number; height: number }>;
+  let rectSpy: jest.SpyInstance<DOMRect, []>;
   const items = Array.from({ length: 20 }, (_, index) => ({
     key: `row-${index}`,
     estimatedSize: 100,
@@ -303,12 +304,12 @@ describe("resize delivery", () => {
       };
       return observer;
     });
-    jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      const { width = 0, height = 0 } = rectangles.get(this) ?? {};
-      return DOMRect.fromRect({ width, height });
-    });
+    rectSpy = jest
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        const { width = 0, height = 0 } = rectangles.get(this) ?? {};
+        return DOMRect.fromRect({ width, height });
+      });
   });
 
   function flushFrame() {
@@ -340,6 +341,27 @@ describe("resize delivery", () => {
     const observeCount = jest.mocked(window.ResizeObserver).mock.calls.length;
     fireEvent.pointerDown(screen.getByText("row-0:0"));
     expect(jest.mocked(window.ResizeObserver).mock.calls).toHaveLength(observeCount);
+  });
+
+  it("keeps row observers intact across items array refreshes while still measuring subsequent resizes", () => {
+    const { rerender } = render(<WindowedList items={items} />);
+    const observeCount = jest.mocked(window.ResizeObserver).mock.calls.length;
+    rectSpy.mockClear();
+
+    for (let i = 0; i < 5; i++) {
+      rerender(<WindowedList items={items.map((item) => ({ ...item }))} />);
+    }
+    expect(jest.mocked(window.ResizeObserver).mock.calls).toHaveLength(observeCount);
+    expect(rectSpy).not.toHaveBeenCalled();
+
+    const measuredRow = screen.getByText("row-0:0").parentElement!;
+    const nextRow = screen.getByText("row-1:0").parentElement!.parentElement!;
+    act(() => {
+      rectangles.set(measuredRow, { width: 300, height: 175 });
+      notifications.get(measuredRow)!();
+    });
+    flushFrame();
+    expect(nextRow.style.top).toBe("175px");
   });
 
   it("defers container resizes and cancels pending row/container work on unmount", () => {

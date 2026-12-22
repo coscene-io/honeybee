@@ -38,11 +38,16 @@ import {
   wireFrameTimeMicros,
 } from "./frameTime";
 import { frameOfKey, mergeFrameWindow } from "./frameWindows";
-import { inferMaskFrameSize, maskCountsCoverage, maskRunsFromCounts } from "./maskCodec";
 import {
-  maskObservation,
+  inferMaskFrameSize,
+  maskCountsCoverage,
+  maskRunsFromCounts,
+  validateMaskCounts,
+} from "./maskCodec";
+import {
   observationHasGeometry,
   polygonObservation,
+  primeMaskAreaCache,
   summarizeObservation,
 } from "./maskGeometry";
 import { describeViolation, toContractPolygon } from "./polygonContract";
@@ -640,11 +645,13 @@ export function createSegmentationServiceForClient(options: {
   ): FrameInstance | { unreadable: string; noGeometry?: true } {
     const instanceId = idOf(wire.instance);
     if (wire.geometry.case === "mask") {
+      const counts = wire.geometry.value.counts;
+      let area: number;
       try {
-        maskRunsFromCounts(wire.geometry.value.counts, size.width, size.height);
+        area = validateMaskCounts(counts, size.width, size.height);
       } catch (error) {
         diagnostics.maskSizeMismatches++;
-        const madeFor = maskSizeOf(wire.geometry.value.counts, size);
+        const madeFor = maskSizeOf(counts, size);
         if (madeFor) {
           // Same topic, another decoded size (e.g. another transcode quality): say which.
           return {
@@ -666,14 +673,15 @@ export function createSegmentationServiceForClient(options: {
           }),
         };
       }
-      const observation = maskObservation(frameId, instanceId, {
-        counts: wire.geometry.value.counts,
-        width: size.width,
-        height: size.height,
-      });
-      return (
-        observation ?? { unreadable: segmentationText("unreadableEmptyMask"), noGeometry: true }
-      );
+      primeMaskAreaCache(counts, area);
+      return area > 0
+        ? {
+            frameId,
+            instanceId,
+            kind: "mask",
+            mask: { counts, width: size.width, height: size.height },
+          }
+        : { unreadable: segmentationText("unreadableEmptyMask"), noGeometry: true };
     }
     if (wire.geometry.case === "polygons") {
       const observation = polygonObservation(
@@ -816,7 +824,9 @@ export function createSegmentationServiceForClient(options: {
     }
     for (const [key, annotation] of Object.entries(annotations)) {
       if (covered.has(annotation.frameId)) {
-        doc.annotations[key] = cloneSegmentation(annotation);
+        // Mask observations are immutable; only polygon observations need defensive cloning.
+        doc.annotations[key] =
+          annotation.kind === "mask" ? annotation : cloneSegmentation(annotation);
         doc.annotationSummaries[key] = summarizeObservation(annotation);
       }
     }
@@ -1475,7 +1485,12 @@ export function createSegmentationServiceForClient(options: {
         videoId,
         startSec,
         endSec,
-        annotations: cloneSegmentation(annotations),
+        annotations: Object.fromEntries(
+          Object.entries(annotations).map(([key, item]) => [
+            key,
+            item.kind === "mask" ? item : cloneSegmentation(item),
+          ]),
+        ),
         ...(Object.keys(unreadable).length > 0
           ? { unreadable: cloneSegmentation(unreadable) }
           : {}),

@@ -26,6 +26,7 @@ import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/use
 
 import { cameraStepTarget } from "../cameraFrames";
 import { SegmentationError } from "../errors";
+import { videoFrameAt } from "../frameIndex";
 import {
   imageFrameIdentity,
   segmentationSourceKey,
@@ -782,79 +783,126 @@ export function SegmentationImageEntry({
       return;
     }
     const state = binding.runtime.store.getState();
-    let frame = state.document?.frames.find(
-      (item) => item.id === `${binding.videoId}:${imageFrameIdentity(image)}`,
-    );
+    const imageReceiveNs = toNanoSec(image.receiveTime);
+    const currentTimeNs = toNanoSec(data.currentTime);
+    let frame = state.document
+      ? videoFrameAt(state.document, binding.videoId, imageReceiveNs.toString())
+      : undefined;
     // Message timestamps, not the player clock, identify image frames.
-    const messages = data.messages.filter(
-      (message) =>
-        message.topic === image.topic &&
-        toNanoSec(message.receiveTime) <= toNanoSec(data.currentTime),
-    );
-    const latest = messages[messages.length - 1];
+    let latestReceiveNs: bigint | undefined;
+    for (let i = data.messages.length - 1; i >= 0; i--) {
+      const message = data.messages[i]!;
+      if (message.topic === image.topic) {
+        const ns = toNanoSec(message.receiveTime);
+        if (ns <= currentTimeNs) {
+          latestReceiveNs = ns;
+          break;
+        }
+      }
+    }
     const matchesClock =
-      toNanoSec(image.receiveTime) <= toNanoSec(data.currentTime) &&
-      (!latest || toNanoSec(latest.receiveTime) === toNanoSec(image.receiveTime));
-    // Zoom and pan render the same decoded image again. Rebuild the source table only when the
-    // image or a frame source (player cache, tick messages, the panel's decoder cache) changed.
-    const blocks = getPipeline().playerState.progress.messageCache?.blocks;
-    const canvasFrames = bridge.sources()?.cachedFrames() ?? [];
-    const sources = {
-      image: image.decodedIdentity,
-      bindingKey: binding.key,
-      runtime: binding.runtime,
-      blocks,
-      blockMessages:
-        blocks?.reduce((count, block) => count + (block?.messagesByTopic[topic]?.length ?? 0), 0) ??
-        0,
-      messages: data.messages,
-      canvasFrames: canvasFrames.length,
-    };
-    const previousSources = registeredImage.current;
-    const registered =
-      frame != undefined &&
-      previousSources != undefined &&
-      (Object.keys(sources) as (keyof typeof sources)[]).every(
-        (key) => previousSources[key] === sources[key],
-      );
-    if (matchesClock && state.document && !registered) {
-      const video = state.document.videos.find((item) => item.id === binding.videoId);
-      if (video) {
-        const stamps = receivedFrameStamps(
-          [
-            ...(blocks?.flatMap((block) => block?.messagesByTopic[topic] ?? []) ?? []),
-            ...data.messages,
-            ...canvasFrames,
-          ],
-          topic,
-        );
-        stamps.set(imageFrameIdentity(image), image);
-        const durationSec = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
-        binding.runtime.registerSource({
-          // A camera that had not decoded a frame at entry learns its source size here.
-          videos: [
-            image.imageWidth != undefined && image.imageHeight != undefined
-              ? { ...video, durationSec, width: image.imageWidth, height: image.imageHeight }
-              : { ...video, durationSec },
-          ],
-          frames: framesFromStamps(binding.videoId, toNanoSec(data.startTime), stamps.values()),
-        });
-        frame = binding.runtime.store
-          .getState()
-          .document?.frames.find(
-            (item) => item.id === `${binding.videoId}:${imageFrameIdentity(image)}`,
+      imageReceiveNs <= currentTimeNs &&
+      (latestReceiveNs == undefined || latestReceiveNs === imageReceiveNs);
+    const video = state.document?.videos.find((item) => item.id === binding.videoId);
+    const durationSecNow = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
+    const videoMetadataNeedsUpdate =
+      video != undefined &&
+      (durationSecNow > video.durationSec ||
+        (image.imageWidth != undefined &&
+          image.imageHeight != undefined &&
+          (video.width !== image.imageWidth || video.height !== image.imageHeight)));
+    // During playback, SourceFrameLoader already registers window frames in bulk; scanning every
+    // message cache block and canvas frame on each 30fps tick burns CPU for frames already listed.
+    if (matchesClock && state.document && video) {
+      if (data.isPlaying) {
+        if (!frame || videoMetadataNeedsUpdate) {
+          binding.runtime.registerSource({
+            videos: [
+              image.imageWidth != undefined && image.imageHeight != undefined
+                ? {
+                    ...video,
+                    durationSec: durationSecNow,
+                    width: image.imageWidth,
+                    height: image.imageHeight,
+                  }
+                : { ...video, durationSec: durationSecNow },
+            ],
+            frames: frame
+              ? []
+              : framesFromStamps(binding.videoId, toNanoSec(data.startTime), [image]),
+          });
+          const updatedDoc = binding.runtime.store.getState().document;
+          frame = updatedDoc
+            ? videoFrameAt(updatedDoc, binding.videoId, imageReceiveNs.toString())
+            : undefined;
+        }
+      } else {
+        // Zoom and pan render the same decoded image again. Rebuild the source table only when the
+        // image or a frame source (player cache, tick messages, the panel's decoder cache) changed.
+        const blocks = getPipeline().playerState.progress.messageCache?.blocks;
+        const canvasFrames = bridge.sources()?.cachedFrames() ?? [];
+        const sources = {
+          image: image.decodedIdentity,
+          bindingKey: binding.key,
+          runtime: binding.runtime,
+          blocks,
+          blockMessages:
+            blocks?.reduce(
+              (count, block) => count + (block?.messagesByTopic[topic]?.length ?? 0),
+              0,
+            ) ?? 0,
+          messages: data.messages,
+          canvasFrames: canvasFrames.length,
+        };
+        const previousSources = registeredImage.current;
+        const registered =
+          frame != undefined &&
+          !videoMetadataNeedsUpdate &&
+          previousSources != undefined &&
+          (Object.keys(sources) as (keyof typeof sources)[]).every(
+            (key) => previousSources[key] === sources[key],
           );
-        registeredImage.current = frame ? sources : undefined;
+        if (!registered) {
+          const stamps = receivedFrameStamps(
+            [
+              ...(blocks?.flatMap((block) => block?.messagesByTopic[topic] ?? []) ?? []),
+              ...data.messages,
+              ...canvasFrames,
+            ],
+            topic,
+          );
+          stamps.set(imageFrameIdentity(image), image);
+          binding.runtime.registerSource({
+            // A camera that had not decoded a frame at entry learns its source size here.
+            videos: [
+              image.imageWidth != undefined && image.imageHeight != undefined
+                ? {
+                    ...video,
+                    durationSec: durationSecNow,
+                    width: image.imageWidth,
+                    height: image.imageHeight,
+                  }
+                : { ...video, durationSec: durationSecNow },
+            ],
+            frames: framesFromStamps(binding.videoId, toNanoSec(data.startTime), stamps.values()),
+          });
+          const updatedDoc = binding.runtime.store.getState().document;
+          frame = updatedDoc
+            ? videoFrameAt(updatedDoc, binding.videoId, imageReceiveNs.toString())
+            : undefined;
+          registeredImage.current = frame ? sources : undefined;
+        }
       }
     }
     if (focused && binding.frames) {
       // Keep the windows around the clock listed, so stepping across a window edge has a target.
-      const clockNs = toNanoSec(data.currentTime);
-      void binding.frames
-        .ensureRange(clockNs - SOURCE_FRAME_WINDOW_NS, clockNs + SOURCE_FRAME_WINDOW_NS)
-        .catch(() => {
+      const fromNs = currentTimeNs - SOURCE_FRAME_WINDOW_NS;
+      const toNs = currentTimeNs + SOURCE_FRAME_WINDOW_NS;
+      if (!binding.frames.isLoaded(fromNs, toNs)) {
+        void binding.frames.ensureRange(fromNs, toNs).catch(() => {
           // A failed window is retried on the next clock change; frames seen on screen still register.
         });
+      }
     }
     if (!frame || !matchesClock) {
       // Uncertain identity never leaves a writable overlay on the advancing native image.
