@@ -54,7 +54,6 @@ import {
   SOURCE_FRAME_WINDOW_NS,
   createSourceFrameLoader,
   framesFromStamps,
-  readStamps,
   type SourceFrameLoader,
 } from "../sourceFrames";
 import type { SegmentationDocument } from "../types";
@@ -225,7 +224,64 @@ export function SegmentationImageEntry({
     const next = current + SEGMENTATION_WINDOW_SEC;
     return offsetSec >= next - 5 && next < durationSec ? next : undefined;
   });
-  const previewListedWindows = useRef(new Set<string>());
+  /**
+   * The preview's frame lister for this panel's camera, bound to the host like an editor's, so the
+   * tree's frame strips know which neighbouring frames exist instead of drawing them as unknown.
+   */
+  const previewLoader = useRef<
+    | {
+        videoId: string;
+        runtime: SegmentationRuntime;
+        loader: SourceFrameLoader;
+        unbind: () => void;
+      }
+    | undefined
+  >(undefined);
+  const disposePreviewLoader = useCallback(() => {
+    const current = previewLoader.current;
+    previewLoader.current = undefined;
+    current?.unbind();
+    current?.loader.dispose();
+  }, []);
+  const previewLoaderFor = useCallback(
+    (
+      runtime: SegmentationRuntime,
+      videoId: string,
+      imageTopic: string,
+      startNs: bigint,
+      endNs: bigint,
+    ): SourceFrameLoader | undefined => {
+      const current = previewLoader.current;
+      if (current?.videoId === videoId && current.runtime === runtime) {
+        return current.loader;
+      }
+      disposePreviewLoader();
+      const subscribeMessageRange = getPipeline().subscribeMessageRange;
+      if (subscribeMessageRange == undefined) {
+        return undefined;
+      }
+      const loader = createSourceFrameLoader({
+        subscribeMessageRange,
+        topic: imageTopic,
+        videoId,
+        startNs,
+        endNs,
+        register: (frames) => {
+          if (previewLoader.current?.loader === loader && !host.session.getState().open) {
+            runtime.registerSource({ videos: [], frames });
+          }
+        },
+      });
+      previewLoader.current = {
+        videoId,
+        runtime,
+        loader,
+        unbind: host.sourceFrames.register(loader),
+      };
+      return loader;
+    },
+    [disposePreviewLoader, getPipeline, host],
+  );
   const previewPrefetchControllers = useRef(new Map<string, AbortController>());
   const cachedBlocks = useMessagePipeline(
     (state) => state.playerState.progress.messageCache?.blocks.length ?? 0,
@@ -489,30 +545,15 @@ export function SegmentationImageEntry({
         }
         // The message cache rarely holds compressed video, so list this window's frames from the
         // source (message times only), as an annotation session does. Without them, a camera whose
-        // window was never opened in a session has no frame identity, and so no masks.
-        const subscribeMessageRange = pipeline.subscribeMessageRange;
-        const listedKey = `${videoId}\u0000${previewWindowStart}`;
-        if (subscribeMessageRange != undefined && !previewListedWindows.current.has(listedKey)) {
-          const endNs = toNanoSec(data.endTime);
+        // window was never opened in a session has no frame identity, and so no masks. The loader
+        // registers the listed frames and tells the tree's strips which windows are read.
+        const loader = previewLoaderFor(runtime, videoId, topic, startNs, toNanoSec(data.endTime));
+        if (loader) {
           const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
-          const toNs = fromNs + SOURCE_FRAME_WINDOW_NS - 1n;
           try {
-            const listed = await readStamps(
-              subscribeMessageRange,
-              topic,
-              fromNanoSec(fromNs),
-              fromNanoSec(toNs < endNs ? toNs : endNs),
-              listing.signal,
-            );
-            for (const item of listed) {
-              const key = imageFrameIdentity(item);
-              if (!stamps.has(key)) {
-                stamps.set(key, item);
-              }
-            }
-            previewListedWindows.current.add(listedKey);
+            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n);
           } catch {
-            // Cancelled or unsupported: the cached and displayed frames still register.
+            // Unsupported or failed: the cached and displayed frames still register.
           }
           if (superseded()) {
             return;
@@ -549,6 +590,7 @@ export function SegmentationImageEntry({
       listing.abort();
     };
   }, [
+    previewLoaderFor,
     host,
     t,
     annotatable,
@@ -570,14 +612,16 @@ export function SegmentationImageEntry({
   ]);
 
   // Abort any in-flight preview prefetches when switching records/topics, entering edit mode, or unmounting.
+  // The preview's frame lister goes too: an editor binds its own.
   useEffect(
     () => () => {
       for (const controller of previewPrefetchControllers.current.values()) {
         controller.abort();
       }
       previewPrefetchControllers.current.clear();
+      disposePreviewLoader();
     },
-    [bindingKey, sessionOpen],
+    [bindingKey, sessionOpen, disposePreviewLoader],
   );
 
   // Prefetch the next 10s preview window before playback crosses its boundary so masks do not
@@ -626,27 +670,10 @@ export function SegmentationImageEntry({
         if (isAborted() || mayHaveAnnotations === false) {
           return;
         }
-        const subscribeMessageRange = pipeline.subscribeMessageRange;
-        if (subscribeMessageRange != undefined && !previewListedWindows.current.has(listedKey)) {
+        const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
+        if (loader) {
           const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
-          const toNs = fromNs + SOURCE_FRAME_WINDOW_NS - 1n;
-          const listed = await readStamps(
-            subscribeMessageRange,
-            topic,
-            fromNanoSec(fromNs),
-            fromNanoSec(toNs < endNs ? toNs : endNs),
-            listing.signal,
-          );
-          if (isAborted()) {
-            return;
-          }
-          previewListedWindows.current.add(listedKey);
-          if (listed.length > 0) {
-            runtime.registerSource({
-              videos: [],
-              frames: framesFromStamps(videoId, startNs, listed),
-            });
-          }
+          await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n);
         }
         if (isAborted()) {
           return;
@@ -672,6 +699,7 @@ export function SegmentationImageEntry({
       }
     })();
   }, [
+    previewLoaderFor,
     annotatable,
     dataAssetName,
     getPipeline,

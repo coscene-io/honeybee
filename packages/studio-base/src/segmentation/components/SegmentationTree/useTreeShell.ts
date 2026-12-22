@@ -27,6 +27,7 @@ export type TreeShell = {
   error: string | undefined;
   setError: (message: string | undefined) => void;
   treeFrameIds: string[];
+  cameraOrder: string[];
   overview: boolean;
   index: TreeIndex["index"];
 };
@@ -44,7 +45,7 @@ export function useTreeShell({
   const { t } = useTranslation("segmentation");
   const host = useSegmentationHost();
   const state = useTreeState(store);
-  const { document, index, surfaces, treeFrameIds, overview, selection, contextKey } =
+  const { document, index, surfaces, treeFrameIds, cameraOrder, overview, selection, contextKey } =
     useTreeIndex(state);
   const hintId = useId();
   const hardLocked = disabled || ["running", "stopping"].includes(state.propagationStatus);
@@ -88,6 +89,7 @@ export function useTreeShell({
     error,
     setError,
     treeFrameIds,
+    cameraOrder,
     overview,
     index,
   };

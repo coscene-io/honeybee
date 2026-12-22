@@ -5,9 +5,15 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { StoreApi } from "zustand";
 
+import CurrentLayoutContext, {
+  type LayoutData,
+  type LayoutState,
+} from "@foxglove/studio-base/context/CurrentLayoutContext";
+
+import { cameraOrderOf, panelIdsInLayoutOrder } from "./cameraOrder";
 import { treeFrameIdsOf } from "./treeLogic";
 import type { TreeState } from "./treeState";
 import type { SegmentationSurface } from "../../runtime";
@@ -23,12 +29,40 @@ export type TreeIndex = {
   index: FrameIndex | undefined;
   surfaces: Record<string, SegmentationSurface>;
   treeFrameIds: string[];
+  /** Camera (video) ids in the tree's order: the layout's Image panels first, then by topic. */
+  cameraOrder: string[];
   /** The multi-camera tree; otherwise a single video with a presence row around its frame. */
   overview: boolean;
   selection: SegmentationNodeRef[];
   /** Identifies the view a drag or dialog started in. */
   contextKey: string;
 };
+
+const noSubscription = () => () => {};
+
+/** The current layout's data, or undefined outside a layout (tests, standalone sidebars). */
+function useLayoutData(): LayoutData | undefined {
+  const layout = useContext(CurrentLayoutContext);
+  const subscribe = useMemo(
+    () =>
+      layout
+        ? (onChange: () => void) => {
+            const listener = (_state: LayoutState) => {
+              onChange();
+            };
+            layout.addLayoutStateListener(listener);
+            return () => {
+              layout.removeLayoutStateListener(listener);
+            };
+          }
+        : noSubscription,
+    [layout],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => layout?.actions.getCurrentLayoutState().selectedLayout?.data,
+  );
+}
 
 /** The document, its frame index, the frames the tree lists and the filtered selection. */
 export function useTreeIndex(state: TreeState): TreeIndex {
@@ -37,13 +71,30 @@ export function useTreeIndex(state: TreeState): TreeIndex {
   const previewFrames = useSegmentationSession((session) => session.previewFrames);
   const document = state.document;
   const index = document ? frameIndexOf(document) : undefined;
+  const layoutData = useLayoutData();
+  const panelOrder = useMemo(
+    () => panelIdsInLayoutOrder(layoutData?.layout, layoutData?.configById),
+    [layoutData?.layout, layoutData?.configById],
+  );
+  const panelFrames: Record<string, string | undefined> = sessionOpen
+    ? Object.fromEntries(Object.entries(surfaces).map(([id, surface]) => [id, surface.frameId]))
+    : previewFrames;
+  const cameraOrder = document
+    ? cameraOrderOf({
+        videos: document.videos,
+        panelOrder,
+        configById: layoutData?.configById,
+        panelFrames,
+        frameById: index?.frameById,
+      })
+    : [];
   const treeFrameIds = treeFrameIdsOf({
     sessionOpen,
     surfaces,
     previewFrames,
     frameById: index?.frameById,
     currentFrameId: state.currentFrameId,
-    videoOrder: document?.videos.map((video) => video.id),
+    videoOrder: cameraOrder,
   });
   const overview = sessionOpen || Object.keys(previewFrames).length > 0;
   const selection: SegmentationNodeRef[] = document
@@ -54,7 +105,16 @@ export function useTreeIndex(state: TreeState): TreeIndex {
       ? undefined
       : index?.frameById.get(state.currentFrameId)?.videoId;
   const contextKey = `${document?.record.id}:${videoId}:${state.currentFrameId}:${state.viewMode}:${state.focus?.type}:${state.focus?.id}`;
-  return { document, index, surfaces, treeFrameIds, overview, selection, contextKey };
+  return {
+    document,
+    index,
+    surfaces,
+    treeFrameIds,
+    cameraOrder,
+    overview,
+    selection,
+    contextKey,
+  };
 }
 
 /**

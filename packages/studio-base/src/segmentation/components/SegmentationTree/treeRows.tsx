@@ -38,6 +38,8 @@ export type RowContext = {
   index: FrameIndex;
   t: TFunction<"segmentation">;
   treeFrameIds: string[];
+  /** Camera (video) ids in display order; coverage rows follow it. */
+  cameraOrder: readonly string[];
   overview: boolean;
   collapsed: string[];
   currentFrameId: string | undefined;
@@ -240,8 +242,14 @@ function pushCoverageRows(
   if (!timeline) {
     return;
   }
-  const topics = document.videos.map((video) => video.topic ?? video.name);
-  document.videos.forEach((video, position) => {
+  const rank = (id: string) => {
+    const position = ctx.cameraOrder.indexOf(id);
+    return position === -1 ? ctx.cameraOrder.length : position;
+  };
+  // Same order as the strips above: the layout's Image panels, then by topic.
+  const videos = [...document.videos].sort((a, b) => rank(a.id) - rank(b.id));
+  const topics = videos.map((video) => video.topic ?? video.name);
+  videos.forEach((video, position) => {
     const currentFrameId = treeFrameIds.find((id) => index.frameById.get(id)?.videoId === video.id);
     if (!hasAnnotationCoverage(document, timeline, video.id, instance.id)) {
       return;
