@@ -714,26 +714,31 @@ export function createSegmentationServiceForClient(options: {
     const changedSince = (frameId: string, instanceId?: string) =>
       (frameSavedAt.get(frameId) ?? 0) > startedAt ||
       (instanceId != undefined && (instanceDeletedAt.get(instanceId) ?? 0) > startedAt);
-    const wireFrames: WireFrame[] = [];
+    const rangesToRead: { start: bigint; end: bigint }[] = [];
     for (let start = fromMicros; start < toMicros; start += MAX_WINDOW_MICROS) {
       const end = start + MAX_WINDOW_MICROS < toMicros ? start + MAX_WINDOW_MICROS : toMicros;
-      wireFrames.push(
-        ...(await listAll(async (pageToken) => {
-          const response = await client.listFrames(
-            {
-              parent: recordName,
-              topic,
-              startTime: microsToTimestamp(start),
-              endTime: microsToTimestamp(end),
-              pageSize: PAGE_SIZE,
-              pageToken,
-            },
-            { signal },
-          );
-          return { items: response.frames, next: response.nextPageToken };
-        })),
-      );
+      rangesToRead.push({ start, end });
     }
+    const wireChunks = await Promise.all(
+      rangesToRead.map(
+        async ({ start, end }) =>
+          await listAll(async (pageToken) => {
+            const response = await client.listFrames(
+              {
+                parent: recordName,
+                topic,
+                startTime: microsToTimestamp(start),
+                endTime: microsToTimestamp(end),
+                pageSize: PAGE_SIZE,
+                pageToken,
+              },
+              { signal },
+            );
+            return { items: response.frames, next: response.nextPageToken };
+          }),
+      ),
+    );
+    const wireFrames = wireChunks.flat();
     throwIfAborted(signal);
     const covered = new Set<string>();
     const saved = new Set<string>();

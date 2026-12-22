@@ -288,8 +288,8 @@ export function createMaskOverlaySource({
       observations,
       geometry,
     });
-    lastGeometry.delete(cacheKey);
     if (geometry) {
+      lastGeometry.delete(cacheKey);
       lastGeometry.set(cacheKey, geometry);
       if (lastGeometry.size > LAST_GEOMETRY_LIMIT) {
         lastGeometry.delete(lastGeometry.keys().next().value!);
