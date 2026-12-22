@@ -659,11 +659,11 @@ describe("one geometry per observation", () => {
     };
   }
 
-  it("unions a quick mask with polygons into one mask, and undo restores the polygons", async () => {
+  it("unions a positive-only quick mask with polygons into one mask, and undo restores the polygons", async () => {
     const { store } = await setup();
     const before = store.getState().document!.annotations[key]!;
     expect(before.kind).toBe("polygons");
-    store.getState().addMask("instance-1", rectangleMask(600, 100, 700, 200));
+    store.getState().addMask("instance-1", rectangleMask(600, 100, 700, 200), "union");
     const after = store.getState().document!.annotations[key]!;
     expect(after.kind).toBe("mask");
     expect(maskArea(maskOf(after)!.counts)).toBe(
@@ -671,6 +671,20 @@ describe("one geometry per observation", () => {
     );
     store.getState().undo();
     expect(store.getState().document!.annotations[key]).toEqual(before);
+  });
+
+  it("replaces the existing mask when the quick session used negative points, and undo restores it", async () => {
+    const { store } = await setup();
+    const emptyKey = frameInstanceKey("frame-0", "instance-empty");
+    store.getState().addMask("instance-empty", rectangleMask(100, 100, 300, 300));
+    const before = store.getState().document!.annotations[emptyKey]!;
+    expect(maskArea(maskOf(before)!.counts)).toBe(200 * 200);
+    // Negative points carved SAM's result down to the left half: the union would keep all of it.
+    store.getState().addMask("instance-empty", rectangleMask(100, 100, 200, 300), "replace");
+    const after = store.getState().document!.annotations[emptyKey]!;
+    expect(maskArea(maskOf(after)!.counts)).toBe(100 * 200);
+    store.getState().undo();
+    expect(store.getState().document!.annotations[emptyKey]).toEqual(before);
   });
 
   it("rasterizes a polygon drawn on a mask instead of mixing representations", async () => {

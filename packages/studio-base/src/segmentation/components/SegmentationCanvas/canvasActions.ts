@@ -327,14 +327,19 @@ export function finishDrawing(c: CanvasContext): void {
       return;
     }
     const mask = { ...quickResult.mask, source: "quick" as const };
+    // Negative points carve SAM's result; a union with the frame's existing mask would put the
+    // carved pixels back, so such a session replaces the observation instead.
+    const replace = c.ui.quickPointsRef.current.some((point) => !point.positive);
     run(c, () => {
-      c.state.addMask(drawing.instanceId, mask);
+      c.state.addMask(drawing.instanceId, mask, replace ? "replace" : "union");
       c.ui.quickRequest.current?.abort();
       c.ui.setQuickPoints([]);
       c.ui.setQuickResult(undefined);
       c.ui.setQuickBusy(false);
       releaseDraftSession(c);
-      if (before === "polygons") {
+      if (replace && before != undefined) {
+        c.ui.setNotice(c.t("quickReplacedObservation"));
+      } else if (before === "polygons") {
         c.ui.setNotice(c.t("polygonsMergedIntoMask"));
       }
     });

@@ -304,8 +304,12 @@ export type SegmentationStore = {
    * the observation keeps one representation and the mask stays lossless.
    */
   addPolygon: (instanceId: string, points: NormalizedPoint[]) => string;
-  /** Union a mask into the instance's observation on the current frame (polygons are rasterized). */
-  addMask: (instanceId: string, mask: SegmentationMask, labelKey?: OperationLabelKey) => void;
+  /**
+   * Commit a quick-annotation mask to the instance on the current frame and end any drawing
+   * session. `union` merges it into the observation (polygons are rasterized); `replace` makes it
+   * the whole observation, so a session with negative points can shrink an existing mask.
+   */
+  addMask: (instanceId: string, mask: SegmentationMask, mode?: "union" | "replace") => void;
   /** Replace the instance's mask on the current frame (brush/eraser); an empty mask clears it. */
   replaceMask: (instanceId: string, mask: SegmentationMask, labelKey?: OperationLabelKey) => void;
   /** Rasterize a polygon observation on the current frame into a mask (sub-pixel precision only). */
