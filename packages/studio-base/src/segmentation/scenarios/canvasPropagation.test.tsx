@@ -165,7 +165,7 @@ describe("canvas propagation", () => {
     const online = jest.spyOn(runtime.service, "propagate");
     fireEvent.click(screen.getByRole("button", { name: "Propagate" }));
     expect(screen.getByText("2 instances · 3 polygons")).toBeTruthy();
-    fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
+    fireEvent.click(screen.getByRole("radio", { name: "2 s" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
         "disabled",

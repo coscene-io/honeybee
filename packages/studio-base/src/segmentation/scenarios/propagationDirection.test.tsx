@@ -119,7 +119,11 @@ async function setup() {
   const original = runtime.service.propagate.bind(runtime.service);
   const propagate = jest.spyOn(runtime.service, "propagate");
   fireEvent.click(screen.getByRole("button", { name: "Propagate" }));
-  fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
+  // Exercise the one-second window through the custom range.
+  fireEvent.click(screen.getByRole("radio", { name: "Custom" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Custom range" }), {
+    target: { value: "1" },
+  });
   return { runtime, propagate, original, player, seek, play, pause };
 }
 
@@ -475,7 +479,7 @@ describe("propagation direction", () => {
         document: { ...document, videos: document.videos.map((video) => ({ ...video, fps: 120 })) },
       });
     });
-    customRange("20");
+    fireEvent.click(screen.getByRole("radio", { name: "20 s" }));
     expect(
       screen.getByText(
         "At about 120 fps this is about 2400 frames, over the limit of 1800 frames per direction: each direction propagates only the 1800 frames nearest the seed.",

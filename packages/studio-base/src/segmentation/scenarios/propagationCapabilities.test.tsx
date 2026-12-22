@@ -35,7 +35,7 @@ describe("propagation capabilities", () => {
     render(<CurrentFramePropagationForm store={store} />);
     // A single supported model needs no choice: the dropdown is hidden and that model is sent.
     expect(screen.queryByRole("combobox", { name: "Propagation model" })).toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
+    fireEvent.click(screen.getByRole("radio", { name: "2 s" }));
     const expected = { model: "small" };
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(

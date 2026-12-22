@@ -7,7 +7,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 import { MomentReferencePicker } from "../components/MomentReferencePicker";
 import { SubmissionControls, WorkflowControls } from "../components/WorkflowControls";
@@ -37,6 +37,17 @@ describe("workflow safety", () => {
     const runtime = await setup();
     render(<CurrentFramePropagationForm store={runtime.store} />);
     expect(screen.getByRole("radio", { name: "10 s" })).toHaveProperty("ariaChecked", "true");
+    const ranges = within(screen.getByRole("radiogroup", { name: "Propagation range" }));
+    expect(ranges.getAllByRole("radio").map((button) => button.textContent)).toEqual([
+      "2 s",
+      "3 s",
+      "5 s",
+      "10 s",
+      "20 s",
+      "Custom",
+    ]);
+    fireEvent.click(ranges.getByRole("radio", { name: "20 s" }));
+    expect(screen.getByText("At about 5 fps: about 100 frames per direction")).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: "3 s" }));
     expect(screen.getByRole("radio", { name: "3 s" })).toHaveProperty("ariaChecked", "true");
     expect(screen.queryByRole("spinbutton")).toBeNull();

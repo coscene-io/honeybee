@@ -45,7 +45,7 @@ import type { PropagationRequest, SegmentationStore } from "../types";
  * so the range is bounded (`MAX_PROPAGATION_RANGE`); STOP ends it early and keeps every frame
  * received so far.
  */
-export const PROPAGATION_RANGES_SEC = [1, 3, 10] as const;
+export const PROPAGATION_RANGES_SEC = [2, 3, 5, 10, 20] as const;
 const DEFAULT_RANGE_SEC = 10;
 /** What the custom field shows when its unit is picked: a unit change never reuses a number. */
 const DEFAULT_CUSTOM_RANGE = {
@@ -122,6 +122,14 @@ const useStyles = makeStyles()((theme) => ({
     textTransform: "none",
     padding: theme.spacing(0.25, 1),
     fontSize: theme.typography.body2.fontSize,
+  },
+  ranges: {
+    "& > button": {
+      whiteSpace: "nowrap",
+      paddingInline: theme.spacing(0.5),
+      flex: "1 0 auto",
+      width: "auto",
+    },
   },
   customRange: {
     display: "flex",
@@ -556,6 +564,7 @@ export function PropagationForm({
           fullWidth
           size="small"
           color="primary"
+          className={classes.ranges}
           value={rangeChoice}
           role="radiogroup"
           aria-label={t("propagationRange")}
