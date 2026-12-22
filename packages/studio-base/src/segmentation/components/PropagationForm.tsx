@@ -317,6 +317,7 @@ export function PropagationForm({
         startNs: ends.reduce((earliest, end) => (end < earliest ? end : earliest), seedNs),
         endNs: ends.reduce((latest, end) => (end > latest ? end : latest), seedNs),
       });
+      let processedFrames = 0;
       let completed = 0;
       /** Why each failed direction failed: starting the next run clears the store's error. */
       const failures: { side: "forward" | "backward"; requestId: string; reason: string }[] = [];
@@ -346,6 +347,7 @@ export function PropagationForm({
         }
         await running;
         const { propagation } = store.getState();
+        processedFrames += propagation.processedFrames;
         if (propagation.status === "completed") {
           completed++;
         } else if (propagation.status === "failed") {
@@ -363,8 +365,12 @@ export function PropagationForm({
         store.setState({
           error: t(
             failures.length === runs.length
-              ? "propagationAllDirectionsFailed"
-              : "propagationDirectionsFailed",
+              ? processedFrames > 0
+                ? "propagationAllDirectionsFailed"
+                : "propagationAllDirectionsEmpty"
+              : processedFrames > 0
+                ? "propagationDirectionsFailed"
+                : "propagationDirectionsEmpty",
             {
               failures: failures
                 .map((failure) =>

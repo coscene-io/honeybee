@@ -39,6 +39,7 @@ import {
   handleViewportPointerDownCapture,
 } from "./canvasPointer";
 import type { CanvasContext } from "./canvasUi";
+import { requestQuickMask } from "./quickMask";
 import { removeVertexAt, startShape } from "./vertexEditing";
 import { fit, fitSelection, zoomAt } from "./viewControls";
 
@@ -172,6 +173,12 @@ function toolsActions(c: CanvasContext): ToolsActions {
 function noticeActions(c: CanvasContext): NoticeActions {
   const { ui } = c;
   return {
+    retryQuick: () => {
+      requestQuickMask(c, ui.quickPointsRef.current);
+    },
+    dismissQuickFailure: () => {
+      ui.setQuickFailure(undefined);
+    },
     dismissError: () => {
       ui.setError(undefined);
     },

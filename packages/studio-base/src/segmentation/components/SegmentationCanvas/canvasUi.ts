@@ -154,6 +154,7 @@ function useEditState() {
     undo: () => undoDraftRef.current(),
   }));
   const [quickResult, setQuickResult] = useState<QuickResult>();
+  const [quickFailure, setQuickFailure] = useState<string>();
   const [quickBusy, setQuickBusy] = useState(false);
   const quickRequest = useRef<AbortController | undefined>(undefined);
   const [showHelp, setShowHelp] = useDrawingHelp();
@@ -183,6 +184,8 @@ function useEditState() {
     draftHistory,
     quickResult,
     setQuickResult,
+    quickFailure,
+    setQuickFailure,
     quickBusy,
     setQuickBusy,
     quickRequest,

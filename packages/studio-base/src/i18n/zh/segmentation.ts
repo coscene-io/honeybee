@@ -380,7 +380,12 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   quickHelp:
     "快速标注：左键点目标（正点），右键或 Shift+左键排除（负点）；Backspace 或 Ctrl/⌘+Z 撤销上一个点，Enter 保存 mask，Esc 取消；按 P 改为画多边形。",
   quickSam: "快速标注",
-  quickSelectsNothing: "这些点没有选中任何区域，保留上一次的结果。",
+  quickWaiting: "正在选取区域…",
+  retryQuick: "重试",
+  quickSelectsNothing: "未选中区域，请在目标内部补一个正点。",
+  errorPropagationNoFrames: "传播请求 {{requestId}} 失败：{{error}}。未收到任何结果帧。",
+  propagationAllDirectionsEmpty: "两个方向都传播失败：{{failures}} 未收到任何结果帧。",
+  propagationDirectionsEmpty: "部分方向传播失败：{{failures}} 未收到任何结果帧。",
   range: "范围",
   rangeCustom: "自定义",
   rangeCustomHint: "每个方向最多 {{max}} {{unit}}",

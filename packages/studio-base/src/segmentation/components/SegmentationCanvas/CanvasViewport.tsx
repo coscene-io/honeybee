@@ -118,6 +118,8 @@ function noticeProps(c: CanvasContext, actions: CanvasActions) {
     unreadableCount: d.unreadableHere.length,
     unreadableReason: d.unreadableHere[0]?.reason,
     drawing,
+    quickBusy: ui.quickBusy,
+    quickFailure: ui.quickFailure,
     quickMode: d.quickMode,
     locked: d.locked,
     tool: d.tool,

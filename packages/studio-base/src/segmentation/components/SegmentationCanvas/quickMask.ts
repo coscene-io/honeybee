@@ -37,6 +37,9 @@ export function quickPreview(mask: SegmentationMask, score: number): QuickResult
 /** Asks the segmentation service for a mask from the clicked points; the newest request wins. */
 export function requestQuickMask(c: CanvasContext, points: QuickPoint[]): void {
   const { ui, d } = c;
+  ui.setError(undefined);
+  ui.setNotice(undefined);
+  ui.setQuickFailure(undefined);
   ui.setQuickPoints(points);
   ui.quickRequest.current?.abort();
   if (points.length === 0 || !points.some((item) => item.positive)) {
@@ -49,6 +52,7 @@ export function requestQuickMask(c: CanvasContext, points: QuickPoint[]): void {
   const height = video?.height ?? ui.size.height;
   const { frame, source } = d;
   if (!frame || video?.topic == undefined || !(width > 0) || !(height > 0) || !source) {
+    ui.setQuickBusy(false);
     ui.setError(c.t("frameNotReady"));
     return;
   }
@@ -68,21 +72,15 @@ export function requestQuickMask(c: CanvasContext, points: QuickPoint[]): void {
       if (result.mask == undefined) {
         // The contract: no foreground selected, keep the previous result.
         ui.setNotice(c.t("quickSelectsNothing"));
-        ui.setError(undefined);
-        if (ui.quickRequest.current === controller) {
-          ui.setQuickBusy(false);
-        }
-        return;
+      } else {
+        ui.setQuickResult(quickPreview(result.mask, result.score));
       }
-      ui.setQuickResult(quickPreview(result.mask, result.score));
       ui.setError(undefined);
-      if (ui.quickRequest.current === controller) {
-        ui.setQuickBusy(false);
-      }
     })
     .catch((err: unknown) => {
       if (!controller.signal.aborted) {
-        ui.setError(segmentationErrorText(err));
+        ui.setError(undefined);
+        ui.setQuickFailure(segmentationErrorText(err));
       }
     })
     .finally(() => {

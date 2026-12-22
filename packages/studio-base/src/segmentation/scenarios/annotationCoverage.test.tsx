@@ -317,7 +317,8 @@ describe("annotation coverage", () => {
     );
     await store.getState().initialize();
     const seek = jest.fn();
-    testHost().session.setState({ seek });
+    const pause = jest.fn();
+    testHost().session.setState({ seek, pause });
     let timeline = timelineOf(document, "instance-1", [50, 90]);
     let notify = () => {};
     const timelineSource = {
@@ -333,6 +334,7 @@ describe("annotation coverage", () => {
     const bar = within(row).getByRole("button", { name: /annotated frames/ });
     jest.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 7));
     fireEvent.click(bar, { clientX: 85, detail: 1 });
+    expect(pause.mock.invocationCallOrder[0]!).toBeLessThan(seek.mock.invocationCallOrder[0]!);
     expect(truncateToMicros(seek.mock.calls[0]![0] as bigint)).toBe(
       startMicros(document) + 90_000_000n,
     );

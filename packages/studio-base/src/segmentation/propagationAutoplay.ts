@@ -15,7 +15,16 @@ export const REPLAY_START_TIMEOUT_MS = 10_000;
  * handle with timers and subscriptions, not state anything renders, so it stays out of the
  * session store (whose subscribers would re-run on every change).
  */
-const replays = new WeakMap<SegmentationSession, () => void>();
+const replays = new WeakMap<SegmentationSession, (reason?: "manualSeek") => void>();
+
+/** Disarm even a pending replay before the manual seek can land. */
+export function pauseForAnnotationSeek(
+  session: SegmentationSession,
+  pause = session.getState().pause,
+): void {
+  replays.get(session)?.("manualSeek");
+  pause?.();
+}
 
 /**
  * Plays a finished propagation once over the propagated range and stops on its last frame. The
@@ -139,8 +148,8 @@ function replay(
     }
   };
   /** Ends the replay; pauses the player when this replay may have started it. */
-  const stop = () => {
-    end({ pause: phase !== "seeking" });
+  const stop = (reason?: "manualSeek") => {
+    end({ pause: reason !== "manualSeek" && phase !== "seeking" });
   };
   const startPlaying = (now: PlaybackSnapshot) => {
     landedSeek = now.lastSeekTime;
@@ -182,7 +191,7 @@ function replay(
       return;
     }
     if (now.lastSeekTime !== landedSeek) {
-      end({ pause: false });
+      end({ pause: now.isPlaying });
       return;
     }
     if (phase === "starting") {

@@ -227,6 +227,9 @@ it("takes over back / forward only while a camera is being annotated", async () 
       } as unknown as SegmentationRuntime,
     });
   });
+  const pause = jest.fn();
+  Object.values(slots.getState().beforeScrub)[0]!(pause);
+  expect(pause).toHaveBeenCalledTimes(1);
   const [step] = Object.values(slots.getState().playbackStep);
   expect(step?.backwardLabel).toBe("Previous frame (head)");
   expect(step?.forwardLabel).toBe("Next frame (head)");
@@ -235,6 +238,7 @@ it("takes over back / forward only while a camera is being annotated", async () 
     host.session.setState({ open: false });
   });
   expect(slots.getState().playbackStep).toEqual({});
+  expect(slots.getState().beforeScrub).toEqual({});
 });
 
 describe("leaving the page", () => {

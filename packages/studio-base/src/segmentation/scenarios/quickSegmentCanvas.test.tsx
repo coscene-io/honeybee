@@ -220,6 +220,25 @@ describe("quick segment canvas", () => {
     expect(requests).toHaveLength(0);
   });
 
+  it("clears stale feedback and retries the same points without another click", async () => {
+    const { store, service } = await quickEditor();
+    const canvas = screen.getByRole("img", { name: "Frame polygons" });
+    act(() => {
+      store.getState().startDrawing("instance-1", "quick");
+    });
+    const segment = jest.spyOn(service, "segmentFrame").mockRejectedValueOnce(new Error("offline"));
+    pointer(canvas, "pointerdown", 200, 100);
+    expect(screen.getByText("Selecting region…")).toBeDefined();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(screen.queryByText(/offline/)).toBeNull();
+    expect(screen.getByText("Selecting region…")).toBeDefined();
+    expect(segment.mock.calls[1]![0]).toEqual(segment.mock.calls[0]![0]);
+    await waitFor(() => {
+      expect(canvas.querySelector('[data-testid="quick-annotation"] image')).not.toBeNull();
+    });
+    expect(screen.queryByText("Selecting region…")).toBeNull();
+  });
+
   it("keeps the previous mask when the next click selects no foreground", async () => {
     const { store, service } = await quickEditor();
     const canvas = screen.getByRole("img", { name: "Frame polygons" });
@@ -233,7 +252,7 @@ describe("quick segment canvas", () => {
     service.segmentFrame = async () => await Promise.resolve({ mask: undefined, score: 0 });
     pointer(canvas, "pointerdown", 400, 300);
     await waitFor(() => {
-      expect(screen.getByText(/select nothing/)).not.toBeNull();
+      expect(screen.getByText(/select nothing.*positive point/)).not.toBeNull();
     });
     expect(canvas.querySelector('[data-testid="quick-annotation"] image')).not.toBeNull();
   });

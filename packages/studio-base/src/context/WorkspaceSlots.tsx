@@ -87,6 +87,7 @@ export type LeftSidebarSlotItem = { key: LeftSidebarItemKey; item: SidebarItem }
 export type Slots = {
   appBarItems: Readonly<Record<string, React.ComponentType>>;
   leftSidebarItems: Readonly<Record<string, LeftSidebarSlotItem>>;
+  beforeScrub: Readonly<Record<string, (pause: () => void) => void>>;
   playbackStep: Readonly<Record<string, PlaybackStepOverride>>;
   shortcutColumns: Readonly<Record<string, ShortcutColumn>>;
   momentValueRenderers: Readonly<Record<string, MomentValueRenderer>>;
@@ -102,6 +103,7 @@ export function createWorkspaceSlotsStore(): StoreApi<Slots> {
   return createStore<Slots>(() => ({
     appBarItems: {},
     leftSidebarItems: {},
+    beforeScrub: {},
     playbackStep: {},
     shortcutColumns: {},
     momentValueRenderers: {},

@@ -49,6 +49,8 @@ const useStyles = makeStyles()((theme) => ({
 }));
 
 export type NoticeActions = ToolRowActions & {
+  retryQuick: () => void;
+  dismissQuickFailure: () => void;
   dismissError: () => void;
   dismissNotice: () => void;
   setHelp: (value: "shown" | "hidden") => void;
@@ -64,6 +66,8 @@ export type NoticesProps = {
   unreadableCount: number;
   unreadableReason: string | undefined;
   drawing: boolean;
+  quickBusy: boolean;
+  quickFailure: string | undefined;
   quickMode: boolean;
   locked: boolean;
   tool: CreationTool;
@@ -141,6 +145,19 @@ export const CanvasNotices = memo(function CanvasNotices(props: NoticesProps): R
         >
           {t("drawingAnotherCamera")}
         </Typography>
+      )}
+      {active && drawing && props.quickMode && props.quickBusy && (
+        <Alert role="status" severity="info">
+          {t("quickWaiting")}
+        </Alert>
+      )}
+      {active && drawing && props.quickMode && props.quickFailure && (
+        <Alert severity="error" onClose={actions.dismissQuickFailure}>
+          {props.quickFailure}
+          <Button disabled={locked} size="small" onClick={actions.retryQuick}>
+            {t("retryQuick")}
+          </Button>
+        </Alert>
       )}
       {error && active && (
         <Alert severity="error" onClose={actions.dismissError}>

@@ -312,7 +312,8 @@ describe("propagation direction", () => {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
       });
-      expect(pause).not.toHaveBeenCalled();
+      expect(pause).toHaveBeenCalledTimes(action === "seek" ? 1 : 0);
+      expect(player.isPlaying).toBe(false);
       expect(seek).not.toHaveBeenCalled();
     },
   );
@@ -532,11 +533,12 @@ describe("propagation direction", () => {
         /^Propagation failed in part\. \[Forward, request [\w-]+\] This recording is made of several files/,
       );
     });
+    expect(runtime.store.getState().error).toContain("local drafts");
     // A partial result is not replayed.
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("names each failed direction once and explains the received frames once", async () => {
+  it("names both failed directions without claiming any drafts when neither returned frames", async () => {
     const { runtime, propagate } = await setup();
     propagate.mockImplementation(async function* (request) {
       yield* [];
@@ -568,7 +570,8 @@ describe("propagation direction", () => {
     expect(new Set(requestIds).size).toBe(2);
     expect(error).toMatch(/\[Forward, request [\w-]+\] This recording is made of several files/);
     expect(error).toMatch(/\[Backward, request [\w-]+\] End time must differ from the seed frame/);
-    expect(error.split("Frames received so far stay as local drafts")).toHaveLength(2);
+    expect(error).toContain("No frames were received");
+    expect(error).not.toContain("local drafts");
   });
 
   it.each([

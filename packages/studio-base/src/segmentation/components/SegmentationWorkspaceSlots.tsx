@@ -22,6 +22,7 @@ import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 
 import { segmentationPlaybackStep, useSegmentationStepLabel } from "../cameraFrames";
 import { useSegmentationEnabled } from "../featureFlag";
+import { pauseForAnnotationSeek } from "../propagationAutoplay";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 import { takeProfileSwitchNotice } from "../segmentationProfile";
 import { getSegmentationShortcuts } from "../shortcuts";
@@ -87,6 +88,14 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
   useWorkspaceSlot("appBarItems", SLOT_ID, SegmentationAppBarControls);
   useWorkspaceSlot("momentValueRenderers", SLOT_ID, renderMomentValue);
   useWorkspaceSlot("momentValueAdornments", SLOT_ID, ActiveMomentReference);
+
+  const beforeScrub = useCallback(
+    (pause: () => void) => {
+      pauseForAnnotationSeek(host.session, pause);
+    },
+    [host],
+  );
+  useWorkspaceSlot("beforeScrub", SLOT_ID, annotating ? beforeScrub : undefined);
 
   const stepCamera = useSegmentationStepLabel();
   const playbackStep = useMemo<PlaybackStepOverride | undefined>(

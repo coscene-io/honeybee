@@ -76,6 +76,7 @@ function useDrawingEffects(c: CanvasContext): void {
   const {
     setQuickPoints,
     setQuickResult,
+    setQuickFailure,
     setQuickBusy,
     quickRequest,
     setStroke,
@@ -88,11 +89,21 @@ function useDrawingEffects(c: CanvasContext): void {
     quickRequest.current?.abort();
     setQuickPoints([]);
     setQuickResult(undefined);
+    setQuickFailure(undefined);
     setQuickBusy(false);
     return () => {
       quickRequest.current?.abort();
     };
-  }, [drawingKey, frameId, tool, quickRequest, setQuickPoints, setQuickResult, setQuickBusy]);
+  }, [
+    drawingKey,
+    frameId,
+    tool,
+    quickRequest,
+    setQuickPoints,
+    setQuickResult,
+    setQuickBusy,
+    setQuickFailure,
+  ]);
   useEffect(() => {
     setStroke(undefined);
     setBrushCursor(undefined);

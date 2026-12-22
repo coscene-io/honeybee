@@ -421,7 +421,14 @@ export const segmentation = {
   quickHelp:
     "Quick annotation: click the object (positive point); right-click or Shift+click to exclude (negative point). Backspace or Ctrl/⌘+Z removes the last point, Enter saves the mask, Esc cancels. P switches to polygon drawing.",
   quickSam: "Quick (SAM)",
-  quickSelectsNothing: "These points select nothing; the previous mask is kept.",
+  quickWaiting: "Selecting region…",
+  retryQuick: "Retry",
+  quickSelectsNothing: "These points select nothing. Add a positive point inside the object.",
+  errorPropagationNoFrames:
+    "Propagation request {{requestId}} failed: {{error}}. No frames were received.",
+  propagationAllDirectionsEmpty:
+    "Propagation failed in both directions. {{failures}} No frames were received.",
+  propagationDirectionsEmpty: "Propagation failed in part. {{failures}} No frames were received.",
   range: "Range",
   rangeCustom: "Custom",
   rangeCustomHint: "Per direction, up to {{max}} {{unit}}",
