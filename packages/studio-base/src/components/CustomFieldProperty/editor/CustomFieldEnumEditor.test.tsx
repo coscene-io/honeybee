@@ -143,3 +143,61 @@ it.each([false, true])(
     expect(screen.queryByTitle("Clear")).toBeNull();
   },
 );
+
+it("keeps the multi-select open on the same side across the flip threshold and remeasures on reopen", async () => {
+  render(
+    <CustomFieldEnumEditor customFieldValue={makeValue({ multiple: true })} onChange={jest.fn()} />,
+  );
+  const input = screen.getByRole("combobox");
+  const anchor = input.closest(".MuiInputBase-root")!;
+  let below = 332;
+  jest
+    .spyOn(anchor, "getBoundingClientRect")
+    .mockImplementation(() => new DOMRect(20, window.innerHeight - below - 30, 220, 30));
+  const viewport = jest
+    .spyOn(document.documentElement, "clientHeight", "get")
+    .mockReturnValue(window.innerHeight);
+  const height = jest
+    .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+    .mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("MuiAutocomplete-popper") ? 315 : 30;
+    });
+  const popper = () => screen.getByRole("listbox").closest<HTMLElement>("[data-popper-placement]")!;
+  try {
+    fireEvent.mouseDown(input);
+    await waitFor(() => {
+      expect(popper().dataset.popperPlacement).toBe("bottom");
+    });
+    const originalList = screen.getByRole("listbox");
+    below = 309;
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      expect(popper().style.getPropertyValue("--available-height")).toBe("301px");
+    });
+    expect(popper().dataset.popperPlacement).toBe("bottom");
+    expect(screen.getByRole("listbox")).toBe(originalList);
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.mouseDown(input);
+    await waitFor(() => {
+      expect(popper().dataset.popperPlacement).toBe("top");
+    });
+    below = 332;
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      expect(popper().style.getPropertyValue("--available-height")).toBe(
+        `${window.innerHeight - below - 38}px`,
+      );
+    });
+    expect(popper().dataset.popperPlacement).toBe("top");
+    below = window.innerHeight - 65;
+    fireEvent.resize(window);
+    await waitFor(() => {
+      expect(popper().dataset.popperPlacement).toBe("bottom");
+    });
+  } finally {
+    height.mockRestore();
+    viewport.mockRestore();
+  }
+});
