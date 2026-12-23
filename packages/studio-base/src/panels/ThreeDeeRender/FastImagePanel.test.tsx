@@ -356,6 +356,7 @@ function makePlayerState(opts: {
 function setupHarness(options?: {
   config?: Record<string, unknown>;
   topics?: Topic[];
+  initialPlayerState?: PlayerState;
   tabVisible?: boolean;
   initiallyManaged?: boolean;
   segmentation?: SegmentationPanelBridge;
@@ -380,7 +381,7 @@ function setupHarness(options?: {
   if (!options?.existingStore) {
     store.getState().dispatch({
       type: "update-player-state",
-      playerState: makePlayerState({ topics }),
+      playerState: options?.initialPlayerState ?? makePlayerState({ topics }),
     });
   }
 
@@ -521,6 +522,35 @@ describe("FastImagePanel", () => {
     latestContextMenuGetItems = undefined;
   });
 
+  it("shows FPS on the first paused update when topic metadata and empty stats arrive together", () => {
+    const paused = makePlayerState({
+      topics: [
+        { name: "/cam0", schemaName: "foxglove.CompressedVideo", messageFrequency: 29.5665 },
+      ],
+      topicStats: new Map(),
+      isPlaying: false,
+    });
+    // Keep the same player ID so a source reset cannot refresh FPS on our behalf.
+    const { store } = setupHarness({
+      initialPlayerState: {
+        ...paused,
+        presence: PlayerPresence.INITIALIZING,
+        activeData: undefined,
+      },
+    });
+    // The configured topic is unavailable until the first player update.
+    for (const warning of jest.mocked(console.warn).mock.calls) {
+      expect(warning).toEqual(["[imageMode > imageTopic] /cam0 is not available"]);
+    }
+    jest.mocked(console.warn).mockClear();
+    const fps = screen.getByTestId("image-topic-frequency");
+    expect(fps.textContent).toContain("—");
+    act(() => {
+      store.getState().dispatch({ type: "update-player-state", playerState: paused });
+    });
+    expect(fps.textContent).toContain("29.57 Hz");
+  });
+
   it("refreshes paused FPS when topic metadata changes with unchanged empty stats", () => {
     const { store } = setupHarness();
     const topicStats = new Map<string, TopicStats>();
@@ -549,18 +579,23 @@ describe("FastImagePanel", () => {
   });
 
   it("keeps the frequency calculated from message statistics when topic metadata changes", () => {
-    const { store } = setupHarness();
-    const topicStats = store.getState().public.playerState.activeData!.topicStats;
+    const topicStats = new Map<string, TopicStats>([["/cam0", { numMessages: 3000 }]]);
+    const { store } = setupHarness({
+      initialPlayerState: makePlayerState({ topicStats, isPlaying: false }),
+    });
+    const fps = screen.getByTestId("image-topic-frequency");
+    expect(fps.textContent).toContain("30.00 Hz");
     act(() => {
       store.getState().dispatch({
         type: "update-player-state",
         playerState: makePlayerState({
           topicStats,
+          isPlaying: false,
           topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo", messageFrequency: 24 }],
         }),
       });
     });
-    expect(screen.getByTestId("image-topic-frequency").textContent).toContain("30.00 Hz");
+    expect(fps.textContent).toContain("30.00 Hz");
   });
 
   it("passes 20 borrowed frames to the viewport without React re-renders and updates FPS and diagnostics", () => {
