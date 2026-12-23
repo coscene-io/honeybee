@@ -15,6 +15,7 @@ import type { LiveSegmentationService } from "./liveService";
 import type { NativeImageView } from "./nativeImageTransform";
 import {
   mergeSourceMetadata,
+  mergeSourceMetadataWithChanges,
   noteTableDerivation,
   sourceMetadataChanges,
   tableKeysChangedSince,
@@ -35,6 +36,9 @@ export type SegmentationRuntime = {
 export type SegmentationRuntimeOptions = Pick<SegmentationStoreOptions, "creationToolSetting">;
 
 /** One runtime is shared by the canvas, Space sidebar, workflows and Moment references. */
+/** How long timeline presence changes are collected before they are published together. */
+const TIMELINE_COALESCE_MS = 50;
+
 export function createSegmentationRuntime(
   /** The live AnnotationService adapter; tests pass the in-memory mock. Never modified. */
   service: SegmentationService,
@@ -47,56 +51,87 @@ export function createSegmentationRuntime(
     ? { videos: document.videos, frames: document.frames }
     : undefined;
   // The live service also knows, from ListTimelineRanges, which unloaded frames have geometry.
-  const timelineSummaries = (service as Partial<LiveSegmentationService>).timelineSummaries;
+  const live = service as Partial<LiveSegmentationService>;
+  const timelineSummaries = live.timelineSummaries;
   let projected:
     | {
         summaries: SegmentationDocument["annotationSummaries"];
-        timeline: SegmentationDocument["annotationSummaries"];
+        timeline: Readonly<SegmentationDocument["annotationSummaries"]>;
       }
     | undefined;
+  /** Timeline keys changed in place since the last projection, not applied yet. */
+  let timelineChanges = new Set<string>();
+  const takeTimelineChanges = () => {
+    for (const key of live.takeTimelineChanges?.() ?? []) {
+      timelineChanges.add(key);
+    }
+  };
   /**
-   * The timeline's presence under the loaded and staged summaries. A table derived from the last
-   * projection (an edit or propagated results on top of the published document) differs from it
-   * only at its changed keys: only those are looked at again, not the whole table.
+   * The timeline's presence under the loaded and staged summaries. When the timeline table is the
+   * one projected last (changed only in place at known keys) and the summaries derive from the
+   * last projection, only the changed keys are looked at again, not the whole table: a window
+   * registered late in a long recording costs its own frames.
    */
   const projectSummaries = (
     summaries: SegmentationDocument["annotationSummaries"],
-    timeline: SegmentationDocument["annotationSummaries"],
+    timeline: Readonly<SegmentationDocument["annotationSummaries"]>,
   ): SegmentationDocument["annotationSummaries"] => {
     const changed =
       projected?.timeline === timeline
         ? tableKeysChangedSince(projected.summaries, summaries)
         : undefined;
+    const pending = timelineChanges;
+    timelineChanges = new Set();
     if (changed) {
-      // A removed loaded summary shows the timeline's presence again; everything else stands.
-      const restored = [...changed].filter((key) => !(key in summaries) && key in timeline);
-      if (restored.length === 0) {
+      const keys = pending.size === 0 ? changed : new Set([...changed, ...pending]);
+      let next: SegmentationDocument["annotationSummaries"] | undefined;
+      for (const key of keys) {
+        const own = summaries[key];
+        // Loaded geometry wins; otherwise the timeline's presence, if any.
+        const wanted = own != undefined && own.fromTimeline !== true ? own : timeline[key];
+        if (wanted === own) {
+          continue;
+        }
+        next ??= { ...summaries };
+        if (wanted) {
+          next[key] = wanted;
+        } else {
+          delete next[key];
+        }
+      }
+      if (!next) {
         return summaries;
       }
-      const next = { ...summaries };
-      for (const key of restored) {
-        next[key] = timeline[key]!;
-      }
-      noteTableDerivation(summaries, next, new Set(restored));
+      noteTableDerivation(summaries, next, keys);
       return next;
     }
-    const loaded = Object.fromEntries(
-      Object.entries(summaries).filter(([, summary]) => summary.fromTimeline !== true),
-    );
-    return { ...timeline, ...loaded };
+    const next: SegmentationDocument["annotationSummaries"] = { ...timeline };
+    for (const key in summaries) {
+      const summary = summaries[key]!;
+      if (summary.fromTimeline !== true) {
+        next[key] = summary;
+      }
+    }
+    return next;
   };
   /**
    * Rebuilds and submission responses may carry an older metadata snapshot: project the source
    * tables, and the timeline's presence for unloaded frames (loaded geometry wins). Staged
    * geometry is untouched. Returns the same document when it is already projected.
    */
-  const project = (doc: SegmentationDocument): SegmentationDocument => {
+  const project = (
+    doc: SegmentationDocument,
+    { deferTimeline = false }: { deferTimeline?: boolean } = {},
+  ): SegmentationDocument => {
     const framesStale =
       metadata != undefined && (doc.frames !== metadata.frames || doc.videos !== metadata.videos);
     const timeline = timelineSummaries?.();
+    takeTimelineChanges();
     const summariesStale =
       timeline != undefined &&
-      (doc.annotationSummaries !== projected?.summaries || timeline !== projected.timeline);
+      (doc.annotationSummaries !== projected?.summaries ||
+        timeline !== projected.timeline ||
+        (!deferTimeline && timelineChanges.size > 0));
     if (!framesStale && !summariesStale) {
       return doc;
     }
@@ -141,18 +176,29 @@ export function createSegmentationRuntime(
   };
   const store = createSegmentationStore(storeService, {
     ...options,
-    projectDocument: project,
+    projectDocument: (doc) => project(doc),
   });
-  const reproject = () => {
+  const reproject = (options?: { deferTimeline?: boolean }) => {
     const current = store.getState().document;
-    const next = current ? project(current) : undefined;
+    const next = current ? project(current, options) : undefined;
     if (next && next !== current) {
       store.setState({ document: next });
     }
   };
+  /**
+   * Timeline presence changes come in bursts: every camera registers its next window at about the
+   * same time. Publishing the summary table copies it, so the burst is published once.
+   */
+  let timelineTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleTimeline = () => {
+    timelineTimer ??= setTimeout(() => {
+      timelineTimer = undefined;
+      reproject();
+    }, TIMELINE_COALESCE_MS);
+  };
   // Timeline presence that arrives later (a camera registered after the read) re-runs the overlay.
   const detachTimeline = (service as Partial<LiveSegmentationService>).subscribeTimeline?.(
-    reproject,
+    scheduleTimeline,
   );
   let initialized: Promise<void> | undefined;
   return {
@@ -189,7 +235,10 @@ export function createSegmentationRuntime(
       ) {
         return;
       }
-      const merged = mergeSourceMetadata(current, source);
+      const { document: merged, added } = mergeSourceMetadataWithChanges(current, source);
+      if (merged === current && current.frames === metadata?.frames) {
+        return;
+      }
       // Masks are bound to the size they were read at; a camera that now decodes at another size
       // must have its loaded frames read and classified again.
       const previous = new Map(current.videos.map((video) => [video.id, video]));
@@ -206,14 +255,19 @@ export function createSegmentationRuntime(
           .map(({ id }) => id),
       );
       const next = { videos: merged.videos, frames: merged.frames };
-      service.updateSourceMetadata?.(next);
+      service.updateSourceMetadata?.(next, { added });
       metadata = next;
       if (resized.size > 0) {
         store.getState().invalidateVideoGeometry(resized);
       }
-      reproject();
+      // The frames now; their timeline presence with the rest of the burst.
+      reproject({ deferTimeline: true });
     },
     dispose: () => {
+      if (timelineTimer != undefined) {
+        clearTimeout(timelineTimer);
+        timelineTimer = undefined;
+      }
       detachTimeline?.();
       store.getState().dispose();
       service.dispose?.();

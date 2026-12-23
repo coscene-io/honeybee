@@ -65,8 +65,15 @@ export function propagationTargets(
 
 /** Replace this boundary with a production adapter; the workbench has no transport dependency. */
 export interface SegmentationService {
-  /** Append real source metadata without changing annotation identity. */
-  updateSourceMetadata?(metadata: Pick<SegmentationDocument, "videos" | "frames">): void;
+  /**
+   * Append real source metadata without changing annotation identity. `changes.added` names the
+   * frames that are new since the previous call, so a service that already holds the earlier
+   * table can merge only those.
+   */
+  updateSourceMetadata?(
+    metadata: Pick<SegmentationDocument, "videos" | "frames">,
+    changes?: { added: readonly SegmentationDocument["frames"][number][] },
+  ): void;
   loadDocument(signal?: AbortSignal): Promise<SegmentationDocument>;
   /** Only a successful timeline read can rule out geometry for a read-only preview. */
   previewWindowMayHaveAnnotations?(
@@ -510,12 +517,71 @@ export function validateFrameWindow(startSec: number, endSec: number): void {
   }
 }
 
-// Frame lookups by ID per frames table. Runtimes grow their table in place, so the length is
-// part of the key.
+type SourceFrame = SegmentationDocument["frames"][number];
+
+/**
+ * A frames table in merge order (video, then time, then ID, `index` counting per video), with its
+ * lookups. Kept only for tables `mergeSourceMetadata` returned: the next merge into that table
+ * then inserts just the new frames instead of sorting and copying every frame again. Ownership
+ * moves to the table a merge returns; its lists are changed in place.
+ */
+type FrameTable = {
+  byId: Map<string, SourceFrame>;
+  /** Each video's frames in merge order. */
+  byVideo: Map<string, SourceFrame[]>;
+  /** Bumped when a video's list changes in place. */
+  versions: Map<string, number>;
+};
+const frameTables = new WeakMap<readonly SourceFrame[], FrameTable>();
+
+/** Merge order within one video: time, then ID. */
+function compareInVideo(a: SourceFrame, b: SourceFrame): number {
+  const timeOrder = a.timestampSec - b.timestampSec;
+  return timeOrder !== 0 ? timeOrder : a.id.localeCompare(b.id);
+}
+
+// Frame lookups by ID for tables that did not come from a merge.
 const frameIndexes = new WeakMap<
-  readonly SegmentationDocument["frames"][number][],
-  { length: number; byId: Map<string, SegmentationDocument["frames"][number]> }
+  readonly SourceFrame[],
+  { length: number; byId: Map<string, SourceFrame> }
 >();
+
+function frameLookup(frames: readonly SourceFrame[]): Map<string, SourceFrame> {
+  const table = frameTables.get(frames);
+  if (table) {
+    return table.byId;
+  }
+  let index = frameIndexes.get(frames);
+  if (index?.length !== frames.length) {
+    index = { length: frames.length, byId: new Map(frames.map((frame) => [frame.id, frame])) };
+    frameIndexes.set(frames, index);
+  }
+  return index.byId;
+}
+
+/**
+ * The per-video lists of a table `mergeSourceMetadata` returned (the latest one of its line), so
+ * indexes over it can rebuild only the videos whose `version` changed. Each list is in merge
+ * order and changes in place with the next merge: copy what must stay. Undefined for other tables.
+ */
+export function sourceFrameTable(
+  frames: readonly SourceFrame[],
+): ReadonlyMap<string, { frames: readonly SourceFrame[]; version: number }> | undefined {
+  const table = frameTables.get(frames);
+  if (!table) {
+    return undefined;
+  }
+  const videos = new Map<string, { frames: readonly SourceFrame[]; version: number }>();
+  for (const [videoId, list] of table.byVideo) {
+    videos.set(videoId, { frames: list, version: table.versions.get(videoId) ?? 0 });
+  }
+  return videos;
+}
+
+/** The frames of a table by ID; kept per table, so repeated lookups do not rebuild it. */
+export function sourceFramesById(frames: readonly SourceFrame[]): ReadonlyMap<string, SourceFrame> {
+  return frameLookup(frames);
+}
 
 /**
  * Whether `mergeSourceMetadata(document, metadata)` would change the source tables: a new or
@@ -539,16 +605,9 @@ export function sourceMetadataChanges(
       return true;
     }
   }
-  let index = frameIndexes.get(document.frames);
-  if (index?.length !== document.frames.length) {
-    index = {
-      length: document.frames.length,
-      byId: new Map(document.frames.map((frame) => [frame.id, frame])),
-    };
-    frameIndexes.set(document.frames, index);
-  }
+  const byId = frameLookup(document.frames);
   for (const frame of metadata.frames) {
-    const existing = index.byId.get(frame.id);
+    const existing = byId.get(frame.id);
     if (existing?.videoId !== frame.videoId || existing.timestampSec !== frame.timestampSec) {
       return true;
     }
@@ -556,12 +615,28 @@ export function sourceMetadataChanges(
   return false;
 }
 
-/** Source IDs and timestamps are immutable; display indices follow actual presentation order. */
+/**
+ * Source IDs and timestamps are immutable; display indices follow actual presentation order.
+ * Returns `document` itself when nothing changes.
+ */
 export function mergeSourceMetadata(
   document: SegmentationDocument,
   metadata: Pick<SegmentationDocument, "videos" | "frames">,
 ): SegmentationDocument {
+  return mergeSourceMetadataWithChanges(document, metadata).document;
+}
+
+/**
+ * `mergeSourceMetadata`, also naming the frames that were not listed before (as stored in the
+ * result). Merging into a table that a merge returned costs the new frames and the frames after
+ * them in their video, not the whole table: playback adds a window at a time to a growing table.
+ */
+export function mergeSourceMetadataWithChanges(
+  document: SegmentationDocument,
+  metadata: Pick<SegmentationDocument, "videos" | "frames">,
+): { document: SegmentationDocument; added: SourceFrame[] } {
   const videos = new Map(document.videos.map((video) => [video.id, video]));
+  let videosChanged = false;
   for (const video of metadata.videos) {
     const existing = videos.get(video.id);
     if (
@@ -572,25 +647,36 @@ export function mergeSourceMetadata(
     ) {
       throw new SegmentationError("errorVideoOtherRecord");
     }
-    videos.set(
-      video.id,
-      existing
-        ? {
-            ...existing,
-            durationSec: Math.max(existing.durationSec, video.durationSec),
-            // A panel that binds the camera later supplies its topic.
-            ...(video.topic != undefined && video.topic !== "" ? { topic: video.topic } : {}),
-            // A newly decoded frame is the authority for the topic's source size.
-            ...(video.width != undefined && video.height != undefined
-              ? { width: video.width, height: video.height }
-              : {}),
-          }
-        : cloneSegmentation(video),
-    );
+    if (!existing) {
+      videos.set(video.id, cloneSegmentation(video));
+      videosChanged = true;
+      continue;
+    }
+    const merged = {
+      ...existing,
+      durationSec: Math.max(existing.durationSec, video.durationSec),
+      // A panel that binds the camera later supplies its topic.
+      ...(video.topic != undefined && video.topic !== "" ? { topic: video.topic } : {}),
+      // A newly decoded frame is the authority for the topic's source size.
+      ...(video.width != undefined && video.height != undefined
+        ? { width: video.width, height: video.height }
+        : {}),
+    };
+    if (
+      merged.durationSec !== existing.durationSec ||
+      merged.topic !== existing.topic ||
+      merged.width !== existing.width ||
+      merged.height !== existing.height
+    ) {
+      videos.set(video.id, merged);
+      videosChanged = true;
+    }
   }
-  const frames = new Map(document.frames.map((frame) => [frame.id, frame]));
+  const table = frameTables.get(document.frames);
+  const known = table?.byId ?? new Map(document.frames.map((frame) => [frame.id, frame]));
+  const fresh = new Map<string, SourceFrame>();
   for (const frame of metadata.frames) {
-    const existing = frames.get(frame.id);
+    const existing = known.get(frame.id) ?? fresh.get(frame.id);
     if (
       !videos.has(frame.videoId) ||
       !Number.isFinite(frame.timestampSec) ||
@@ -602,23 +688,109 @@ export function mergeSourceMetadata(
       throw new SegmentationError("errorConflictingFrameMetadata");
     }
     if (!existing) {
-      frames.set(frame.id, cloneSegmentation(frame));
+      // Frames hold only primitives.
+      fresh.set(frame.id, { ...frame });
     }
   }
+  const nextVideos = videosChanged ? [...videos.values()] : document.videos;
+  if (table) {
+    if (fresh.size === 0) {
+      return {
+        document: videosChanged ? { ...document, videos: nextVideos } : document,
+        added: [],
+      };
+    }
+    const merged = insertFrames(document, nextVideos, table, fresh);
+    return { document: merged, added: [...fresh.values()] };
+  }
+  const all = [...document.frames, ...fresh.values()];
   const indices = new Map<string, number>();
-  const ordered = [...frames.values()]
+  const ordered = all
     .sort((a, b) => {
       const videoOrder = a.videoId.localeCompare(b.videoId);
-      if (videoOrder !== 0) {
-        return videoOrder;
-      }
-      const timeOrder = a.timestampSec - b.timestampSec;
-      return timeOrder !== 0 ? timeOrder : a.id.localeCompare(b.id);
+      return videoOrder !== 0 ? videoOrder : compareInVideo(a, b);
     })
     .map((frame) => {
       const index = indices.get(frame.videoId) ?? 0;
       indices.set(frame.videoId, index + 1);
       return { ...frame, index };
     });
-  return { ...document, videos: [...videos.values()], frames: ordered };
+  const byId = new Map<string, SourceFrame>();
+  const byVideo = new Map<string, SourceFrame[]>();
+  for (const frame of ordered) {
+    byId.set(frame.id, frame);
+    const list = byVideo.get(frame.videoId);
+    if (list) {
+      list.push(frame);
+    } else {
+      byVideo.set(frame.videoId, [frame]);
+    }
+  }
+  frameTables.set(ordered, { byId, byVideo, versions: new Map() });
+  return {
+    document: { ...document, videos: nextVideos, frames: ordered },
+    added: ordered.filter((frame) => fresh.has(frame.id)),
+  };
+}
+
+/** Inserts `fresh` frames into a merge-ordered table, renumbering only what follows them. */
+function insertFrames(
+  document: SegmentationDocument,
+  videos: SegmentationDocument["videos"],
+  table: FrameTable,
+  fresh: Map<string, SourceFrame>,
+): SegmentationDocument {
+  const byVideo = new Map<string, SourceFrame[]>();
+  for (const frame of fresh.values()) {
+    const list = byVideo.get(frame.videoId);
+    if (list) {
+      list.push(frame);
+    } else {
+      byVideo.set(frame.videoId, [frame]);
+    }
+  }
+  for (const [videoId, incoming] of byVideo) {
+    incoming.sort(compareInVideo);
+    let list = table.byVideo.get(videoId);
+    if (!list) {
+      list = [];
+      table.byVideo.set(videoId, list);
+    }
+    // The first position the new frames reach; everything before it stays as it is.
+    let low = 0;
+    let high = list.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (compareInVideo(list[mid]!, incoming[0]!) < 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    table.versions.set(videoId, (table.versions.get(videoId) ?? 0) + 1);
+    const tail = list.splice(low);
+    let i = 0;
+    let j = 0;
+    while (i < tail.length || j < incoming.length) {
+      const takeOld =
+        j >= incoming.length || (i < tail.length && compareInVideo(tail[i]!, incoming[j]!) < 0);
+      const frame = takeOld ? tail[i++]! : incoming[j++]!;
+      const index = list.length;
+      const placed = frame.index === index && !fresh.has(frame.id) ? frame : { ...frame, index };
+      if (fresh.has(frame.id)) {
+        fresh.set(frame.id, placed);
+      }
+      table.byId.set(placed.id, placed);
+      list.push(placed);
+    }
+  }
+  const frames: SourceFrame[] = [];
+  for (const videoId of [...table.byVideo.keys()].sort((a, b) => a.localeCompare(b))) {
+    for (const frame of table.byVideo.get(videoId)!) {
+      frames.push(frame);
+    }
+  }
+  frameTables.delete(document.frames);
+  frameTables.set(frames, table);
+  return { ...document, videos, frames };
 }

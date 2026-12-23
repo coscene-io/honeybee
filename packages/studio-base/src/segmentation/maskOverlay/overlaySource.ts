@@ -199,13 +199,13 @@ export function createMaskOverlaySource({
     return true;
   }
 
-  /** The shared frame index; geometry cached for an older index is dropped with it. */
+  /**
+   * The shared frame index. Geometry is keyed by topic and log time and checked against the frame
+   * and its observations, so it stays valid when frames are registered: playback registers a
+   * window at a time, and rebuilding every cached frame then stalls the picture.
+   */
   function index(doc: SegmentationDocument): Map<string, TopicFrames> {
-    const next = topicFrameIndex(doc);
-    if (next !== topics) {
-      topics = next;
-      geometries.clear();
-    }
+    topics = topicFrameIndex(doc);
     return topics;
   }
 
@@ -279,6 +279,10 @@ export function createMaskOverlaySource({
       geometry = same
         ? previous
         : { id: nextId++, topic, logTimeNs: frame.logTimeNs, width, height, instanceIds, counts };
+    }
+    geometries.delete(cacheKey);
+    if (geometries.size >= LAST_GEOMETRY_LIMIT) {
+      geometries.delete(geometries.keys().next().value!);
     }
     geometries.set(cacheKey, {
       doc,

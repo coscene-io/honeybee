@@ -303,6 +303,50 @@ describe("mask overlay source", () => {
     runtime.dispose();
   });
 
+  it("keeps built geometry when the next window's frames are registered", () => {
+    const seed = createSeedDocument();
+    const template = seed.frames.find((item) => item.videoId === "video-side")!;
+    const topic = seed.videos.find((item) => item.id === "video-side")!.topic!;
+    const frameAt = (i: number) => ({
+      ...template,
+      id: `w${i}`,
+      index: i,
+      timestampSec: i / 1000,
+      logTimeNs: (BigInt(template.logTimeNs) + BigInt(i) * 33_333_333n).toString(),
+    });
+    const frames = Array.from({ length: 30 }, (_, i) => frameAt(i));
+    const annotations = { ...seed.annotations };
+    for (const item of frames) {
+      annotations[frameInstanceKey(item.id, "instance-side")] = {
+        frameId: item.id,
+        instanceId: "instance-side",
+        kind: "mask",
+        mask: synthesizeMockMask(DEFAULT_MOCK_MASK_PROFILE, 0, 0, 0, 1280, 720),
+      };
+    }
+    const document = {
+      ...seed,
+      frames: [...seed.frames.filter((item) => item.videoId !== "video-side"), ...frames],
+      annotations,
+    };
+    const runtime = createMockSegmentationRuntime(document);
+    runtime.store.setState({ document });
+    host.session.setState({ previewRuntime: runtime, open: false });
+    const source = overlaySource();
+    const range = { minFrames: 24, maxFrames: 24, horizonNs: 0n };
+    expect(source.upcoming(topic, frames[0]!.logTimeNs, range)).toHaveLength(24);
+    const built = source.stats.framesBuilt;
+    // Playback lists the next window: a new frame table, the same observations.
+    runtime.registerSource({
+      videos: [],
+      frames: Array.from({ length: 30 }, (_, i) => frameAt(30 + i)),
+    });
+    expect(source.upcoming(topic, frames[0]!.logTimeNs, range)).toHaveLength(24);
+    expect(source.stats.framesBuilt).toBe(built);
+    expect(source.frame(topic, frameAt(31).logTimeNs)).toBeUndefined();
+    runtime.dispose();
+  });
+
   it("answers a whole-topic scan again without visiting frames while other topics change", () => {
     const seed = createSeedDocument();
     const side = seed.videos.find((item) => item.id === "video-side")!;
