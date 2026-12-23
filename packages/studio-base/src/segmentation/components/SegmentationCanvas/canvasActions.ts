@@ -327,20 +327,16 @@ export function finishDrawing(c: CanvasContext): void {
       return;
     }
     const mask = { ...quickResult.mask, source: "quick" as const };
-    // Negative points carve SAM's result; a union with the frame's existing mask would put the
-    // carved pixels back, so such a session replaces the observation instead.
-    // An empty or failed refinement keeps the preceding preview and its merge mode.
-    const replace = quickResult.hasNegativePoint;
+    // Quick annotation adds a region: negative points shape SAM's result, and the result is merged
+    // into what the instance already has on this frame. Existing pixels are edited with the brush.
     run(c, () => {
-      c.state.addMask(drawing.instanceId, mask, replace ? "replace" : "union");
+      c.state.addMask(drawing.instanceId, mask);
       c.ui.quickRequest.current?.abort();
       c.ui.setQuickPoints([]);
       c.ui.setQuickResult(undefined);
       c.ui.setQuickBusy(false);
       releaseDraftSession(c);
-      if (replace && before != undefined) {
-        c.ui.setNotice(c.t("quickReplacedObservation"));
-      } else if (before === "polygons") {
+      if (before === "polygons") {
         c.ui.setNotice(c.t("polygonsMergedIntoMask"));
       }
     });

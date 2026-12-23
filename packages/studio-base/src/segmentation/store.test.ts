@@ -845,7 +845,7 @@ describe("one geometry per observation", () => {
 
   it("limits a range deletion to selected instances on both loaded masks and unloaded frames", async () => {
     const { store } = await setup();
-    store.getState().addMask("instance-1", rectangleMask(100, 100, 200, 200), "replace");
+    store.getState().addMask("instance-1", rectangleMask(100, 100, 200, 200));
     const before = store.getState().document!;
     const frames = ["frame-0", "frame-119"];
     expect(store.getState().deleteFrameAnnotations(frames, new Set())).toBe(0);
@@ -862,11 +862,11 @@ describe("one geometry per observation", () => {
     expect(store.getState().document!.annotationSummaries).toEqual(before.annotationSummaries);
   });
 
-  it("unions a positive-only quick mask with polygons into one mask, and undo restores the polygons", async () => {
+  it("unions a quick mask with polygons into one mask, and undo restores the polygons", async () => {
     const { store } = await setup();
     const before = store.getState().document!.annotations[key]!;
     expect(before.kind).toBe("polygons");
-    store.getState().addMask("instance-1", rectangleMask(600, 100, 700, 200), "union");
+    store.getState().addMask("instance-1", rectangleMask(600, 100, 700, 200));
     const after = store.getState().document!.annotations[key]!;
     expect(after.kind).toBe("mask");
     expect(maskArea(maskOf(after)!.counts)).toBe(
@@ -876,16 +876,16 @@ describe("one geometry per observation", () => {
     expect(store.getState().document!.annotations[key]).toEqual(before);
   });
 
-  it("replaces the existing mask when the quick session used negative points, and undo restores it", async () => {
+  it("keeps an existing mask's pixels when a quick mask overlaps it, and undo restores it", async () => {
     const { store } = await setup();
     const emptyKey = frameInstanceKey("frame-0", "instance-empty");
     store.getState().addMask("instance-empty", rectangleMask(100, 100, 300, 300));
     const before = store.getState().document!.annotations[emptyKey]!;
     expect(maskArea(maskOf(before)!.counts)).toBe(200 * 200);
-    // Negative points carved SAM's result down to the left half: the union would keep all of it.
-    store.getState().addMask("instance-empty", rectangleMask(100, 100, 200, 300), "replace");
+    // A later quick result (negative points included) covering only part of it adds, never removes.
+    store.getState().addMask("instance-empty", rectangleMask(100, 100, 200, 400));
     const after = store.getState().document!.annotations[emptyKey]!;
-    expect(maskArea(maskOf(after)!.counts)).toBe(100 * 200);
+    expect(maskArea(maskOf(after)!.counts)).toBe(200 * 200 + 100 * 100);
     store.getState().undo();
     expect(store.getState().document!.annotations[emptyKey]).toEqual(before);
   });

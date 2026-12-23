@@ -386,8 +386,6 @@ export const segmentation = {
   polygonRasterized:
     "The polygon was rasterized into this instance's mask. Convert the mask to polygons to edit vertices.",
   polygonsFrame: "Polygons on this frame",
-  quickReplacedObservation:
-    "Negative points were used, so the new mask replaced this instance's annotation on this frame (undo restores it).",
   polygonsMergedIntoMask:
     "This instance's polygons were rasterized and merged with the new mask (one geometry per instance and frame).",
   presenceAround: "Presence around current frame for {{name}}",

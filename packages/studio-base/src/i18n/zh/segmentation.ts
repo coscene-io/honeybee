@@ -351,7 +351,6 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   polygonMinVertices: "多边形必须保留至少 3 个顶点。",
   polygonRasterized: "多边形已栅格化并入该实例的 mask；如需编辑顶点，请先把 mask 转为多边形。",
   polygonsFrame: "本帧多边形",
-  quickReplacedObservation: "本次使用了负点，新 mask 已替换该实例在本帧的标注（可撤销恢复）。",
   polygonsMergedIntoMask:
     "该实例在本帧的多边形已栅格化，并与新 mask 合并（每个实例每帧只有一种几何）。",
   presenceAround: "{{name}} 在当前帧前后的出现情况",

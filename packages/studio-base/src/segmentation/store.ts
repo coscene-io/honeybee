@@ -1252,7 +1252,7 @@ export function createSegmentationStore(
         set({ focus: { type: "instance", id: instanceId }, editing: true, drawing: undefined });
         return id;
       },
-      addMask(instanceId, mask, mode = "union") {
+      addMask(instanceId, mask) {
         assertMaskFitsFrame(mask);
         const added = maskObservation(frameId(), instanceId, cloneSegmentation(mask));
         if (!added) {
@@ -1262,9 +1262,7 @@ export function createSegmentationStore(
           "opLabelQuickAnnotate",
           frameId(),
           instanceId,
-          mode === "replace"
-            ? added
-            : mergeObservations(observation(instanceId), added, instanceId),
+          mergeObservations(observation(instanceId), added, instanceId),
         );
         set({ focus: { type: "instance", id: instanceId }, editing: true, drawing: undefined });
       },

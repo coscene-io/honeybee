@@ -12,7 +12,7 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import type { SegmentFrameRequestSchema } from "@foxglove/studio-base/services/api/spatial-annotation";
 
 import { countsFromRuns, runsFromIntervals } from "../maskCodec";
-import { maskOf, polygonsOf } from "../maskGeometry";
+import { maskArea, maskOf, polygonsOf } from "../maskGeometry";
 import { quickSegment } from "../quickSegment";
 import { frameInstanceKey } from "../service";
 import { editor, fixture, pointer } from "./fixtures/canvas";
@@ -34,6 +34,8 @@ type SegmentFrameRequestInit = MessageInitShape<typeof SegmentFrameRequestSchema
 const RECORD = "warehouses/w/projects/p/records/r";
 
 /** SegmentFrame requests as sent on the wire: source pixels, negative flags. */
+/** The mask SegmentFrame answers with, column-major runs at 960×540. */
+let answer = () => rect(960, 540, 100, 300, 50, 150);
 let requests: {
   record: string;
   topic: string;
@@ -53,7 +55,7 @@ async function quickEditor(document = fixture()) {
         imageBytes: request.image!.length,
       });
       return {
-        mask: { counts: rect(960, 540, 100, 300, 50, 150) },
+        mask: { counts: answer() },
         score: 0.9,
         width: 960,
         height: 540,
@@ -67,6 +69,7 @@ async function quickEditor(document = fixture()) {
 
 beforeEach(() => {
   requests = [];
+  answer = () => rect(960, 540, 100, 300, 50, 150);
   // jsdom has no 2D canvas; the preview image is cosmetic.
   Object.defineProperty(HTMLCanvasElement.prototype, "getContext", {
     configurable: true,
@@ -269,6 +272,82 @@ describe("quick segment canvas", () => {
       store.getState().document!.annotations[frameInstanceKey("frame-0", "instance-1")];
     expect(maskOf(merged)?.counts).toBeDefined();
     expect(maskOf(merged)?.counts).not.toBe(rect(960, 540, 100, 300, 50, 150));
+  });
+
+  describe("with negative points, the result is merged into the frame's existing mask", () => {
+    /** instance-empty with mask A (columns 100–300, rows 50–150) on frame-0, then a quick session. */
+    async function withMaskA() {
+      const result = await quickEditor();
+      const key = frameInstanceKey("frame-0", "instance-empty");
+      act(() => {
+        result.store.getState().addMask("instance-empty", {
+          counts: rect(960, 540, 100, 300, 50, 150),
+          width: 960,
+          height: 540,
+        });
+        result.store.getState().startDrawing("instance-empty", "quick");
+      });
+      return { ...result, key, canvas: screen.getByRole("img", { name: "Frame polygons" }) };
+    }
+    async function positiveThenNegative(canvas: HTMLElement) {
+      pointer(canvas, "pointerdown", 600, 400);
+      fireEvent(
+        canvas,
+        new MouseEvent("pointerdown", {
+          clientX: 650,
+          clientY: 420,
+          button: 0,
+          shiftKey: true,
+          bubbles: true,
+        }),
+      );
+      await waitFor(() => {
+        expect(requests.some((request) => request.points.some((point) => point.negative))).toBe(
+          true,
+        );
+      });
+      await waitFor(() => {
+        expect(canvas.querySelector('[data-testid="quick-annotation"] image')).not.toBeNull();
+      });
+      fireEvent.keyDown(canvas, { key: "Enter" });
+    }
+
+    it("adds a new region B beside A: the frame keeps A and B", async () => {
+      // B does not touch A: columns 500–700, rows 300–450.
+      answer = () => rect(960, 540, 500, 700, 300, 450);
+      const { store, key, canvas } = await withMaskA();
+      await positiveThenNegative(canvas);
+      const merged = maskOf(store.getState().document!.annotations[key])!;
+      expect(merged.counts).toEqual(
+        countsFromRuns(
+          runsFromIntervals(
+            Uint32Array.from([
+              ...Array.from({ length: 200 }, (_, i) => [
+                (100 + i) * 540 + 50,
+                (100 + i) * 540 + 150,
+              ]).flat(),
+              ...Array.from({ length: 200 }, (_, i) => [
+                (500 + i) * 540 + 300,
+                (500 + i) * 540 + 450,
+              ]).flat(),
+            ]),
+            960,
+            540,
+          ),
+        ),
+      );
+      expect(maskArea(merged.counts)).toBe(200 * 100 + 200 * 150);
+    });
+
+    it("keeps A's pixels where the new result overlaps it and leaves part of A out", async () => {
+      // The carved result covers only the left half of A, plus some rows below it.
+      answer = () => rect(960, 540, 100, 200, 50, 250);
+      const { store, key, canvas } = await withMaskA();
+      await positiveThenNegative(canvas);
+      const merged = maskOf(store.getState().document!.annotations[key])!;
+      expect(maskArea(merged.counts)).toBe(200 * 100 + 100 * 100);
+      expect(screen.queryByText(/replace/i)).toBeNull();
+    });
   });
 
   it("explains that quick annotation needs a cloud record when the service cannot segment", async () => {
