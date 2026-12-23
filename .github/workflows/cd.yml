@@ -28,5 +28,5 @@ jobs:
     uses: coscene-io/cicd-templates/.github/workflows/sub-chart-upgrade.yml@main
     with:
       deployment-name: coscene-honeybee
-      runner: cos-m
+      runner: cos-cn
     secrets: inherit
