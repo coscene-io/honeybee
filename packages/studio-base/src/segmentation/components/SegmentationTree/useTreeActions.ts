@@ -127,7 +127,7 @@ export function useRowActions(deps: Deps): TreeRowActions {
       });
     },
     openMenu: (node, x, y) => {
-      dlg.setMenu({ node, x, y });
+      dlg.setMenu({ recordId: env.document?.record.id, node, x, y });
     },
     editPolygon: (event, node) => {
       if (node.type === "polygon" && ownsRowEvent(event.target, event.currentTarget)) {

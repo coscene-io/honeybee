@@ -95,14 +95,14 @@ const useStyles = makeStyles()((theme) => ({
   },
 }));
 
-export type TreeRowProps = {
+type RowContentProps = {
   node: SegmentationNodeRef;
   label: string;
   color: string;
   detail: string;
   level: number;
   /** Temporarily pinned to the top of its list (display order only). */
-  pinned?: boolean;
+  pinned: boolean;
   selected: boolean;
   indeterminate: boolean;
   focused: boolean;
@@ -126,7 +126,7 @@ export type TreeRowProps = {
   actions: TreeRowActions;
 };
 
-type RowLabelProps = Pick<TreeRowProps, "node" | "label" | "presence">;
+type RowLabelProps = Pick<RowContentProps, "node" | "label" | "presence">;
 
 function RowLabel({ node, label, presence }: RowLabelProps): React.JSX.Element {
   const { classes } = useStyles();
@@ -149,7 +149,7 @@ function RowLabel({ node, label, presence }: RowLabelProps): React.JSX.Element {
 }
 
 type RowButtonsProps = Pick<
-  TreeRowProps,
+  RowContentProps,
   "node" | "label" | "hardLocked" | "editLocked" | "actions"
 >;
 
@@ -226,7 +226,7 @@ function RowButtons({
 }
 
 type RowBodyProps = Pick<
-  TreeRowProps,
+  RowContentProps,
   | "node"
   | "label"
   | "labelTitle"
@@ -264,7 +264,7 @@ function RowBody({
   return (
     <>
       <Box className={classes.dot} style={{ backgroundColor: color }} />
-      {pinned === true && (
+      {pinned && (
         <PushPinIcon
           className={classes.pinMark}
           titleAccess={t("pinnedMark")}
@@ -305,9 +305,15 @@ function RowBody({
   );
 }
 
+export type TreeRowProps = Omit<RowContentProps, "node"> & {
+  nodeType: SegmentationNodeRef["type"];
+  nodeId: string;
+};
+
 /** One class, instance or polygon row. All props are primitives, so unchanged rows skip renders. */
 export const TreeRow = memo(function TreeRow({
-  node,
+  nodeType,
+  nodeId,
   label,
   labelTitle,
   color,
@@ -331,6 +337,7 @@ export const TreeRow = memo(function TreeRow({
   hintId,
   actions,
 }: TreeRowProps): React.JSX.Element {
+  const node = { type: nodeType, id: nodeId };
   const { classes, cx } = useStyles();
   const { t } = useTranslation("segmentation");
   const key = `${node.type}:${node.id}`;

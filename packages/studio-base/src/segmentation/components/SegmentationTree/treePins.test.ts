@@ -5,65 +5,39 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { isPinned, noPins, orderedByPins, pinnedFirst, pinsForRecord, togglePin } from "./treePins";
-
-const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
-const item = (id: string, classId = "") => ({ id, name: id, classId });
+import { isPinned, pinnedFirst, togglePin } from "./treePins";
 
 describe("tree pins", () => {
-  it("pins the most recent on top and unpins on a second toggle", () => {
-    let pins = togglePin(noPins, "r1", "class", "B");
-    pins = togglePin(pins, "r1", "class", "C");
-    expect(pins.classIds).toEqual(["C", "B"]);
-    expect(isPinned(pins, "class", "B")).toBe(true);
-    pins = togglePin(pins, "r1", "class", "B");
-    expect(pins.classIds).toEqual(["C"]);
-    expect(isPinned(pins, "class", "B")).toBe(false);
+  const items = ["A", "B", "C", "D"].map((id) => ({ id }));
+
+  it("puts the latest pin first and restores document order on unpin", () => {
+    const pins = togglePin(new Set(["B"]), "C");
+    expect(pinnedFirst(items, pins).items.map((item) => item.id)).toEqual(["C", "B", "A", "D"]);
+    const remaining = togglePin(pins, "B");
+    expect(pinnedFirst(items, remaining).items.map((item) => item.id)).toEqual([
+      "C",
+      "A",
+      "B",
+      "D",
+    ]);
+    expect(pinnedFirst(items, togglePin(remaining, "C")).items).toBe(items);
+    expect(items.map((item) => item.id)).toEqual(["A", "B", "C", "D"]);
   });
 
-  it("keeps class and instance pins apart", () => {
-    const pins = togglePin(noPins, "r1", "instance", "A");
-    expect(isPinned(pins, "class", "A")).toBe(false);
-    expect(isPinned(pins, "instance", "A")).toBe(true);
+  it("drops missing ids and reuses the source array when no pins remain", () => {
+    const pins = pinnedFirst(items, new Set(["gone", "B"]));
+    expect(pins.ids).toEqual(new Set(["B"]));
+    expect(pins.items[0]).toBe(items[1]);
+    expect(pinnedFirst(items, new Set(["gone"])).items).toBe(items);
   });
 
-  it("orders pinned first and leaves the others in their original order", () => {
-    const list = [item("A"), item("B"), item("C"), item("D")];
-    expect(ids(pinnedFirst(list, ["C", "B"]))).toEqual(["C", "B", "A", "D"]);
-    expect(pinnedFirst(list, [])).toBe(list);
-  });
-
-  it("ignores pins of items that no longer exist", () => {
-    const list = [item("A"), item("B")];
-    expect(ids(pinnedFirst(list, ["gone", "B"]))).toEqual(["B", "A"]);
-    expect(pinnedFirst(list, ["gone"])).toBe(list);
-  });
-
-  it("drops pins when the record changes", () => {
-    const pins = togglePin(noPins, "r1", "class", "A");
-    expect(pinsForRecord(pins, "r1")).toBe(pins);
-    expect(pinsForRecord(pins, "r2").classIds).toEqual([]);
-    expect(togglePin(pins, "r2", "class", "B").classIds).toEqual(["B"]);
-  });
-
-  it("makes a pinned instance follow its class when it moves, and never mutates the document", () => {
-    const document = {
-      classes: [
-        { id: "C1", name: "C1", color: "" },
-        { id: "C2", name: "C2", color: "" },
-      ],
-      instances: [item("a", "C1"), item("b", "C1"), item("c", "C2")],
+  it("distinguishes a class, instance and polygon with the same id", () => {
+    const pins = {
+      classes: pinnedFirst([{ id: "A", name: "A", color: "" }], new Set()),
+      instances: pinnedFirst([{ id: "A", name: "A", classId: "A" }], new Set(["A"])),
     };
-    const pins = togglePin(togglePin(noPins, "r", "class", "C2"), "r", "instance", "b");
-    const ordered = orderedByPins(document, pins);
-    expect(ids(ordered.classes)).toEqual(["C2", "C1"]);
-    expect(ids(ordered.instances)).toEqual(["b", "a", "c"]);
-    // `b` moved to C2: it is still pinned, so it leads C2's list.
-    const moved = {
-      ...document,
-      instances: [item("a", "C1"), item("b", "C2"), item("c", "C2")],
-    };
-    expect(ids(orderedByPins(moved, pins).instances)).toEqual(["b", "a", "c"]);
-    expect(ids(document.classes)).toEqual(["C1", "C2"]);
+    expect(isPinned(pins, { type: "class", id: "A" })).toBe(false);
+    expect(isPinned(pins, { type: "instance", id: "A" })).toBe(true);
+    expect(isPinned(pins, { type: "polygon", id: "A" })).toBe(false);
   });
 });

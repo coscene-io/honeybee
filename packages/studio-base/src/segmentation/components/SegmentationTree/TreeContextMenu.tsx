@@ -43,7 +43,7 @@ type TreeContextMenuProps = {
   actions: TreeMenuActions;
 };
 
-/** Per-node actions: focus, rename, merge, move, draw another polygon, delete. */
+/** Per-node actions: focus, rename, merge, move, pin, draw another polygon, delete. */
 export const TreeContextMenu = memo(function TreeContextMenu({
   menu,
   availability,

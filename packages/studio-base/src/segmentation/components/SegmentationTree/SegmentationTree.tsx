@@ -232,15 +232,7 @@ export function SegmentationTree({
       <TreeContextMenu
         menu={dlg.menu}
         availability={menuAvailability}
-        pinned={
-          dlg.menu
-            ? isPinned(
-                pins,
-                dlg.menu.node.type === "class" ? "class" : "instance",
-                dlg.menu.node.id,
-              )
-            : false
-        }
+        pinned={dlg.menu != undefined && isPinned(pins, dlg.menu.node)}
         actions={menuActions}
       />
       <TreeDialogView

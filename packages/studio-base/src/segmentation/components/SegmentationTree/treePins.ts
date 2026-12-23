@@ -5,78 +5,59 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import type { SegmentationClass, SegmentationDocument, SegmentationInstance } from "../../types";
+import type { SegmentationClass, SegmentationInstance, SegmentationNodeRef } from "../../types";
 
-/**
- * Temporary pins of the tree. They only reorder what the sidebar shows: they live in memory, are
- * never saved, and belong to one record. Ids are listed most recently pinned first.
- */
-export type TreePins = {
-  recordId: string | undefined;
-  classIds: readonly string[];
-  instanceIds: readonly string[];
+export type PinnedList<T> = {
+  items: readonly T[];
+  ids: ReadonlySet<string>;
 };
 
-export const noPins: TreePins = { recordId: undefined, classIds: [], instanceIds: [] };
+export type TreePins = {
+  classes: PinnedList<SegmentationClass>;
+  instances: PinnedList<SegmentationInstance>;
+};
 
-/** The pins that apply to the record; pins made on another record are dropped. */
-export function pinsForRecord(pins: TreePins, recordId: string | undefined): TreePins {
-  return pins.recordId === recordId ? pins : { ...noPins, recordId };
+export function isPinned(pins: TreePins, node: SegmentationNodeRef): boolean {
+  return node.type === "class"
+    ? pins.classes.ids.has(node.id)
+    : node.type === "instance" && pins.instances.ids.has(node.id);
 }
 
-export function isPinned(pins: TreePins, type: "class" | "instance", id: string): boolean {
-  return (type === "class" ? pins.classIds : pins.instanceIds).includes(id);
+/** Set insertion order is pin order, oldest first. */
+export function togglePin(ids: ReadonlySet<string>, id: string): ReadonlySet<string> {
+  const next = new Set(ids);
+  if (!next.delete(id)) {
+    next.add(id);
+  }
+  return next;
 }
 
-/** Pins an unpinned node (to the top of the pinned ones) or unpins a pinned one. */
-export function togglePin(
-  pins: TreePins,
-  recordId: string | undefined,
-  type: "class" | "instance",
-  id: string,
-): TreePins {
-  const current = pinsForRecord(pins, recordId);
-  const key = type === "class" ? "classIds" : "instanceIds";
-  const ids = current[key];
-  return {
-    ...current,
-    [key]: ids.includes(id) ? ids.filter((item) => item !== id) : [id, ...ids],
-  };
-}
-
-/**
- * Pinned items first, the most recently pinned on top, then the rest in their original order.
- * Pinned ids that are no longer in the list (deleted, merged away) are ignored.
- */
+/** Show newest pins first and discard ids removed by deletion or merge. */
 export function pinnedFirst<T extends { id: string }>(
   items: readonly T[],
-  pinnedIds: readonly string[],
-): readonly T[] {
-  if (pinnedIds.length === 0) {
-    return items;
+  ids: ReadonlySet<string>,
+): PinnedList<T> {
+  if (ids.size === 0) {
+    return { items, ids };
   }
-  const byId = new Map(items.map((item) => [item.id, item]));
-  const pinned = pinnedIds.flatMap((id) => {
-    const item = byId.get(id);
-    return item ? [item] : [];
-  });
-  if (pinned.length === 0) {
-    return items;
+  const pinned = new Map<string, T>();
+  const rest: T[] = [];
+  for (const item of items) {
+    if (ids.has(item.id)) {
+      pinned.set(item.id, item);
+    } else {
+      rest.push(item);
+    }
   }
-  const pinnedSet = new Set(pinned.map((item) => item.id));
-  return [...pinned, ...items.filter((item) => !pinnedSet.has(item.id))];
-}
-
-/**
- * The classes and the instances of each class in display order. An instance keeps its pin when
- * it moves to another class; only its position in the new class changes.
- */
-export function orderedByPins(
-  document: Pick<SegmentationDocument, "classes" | "instances">,
-  pins: TreePins,
-): { classes: readonly SegmentationClass[]; instances: readonly SegmentationInstance[] } {
+  const live = pinned.size === ids.size ? ids : new Set([...ids].filter((id) => pinned.has(id)));
   return {
-    classes: pinnedFirst(document.classes, pins.classIds),
-    instances: pinnedFirst(document.instances, pins.instanceIds),
+    items:
+      live.size === 0
+        ? items
+        : [...live]
+            .reverse()
+            .map((id) => pinned.get(id)!)
+            .concat(rest),
+    ids: live,
   };
 }

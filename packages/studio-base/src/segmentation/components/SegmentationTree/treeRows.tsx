@@ -10,7 +10,7 @@ import type { TFunction } from "i18next";
 import { TreeNote } from "./PresenceStrip";
 import { TreeRow } from "./TreeRow";
 import { presenceCellsOf } from "./treeLogic";
-import { isPinned, orderedByPins } from "./treePins";
+import { isPinned } from "./treePins";
 import type { TreePins } from "./treePins";
 import type { TreeRowActions } from "./treeRowActions";
 import type { FlatTreeRow } from "./treeTypes";
@@ -69,14 +69,13 @@ type RowSpec = {
   color: string;
   detail: string;
   level: number;
-  pinned?: boolean;
   presence?: "present" | "absent";
   strip?: string;
   stripName?: string;
 };
 
 function rowElement(ctx: RowContext, spec: RowSpec): React.JSX.Element {
-  const { node } = spec;
+  const { node, ...props } = spec;
   const { checked, indeterminate } = selectionStatus(
     ctx.document,
     node,
@@ -88,8 +87,10 @@ function rowElement(ctx: RowContext, spec: RowSpec): React.JSX.Element {
   return (
     <TreeRow
       key={key}
-      {...spec}
-      pinned={node.type !== "polygon" && isPinned(ctx.pins, node.type, node.id)}
+      {...props}
+      nodeType={node.type}
+      nodeId={node.id}
+      pinned={isPinned(ctx.pins, node)}
       selected={checked}
       indeterminate={indeterminate}
       focused={ctx.focus?.id === node.id && ctx.focus.type === node.type}
@@ -375,9 +376,8 @@ function pushClassRows(
  */
 export function buildFlatRows(ctx: RowContext): FlatTreeRow[] {
   const rows: FlatTreeRow[] = [];
-  const ordered = orderedByPins(ctx.document, ctx.pins);
-  const grouped = instancesByClass(ordered.instances);
-  for (const category of ordered.classes) {
+  const grouped = instancesByClass(ctx.pins.instances.items);
+  for (const category of ctx.pins.classes.items) {
     pushClassRows(ctx, rows, category, grouped.get(category.id) ?? []);
   }
   return rows;
