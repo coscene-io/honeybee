@@ -26,6 +26,7 @@ import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/use
 
 import { cameraStepTarget } from "../cameraFrames";
 import { SegmentationError } from "../errors";
+import { videoFrameAt } from "../frameIndex";
 import {
   imageFrameIdentity,
   segmentationSourceKey,
@@ -53,7 +54,6 @@ import {
   SOURCE_FRAME_WINDOW_NS,
   createSourceFrameLoader,
   framesFromStamps,
-  readStamps,
   type SourceFrameLoader,
 } from "../sourceFrames";
 import type { SegmentationDocument } from "../types";
@@ -210,6 +210,79 @@ export function SegmentationImageEntry({
       data ? Number(toNanoSec(data.currentTime) - toNanoSec(data.startTime)) / 1e9 : Number.NaN,
     );
   });
+  const previewPrefetchWindowStart = useMessagePipeline((state) => {
+    const data = state.playerState.activeData;
+    if (data?.isPlaying !== true) {
+      return undefined;
+    }
+    const offsetSec = Number(toNanoSec(data.currentTime) - toNanoSec(data.startTime)) / 1e9;
+    const durationSec = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
+    const current = previewWindowStartSec(offsetSec);
+    if (current == undefined) {
+      return undefined;
+    }
+    const next = current + SEGMENTATION_WINDOW_SEC;
+    return offsetSec >= next - 5 && next < durationSec ? next : undefined;
+  });
+  /**
+   * The preview's frame lister for this panel's camera, bound to the host like an editor's, so the
+   * tree's frame strips know which neighbouring frames exist instead of drawing them as unknown.
+   */
+  const previewLoader = useRef<
+    | {
+        videoId: string;
+        runtime: SegmentationRuntime;
+        loader: SourceFrameLoader;
+        unbind: () => void;
+      }
+    | undefined
+  >(undefined);
+  const disposePreviewLoader = useCallback(() => {
+    const current = previewLoader.current;
+    previewLoader.current = undefined;
+    current?.unbind();
+    current?.loader.dispose();
+  }, []);
+  const previewLoaderFor = useCallback(
+    (
+      runtime: SegmentationRuntime,
+      videoId: string,
+      imageTopic: string,
+      startNs: bigint,
+      endNs: bigint,
+    ): SourceFrameLoader | undefined => {
+      const current = previewLoader.current;
+      if (current?.videoId === videoId && current.runtime === runtime) {
+        return current.loader;
+      }
+      disposePreviewLoader();
+      const subscribeMessageRange = getPipeline().subscribeMessageRange;
+      if (subscribeMessageRange == undefined) {
+        return undefined;
+      }
+      const loader = createSourceFrameLoader({
+        subscribeMessageRange,
+        topic: imageTopic,
+        videoId,
+        startNs,
+        endNs,
+        register: (frames) => {
+          if (previewLoader.current?.loader === loader && !host.session.getState().open) {
+            runtime.registerSource({ videos: [], frames });
+          }
+        },
+      });
+      previewLoader.current = {
+        videoId,
+        runtime,
+        loader,
+        unbind: host.sourceFrames.register(loader),
+      };
+      return loader;
+    },
+    [disposePreviewLoader, getPipeline, host],
+  );
+  const previewPrefetchControllers = useRef(new Map<string, AbortController>());
   const cachedBlocks = useMessagePipeline(
     (state) => state.playerState.progress.messageCache?.blocks.length ?? 0,
   );
@@ -395,9 +468,24 @@ export function SegmentationImageEntry({
     }
     const epoch = ++previewGeneration.current;
     const gate = { stop: false };
+    // Cancels this window's frame listing once the panel moves on (another window, record or
+    // topic, an opened editor or unmount), unless another reader still waits for it.
     const listing = new AbortController();
     const superseded = () =>
       gate.stop || epoch !== previewGeneration.current || host.session.getState().open;
+    host.session.getState().previewRuntime?.store.getState().setPlaybackWindow(previewWindowStart);
+    // A next-window prefetch is reused when playback moves on into it; one for a window this
+    // position neither shows nor approaches is dropped.
+    for (const [listedKey, prefetch] of previewPrefetchControllers.current) {
+      const prefetchStart = Number(listedKey.slice(listedKey.lastIndexOf("\u0000") + 1));
+      if (
+        prefetchStart !== previewWindowStart &&
+        prefetchStart !== previewWindowStart + SEGMENTATION_WINDOW_SEC
+      ) {
+        prefetch.abort();
+        previewPrefetchControllers.current.delete(listedKey);
+      }
+    }
     void (async () => {
       try {
         const stableRecordId = segmentationSourceKey({
@@ -430,6 +518,7 @@ export function SegmentationImageEntry({
         if (!created) {
           runtime.registerSource(document);
         }
+        runtime.store.getState().setPlaybackWindow(previewWindowStart);
         const { startSec, endSec } = segmentationWindow(previewWindowStart, durationSec);
         const mayHaveAnnotations = await runtime.service.previewWindowMayHaveAnnotations?.(
           videoId,
@@ -472,28 +561,17 @@ export function SegmentationImageEntry({
         }
         // The message cache rarely holds compressed video, so list this window's frames from the
         // source (message times only), as an annotation session does. Without them, a camera whose
-        // window was never opened in a session has no frame identity, and so no masks.
-        const subscribeMessageRange = pipeline.subscribeMessageRange;
-        if (subscribeMessageRange != undefined) {
-          const endNs = toNanoSec(data.endTime);
+        // window was never opened in a session has no frame identity, and so no masks. The loader
+        // registers the listed frames and tells the tree's strips which windows are read.
+        const loader = previewLoaderFor(runtime, videoId, topic, startNs, toNanoSec(data.endTime));
+        if (loader) {
           const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
-          const toNs = fromNs + SOURCE_FRAME_WINDOW_NS - 1n;
           try {
-            const listed = await readStamps(
-              subscribeMessageRange,
-              topic,
-              fromNanoSec(fromNs),
-              fromNanoSec(toNs < endNs ? toNs : endNs),
-              listing.signal,
-            );
-            for (const item of listed) {
-              const key = imageFrameIdentity(item);
-              if (!stamps.has(key)) {
-                stamps.set(key, item);
-              }
-            }
+            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+              signal: listing.signal,
+            });
           } catch {
-            // Cancelled or unsupported: the cached and displayed frames still register.
+            // Cancelled, unsupported or failed: the cached and displayed frames still register.
           }
           if (superseded()) {
             return;
@@ -530,6 +608,7 @@ export function SegmentationImageEntry({
       listing.abort();
     };
   }, [
+    previewLoaderFor,
     host,
     t,
     annotatable,
@@ -548,6 +627,107 @@ export function SegmentationImageEntry({
     userKey,
     createSourceRuntime,
     backendKey,
+  ]);
+
+  // Abort any in-flight preview prefetches when switching records/topics, entering edit mode, or unmounting.
+  // The preview's frame lister goes too: an editor binds its own.
+  useEffect(
+    () => () => {
+      for (const controller of previewPrefetchControllers.current.values()) {
+        controller.abort();
+      }
+      previewPrefetchControllers.current.clear();
+      disposePreviewLoader();
+    },
+    [bindingKey, sessionOpen, disposePreviewLoader],
+  );
+
+  // Prefetch the next 10s preview window before playback crosses its boundary so masks do not
+  // disappear for several frames while stamps and ListFrames load. Keep an in-flight prefetch
+  // running even after the playhead crosses into that window (only abort on session open/unmount).
+  useEffect(() => {
+    if (
+      !annotatable ||
+      topic == undefined ||
+      sessionOpen ||
+      previewPrefetchWindowStart == undefined
+    ) {
+      return;
+    }
+    const pipeline = getPipeline();
+    const data = pipeline.playerState.activeData;
+    const runtime = host.session.getState().previewRuntime;
+    if (!data || !runtime) {
+      return;
+    }
+    const stableRecordId = segmentationSourceKey({
+      dataAssetName,
+      filename: pipeline.playerState.name,
+      urlState: pipeline.playerState.urlState,
+      playerId: pipeline.playerState.playerId,
+    });
+    const videoId = JSON.stringify([stableRecordId, mediaIdentity, topic])!;
+    const listedKey = `${videoId}\u0000${previewPrefetchWindowStart}`;
+    if (previewPrefetchControllers.current.has(listedKey)) {
+      return;
+    }
+    const listing = new AbortController();
+    const isAborted = () => listing.signal.aborted || host.session.getState().open;
+    previewPrefetchControllers.current.set(listedKey, listing);
+    void (async () => {
+      try {
+        const startNs = toNanoSec(data.startTime);
+        const endNs = toNanoSec(data.endTime);
+        const durationSec = Number(endNs - startNs) / 1e9;
+        const { startSec, endSec } = segmentationWindow(previewPrefetchWindowStart, durationSec);
+        const mayHaveAnnotations = await runtime.service.previewWindowMayHaveAnnotations?.(
+          videoId,
+          startSec,
+          endSec,
+        );
+        if (isAborted() || mayHaveAnnotations === false) {
+          return;
+        }
+        const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
+        if (loader) {
+          const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
+          await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+            signal: listing.signal,
+          });
+        }
+        if (isAborted()) {
+          return;
+        }
+        const state = runtime.store.getState();
+        const frames = state.document?.frames.filter((item) => item.videoId === videoId) ?? [];
+        if (
+          previewWindowNeedsLoad(
+            frames,
+            (frame) => state.isFrameReady(frame.id),
+            previewPrefetchWindowStart,
+            durationSec,
+          )
+        ) {
+          await state.prefetchFrameWindow(videoId, startSec, endSec);
+        }
+      } catch {
+        // Best-effort prefetch; the window effect will retry on boundary crossing.
+      } finally {
+        if (previewPrefetchControllers.current.get(listedKey) === listing) {
+          previewPrefetchControllers.current.delete(listedKey);
+        }
+      }
+    })();
+  }, [
+    previewLoaderFor,
+    annotatable,
+    dataAssetName,
+    getPipeline,
+    host,
+    mediaIdentity,
+    previewPrefetchWindowStart,
+    sessionOpen,
+    topic,
   ]);
 
   const close = useCallback(() => {
@@ -651,79 +831,126 @@ export function SegmentationImageEntry({
       return;
     }
     const state = binding.runtime.store.getState();
-    let frame = state.document?.frames.find(
-      (item) => item.id === `${binding.videoId}:${imageFrameIdentity(image)}`,
-    );
+    const imageReceiveNs = toNanoSec(image.receiveTime);
+    const currentTimeNs = toNanoSec(data.currentTime);
+    let frame = state.document
+      ? videoFrameAt(state.document, binding.videoId, imageReceiveNs.toString())
+      : undefined;
     // Message timestamps, not the player clock, identify image frames.
-    const messages = data.messages.filter(
-      (message) =>
-        message.topic === image.topic &&
-        toNanoSec(message.receiveTime) <= toNanoSec(data.currentTime),
-    );
-    const latest = messages[messages.length - 1];
+    let latestReceiveNs: bigint | undefined;
+    for (let i = data.messages.length - 1; i >= 0; i--) {
+      const message = data.messages[i]!;
+      if (message.topic === image.topic) {
+        const ns = toNanoSec(message.receiveTime);
+        if (ns <= currentTimeNs) {
+          latestReceiveNs = ns;
+          break;
+        }
+      }
+    }
     const matchesClock =
-      toNanoSec(image.receiveTime) <= toNanoSec(data.currentTime) &&
-      (!latest || toNanoSec(latest.receiveTime) === toNanoSec(image.receiveTime));
-    // Zoom and pan render the same decoded image again. Rebuild the source table only when the
-    // image or a frame source (player cache, tick messages, the panel's decoder cache) changed.
-    const blocks = getPipeline().playerState.progress.messageCache?.blocks;
-    const canvasFrames = bridge.sources()?.cachedFrames() ?? [];
-    const sources = {
-      image: image.decodedIdentity,
-      bindingKey: binding.key,
-      runtime: binding.runtime,
-      blocks,
-      blockMessages:
-        blocks?.reduce((count, block) => count + (block?.messagesByTopic[topic]?.length ?? 0), 0) ??
-        0,
-      messages: data.messages,
-      canvasFrames: canvasFrames.length,
-    };
-    const previousSources = registeredImage.current;
-    const registered =
-      frame != undefined &&
-      previousSources != undefined &&
-      (Object.keys(sources) as (keyof typeof sources)[]).every(
-        (key) => previousSources[key] === sources[key],
-      );
-    if (matchesClock && state.document && !registered) {
-      const video = state.document.videos.find((item) => item.id === binding.videoId);
-      if (video) {
-        const stamps = receivedFrameStamps(
-          [
-            ...(blocks?.flatMap((block) => block?.messagesByTopic[topic] ?? []) ?? []),
-            ...data.messages,
-            ...canvasFrames,
-          ],
-          topic,
-        );
-        stamps.set(imageFrameIdentity(image), image);
-        const durationSec = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
-        binding.runtime.registerSource({
-          // A camera that had not decoded a frame at entry learns its source size here.
-          videos: [
-            image.imageWidth != undefined && image.imageHeight != undefined
-              ? { ...video, durationSec, width: image.imageWidth, height: image.imageHeight }
-              : { ...video, durationSec },
-          ],
-          frames: framesFromStamps(binding.videoId, toNanoSec(data.startTime), stamps.values()),
-        });
-        frame = binding.runtime.store
-          .getState()
-          .document?.frames.find(
-            (item) => item.id === `${binding.videoId}:${imageFrameIdentity(image)}`,
+      imageReceiveNs <= currentTimeNs &&
+      (latestReceiveNs == undefined || latestReceiveNs === imageReceiveNs);
+    const video = state.document?.videos.find((item) => item.id === binding.videoId);
+    const durationSecNow = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
+    const videoMetadataNeedsUpdate =
+      video != undefined &&
+      (durationSecNow > video.durationSec ||
+        (image.imageWidth != undefined &&
+          image.imageHeight != undefined &&
+          (video.width !== image.imageWidth || video.height !== image.imageHeight)));
+    // During playback, SourceFrameLoader already registers window frames in bulk; scanning every
+    // message cache block and canvas frame on each 30fps tick burns CPU for frames already listed.
+    if (matchesClock && state.document && video) {
+      if (data.isPlaying) {
+        if (!frame || videoMetadataNeedsUpdate) {
+          binding.runtime.registerSource({
+            videos: [
+              image.imageWidth != undefined && image.imageHeight != undefined
+                ? {
+                    ...video,
+                    durationSec: durationSecNow,
+                    width: image.imageWidth,
+                    height: image.imageHeight,
+                  }
+                : { ...video, durationSec: durationSecNow },
+            ],
+            frames: frame
+              ? []
+              : framesFromStamps(binding.videoId, toNanoSec(data.startTime), [image]),
+          });
+          const updatedDoc = binding.runtime.store.getState().document;
+          frame = updatedDoc
+            ? videoFrameAt(updatedDoc, binding.videoId, imageReceiveNs.toString())
+            : undefined;
+        }
+      } else {
+        // Zoom and pan render the same decoded image again. Rebuild the source table only when the
+        // image or a frame source (player cache, tick messages, the panel's decoder cache) changed.
+        const blocks = getPipeline().playerState.progress.messageCache?.blocks;
+        const canvasFrames = bridge.sources()?.cachedFrames() ?? [];
+        const sources = {
+          image: image.decodedIdentity,
+          bindingKey: binding.key,
+          runtime: binding.runtime,
+          blocks,
+          blockMessages:
+            blocks?.reduce(
+              (count, block) => count + (block?.messagesByTopic[topic]?.length ?? 0),
+              0,
+            ) ?? 0,
+          messages: data.messages,
+          canvasFrames: canvasFrames.length,
+        };
+        const previousSources = registeredImage.current;
+        const registered =
+          frame != undefined &&
+          !videoMetadataNeedsUpdate &&
+          previousSources != undefined &&
+          (Object.keys(sources) as (keyof typeof sources)[]).every(
+            (key) => previousSources[key] === sources[key],
           );
-        registeredImage.current = frame ? sources : undefined;
+        if (!registered) {
+          const stamps = receivedFrameStamps(
+            [
+              ...(blocks?.flatMap((block) => block?.messagesByTopic[topic] ?? []) ?? []),
+              ...data.messages,
+              ...canvasFrames,
+            ],
+            topic,
+          );
+          stamps.set(imageFrameIdentity(image), image);
+          binding.runtime.registerSource({
+            // A camera that had not decoded a frame at entry learns its source size here.
+            videos: [
+              image.imageWidth != undefined && image.imageHeight != undefined
+                ? {
+                    ...video,
+                    durationSec: durationSecNow,
+                    width: image.imageWidth,
+                    height: image.imageHeight,
+                  }
+                : { ...video, durationSec: durationSecNow },
+            ],
+            frames: framesFromStamps(binding.videoId, toNanoSec(data.startTime), stamps.values()),
+          });
+          const updatedDoc = binding.runtime.store.getState().document;
+          frame = updatedDoc
+            ? videoFrameAt(updatedDoc, binding.videoId, imageReceiveNs.toString())
+            : undefined;
+          registeredImage.current = frame ? sources : undefined;
+        }
       }
     }
     if (focused && binding.frames) {
       // Keep the windows around the clock listed, so stepping across a window edge has a target.
-      const clockNs = toNanoSec(data.currentTime);
-      void binding.frames
-        .ensureRange(clockNs - SOURCE_FRAME_WINDOW_NS, clockNs + SOURCE_FRAME_WINDOW_NS)
-        .catch(() => {
+      const fromNs = currentTimeNs - SOURCE_FRAME_WINDOW_NS;
+      const toNs = currentTimeNs + SOURCE_FRAME_WINDOW_NS;
+      if (!binding.frames.isLoaded(fromNs, toNs)) {
+        void binding.frames.ensureRange(fromNs, toNs).catch(() => {
           // A failed window is retried on the next clock change; frames seen on screen still register.
         });
+      }
     }
     if (!frame || !matchesClock) {
       // Uncertain identity never leaves a writable overlay on the advancing native image.
@@ -738,11 +965,32 @@ export function SegmentationImageEntry({
       frame.timestampSec;
     const windowStart = segmentationWindow(frame.timestampSec, durationSec).startSec;
     const nextWindowStart = windowStart + SEGMENTATION_WINDOW_SEC;
-    const prefetch = (offsetSec: number) => {
-      if (offsetSec < durationSec) {
-        const { startSec, endSec } = segmentationWindow(offsetSec, durationSec);
-        void state.prefetchFrameWindow(frame.videoId, startSec, endSec);
+    state.setPlaybackWindow(windowStart);
+    const prefetch = (offsetSec: number, { skipEmpty = false }: { skipEmpty?: boolean } = {}) => {
+      if (offsetSec >= durationSec) {
+        return;
       }
+      const { startSec, endSec } = segmentationWindow(offsetSec, durationSec);
+      const maybeHas = skipEmpty
+        ? binding.runtime.service.previewWindowMayHaveAnnotations?.(frame.videoId, startSec, endSec)
+        : undefined;
+      if (maybeHas) {
+        void maybeHas
+          .then((mayHave) => {
+            if (mayHave && active.current?.runtime === binding.runtime) {
+              void binding.runtime.store
+                .getState()
+                .prefetchFrameWindow(frame.videoId, startSec, endSec);
+            }
+          })
+          .catch(() => {
+            void binding.runtime.store
+              .getState()
+              .prefetchFrameWindow(frame.videoId, startSec, endSec);
+          });
+        return;
+      }
+      void state.prefetchFrameWindow(frame.videoId, startSec, endSec);
     };
     // Playing stays on the live decoder. Loading a window here aborts the picture on every frame.
     if (!data.isPlaying && !propagationLocksContext(state.propagation.status)) {
@@ -757,21 +1005,24 @@ export function SegmentationImageEntry({
     } else if (data.isPlaying && !propagationLocksContext(state.propagation.status)) {
       // Masks show during playback too: read windows in the background, never touching the picture.
       if (!state.isFrameReady(frame.id)) {
-        prefetch(windowStart);
+        prefetch(windowStart, { skipEmpty: true });
       }
-      if (frame.timestampSec >= nextWindowStart - 3) {
+      if (frame.timestampSec >= nextWindowStart - 4) {
         // List the next window's frames first, so its read covers every one of them.
         const nextNs = toNanoSec(data.startTime) + BigInt(Math.round(nextWindowStart * 1e9));
-        void (
-          binding.frames?.ensureRange(nextNs, nextNs + SOURCE_FRAME_WINDOW_NS - 1n) ??
-          Promise.resolve()
-        )
-          .then(() => {
-            prefetch(nextWindowStart);
-          })
-          .catch(() => {
-            prefetch(nextWindowStart);
-          });
+        const nextEndNs = nextNs + SOURCE_FRAME_WINDOW_NS - 1n;
+        if (binding.frames == undefined || binding.frames.isLoaded(nextNs, nextEndNs)) {
+          prefetch(nextWindowStart, { skipEmpty: true });
+        } else {
+          void binding.frames
+            .ensureRange(nextNs, nextEndNs)
+            .then(() => {
+              prefetch(nextWindowStart, { skipEmpty: true });
+            })
+            .catch(() => {
+              prefetch(nextWindowStart, { skipEmpty: true });
+            });
+        }
       }
     }
     const currentMatches = binding.runtime.store.getState().currentFrameId === frame.id;

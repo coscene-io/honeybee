@@ -19,7 +19,8 @@ import {
   type AnnotationJump,
   type RecordTimeline,
 } from "../annotationCoverage";
-import { useSegmentationSession } from "../segmentationHostContext";
+import { pauseForAnnotationSeek } from "../propagationAutoplay";
+import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 import { frameIndexOf } from "../segmentationTreeIndex";
 import type { SegmentationDocument } from "../types";
 
@@ -85,6 +86,7 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
 }): React.JSX.Element | ReactNull {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const { session } = useSegmentationHost();
   const seek = useSegmentationSession((session) => session.seek);
   const playback = useSegmentationSession((session) => session.playback);
   const coverage = useMemo(
@@ -107,8 +109,9 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
       clockNs,
       current ? BigInt(current.logTimeNs) : undefined,
     );
-    if (target != undefined) {
-      seek?.(target);
+    if (target != undefined && seek) {
+      pauseForAnnotationSeek(session);
+      seek(target);
     }
   };
   return (
@@ -138,8 +141,9 @@ export const AnnotationCoverageRow = memo(function AnnotationCoverageRow({
             timeline.startNs,
             fraction * durationSec,
           );
-          if (target != undefined) {
-            seek?.(target);
+          if (target != undefined && seek) {
+            pauseForAnnotationSeek(session);
+            seek(target);
           }
         }}
       >

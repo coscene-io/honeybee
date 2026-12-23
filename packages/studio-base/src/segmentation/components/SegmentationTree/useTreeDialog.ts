@@ -9,7 +9,7 @@ import { useRef, useState } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 
 import type { TreeEnv } from "./treeState";
-import type { TreeContext, TreeDialog, TreeMenu } from "./treeTypes";
+import type { DeleteScope, TreeContext, TreeDialog, TreeMenu } from "./treeTypes";
 import { segmentationErrorText } from "../../errors";
 import type { SegmentationDocument, SegmentationNodeRef } from "../../types";
 
@@ -22,8 +22,8 @@ export type TreeDialogState = {
   setName: Dispatch<SetStateAction<string>>;
   target: string;
   setTarget: Dispatch<SetStateAction<string>>;
-  scope: "frame" | "all";
-  setScope: Dispatch<SetStateAction<"frame" | "all">>;
+  scope: DeleteScope;
+  setScope: Dispatch<SetStateAction<DeleteScope>>;
   dialogDragSource: RefObject<SegmentationNodeRef | undefined>;
   dialogContext: RefObject<TreeContext | undefined>;
   open: (next: TreeDialog, dragged?: SegmentationNodeRef) => void;
@@ -38,7 +38,7 @@ export function useTreeDialog(
   const [dialog, setDialog] = useState<TreeDialog>();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
-  const [scope, setScope] = useState<"frame" | "all">("frame");
+  const [scope, setScope] = useState<DeleteScope>("frame");
   const dialogDragSource = useRef<SegmentationNodeRef | undefined>(undefined);
   const dialogContext = useRef<TreeContext | undefined>(undefined);
 

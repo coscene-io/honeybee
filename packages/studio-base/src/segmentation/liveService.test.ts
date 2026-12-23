@@ -33,7 +33,7 @@ import { createSegmentationServiceForClient, createLiveSegmentationService } fro
 import { encodeCounts } from "./maskCodec";
 import { maskObservation, maskOf, polygonsOf } from "./maskGeometry";
 import { createSegmentationRuntime } from "./runtime";
-import { applySegmentationPatches, frameInstanceKey } from "./service";
+import { applySegmentationPatches, frameInstanceKey, mergeSourceMetadata } from "./service";
 import { createSegmentationStore } from "./store";
 import type { PropagationResult, SegmentationDocument, StagedOperation } from "./types";
 
@@ -2456,7 +2456,7 @@ describe("live annotation service edge cases", () => {
     runtime.dispose();
   });
 
-  it("reads only frames registered after their window, and keeps what it already loaded", async () => {
+  it("reads only frames registered after their win, and keeps what it already loaded", async () => {
     const full = sourceDocument();
     // The camera has listed its first two frames; the others register as they decode.
     const { server, service } = setup({ ...full, frames: full.frames.slice(0, 2) });
@@ -2654,5 +2654,159 @@ describe("live annotation service edge cases", () => {
     } finally {
       globals.forEach((name, index) => Reflect.set(globalThis, name, saved[index]));
     }
+  });
+});
+
+describe("registering windows into a long recording", () => {
+  const CAMERAS = 3;
+  const INSTANCE = `${R}/instances/${OTHER_ID}`;
+  const videos = Array.from({ length: CAMERAS }, (_, camera) => ({
+    id: `cam${camera}`,
+    recordId: "source-key",
+    name: `/cam/${camera}`,
+    topic: camera === 0 ? TOPIC : `/cam/${camera}`,
+    width: 640,
+    height: 480,
+    durationSec: 700,
+    fps: 30,
+    sizeBytes: 0,
+    mediaUrl: "",
+  }));
+  const frameOf = (camera: number, at: number) => {
+    const ns = START_NS + (BigInt(at) * 1_000_000_000n) / 30n + BigInt(camera) * 1000n;
+    return {
+      id: `cam${camera}:${ns}`,
+      videoId: `cam${camera}`,
+      index: at,
+      timestampSec: Number(ns - START_NS) / 1e9,
+      logTimeNs: ns.toString(),
+      imageUrl: "",
+    };
+  };
+  const windowOf = (camera: number, win: number) =>
+    Array.from({ length: 300 }, (_, k) => frameOf(camera, win * 300 + k));
+  async function liveRuntime(frames: SegmentationDocument["frames"]) {
+    const doc: SegmentationDocument = { ...sourceDocument(), videos, frames };
+    const { server, service } = setup(doc);
+    server.classes.set(`${R}/classes/${CLASS_ID}`, {
+      name: `${R}/classes/${CLASS_ID}`,
+      displayName: "class",
+      color: "#ffffff",
+    });
+    server.instances.set(INSTANCE, {
+      name: INSTANCE,
+      class: `${R}/classes/${CLASS_ID}`,
+      displayName: "instance",
+    });
+    for (const camera of videos) {
+      // Presence over the first five minutes, and a short run later on.
+      server.rawRanges.push(
+        {
+          instance: INSTANCE,
+          topic: camera.topic,
+          startTime: frameTimeOf(START_NS),
+          endTime: frameTimeOf(START_NS + 300_000_000_000n),
+        },
+        {
+          instance: INSTANCE,
+          topic: camera.topic,
+          startTime: frameTimeOf(START_NS + 400_000_000_000n),
+          endTime: frameTimeOf(START_NS + 410_000_000_000n),
+        },
+      );
+    }
+    const runtime = createSegmentationRuntime(service, doc);
+    await runtime.initialize();
+    return runtime;
+  }
+  const settle = async () => {
+    // Timeline presence of a burst of registrations is published together.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  };
+
+  it("ends with the frames and summaries a whole-table merge gives, keeping edits and selection", async () => {
+    const order: Array<[number, number]> = [];
+    for (let win = 0; win < 14; win++) {
+      for (let camera = 0; camera < CAMERAS; camera++) {
+        order.push([camera, win]);
+      }
+    }
+    // A seek back fills an earlier window last.
+    order.push([1, 40], [0, 41], [2, 39]);
+    const all = order.flatMap(([camera, win]) => windowOf(camera, win));
+    const runtime = await liveRuntime([frameOf(0, 0)]);
+    const store = runtime.store;
+    const current = store.getState().currentFrameId;
+    store.getState().addClass("staged before playback");
+    const staged = store.getState().stagedOperations;
+    for (const [camera, win] of order) {
+      runtime.registerSource({ videos: [], frames: windowOf(camera, win) });
+    }
+    await settle();
+    const doc = store.getState().document!;
+    // The whole-table merge of the same frames.
+    const merged = mergeSourceMetadata(
+      { ...sourceDocument(), videos, frames: [frameOf(0, 0)] },
+      { videos: [], frames: all },
+    );
+    expect(doc.frames).toEqual(merged.frames);
+    // The adapter's whole-table rebuild, without naming what was added, gives the same summaries.
+    const summaries = doc.annotationSummaries;
+    runtime.service.updateSourceMetadata!({ videos: doc.videos, frames: [...doc.frames] });
+    runtime.registerSource({ videos: [], frames: [frameOf(2, 20_000)] });
+    await settle();
+    const rebuilt = store.getState().document!.annotationSummaries;
+    const newest = frameInstanceKey(frameOf(2, 20_000).id, OTHER_ID);
+    expect(Object.keys(summaries).length).toBeGreaterThan(12_000);
+    expect({ ...rebuilt, [newest]: undefined }).toEqual({ ...summaries, [newest]: undefined });
+    // Past five minutes, only the later run (400–410 s) has presence.
+    expect(summaries[frameInstanceKey(frameOf(0, 41 * 300 + 10).id, OTHER_ID)]).toBeUndefined();
+    expect(summaries[frameInstanceKey(frameOf(1, 40 * 300 + 10).id, OTHER_ID)]).toBeDefined();
+    expect(summaries[frameInstanceKey(frameOf(1, 13 * 300 + 10).id, OTHER_ID)]).toEqual({
+      polygonCount: 0,
+      pointCount: 0,
+      fromTimeline: true,
+    });
+    expect(store.getState().currentFrameId).toBe(current);
+    expect(store.getState().stagedOperations).toBe(staged);
+    runtime.dispose();
+  });
+
+  it("costs one win, not the recording, to register a window after ten minutes", async () => {
+    const runtime = await liveRuntime([frameOf(0, 0)]);
+    for (let win = 0; win < 60; win++) {
+      for (let camera = 0; camera < CAMERAS; camera++) {
+        runtime.registerSource({ videos: [], frames: windowOf(camera, win) });
+      }
+    }
+    await settle();
+    expect(runtime.store.getState().document!.frames).toHaveLength(54_000);
+    const compare = jest.spyOn(String.prototype, "localeCompare");
+    let sorted = 0;
+    const realSort = Array.prototype.sort;
+    // eslint-disable-next-line no-extend-native
+    Array.prototype.sort = function (
+      this: unknown[],
+      compareFn?: (a: unknown, b: unknown) => number,
+    ) {
+      sorted += this.length;
+      return realSort.call(this, compareFn);
+    };
+    try {
+      for (let camera = 0; camera < CAMERAS; camera++) {
+        runtime.registerSource({ videos: [], frames: windowOf(camera, 60) });
+      }
+      await settle();
+    } finally {
+      // eslint-disable-next-line no-extend-native
+      Array.prototype.sort = realSort;
+      compare.mockRestore();
+    }
+    const doc = runtime.store.getState().document!;
+    expect(doc.frames).toHaveLength(54_900);
+    // Each window's 300 frames, sorted a few times; the whole table would be 54,900 per sort.
+    expect(sorted).toBeLessThan(10_000);
+    expect(compare.mock.calls.length).toBeLessThan(20_000);
+    runtime.dispose();
   });
 });

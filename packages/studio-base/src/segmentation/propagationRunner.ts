@@ -367,10 +367,15 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
         // What arrived before the failure stays staged, under the failure notice.
         publish();
         if (!isDisposed() && propagationController === controller && !controller.signal.aborted) {
-          const failure = segmentationText("errorPropagationRequestFailed", {
-            requestId: context.requestId,
-            error: segmentationErrorText(error),
-          });
+          const failure = segmentationText(
+            get().propagation.processedFrames > 0
+              ? "errorPropagationRequestFailed"
+              : "errorPropagationNoFrames",
+            {
+              requestId: context.requestId,
+              error: segmentationErrorText(error),
+            },
+          );
           set({
             propagation: {
               ...get().propagation,

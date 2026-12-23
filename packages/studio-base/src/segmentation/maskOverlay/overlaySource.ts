@@ -18,7 +18,7 @@ import {
   type SegmentationMaskStyle,
 } from "../imageSource";
 import { clearMaskGeometryCaches, maskOf } from "../maskGeometry";
-import { OVERLAY_COLORS } from "../overlayColors";
+import { OVERLAY_COLORS, instanceStyles } from "../overlayColors";
 import type { SegmentationRuntime, SegmentationSession } from "../runtime";
 import { tableKeysChangedSince, frameInstanceKey } from "../service";
 import type {
@@ -199,13 +199,13 @@ export function createMaskOverlaySource({
     return true;
   }
 
-  /** The shared frame index; geometry cached for an older index is dropped with it. */
+  /**
+   * The shared frame index. Geometry is keyed by topic and log time and checked against the frame
+   * and its observations, so it stays valid when frames are registered: playback registers a
+   * window at a time, and rebuilding every cached frame then stalls the picture.
+   */
   function index(doc: SegmentationDocument): Map<string, TopicFrames> {
-    const next = topicFrameIndex(doc);
-    if (next !== topics) {
-      topics = next;
-      geometries.clear();
-    }
+    topics = topicFrameIndex(doc);
     return topics;
   }
 
@@ -280,6 +280,10 @@ export function createMaskOverlaySource({
         ? previous
         : { id: nextId++, topic, logTimeNs: frame.logTimeNs, width, height, instanceIds, counts };
     }
+    geometries.delete(cacheKey);
+    if (geometries.size >= LAST_GEOMETRY_LIMIT) {
+      geometries.delete(geometries.keys().next().value!);
+    }
     geometries.set(cacheKey, {
       doc,
       frameId: frame.id,
@@ -288,8 +292,8 @@ export function createMaskOverlaySource({
       observations,
       geometry,
     });
-    lastGeometry.delete(cacheKey);
     if (geometry) {
+      lastGeometry.delete(cacheKey);
       lastGeometry.set(cacheKey, geometry);
       if (lastGeometry.size > LAST_GEOMETRY_LIMIT) {
         lastGeometry.delete(lastGeometry.keys().next().value!);
@@ -298,12 +302,6 @@ export function createMaskOverlaySource({
     return geometry;
   }
 
-  /** Lookup tables per document arrays; rebuilt only when the arrays change. */
-  const classTables = new WeakMap<object, Map<string, SegmentationDocument["classes"][number]>>();
-  const instanceTables = new WeakMap<
-    object,
-    Map<string, SegmentationDocument["instances"][number]>
-  >();
   /**
    * Last style per geometry and the inputs it was computed from. Every Image panel asks for its
    * frame's style on every render frame; without this each call rebuilt two Maps and four arrays.
@@ -349,25 +347,13 @@ export function createMaskOverlaySource({
     { editing, controls }: { editing: boolean; controls: MaskOverlayDisplay },
   ): SegmentationMaskStyle {
     const hiddenAll = editing && (store.viewMode === "original" || controls.peekOriginal);
-    let classes = classTables.get(doc.classes);
-    if (!classes) {
-      classes = new Map(doc.classes.map((item) => [item.id, item]));
-      classTables.set(doc.classes, classes);
-    }
-    let instances = instanceTables.get(doc.instances);
-    if (!instances) {
-      instances = new Map(doc.instances.map((item) => [item.id, item]));
-      instanceTables.set(doc.instances, instances);
-    }
-    const instanceTable = instances;
+    const instanceTable = instanceStyles(doc);
     const matches = (ref: { type: string; id: string } | undefined, instanceId: string) =>
       ref != undefined &&
       ((ref.type === "instance" && ref.id === instanceId) ||
         (ref.type === "class" && instanceTable.get(instanceId)?.classId === ref.id));
     return {
-      colors: geometry.instanceIds.map((id) =>
-        hexColor(classes.get(instanceTable.get(id)?.classId ?? "")?.color),
-      ),
+      colors: geometry.instanceIds.map((id) => hexColor(instanceTable.get(id)?.color)),
       visible: geometry.instanceIds.map(
         (id) => !hiddenAll && (!editing || store.viewMode === "all" || matches(store.focus, id)),
       ),

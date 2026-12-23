@@ -16,6 +16,7 @@ import { hasAnnotationCoverage, type RecordTimeline } from "../../annotationCove
 import { segmentationCameraLabel } from "../../cameraLabels";
 import { nodeWithinFocus, selectionStatus } from "../../editorTree";
 import { polygonsOf, summaryHasGeometry } from "../../maskGeometry";
+import { instanceStyles } from "../../overlayColors";
 import type { FrameIndex } from "../../segmentationTreeIndex";
 import { instancesByClass } from "../../segmentationTreeIndex";
 import { frameInstanceKey } from "../../service";
@@ -38,6 +39,8 @@ export type RowContext = {
   index: FrameIndex;
   t: TFunction<"segmentation">;
   treeFrameIds: string[];
+  /** Camera (video) ids in display order; coverage rows follow it. */
+  cameraOrder: readonly string[];
   overview: boolean;
   collapsed: string[];
   currentFrameId: string | undefined;
@@ -104,18 +107,14 @@ function hasGeometryOf(document: SegmentationDocument) {
 }
 
 /** The instance's geometry summary and the presence-around-this-frame strip (single video). */
-function instanceSpec(
-  ctx: RowContext,
-  category: SegmentationClass,
-  instance: SegmentationInstance,
-): RowSpec {
+function instanceSpec(ctx: RowContext, color: string, instance: SegmentationInstance): RowSpec {
   const { document, index, t, treeFrameIds, currentFrameId } = ctx;
   const hasGeometry = hasGeometryOf(document);
   const isPresent = treeFrameIds.some((id) => hasGeometry(id, instance.id));
   const base = {
     node: { type: "instance", id: instance.id } as const,
     label: `${isPresent ? "●" : "○"} ${instance.name || instance.id}`,
-    color: category.color,
+    color,
     level: 2,
     presence: isPresent ? ("present" as const) : ("absent" as const),
   };
@@ -167,7 +166,7 @@ function instanceSpec(
 function pushFrameRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
-  category: SegmentationClass,
+  color: string,
   instance: SegmentationInstance,
   owner: { classRow: number; instanceRow: number },
 ): void {
@@ -196,15 +195,18 @@ function pushFrameRows(
                 ? t("cameraPolygonLabel", { camera, positionNumber: position + 1 })
                 : t("polygonLabel", { positionNumber: position + 1 }),
             labelTitle: treeFrameIds.length > 1 ? topic : undefined,
-            color: category.color,
+            color,
             detail: t("vertexCount", { pointsCount: polygon.points.length }),
             level: 3,
           }),
       });
     });
     if (ctx.overview && cameraStripVisible(document, instance.id, id, ctx.sourceFrames)) {
+      const videoId = index.frameById.get(id)?.videoId ?? id;
       rows.push({
-        key: `strip:${instance.id}:${id}`,
+        // Keyed by camera (videoId), not frameId, so playback updates the strip in place instead
+        // of unmounting/remounting 41 buttons and forcing WindowedList height reflows at 30fps.
+        key: `strip:${instance.id}:${videoId}`,
         kind: "strip",
         level: 3,
         ...owner,
@@ -215,7 +217,7 @@ function pushFrameRows(
             frameId={id}
             camera={camera}
             topic={topic}
-            color={category.color}
+            color={color}
             disabled={ctx.disabled || ctx.drawing}
             sourceFrames={ctx.sourceFrames}
           />
@@ -229,7 +231,7 @@ function pushFrameRows(
 function pushCoverageRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
-  category: SegmentationClass,
+  color: string,
   instance: SegmentationInstance,
   owner: { classRow: number; instanceRow: number },
 ): void {
@@ -237,8 +239,14 @@ function pushCoverageRows(
   if (!timeline) {
     return;
   }
-  const topics = document.videos.map((video) => video.topic ?? video.name);
-  document.videos.forEach((video, position) => {
+  const rank = (id: string) => {
+    const position = ctx.cameraOrder.indexOf(id);
+    return position === -1 ? ctx.cameraOrder.length : position;
+  };
+  // Same order as the strips above: the layout's Image panels, then by topic.
+  const videos = [...document.videos].sort((a, b) => rank(a.id) - rank(b.id));
+  const topics = videos.map((video) => video.topic ?? video.name);
+  videos.forEach((video, position) => {
     const currentFrameId = treeFrameIds.find((id) => index.frameById.get(id)?.videoId === video.id);
     if (!hasAnnotationCoverage(document, timeline, video.id, instance.id)) {
       return;
@@ -258,7 +266,7 @@ function pushCoverageRows(
           currentFrameId={currentFrameId}
           camera={segmentationCameraLabel(topic, topics)}
           topic={topic}
-          color={category.color}
+          color={color}
           disabled={ctx.disabled || ctx.drawing}
         />
       ),
@@ -269,7 +277,7 @@ function pushCoverageRows(
 function pushInstanceRows(
   ctx: RowContext,
   rows: FlatTreeRow[],
-  category: SegmentationClass,
+  color: string,
   instance: SegmentationInstance,
   classRow: number,
 ): void {
@@ -281,13 +289,13 @@ function pushInstanceRows(
     level: 2,
     classRow,
     instanceRow,
-    render: () => rowElement(ctx, instanceSpec(ctx, category, instance)),
+    render: () => rowElement(ctx, instanceSpec(ctx, color, instance)),
   });
   if (ctx.collapsed.includes(instanceKey)) {
     return;
   }
-  pushFrameRows(ctx, rows, category, instance, { classRow, instanceRow });
-  pushCoverageRows(ctx, rows, category, instance, { classRow, instanceRow });
+  pushFrameRows(ctx, rows, color, instance, { classRow, instanceRow });
+  pushCoverageRows(ctx, rows, color, instance, { classRow, instanceRow });
   // A mask is presence too; only an instance with neither on any shown frame is absent.
   const camerasPresent = ctx.treeFrameIds.filter(
     (id) => ctx.document.annotations[frameInstanceKey(id, instance.id)] != undefined,
@@ -343,8 +351,15 @@ function pushClassRows(
       render: () => <TreeNote kind="emptyClass" text={t("noInstancesUseAddOne")} />,
     });
   }
+  const styles = instanceStyles(document);
   for (const instance of instances) {
-    pushInstanceRows(ctx, rows, category, instance, classRow);
+    pushInstanceRows(
+      ctx,
+      rows,
+      styles.get(instance.id)?.color ?? category.color,
+      instance,
+      classRow,
+    );
   }
 }
 

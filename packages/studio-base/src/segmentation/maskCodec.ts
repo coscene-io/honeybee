@@ -130,6 +130,62 @@ export function maskCountsCoverage(counts: string): number {
   return decodeCounts(counts).reduce((sum, run) => sum + run, 0);
 }
 
+/**
+ * Validates COCO compressed RLE syntax and exact pixel coverage in a single zero-allocation pass,
+ * returning the foreground pixel count. Throws the same errors as `maskRunsFromCounts`.
+ */
+export function validateMaskCounts(counts: string, width: number, height: number): number {
+  if (!(width > 0 && height > 0 && Number.isInteger(width) && Number.isInteger(height))) {
+    throw new Error("A mask needs the positive decoded frame size of its topic");
+  }
+  let p = 0;
+  let index = 0;
+  let prev2 = 0;
+  let prev1 = 0;
+  let position = 0;
+  let area = 0;
+  while (p < counts.length) {
+    let x = 0;
+    let k = 0;
+    let more = true;
+    while (more) {
+      if (p >= counts.length || k > 6) {
+        throw new Error("Malformed RLE counts: truncated run length");
+      }
+      const c = counts.charCodeAt(p) - 48;
+      if (c < 0 || c > 63) {
+        throw new Error("Malformed RLE counts: character outside the COCO alphabet");
+      }
+      x += (c & 0x1f) * 2 ** (5 * k);
+      more = (c & 0x20) !== 0;
+      p++;
+      k++;
+      if (!more && (c & 0x10) !== 0) {
+        x -= 2 ** (5 * k);
+      }
+    }
+    if (index > 2) {
+      x += prev2;
+    }
+    if (x < 0) {
+      throw new Error("Malformed RLE counts: negative run length");
+    }
+    if (index % 2 === 1) {
+      area += x;
+    }
+    position += x;
+    prev2 = prev1;
+    prev1 = x;
+    index++;
+  }
+  if (position !== width * height) {
+    throw new Error(
+      `RLE counts cover ${position} pixels, but the bound ${width}×${height} frame has ${width * height}`,
+    );
+  }
+  return area;
+}
+
 const COMMON_FRAME_SIZES: readonly { width: number; height: number }[] = [
   { width: 640, height: 360 },
   { width: 640, height: 480 },

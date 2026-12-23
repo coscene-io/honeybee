@@ -24,6 +24,7 @@ import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
 
 import { segmentationErrorText } from "../errors";
+import { instanceStyles } from "../overlayColors";
 import { armPropagationAutoplay } from "../propagationAutoplay";
 import {
   MAX_PROPAGATION_RANGE,
@@ -45,7 +46,7 @@ import type { PropagationRequest, SegmentationStore } from "../types";
  * so the range is bounded (`MAX_PROPAGATION_RANGE`); STOP ends it early and keeps every frame
  * received so far.
  */
-export const PROPAGATION_RANGES_SEC = [1, 3, 10] as const;
+export const PROPAGATION_RANGES_SEC = [2, 3, 5, 10, 20] as const;
 const DEFAULT_RANGE_SEC = 10;
 /** What the custom field shows when its unit is picked: a unit change never reuses a number. */
 const DEFAULT_CUSTOM_RANGE = {
@@ -122,6 +123,14 @@ const useStyles = makeStyles()((theme) => ({
     textTransform: "none",
     padding: theme.spacing(0.25, 1),
     fontSize: theme.typography.body2.fontSize,
+  },
+  ranges: {
+    "& > button": {
+      whiteSpace: "nowrap",
+      paddingInline: theme.spacing(0.5),
+      flex: "1 0 auto",
+      width: "auto",
+    },
   },
   customRange: {
     display: "flex",
@@ -207,12 +216,12 @@ export function PropagationForm({
   const seeds = allSeeds.filter((seed) => chosen.has(seed.instanceId));
   const firstSeed = seeds[0];
   const hasSeed = seeds.length > 0;
-  /** Class color and name plus instance name, as the instance tree shows them. */
+  const styles = document && instanceStyles(document);
   const instanceLabel = (id: string) => {
     const instance = document?.instances.find((item) => item.id === id);
     const category = document?.classes.find((item) => item.id === instance?.classId);
     return {
-      color: category?.color ?? "transparent",
+      color: styles?.get(id)?.color ?? "transparent",
       className: category?.name,
       name: instance?.name ?? id,
     };
@@ -317,6 +326,7 @@ export function PropagationForm({
         startNs: ends.reduce((earliest, end) => (end < earliest ? end : earliest), seedNs),
         endNs: ends.reduce((latest, end) => (end > latest ? end : latest), seedNs),
       });
+      let processedFrames = 0;
       let completed = 0;
       /** Why each failed direction failed: starting the next run clears the store's error. */
       const failures: { side: "forward" | "backward"; requestId: string; reason: string }[] = [];
@@ -346,6 +356,7 @@ export function PropagationForm({
         }
         await running;
         const { propagation } = store.getState();
+        processedFrames += propagation.processedFrames;
         if (propagation.status === "completed") {
           completed++;
         } else if (propagation.status === "failed") {
@@ -363,8 +374,12 @@ export function PropagationForm({
         store.setState({
           error: t(
             failures.length === runs.length
-              ? "propagationAllDirectionsFailed"
-              : "propagationDirectionsFailed",
+              ? processedFrames > 0
+                ? "propagationAllDirectionsFailed"
+                : "propagationAllDirectionsEmpty"
+              : processedFrames > 0
+                ? "propagationDirectionsFailed"
+                : "propagationDirectionsEmpty",
             {
               failures: failures
                 .map((failure) =>
@@ -550,6 +565,7 @@ export function PropagationForm({
           fullWidth
           size="small"
           color="primary"
+          className={classes.ranges}
           value={rangeChoice}
           role="radiogroup"
           aria-label={t("propagationRange")}

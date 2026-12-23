@@ -12,6 +12,8 @@ import {
   tableKeysChangedSince,
   applySegmentationPatches,
   frameInstanceKey,
+  mergeSourceMetadata,
+  mergeSourceMetadataWithChanges,
   patchAnnotationKeys,
   patchRemovesInstances,
 } from "./service";
@@ -173,5 +175,118 @@ describe("tableKeysChangedSince", () => {
     expect(tableKeysChangedSince(document.annotations, current.annotations, 5)).toEqual(
       new Set([frameInstanceKey("f40", "a")]),
     );
+  });
+});
+
+describe("merging source frames into a merged table", () => {
+  const record = { id: "rec", name: "rec" };
+  const video = (id: string) => ({
+    id,
+    recordId: "rec",
+    name: id,
+    topic: `/${id}`,
+    durationSec: 1000,
+    fps: 30,
+    sizeBytes: 0,
+    mediaUrl: "",
+  });
+  const frame = (videoId: string, at: number, suffix = "") => ({
+    id: `${videoId}:${at}${suffix}`,
+    videoId,
+    index: 0,
+    timestampSec: at / 30,
+    logTimeNs: String(1_000_000_000_000n + BigInt(at) * 33_333_333n),
+    imageUrl: "",
+  });
+  const range = (videoId: string, from: number, to: number) =>
+    Array.from({ length: to - from }, (_, k) => frame(videoId, from + k));
+  const empty = (): SegmentationDocument => ({
+    record,
+    videos: [video("cam-b"), video("cam-a")],
+    frames: [],
+    classes: [],
+    instances: [],
+    annotations: {},
+    annotationSummaries: {},
+  });
+  /** The whole-table merge: a copy of the frames array has no merge history. */
+  const fully = (doc: SegmentationDocument, frames: SegmentationDocument["frames"]) =>
+    mergeSourceMetadata({ ...doc, frames: [...doc.frames] }, { videos: [], frames });
+
+  it("gives what merging the whole table gives, for appends, gaps filled later and new cameras", () => {
+    const steps = [
+      range("cam-a", 0, 300),
+      range("cam-b", 0, 300),
+      range("cam-a", 600, 900),
+      // A window before the last one: the frames after it move up.
+      range("cam-a", 300, 600),
+      [...range("cam-b", 300, 310), frame("cam-b", 305, "x"), frame("cam-b", 0)],
+      range("cam-c", 0, 5),
+    ];
+    let incremental = empty();
+    incremental = { ...incremental, videos: [...incremental.videos, video("cam-c")] };
+    let reference = incremental;
+    for (const step of steps) {
+      const before = incremental.frames;
+      const merged = mergeSourceMetadataWithChanges(incremental, { videos: [], frames: step });
+      reference = fully(reference, step);
+      expect(merged.document.frames).toEqual(reference.frames);
+      expect(new Set(merged.added.map((item) => item.id))).toEqual(
+        new Set(
+          step.filter((item) => !before.some((old) => old.id === item.id)).map((item) => item.id),
+        ),
+      );
+      incremental = merged.document;
+    }
+    // Indices count per camera in time order.
+    expect(
+      incremental.frames.filter((item) => item.videoId === "cam-a").map((item) => item.index),
+    ).toEqual(Array.from({ length: 900 }, (_, k) => k));
+  });
+
+  it("keeps earlier frames and returns the same document when nothing is new", () => {
+    const first = mergeSourceMetadata(empty(), { videos: [], frames: range("cam-a", 0, 300) });
+    const next = mergeSourceMetadata(first, { videos: [], frames: range("cam-a", 300, 600) });
+    expect(next.frames.slice(0, 300).every((item, k) => item === first.frames[k])).toBe(true);
+    expect(mergeSourceMetadata(next, { videos: [], frames: range("cam-a", 100, 200) })).toBe(next);
+    expect(mergeSourceMetadata(next, { videos: [video("cam-a")], frames: [] })).toBe(next);
+    // Merging into an older table still gives the full result.
+    expect(
+      mergeSourceMetadata(first, { videos: [], frames: range("cam-a", 300, 600) }).frames,
+    ).toEqual(next.frames);
+  });
+
+  it("rejects a frame that contradicts a listed one", () => {
+    const first = mergeSourceMetadata(empty(), { videos: [], frames: range("cam-a", 0, 3) });
+    expect(() =>
+      mergeSourceMetadata(first, {
+        videos: [],
+        frames: [{ ...frame("cam-a", 1), timestampSec: 99 }],
+      }),
+    ).toThrow();
+  });
+
+  it("does not sort or compare the whole table again when a window is added late in a recording", () => {
+    // Ten minutes of three 30 fps cameras, registered a window at a time.
+    let doc = empty();
+    doc = { ...doc, videos: [...doc.videos, video("cam-c")] };
+    for (let win = 0; win < 60; win++) {
+      for (const camera of ["cam-a", "cam-b", "cam-c"]) {
+        doc = mergeSourceMetadata(doc, {
+          videos: [],
+          frames: range(camera, win * 300, win * 300 + 300),
+        });
+      }
+    }
+    expect(doc.frames).toHaveLength(54_000);
+    const compare = jest.spyOn(String.prototype, "localeCompare");
+    try {
+      doc = mergeSourceMetadata(doc, { videos: [], frames: range("cam-b", 18_000, 18_300) });
+    } finally {
+      compare.mockRestore();
+    }
+    expect(doc.frames).toHaveLength(54_300);
+    // Sorting the new window and placing it; a full merge compares about n·log n times.
+    expect(compare.mock.calls.length).toBeLessThan(5000);
   });
 });

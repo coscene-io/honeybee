@@ -187,6 +187,29 @@ describe("segmentation editor", () => {
     });
   });
 
+  it("matches each sibling's polygon outline, fill and tree swatch", async () => {
+    const { container } = await setup((document) => {
+      document.instances.find((item) => item.id === "instance-2")!.classId = "class-1";
+    });
+    const canvas = screen.getByRole("img", { name: "Frame polygons" });
+    const colors = ["instance-1", "instance-2"].map((id) => {
+      const group = canvas.querySelector(`[data-instance-id="${id}"]`)!;
+      const fill = group
+        .querySelector('[data-testid="instance-union-fill"]')!
+        .getAttribute("fill")!;
+      expect(group.querySelector("path[stroke]")!.getAttribute("stroke")).toBe(fill);
+      const swatch = container.querySelector<HTMLElement>(
+        `[data-node-id="${id}"] [data-tree-primary]`,
+      )!.previousElementSibling!;
+      const reference = document.createElement("span");
+      reference.style.backgroundColor = fill;
+      expect(getComputedStyle(swatch).backgroundColor).toBe(reference.style.backgroundColor);
+      return fill;
+    });
+    expect(colors[0]).toBe("#55b8de");
+    expect(colors[1]).not.toBe(colors[0]);
+  });
+
   it("edits only focused geometry and translates a whole polygon without distorting it", async () => {
     const { store } = await setup();
     act(() => {

@@ -37,6 +37,8 @@ export function TreeList({ rows }: { rows: readonly FlatTreeRow[] }): React.JSX.
       rows.map((row) => ({
         key: row.key,
         estimatedSize: ROW_ESTIMATE[row.kind],
+        // Rebuilt on every tree change at the same height: resizes come from the observer.
+        measureKey: row.kind,
         content: <TreeSlot row={row} guide={guide} />,
       })),
     [rows, guide],

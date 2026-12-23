@@ -5,7 +5,11 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { REPLAY_START_TIMEOUT_MS, armPropagationAutoplay } from "./propagationAutoplay";
+import {
+  REPLAY_START_TIMEOUT_MS,
+  armPropagationAutoplay,
+  pauseForAnnotationSeek,
+} from "./propagationAutoplay";
 import { createSegmentationSession, type SegmentationRuntime } from "./runtime";
 
 const SEED = 1_000n;
@@ -61,6 +65,17 @@ afterEach(() => {
 });
 
 describe("armPropagationAutoplay", () => {
+  it("disarms a pending replay before a manual seek to the same start", () => {
+    const { session, land, seek, play, pause, listeners } = setup();
+    armPropagationAutoplay(session, { startNs: START, endNs: END }).finish("completed");
+    pauseForAnnotationSeek(session);
+    seek(START);
+    land();
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(play).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(0);
+  });
+
   it("plays only after its own seek lands, then pauses on the end and seeks back onto it", () => {
     const { session, update, land, seek, play, pause, listeners } = setup();
     expect(
@@ -121,13 +136,13 @@ describe("armPropagationAutoplay", () => {
   it.each([
     ["seeks", { lastSeekTime: 99 }],
     ["pauses", { isPlaying: false }],
-  ] as const)("hands the player back when the user %s", (_action, change) => {
+  ] as const)("hands the player back when the user %s", (action, change) => {
     const { session, update, land, seek, pause, listeners } = setup();
     armPropagationAutoplay(session, { startNs: START, endNs: END }).finish("completed");
     land();
     update(change);
     update({ clockNs: END + 30n, isPlaying: true });
-    expect(pause).not.toHaveBeenCalled();
+    expect(pause).toHaveBeenCalledTimes(action === "seeks" ? 1 : 0);
     expect(seek).toHaveBeenCalledTimes(1);
     expect(listeners.size).toBe(0);
   });

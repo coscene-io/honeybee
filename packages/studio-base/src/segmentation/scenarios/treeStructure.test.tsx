@@ -226,7 +226,7 @@ describe("structure tree acceptance", () => {
     reloaded.getState().dispose();
   });
 
-  it("nests pieces under their owner and reuses visible class colors across frames", async () => {
+  it("nests pieces under their owner and keeps sibling shades distinct across frames", async () => {
     const { store, container } = await setup();
     for (const frame of [0, 2]) {
       act(() => {
@@ -240,11 +240,13 @@ describe("structure tree acceptance", () => {
       expect(ownedRows("C")).not.toContain("K");
       expect(ownedRows("I")).toEqual(expect.arrayContaining([`I-P-${frame}`, `I-Q-${frame}`]));
       expect(ownedRows("I")).not.toContain(`J-P-${frame}`);
-      for (const id of ["C", "I", "J", `I-P-${frame}`, `I-Q-${frame}`, `J-P-${frame}`]) {
-        expect(
-          row(id).querySelector<HTMLElement>('[style*="background-color"]')!.style.backgroundColor,
-        ).toBe("rgb(85, 184, 222)");
+      const swatch = (id: string) =>
+        row(id).querySelector<HTMLElement>('[style*="background-color"]')!.style.backgroundColor;
+      for (const id of ["C", "I", `I-P-${frame}`, `I-Q-${frame}`]) {
+        expect(swatch(id)).toBe("rgb(85, 184, 222)");
       }
+      expect(swatch("J")).toBe("rgb(47, 101, 122)");
+      expect(swatch(`J-P-${frame}`)).toBe(swatch("J"));
     }
     fireEvent.click(screen.getByRole("button", { name: "New" }));
     fireEvent.change(screen.getByLabelText("Class name"), { target: { value: "New color" } });

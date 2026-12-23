@@ -38,11 +38,16 @@ import {
   wireFrameTimeMicros,
 } from "./frameTime";
 import { frameOfKey, mergeFrameWindow } from "./frameWindows";
-import { inferMaskFrameSize, maskCountsCoverage, maskRunsFromCounts } from "./maskCodec";
 import {
-  maskObservation,
+  inferMaskFrameSize,
+  maskCountsCoverage,
+  maskRunsFromCounts,
+  validateMaskCounts,
+} from "./maskCodec";
+import {
   observationHasGeometry,
   polygonObservation,
+  primeMaskAreaCache,
   summarizeObservation,
 } from "./maskGeometry";
 import { describeViolation, toContractPolygon } from "./polygonContract";
@@ -54,10 +59,12 @@ import {
   cloneSegmentation,
   frameInstanceKey,
   mergeSourceMetadata,
+  mergeSourceMetadataWithChanges,
   patchAnnotationKeys,
   patchRemovesInstances,
   resolvePropagationSeeds,
   type SegmentationService,
+  sourceFramesById,
   validateFrameWindow,
 } from "./service";
 import type {
@@ -68,6 +75,7 @@ import type {
   PropagationResult,
   SegmentationClass,
   SegmentationDocument,
+  SegmentationFrame,
   SegmentationInstance,
   SegmentationPatch,
   SegmentationPolygon,
@@ -125,8 +133,17 @@ export type LiveServiceDiagnostics = {
 export type LiveSegmentationService = SegmentationService & {
   readonly backend: "live";
   readonly recordName: string;
-  /** Presence from ListTimelineRanges for registered frames whose geometry is not loaded. */
-  timelineSummaries: () => Record<string, AnnotationSummary>;
+  /**
+   * Presence from ListTimelineRanges for registered frames whose geometry is not loaded. Frames
+   * registered, loaded or released change this table in place (copying it per window would cost
+   * the whole recording); a rebuild replaces it.
+   */
+  timelineSummaries: () => Readonly<Record<string, AnnotationSummary>>;
+  /**
+   * The keys changed in place in the `timelineSummaries()` table since the previous call, which
+   * clears them. A replaced table is a new object: compare the whole table then.
+   */
+  takeTimelineChanges: () => ReadonlySet<string>;
   /** Called after timeline presence changes outside a document read (a camera registered later). */
   subscribeTimeline: (listener: () => void) => () => void;
   /** Annotated times over the whole recording. Stable until `subscribeTimeline` fires. */
@@ -391,6 +408,8 @@ export function createSegmentationServiceForClient(options: {
   let unfinished: { requestId: string; savedFrames: Set<string> } | undefined;
   const ranges = new Map<string, WireTimelineRange[]>();
   let summaries: Record<string, AnnotationSummary> = {};
+  /** Keys changed in place in `summaries` not taken yet; see takeTimelineChanges. */
+  let summaryChanges: Set<string> | undefined;
   const timelineListeners = new Set<() => void>();
   /** Latest timeline read per camera, shared with previews while a new camera is loading. */
   const timelineReads = new Map<string, Promise<void>>();
@@ -461,11 +480,15 @@ export function createSegmentationServiceForClient(options: {
     return index;
   }
 
-  function reindex(): void {
-    for (const frame of doc.frames) {
+  function reindex(frames: readonly SegmentationFrame[] = doc.frames): void {
+    const videoIds = new Set<string>();
+    for (const frame of frames) {
       indexOf(frame.videoId).add(frame);
+      videoIds.add(frame.videoId);
     }
-    for (const video of doc.videos) {
+    for (const video of doc.videos.filter(
+      (item) => frames === doc.frames || videoIds.has(item.id),
+    )) {
       const count = indexes.get(video.id)?.collisionCount() ?? 0;
       if (count > 0) {
         diagnostics.localCollisions[video.topic ?? video.id] = count;
@@ -482,12 +505,21 @@ export function createSegmentationServiceForClient(options: {
     return video as SegmentationVideo & { topic: string };
   }
 
-  /** Summaries from timeline ranges, for registered frames whose geometry is not loaded. */
-  function rebuildSummaries(): void {
-    const next: Record<string, AnnotationSummary> = {};
+  /**
+   * Adds to `into` the timeline summaries of `frames` (all of them, or only those whose geometry is
+   * not loaded). Returns how many ranges have no usable times.
+   */
+  function timelineSummariesOf(
+    frames: Iterable<SegmentationFrame>,
+    into: Record<string, AnnotationSummary>,
+    { includeLoaded = false }: { includeLoaded?: boolean } = {},
+  ): number {
     const framesByVideo = new Map<string, { id: string; micros: bigint }[]>();
-    for (const frame of doc.frames) {
-      if (loadedFrames.has(frame.id) || (ranges.get(frame.videoId)?.length ?? 0) === 0) {
+    for (const frame of frames) {
+      if (
+        (!includeLoaded && loadedFrames.has(frame.id)) ||
+        (ranges.get(frame.videoId)?.length ?? 0) === 0
+      ) {
         continue;
       }
       const list = framesByVideo.get(frame.videoId) ?? [];
@@ -495,8 +527,8 @@ export function createSegmentationServiceForClient(options: {
       framesByVideo.set(frame.videoId, list);
     }
     let misaligned = 0;
-    for (const [videoId, frames] of framesByVideo) {
-      frames.sort((left, right) =>
+    for (const [videoId, list] of framesByVideo) {
+      list.sort((left, right) =>
         left.micros < right.micros ? -1 : left.micros > right.micros ? 1 : 0,
       );
       for (const range of ranges.get(videoId) ?? []) {
@@ -508,8 +540,8 @@ export function createSegmentationServiceForClient(options: {
         }
         const instanceId = idOf(range.instance);
         // Frames are sorted: find the first at or after `from`, walk until past `to`.
-        for (let i = lowerBound(frames, from); i < frames.length && frames[i]!.micros <= to; i++) {
-          next[frameInstanceKey(frames[i]!.id, instanceId)] = {
+        for (let i = lowerBound(list, from); i < list.length && list[i]!.micros <= to; i++) {
+          into[frameInstanceKey(list[i]!.id, instanceId)] = {
             polygonCount: 0,
             pointCount: 0,
             fromTimeline: true,
@@ -517,8 +549,64 @@ export function createSegmentationServiceForClient(options: {
         }
       }
     }
-    diagnostics.misalignedRanges = misaligned;
+    return misaligned;
+  }
+
+  /** Summaries from timeline ranges, for registered frames whose geometry is not loaded. */
+  function rebuildSummaries(): void {
+    const next: Record<string, AnnotationSummary> = {};
+    diagnostics.misalignedRanges = timelineSummariesOf(doc.frames, next);
     summaries = next;
+    summaryChanges = undefined;
+  }
+
+  function noteSummaryChange(key: string): void {
+    (summaryChanges ??= new Set()).add(key);
+  }
+
+  /**
+   * What `rebuildSummaries` would give after `frames` were registered or released: only their
+   * entries are worked out, in place. Returns whether anything changed.
+   */
+  function addTimelineSummaries(frames: readonly SegmentationFrame[]): boolean {
+    const entries: Record<string, AnnotationSummary> = {};
+    timelineSummariesOf(frames, entries);
+    let changed = false;
+    for (const key in entries) {
+      if (!(key in summaries)) {
+        summaries[key] = entries[key]!;
+        noteSummaryChange(key);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function framesWithIds(ids: ReadonlySet<string>): SegmentationFrame[] {
+    const byId = sourceFramesById(doc.frames);
+    const frames: SegmentationFrame[] = [];
+    for (const id of ids) {
+      const frame = byId.get(id);
+      if (frame) {
+        frames.push(frame);
+      }
+    }
+    return frames;
+  }
+
+  /** What `rebuildSummaries` would give after `frames` were loaded: their entries go. */
+  function dropTimelineSummaries(frames: readonly SegmentationFrame[]): boolean {
+    const entries: Record<string, AnnotationSummary> = {};
+    timelineSummariesOf(frames, entries, { includeLoaded: true });
+    let changed = false;
+    for (const key in entries) {
+      if (key in summaries) {
+        delete summaries[key];
+        noteSummaryChange(key);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   async function listAll<T>(
@@ -640,11 +728,13 @@ export function createSegmentationServiceForClient(options: {
   ): FrameInstance | { unreadable: string; noGeometry?: true } {
     const instanceId = idOf(wire.instance);
     if (wire.geometry.case === "mask") {
+      const counts = wire.geometry.value.counts;
+      let area: number;
       try {
-        maskRunsFromCounts(wire.geometry.value.counts, size.width, size.height);
+        area = validateMaskCounts(counts, size.width, size.height);
       } catch (error) {
         diagnostics.maskSizeMismatches++;
-        const madeFor = maskSizeOf(wire.geometry.value.counts, size);
+        const madeFor = maskSizeOf(counts, size);
         if (madeFor) {
           // Same topic, another decoded size (e.g. another transcode quality): say which.
           return {
@@ -666,14 +756,15 @@ export function createSegmentationServiceForClient(options: {
           }),
         };
       }
-      const observation = maskObservation(frameId, instanceId, {
-        counts: wire.geometry.value.counts,
-        width: size.width,
-        height: size.height,
-      });
-      return (
-        observation ?? { unreadable: segmentationText("unreadableEmptyMask"), noGeometry: true }
-      );
+      primeMaskAreaCache(counts, area);
+      return area > 0
+        ? {
+            frameId,
+            instanceId,
+            kind: "mask",
+            mask: { counts, width: size.width, height: size.height },
+          }
+        : { unreadable: segmentationText("unreadableEmptyMask"), noGeometry: true };
     }
     if (wire.geometry.case === "polygons") {
       const observation = polygonObservation(
@@ -708,32 +799,39 @@ export function createSegmentationServiceForClient(options: {
   ): Promise<{
     annotations: Record<string, FrameInstance>;
     unreadable: Record<string, UnreadableObservation>;
+    /** Frames this read made loaded. */
+    covered: ReadonlySet<string>;
   }> {
     const { topic } = videoOf(videoId);
     const startedAt = saveEpoch;
     const changedSince = (frameId: string, instanceId?: string) =>
       (frameSavedAt.get(frameId) ?? 0) > startedAt ||
       (instanceId != undefined && (instanceDeletedAt.get(instanceId) ?? 0) > startedAt);
-    const wireFrames: WireFrame[] = [];
+    const rangesToRead: { start: bigint; end: bigint }[] = [];
     for (let start = fromMicros; start < toMicros; start += MAX_WINDOW_MICROS) {
       const end = start + MAX_WINDOW_MICROS < toMicros ? start + MAX_WINDOW_MICROS : toMicros;
-      wireFrames.push(
-        ...(await listAll(async (pageToken) => {
-          const response = await client.listFrames(
-            {
-              parent: recordName,
-              topic,
-              startTime: microsToTimestamp(start),
-              endTime: microsToTimestamp(end),
-              pageSize: PAGE_SIZE,
-              pageToken,
-            },
-            { signal },
-          );
-          return { items: response.frames, next: response.nextPageToken };
-        })),
-      );
+      rangesToRead.push({ start, end });
     }
+    const wireChunks = await Promise.all(
+      rangesToRead.map(
+        async ({ start, end }) =>
+          await listAll(async (pageToken) => {
+            const response = await client.listFrames(
+              {
+                parent: recordName,
+                topic,
+                startTime: microsToTimestamp(start),
+                endTime: microsToTimestamp(end),
+                pageSize: PAGE_SIZE,
+                pageToken,
+              },
+              { signal },
+            );
+            return { items: response.frames, next: response.nextPageToken };
+          }),
+      ),
+    );
+    const wireFrames = wireChunks.flat();
     throwIfAborted(signal);
     const covered = new Set<string>();
     const saved = new Set<string>();
@@ -811,7 +909,9 @@ export function createSegmentationServiceForClient(options: {
     }
     for (const [key, annotation] of Object.entries(annotations)) {
       if (covered.has(annotation.frameId)) {
-        doc.annotations[key] = cloneSegmentation(annotation);
+        // Mask observations are immutable; only polygon observations need defensive cloning.
+        doc.annotations[key] =
+          annotation.kind === "mask" ? annotation : cloneSegmentation(annotation);
         doc.annotationSummaries[key] = summarizeObservation(annotation);
       }
     }
@@ -845,7 +945,7 @@ export function createSegmentationServiceForClient(options: {
       loadedFrames.add(id);
     }
     diagnostics.loadedFrames = loadedFrames.size;
-    return { annotations, unreadable };
+    return { annotations, unreadable, covered };
   }
 
   /**
@@ -878,6 +978,8 @@ export function createSegmentationServiceForClient(options: {
     for (const id of frameIds) {
       loadedFrames.delete(id);
     }
+    // Unloaded again: the timeline speaks for them, as a rebuild would have it.
+    addTimelineSummaries(framesWithIds(frameIds));
     if (options?.forgetSummaries) {
       for (const key of Object.keys(doc.annotationSummaries)) {
         if (frameIds.has(frameOfKey(key))) {
@@ -1323,6 +1425,11 @@ export function createSegmentationServiceForClient(options: {
     backend: "live",
     recordName,
     timelineSummaries: () => summaries,
+    takeTimelineChanges: () => {
+      const changes = summaryChanges ?? new Set<string>();
+      summaryChanges = undefined;
+      return changes;
+    },
     recordTimeline: () => (recordTimeline ??= buildRecordTimeline()),
     timelineWarning: () => timelineWarning,
     timelineStateFor: (videoIds) => {
@@ -1385,10 +1492,27 @@ export function createSegmentationServiceForClient(options: {
         timelineListeners.delete(listener);
       };
     },
-    updateSourceMetadata(metadata) {
-      doc = mergeSourceMetadata(doc, metadata);
-      reindex();
-      rebuildSummaries();
+    updateSourceMetadata(metadata, changes) {
+      // The runtime names the frames it just added: merge, index and summarize only those, so a
+      // window registered late in a long recording does not cost the whole table again.
+      const delta = changes
+        ? mergeSourceMetadataWithChanges(doc, {
+            videos: metadata.videos,
+            frames: [...changes.added],
+          })
+        : undefined;
+      let summariesChanged: boolean;
+      if (delta?.document.frames.length === metadata.frames.length) {
+        doc = delta.document;
+        reindex(delta.added);
+        summariesChanged = addTimelineSummaries(delta.added);
+      } else {
+        const before = summaries;
+        doc = mergeSourceMetadata(doc, metadata);
+        reindex();
+        rebuildSummaries();
+        summariesChanged = summaries !== before;
+      }
       // Another camera joined after the document read: read its timeline once.
       const unread = doc.videos.filter(
         (video) => video.topic != undefined && video.topic !== "" && !timelineReads.has(video.id),
@@ -1399,7 +1523,7 @@ export function createSegmentationServiceForClient(options: {
           .catch(() => {
             // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
           });
-      } else {
+      } else if (summariesChanged) {
         notifyTimeline();
       }
     },
@@ -1464,13 +1588,19 @@ export function createSegmentationServiceForClient(options: {
       // The local window is inclusive of `endSec`; the wire window is [start, end).
       const from = windowBoundaryMicros(startNs, startSec);
       const to = windowBoundaryMicros(startNs, endSec) + 1n;
-      const { annotations, unreadable } = await readRange(videoId, from, to, signal);
-      rebuildSummaries();
+      const { annotations, unreadable, covered } = await readRange(videoId, from, to, signal);
+      // Only the frames this read loaded lose their timeline entries.
+      dropTimelineSummaries(framesWithIds(covered));
       return {
         videoId,
         startSec,
         endSec,
-        annotations: cloneSegmentation(annotations),
+        annotations: Object.fromEntries(
+          Object.entries(annotations).map(([key, item]) => [
+            key,
+            item.kind === "mask" ? item : cloneSegmentation(item),
+          ]),
+        ),
         ...(Object.keys(unreadable).length > 0
           ? { unreadable: cloneSegmentation(unreadable) }
           : {}),

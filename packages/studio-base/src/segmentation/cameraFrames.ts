@@ -36,7 +36,7 @@ export function sortCameraFrames<T extends TimedFrame>(frames: readonly T[]): T[
  * Orders two log times written as canonical non-negative decimal nanoseconds without allocating
  * BigInts: a shorter string is a smaller number, and equal lengths compare as text.
  */
-function compareLogTimeNs(a: string, b: string): number {
+export function compareLogTimeNs(a: string, b: string): number {
   if (a.length !== b.length) {
     return a.length - b.length;
   }

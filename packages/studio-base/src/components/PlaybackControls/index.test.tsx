@@ -418,6 +418,34 @@ describe("<PlaybackControls />", () => {
     expect(screen.getByTestId("playback-speed").textContent).toBe("1");
   });
 
+  it("lets the annotation session pause before seeking on the scrubber", () => {
+    const order: string[] = [];
+    for (const id of ["annotation", "other"]) {
+      registerWorkspaceSlot(slots, "pauseOnScrub", id, () => {
+        order.push(id);
+      });
+    }
+    render(
+      <Wrapper>
+        <PlaybackControls
+          isPlaying
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={jest.fn()}
+          pause={() => {
+            order.push("pause");
+          }}
+          seek={() => {
+            order.push("seek");
+          }}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+    fireEvent.click(screen.getByTestId("scrubber"));
+    expect(order).toEqual(["annotation", "other", "pause", "seek"]);
+  });
+
   it("blocks child seek callbacks while keyframe search is active", () => {
     const seek = jest.fn();
     render(

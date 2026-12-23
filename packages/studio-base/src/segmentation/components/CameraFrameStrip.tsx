@@ -5,8 +5,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Box, Stack, Typography } from "@mui/material";
-import { memo, useEffect, useSyncExternalStore } from "react";
+import { Stack, Typography } from "@mui/material";
+import { memo, useEffect, useMemo, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
@@ -66,26 +66,36 @@ export function cameraStripVisible(
 }
 
 /**
+ * Windows a strip reads in each direction on its own, its frame's window included. A sparse camera
+ * would otherwise be read window by window to the end of the recording to find 20 frames; cells
+ * past this stay unknown until navigation reads further.
+ */
+const CAMERA_STRIP_PRELOAD_WINDOWS = 2;
+
+/**
  * Starts reading the camera's source frames around `frameId`, so a strip far from the focused
  * camera fills in. The tree calls this for every strip, including ones scrolled out of view.
+ * Aborting `signal` drops the reads nothing else waits for.
  */
 export function preloadCameraStrip(
   document: SegmentationDocument,
   frameId: string,
   sourceFrames: SourceFrameLoaders,
+  signal?: AbortSignal,
 ): void {
   const current = frameIndexOf(document).frameById.get(frameId);
   const loader = current ? sourceFrames.get(current.videoId) : undefined;
   if (!current || !loader) {
     return;
   }
-  preloadNeighbors(loader, BigInt(current.logTimeNs));
+  preloadNeighbors(loader, BigInt(current.logTimeNs), signal);
 }
 
-function preloadNeighbors(loader: SourceFrameLoader, center: bigint): void {
+function preloadNeighbors(loader: SourceFrameLoader, center: bigint, signal?: AbortSignal): void {
+  const options = { signal, maxWindows: CAMERA_STRIP_PRELOAD_WINDOWS };
   void Promise.all([
-    loader.ensurePreceding(center, CAMERA_STRIP_RADIUS),
-    loader.ensureFollowing(center, CAMERA_STRIP_RADIUS),
+    loader.ensurePreceding(center, CAMERA_STRIP_RADIUS, options),
+    loader.ensureFollowing(center, CAMERA_STRIP_RADIUS, options),
   ]).catch(() => undefined);
 }
 
@@ -132,11 +142,40 @@ export const CameraFrameStrip = memo(function CameraFrameStrip({
   const loader = current ? sourceFrames.get(current.videoId) : undefined;
   const logTimeNs = current?.logTimeNs;
   useEffect(() => {
-    if (loader && logTimeNs != undefined) {
-      preloadNeighbors(loader, BigInt(logTimeNs));
+    if (!loader || logTimeNs == undefined) {
+      return;
     }
+    const controller = new AbortController();
+    preloadNeighbors(loader, BigInt(logTimeNs), controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loader, logTimeNs]);
   const cells = cameraStripCells(document, instanceId, frameId, sourceFrames);
+  const labels = useMemo(() => {
+    const states: Record<CameraStripCell["state"], string> = {
+      annotated: t(STATE_KEYS.annotated),
+      empty: t(STATE_KEYS.empty),
+      unloaded: t(STATE_KEYS.unloaded),
+      outside: t(STATE_KEYS.outside),
+    };
+    const current = t("stripCurrentFrame");
+    const byOffset = new Map<number, Record<CameraStripCell["state"], string>>();
+    for (let offset = -CAMERA_STRIP_RADIUS; offset <= CAMERA_STRIP_RADIUS; offset++) {
+      const position =
+        offset === 0 ? current : t("stripOffset", { offset: `${offset > 0 ? "+" : ""}${offset}` });
+      byOffset.set(offset, {
+        annotated: t("stripCell", { camera, position, state: states.annotated }),
+        empty: t("stripCell", { camera, position, state: states.empty }),
+        unloaded: t("stripCell", { camera, position, state: states.unloaded }),
+        outside: t("stripCell", { camera, position, state: states.outside }),
+      });
+    }
+    return {
+      group: t("stripLabel", { camera: topic ?? camera, radius: CAMERA_STRIP_RADIUS }),
+      byOffset,
+    };
+  }, [camera, t, topic]);
   // A camera where this instance never appears nearby would only add noise.
   if (!cells.some((cell) => cell.state === "annotated")) {
     return ReactNull;
@@ -156,19 +195,14 @@ export const CameraFrameStrip = memo(function CameraFrameStrip({
         spacing="1px"
         className={classes.cells}
         role="group"
-        aria-label={t("stripLabel", { camera: topic ?? camera, radius: CAMERA_STRIP_RADIUS })}
+        aria-label={labels.group}
       >
         {cells.map((cell) => {
-          const position =
-            cell.offset === 0
-              ? t("stripCurrentFrame")
-              : t("stripOffset", { offset: `${cell.offset > 0 ? "+" : ""}${cell.offset}` });
-          const label = t("stripCell", { camera, position, state: t(STATE_KEYS[cell.state]) });
+          const label = labels.byOffset.get(cell.offset)?.[cell.state];
           const known = cell.state === "annotated" || cell.state === "empty";
           return (
-            <Box
+            <button
               key={cell.offset}
-              component="button"
               type="button"
               className={classes.cell}
               data-state={cell.state}

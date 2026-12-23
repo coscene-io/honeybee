@@ -227,6 +227,7 @@ it("takes over back / forward only while a camera is being annotated", async () 
       } as unknown as SegmentationRuntime,
     });
   });
+  expect(Object.values(slots.getState().pauseOnScrub)).toHaveLength(1);
   const [step] = Object.values(slots.getState().playbackStep);
   expect(step?.backwardLabel).toBe("Previous frame (head)");
   expect(step?.forwardLabel).toBe("Next frame (head)");
@@ -235,6 +236,7 @@ it("takes over back / forward only while a camera is being annotated", async () 
     host.session.setState({ open: false });
   });
   expect(slots.getState().playbackStep).toEqual({});
+  expect(slots.getState().pauseOnScrub).toEqual({});
 });
 
 describe("leaving the page", () => {

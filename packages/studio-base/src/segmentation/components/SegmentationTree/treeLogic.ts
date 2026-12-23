@@ -7,7 +7,7 @@
 
 import type { WindowedView } from "@foxglove/studio-base/components/Events/WindowedList";
 
-import type { TreeDialog } from "./treeTypes";
+import type { DeleteScope, TreeDialog } from "./treeTypes";
 import { canDropNode, compactSelection, nodeInstances, polygonInstance } from "../../editorTree";
 import { polygonsOf, summaryHasGeometry } from "../../maskGeometry";
 import type { SegmentationSurface } from "../../runtime";
@@ -39,7 +39,9 @@ export function nodeExists(document: SegmentationDocument, node: SegmentationNod
 
 /**
  * The frames the tree lists: every camera surface of an open session (or the preview frames),
- * else the current frame alone.
+ * else the current frame alone. One frame per camera, in the given camera order: panels
+ * publish their frames in whatever order their effects run, and the tree's rows must not
+ * reorder (or share a key) when that order changes from one frame to the next.
  */
 export function treeFrameIdsOf(input: {
   sessionOpen: boolean;
@@ -47,9 +49,11 @@ export function treeFrameIdsOf(input: {
   previewFrames: Record<string, string | undefined>;
   frameById: ReadonlyMap<string, SegmentationFrame> | undefined;
   currentFrameId: string | undefined;
+  /** Video ids in the tree's camera order (see `cameraOrderOf`); others sort last, by id. */
+  videoOrder?: readonly string[];
 }): string[] {
   const { sessionOpen, surfaces, previewFrames, frameById, currentFrameId } = input;
-  const listed = [
+  const published = [
     ...new Set(
       (sessionOpen
         ? Object.values(surfaces).map((surface) => surface.frameId)
@@ -57,6 +61,7 @@ export function treeFrameIdsOf(input: {
       ).filter((id): id is string => id != undefined),
     ),
   ].filter((id) => frameById?.has(id) === true);
+  const listed = oneFramePerCamera(published, frameById, currentFrameId, input.videoOrder);
   if (listed.length > 0) {
     return listed;
   }
@@ -64,6 +69,30 @@ export function treeFrameIdsOf(input: {
     return [];
   }
   return currentFrameId ? [currentFrameId] : [];
+}
+
+function oneFramePerCamera(
+  ids: readonly string[],
+  frameById: ReadonlyMap<string, SegmentationFrame> | undefined,
+  currentFrameId: string | undefined,
+  videoOrder: readonly string[] = [],
+): string[] {
+  const cameraOf = (id: string) => frameById?.get(id)?.videoId ?? id;
+  const byCamera = new Map<string, string>();
+  for (const id of ids) {
+    const camera = cameraOf(id);
+    // Two panels on one camera: the edited (current) frame wins, else the first published.
+    if (!byCamera.has(camera) || id === currentFrameId) {
+      byCamera.set(camera, id);
+    }
+  }
+  const rank = (camera: string) => {
+    const position = videoOrder.indexOf(camera);
+    return position === -1 ? videoOrder.length : position;
+  };
+  return [...byCamera.entries()]
+    .sort(([a], [b]) => (rank(a) !== rank(b) ? rank(a) - rank(b) : a < b ? -1 : a > b ? 1 : 0))
+    .map(([, id]) => id);
 }
 
 /** Everything a dialog acts on, whatever its kind. */
@@ -310,7 +339,7 @@ export function nodesHaveCurrentFrameAnnotation(
 export function dialogRequiresImage(
   document: SegmentationDocument | undefined,
   dialog: TreeDialog | undefined,
-  scope: "frame" | "all",
+  scope: DeleteScope,
 ): boolean {
   if (!document || !dialog) {
     return false;
@@ -319,7 +348,7 @@ export function dialogRequiresImage(
     return compactSelection(document, dialog.nodes).polygons.length > 0;
   }
   if (dialog.type === "delete") {
-    return scope === "frame" || compactSelection(document, dialog.nodes).polygons.length > 0;
+    return scope !== "all" || compactSelection(document, dialog.nodes).polygons.length > 0;
   }
   return false;
 }

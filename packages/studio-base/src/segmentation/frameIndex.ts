@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { polygonsOf } from "./maskGeometry";
-import { frameInstanceKey } from "./service";
+import { frameInstanceKey, sourceFrameTable } from "./service";
 import type { SegmentationDocument, SegmentationFrame, SegmentationPolygon } from "./types";
 
 /** The frames of one camera topic, in log time order. */
@@ -43,6 +43,69 @@ export function topicFrameIndex(
   return indexed(doc).topics;
 }
 
+function topicFramesOf(list: readonly SegmentationFrame[]): TopicFrames {
+  const keyed = list.map((frame) => ({ frame, time: BigInt(frame.logTimeNs) }));
+  keyed.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  const frames = keyed.map((item) => item.frame);
+  return {
+    frames,
+    times: keyed.map((item) => item.time),
+    byLogTime: new Map(frames.map((frame, position) => [frame.logTimeNs, position])),
+  };
+}
+
+/**
+ * The index of `list` when it only grew at its end (playback registering the next window): the
+ * earlier frames keep their positions, so only the new ones are parsed. The position map is
+ * shared with the earlier index; there a new key points past its frames, which reads as absent.
+ */
+function appended(
+  previous: TopicFrames,
+  list: readonly SegmentationFrame[],
+): TopicFrames | undefined {
+  const count = previous.frames.length;
+  if (list.length <= count) {
+    return undefined;
+  }
+  for (let i = 0; i < count; i++) {
+    if (list[i] !== previous.frames[i]) {
+      return undefined;
+    }
+  }
+  const tail = list.slice(count);
+  const tailTimes = tail.map((frame) => BigInt(frame.logTimeNs));
+  let last = count > 0 ? previous.times[count - 1]! : undefined;
+  for (const time of tailTimes) {
+    if (last != undefined && time <= last) {
+      return undefined;
+    }
+    last = time;
+  }
+  const byLogTime = previous.byLogTime;
+  tail.forEach((frame, offset) => byLogTime.set(frame.logTimeNs, count + offset));
+  return {
+    frames: previous.frames.concat(tail),
+    times: previous.times.concat(tailTimes),
+    byLogTime,
+  };
+}
+
+/** Per merged video list (changed in place, so with its version). */
+const topicFramesCache = new WeakMap<
+  readonly SegmentationFrame[],
+  { version: number; entry: TopicFrames }
+>();
+
+function cachedTopicFrames(list: readonly SegmentationFrame[], version: number): TopicFrames {
+  const cached = topicFramesCache.get(list);
+  if (cached?.version === version) {
+    return cached.entry;
+  }
+  const entry = (cached && appended(cached.entry, list)) ?? topicFramesOf(list);
+  topicFramesCache.set(list, { version, entry });
+  return entry;
+}
+
 function indexed(doc: Pick<SegmentationDocument, "frames" | "videos">): Indexed {
   const cached = indexes.get(doc.frames);
   if (
@@ -52,26 +115,24 @@ function indexed(doc: Pick<SegmentationDocument, "frames" | "videos">): Indexed 
   ) {
     return cached;
   }
-  const byVideo = new Map<string, SegmentationFrame[]>();
-  for (const frame of doc.frames) {
-    const list = byVideo.get(frame.videoId) ?? [];
-    list.push(frame);
-    byVideo.set(frame.videoId, list);
+  // A merged table names each video's list and its version: only changed videos are indexed again.
+  const table = sourceFrameTable(doc.frames);
+  let byVideo: Map<string, SegmentationFrame[]> | undefined;
+  if (!table) {
+    byVideo = new Map();
+    for (const frame of doc.frames) {
+      const list = byVideo.get(frame.videoId) ?? [];
+      list.push(frame);
+      byVideo.set(frame.videoId, list);
+    }
   }
   const topics = new Map<string, TopicFrames>();
   const videos = new Map<string, TopicFrames>();
   for (const video of doc.videos) {
-    const keyed = (byVideo.get(video.id) ?? []).map((frame) => ({
-      frame,
-      time: BigInt(frame.logTimeNs),
-    }));
-    keyed.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
-    const frames = keyed.map((item) => item.frame);
-    const entry = {
-      frames,
-      times: keyed.map((item) => item.time),
-      byLogTime: new Map(frames.map((frame, position) => [frame.logTimeNs, position])),
-    };
+    const source = table?.get(video.id);
+    const entry = source
+      ? cachedTopicFrames(source.frames, source.version)
+      : topicFramesOf(byVideo?.get(video.id) ?? []);
     videos.set(video.id, entry);
     if (video.topic != undefined) {
       topics.set(video.topic, entry);
@@ -141,8 +202,11 @@ export function observationsOnFrame(
 export function polygonsOnFrame(
   doc: Pick<SegmentationDocument, "instances" | "annotations">,
   frameId: string,
-): SegmentationPolygon[] {
+): { polygon: SegmentationPolygon; instanceId: string }[] {
   return doc.instances.flatMap((instance) =>
-    polygonsOf(doc.annotations[frameInstanceKey(frameId, instance.id)]),
+    polygonsOf(doc.annotations[frameInstanceKey(frameId, instance.id)]).map((polygon) => ({
+      polygon,
+      instanceId: instance.id,
+    })),
   );
 }

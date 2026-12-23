@@ -253,6 +253,12 @@ export type SegmentationStore = {
   frameWindowError:
     { videoId: string; startSec: number; endSec: number; message: string } | undefined;
   isFrameReady: (frameId: string) => boolean;
+  /**
+   * The start (seconds from the recording start) of the window that playback shows on every
+   * camera, as image panels see it. Geometry nearest it is kept when the cache is full, and a
+   * background read started before playback jumped elsewhere is dropped instead of merged.
+   */
+  setPlaybackWindow: (windowStartSec: number | undefined) => void;
   retryCurrentFrameWindow: () => Promise<void>;
   error: string | undefined;
   /** The service accepts instance merges (`SegmentationService.supportsInstanceMerge`). */
@@ -273,6 +279,7 @@ export type SegmentationStore = {
    */
   prefetchFrameWindow: (videoId: string, startSec: number, endSec: number) => Promise<void>;
   setCurrentFrame: (frameId: string) => void;
+  toggleOriginal: () => void;
   setViewMode: (mode: "original" | "instance" | "all") => void;
   setFocus: (focus: SegmentationNodeRef | undefined) => void;
   setSelection: (selection: SegmentationNodeRef[]) => void;
@@ -293,18 +300,25 @@ export type SegmentationStore = {
   moveInstance: (instanceId: string, classId: string) => void;
   deleteInstance: (instanceId: string, scope?: "frame" | "all") => void;
   /**
-   * Removes every instance's annotation on `frameIds` as one staged operation. Returns how many
+   * Removes annotations on `frameIds` for the given instances (all if omitted). Returns how many
    * annotations it removed; with none, nothing is staged.
    */
-  deleteFrameAnnotations: (frameIds: readonly string[]) => number;
+  deleteFrameAnnotations: (
+    frameIds: readonly string[],
+    instanceIds?: ReadonlySet<string>,
+  ) => number;
   /**
    * Add one complete polygon (≥ 3 vertices, nonzero area) to the instance on the current frame
    * and end any drawing session. On a mask observation the polygon is rasterized into the mask:
    * the observation keeps one representation and the mask stays lossless.
    */
   addPolygon: (instanceId: string, points: NormalizedPoint[]) => string;
-  /** Union a mask into the instance's observation on the current frame (polygons are rasterized). */
-  addMask: (instanceId: string, mask: SegmentationMask, labelKey?: OperationLabelKey) => void;
+  /**
+   * Commit a quick-annotation mask to the instance on the current frame and end any drawing
+   * session. It is merged into the observation (polygons are rasterized), whatever points made it:
+   * existing pixels are changed with the brush and eraser, not by quick annotation.
+   */
+  addMask: (instanceId: string, mask: SegmentationMask) => void;
   /** Replace the instance's mask on the current frame (brush/eraser); an empty mask clears it. */
   replaceMask: (instanceId: string, mask: SegmentationMask, labelKey?: OperationLabelKey) => void;
   /** Rasterize a polygon observation on the current frame into a mask (sub-pixel precision only). */

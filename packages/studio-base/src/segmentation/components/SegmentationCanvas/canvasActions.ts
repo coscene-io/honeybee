@@ -327,6 +327,8 @@ export function finishDrawing(c: CanvasContext): void {
       return;
     }
     const mask = { ...quickResult.mask, source: "quick" as const };
+    // Quick annotation adds a region: negative points shape SAM's result, and the result is merged
+    // into what the instance already has on this frame. Existing pixels are edited with the brush.
     run(c, () => {
       c.state.addMask(drawing.instanceId, mask);
       c.ui.quickRequest.current?.abort();

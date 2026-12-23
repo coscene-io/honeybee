@@ -19,7 +19,7 @@ import {
 import { polygonPath } from "../editorGeometry";
 import { polygonsOnFrame, videoFrameAt } from "../frameIndex";
 import type { SegmentationImageMetadata, SegmentationPanelBridge } from "../imageSource";
-import { OVERLAY_COLORS } from "../overlayColors";
+import { OVERLAY_COLORS, instanceStyles } from "../overlayColors";
 import type { SegmentationRuntime } from "../runtime";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 
@@ -76,6 +76,47 @@ function PreviewPolygons({
           ? previous
           : next,
       );
+    };
+    sync();
+    return bridge.subscribeFrames(sync);
+  }, [bridge, containerRef, currentTime, getPipeline, topic]);
+
+  // Indexed by video (record, media and topic) and exact log time, built with the mask layer's
+  // index: the cost of finding the displayed frame does not grow with the frames seen so far.
+  const shown =
+    captured && document
+      ? videoFrameAt(document, videoId, toNanoSec(captured.receiveTime).toString())
+      : undefined;
+  // Update this panel's entry in place on every frame and remove it only when the panel goes:
+  // deleting and re-adding it per frame moved it to the end and reordered the cameras.
+  useLayoutEffect(() => {
+    host.session.setState((session) =>
+      panelId in session.previewFrames && session.previewFrames[panelId] === shown?.id
+        ? session
+        : { previewFrames: { ...session.previewFrames, [panelId]: shown?.id } },
+    );
+  }, [host, panelId, shown?.id]);
+  useLayoutEffect(
+    () => () => {
+      host.session.setState((session) => {
+        const previewFrames = { ...session.previewFrames };
+        delete previewFrames[panelId];
+        return { previewFrames };
+      });
+    },
+    [host, panelId],
+  );
+  const polygons = document && shown ? polygonsOnFrame(document, shown.id) : [];
+  const hasPolygons = polygons.length > 0;
+  // Only read DOM layout (getBoundingClientRect) when polygons actually need an SVG overlay;
+  // mask-only playback would otherwise force two synchronous layout reflows per camera per frame.
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!hasPolygons || !container) {
+      return;
+    }
+    const measure = () => {
+      const sources = bridge.sources();
       if (!sources) {
         return;
       }
@@ -92,33 +133,21 @@ function PreviewPolygons({
           : { left, top, width: rect.width, height: rect.height },
       );
     };
-    sync();
-    return bridge.subscribeFrames(sync);
-  }, [bridge, containerRef, currentTime, getPipeline, topic]);
-
-  // Indexed by video (record, media and topic) and exact log time, built with the mask layer's
-  // index: the cost of finding the displayed frame does not grow with the frames seen so far.
-  const shown =
-    captured && document
-      ? videoFrameAt(document, videoId, toNanoSec(captured.receiveTime).toString())
-      : undefined;
-  useLayoutEffect(() => {
-    host.session.setState((session) => ({
-      previewFrames: { ...session.previewFrames, [panelId]: shown?.id },
-    }));
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
     return () => {
-      host.session.setState((session) => {
-        const previewFrames = { ...session.previewFrames };
-        delete previewFrames[panelId];
-        return { previewFrames };
-      });
+      observer.disconnect();
     };
-  }, [host, panelId, shown?.id]);
-  const polygons = document && shown ? polygonsOnFrame(document, shown.id) : [];
+  }, [bridge, containerRef, hasPolygons, captured]);
   const view = captured?.nativeView;
-  if (!box || !view || polygons.length === 0) {
+  if (!box || !view || !hasPolygons || !document) {
     return undefined;
   }
+  const styles = instanceStyles(document);
   return (
     <svg
       className={classes.preview}
@@ -128,15 +157,20 @@ function PreviewPolygons({
       style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
     >
       <g transform={`matrix(${view.matrix.join(" ")})`}>
-        {polygons.map((polygon) => (
-          <path
-            key={polygon.id}
-            d={polygonPath(polygon.points, view.imageWidth, view.imageHeight)}
-            fill={OVERLAY_COLORS.previewFill}
-            stroke={OVERLAY_COLORS.previewStroke}
-            strokeWidth={2}
-          />
-        ))}
+        {polygons.map(({ polygon, instanceId }) => {
+          const style = styles.get(instanceId);
+          const color = style?.sharedClass === true ? style.color : OVERLAY_COLORS.previewStroke;
+          return (
+            <path
+              key={polygon.id}
+              d={polygonPath(polygon.points, view.imageWidth, view.imageHeight)}
+              fill={color}
+              fillOpacity={0.28}
+              stroke={color}
+              strokeWidth={2}
+            />
+          );
+        })}
       </g>
     </svg>
   );

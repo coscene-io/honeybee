@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { Alert, Button, Stack, Typography } from "@mui/material";
-import { memo } from "react";
+import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
@@ -25,6 +25,10 @@ const useStyles = makeStyles()((theme) => ({
     alignItems: "flex-end",
     pointerEvents: "none",
     "& > *": { pointerEvents: "auto", maxWidth: "min(600px, 100%)" },
+  },
+  movable: {
+    bottom: theme.spacing(1),
+    containerType: "size",
   },
   chip: {
     alignSelf: "flex-start",
@@ -45,6 +49,8 @@ const useStyles = makeStyles()((theme) => ({
 }));
 
 export type NoticeActions = ToolRowActions & {
+  retryQuick: () => void;
+  dismissQuickFailure: () => void;
   dismissError: () => void;
   dismissNotice: () => void;
   setHelp: (value: "shown" | "hidden") => void;
@@ -60,6 +66,8 @@ export type NoticesProps = {
   unreadableCount: number;
   unreadableReason: string | undefined;
   drawing: boolean;
+  quickBusy: boolean;
+  quickFailure: string | undefined;
   quickMode: boolean;
   locked: boolean;
   tool: CreationTool;
@@ -108,10 +116,25 @@ function DrawingHelp({
 /** Banners and tool rows floating over the top of the viewport. */
 export const CanvasNotices = memo(function CanvasNotices(props: NoticesProps): React.JSX.Element {
   const { active, draftElsewhere, error, notice, drawing, locked, actions } = props;
-  const { classes } = useStyles();
+  const { classes, cx } = useStyles();
+  const [position, setPosition] = useState({ x: 0, y: 0 });
   const { t } = useTranslation("segmentation");
   return (
-    <Stack className={classes.notices} spacing={1} data-testid="canvas-notices">
+    <Stack
+      className={cx(classes.notices, props.showEditTools && props.brushActive && classes.movable)}
+      spacing={1}
+      data-testid="canvas-notices"
+    >
+      {props.showEditTools && (
+        <EditToolRow
+          position={position}
+          setPosition={setPosition}
+          brushActive={props.brushActive}
+          brush={props.brush}
+          observationKind={props.observationKind}
+          actions={actions}
+        />
+      )}
       {!props.hasNativeView && <Alert severity="info">{t("viewTransformNotReady")}</Alert>}
       {draftElsewhere && (
         <Typography
@@ -122,6 +145,19 @@ export const CanvasNotices = memo(function CanvasNotices(props: NoticesProps): R
         >
           {t("drawingAnotherCamera")}
         </Typography>
+      )}
+      {active && drawing && props.quickMode && props.quickBusy && (
+        <Alert role="status" severity="info">
+          {t("quickWaiting")}
+        </Alert>
+      )}
+      {active && drawing && props.quickMode && props.quickFailure && (
+        <Alert severity="error" onClose={actions.dismissQuickFailure}>
+          {props.quickFailure}
+          <Button disabled={locked} size="small" onClick={actions.retryQuick}>
+            {t("retryQuick")}
+          </Button>
+        </Alert>
       )}
       {error && active && (
         <Alert severity="error" onClose={actions.dismissError}>
@@ -143,14 +179,6 @@ export const CanvasNotices = memo(function CanvasNotices(props: NoticesProps): R
       )}
       {drawing && active && !draftElsewhere && !locked && (
         <CreationToolRow tool={props.tool} actions={actions} />
-      )}
-      {props.showEditTools && (
-        <EditToolRow
-          brushActive={props.brushActive}
-          brush={props.brush}
-          observationKind={props.observationKind}
-          actions={actions}
-        />
       )}
       {props.showScopeHint && (
         <Typography

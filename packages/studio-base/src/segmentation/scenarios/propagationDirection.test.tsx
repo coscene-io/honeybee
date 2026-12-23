@@ -119,7 +119,11 @@ async function setup() {
   const original = runtime.service.propagate.bind(runtime.service);
   const propagate = jest.spyOn(runtime.service, "propagate");
   fireEvent.click(screen.getByRole("button", { name: "Propagate" }));
-  fireEvent.click(screen.getByRole("radio", { name: "1 s" }));
+  // Exercise the one-second window through the custom range.
+  fireEvent.click(screen.getByRole("radio", { name: "Custom" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Custom range" }), {
+    target: { value: "1" },
+  });
   return { runtime, propagate, original, player, seek, play, pause };
 }
 
@@ -312,7 +316,8 @@ describe("propagation direction", () => {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
       });
-      expect(pause).not.toHaveBeenCalled();
+      expect(pause).toHaveBeenCalledTimes(action === "seek" ? 1 : 0);
+      expect(player.isPlaying).toBe(false);
       expect(seek).not.toHaveBeenCalled();
     },
   );
@@ -474,7 +479,7 @@ describe("propagation direction", () => {
         document: { ...document, videos: document.videos.map((video) => ({ ...video, fps: 120 })) },
       });
     });
-    customRange("20");
+    fireEvent.click(screen.getByRole("radio", { name: "20 s" }));
     expect(
       screen.getByText(
         "At about 120 fps this is about 2400 frames, over the limit of 1800 frames per direction: each direction propagates only the 1800 frames nearest the seed.",
@@ -532,11 +537,12 @@ describe("propagation direction", () => {
         /^Propagation failed in part\. \[Forward, request [\w-]+\] This recording is made of several files/,
       );
     });
+    expect(runtime.store.getState().error).toContain("local drafts");
     // A partial result is not replayed.
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("names each failed direction once and explains the received frames once", async () => {
+  it("names both failed directions without claiming any drafts when neither returned frames", async () => {
     const { runtime, propagate } = await setup();
     propagate.mockImplementation(async function* (request) {
       yield* [];
@@ -568,7 +574,8 @@ describe("propagation direction", () => {
     expect(new Set(requestIds).size).toBe(2);
     expect(error).toMatch(/\[Forward, request [\w-]+\] This recording is made of several files/);
     expect(error).toMatch(/\[Backward, request [\w-]+\] End time must differ from the seed frame/);
-    expect(error.split("Frames received so far stay as local drafts")).toHaveLength(2);
+    expect(error).toContain("No frames were received");
+    expect(error).not.toContain("local drafts");
   });
 
   it.each([

@@ -5,9 +5,14 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { cameraFrameStrip, sortCameraFrames, type CameraStripCell } from "./cameraFrames";
+import {
+  cameraFrameStrip,
+  compareLogTimeNs,
+  sortCameraFrames,
+  type CameraStripCell,
+} from "./cameraFrames";
 import { summaryHasGeometry } from "./maskGeometry";
-import { frameInstanceKey, tableKeysChangedSince } from "./service";
+import { frameInstanceKey, sourceFrameTable, tableKeysChangedSince } from "./service";
 import type { SourceFrameLoaders } from "./sourceFrames";
 import type {
   SegmentationDocument,
@@ -18,12 +23,12 @@ import type {
 
 /** Lookups the tree needs every render, built once per frame list instead of scanned per row. */
 export type FrameIndex = {
-  frameById: Map<string, SegmentationFrame>;
+  frameById: ReadonlyMap<string, SegmentationFrame>;
   videoById: Map<string, SegmentationVideo>;
   /** Each camera's frames in log-time order, one per log time (as `sortCameraFrames`). */
   framesByVideo: Map<string, SegmentationFrame[]>;
   /** A frame's position in its camera's `framesByVideo` list. */
-  positionById: Map<string, number>;
+  positionById: ReadonlyMap<string, number>;
   /** Each camera's frames in document order, duplicates included, as `frames.filter` gave. */
   framesOfVideo: Map<string, SegmentationFrame[]>;
   /** Each camera's frames by their `index` field, for the single-video presence row. */
@@ -43,6 +48,121 @@ type FrameIndexEntry = {
  */
 const frameIndexes = new WeakMap<readonly SegmentationFrame[], FrameIndexEntry>();
 
+/** One camera's part of a `FrameIndex`. */
+type VideoFrameIndex = {
+  byId: Map<string, SegmentationFrame>;
+  sorted: SegmentationFrame[];
+  positions: Map<string, number>;
+  ofVideo: SegmentationFrame[];
+  byIndex: Map<number, SegmentationFrame>;
+};
+
+function videoFrameIndexOf(list: readonly SegmentationFrame[]): VideoFrameIndex {
+  const byId = new Map<string, SegmentationFrame>();
+  const byIndex = new Map<number, SegmentationFrame>();
+  for (const frame of list) {
+    byId.set(frame.id, frame);
+    if (!byIndex.has(frame.index)) {
+      byIndex.set(frame.index, frame);
+    }
+  }
+  const sorted = sortCameraFrames(list);
+  const positions = new Map<string, number>();
+  sorted.forEach((frame, position) => positions.set(frame.id, position));
+  return { byId, sorted, positions, ofVideo: [...list], byIndex };
+}
+
+/**
+ * The camera's index when its list only grew at the end in log-time order (playback registering
+ * the next window): only the new frames are added. The lookup maps are shared with the earlier
+ * index; an ID it never listed is not asked of it.
+ */
+function appendedVideoIndex(
+  previous: VideoFrameIndex,
+  list: readonly SegmentationFrame[],
+): VideoFrameIndex | undefined {
+  const count = previous.ofVideo.length;
+  if (list.length <= count) {
+    return undefined;
+  }
+  for (let i = 0; i < count; i++) {
+    if (list[i] !== previous.ofVideo[i]) {
+      return undefined;
+    }
+  }
+  const tail = list.slice(count);
+  let last = previous.sorted.at(-1)?.logTimeNs;
+  for (const frame of tail) {
+    if (
+      (last != undefined && compareLogTimeNs(frame.logTimeNs, last) <= 0) ||
+      previous.byIndex.has(frame.index)
+    ) {
+      return undefined;
+    }
+    last = frame.logTimeNs;
+  }
+  const { byId, positions, byIndex } = previous;
+  const sorted = previous.sorted.concat(tail);
+  tail.forEach((frame, offset) => {
+    byId.set(frame.id, frame);
+    byIndex.set(frame.index, frame);
+    positions.set(frame.id, previous.sorted.length + offset);
+  });
+  return { byId, sorted, positions, ofVideo: previous.ofVideo.concat(tail), byIndex };
+}
+
+/** Per merged video list (changed in place, so with its version). */
+const videoFrameIndexes = new WeakMap<
+  readonly SegmentationFrame[],
+  { version: number; index: VideoFrameIndex }
+>();
+
+/** Lookups over every camera's own map, in camera order; built per camera, not per table. */
+class CameraMaps<V> implements ReadonlyMap<string, V> {
+  readonly #maps: readonly ReadonlyMap<string, V>[];
+  /** At construction: the camera maps of an older index may grow later. */
+  public readonly size: number;
+  public constructor(maps: readonly ReadonlyMap<string, V>[]) {
+    this.#maps = maps;
+    this.size = maps.reduce((total, map) => total + map.size, 0);
+  }
+  public get(key: string): V | undefined {
+    for (const map of this.#maps) {
+      const value = map.get(key);
+      if (value != undefined) {
+        return value;
+      }
+    }
+    return undefined;
+  }
+  public has(key: string): boolean {
+    return this.#maps.some((map) => map.has(key));
+  }
+  public *entries(): MapIterator<[string, V]> {
+    for (const map of this.#maps) {
+      yield* map.entries();
+    }
+  }
+  public *keys(): MapIterator<string> {
+    for (const map of this.#maps) {
+      yield* map.keys();
+    }
+  }
+  public *values(): MapIterator<V> {
+    for (const map of this.#maps) {
+      yield* map.values();
+    }
+  }
+  public [Symbol.iterator](): MapIterator<[string, V]> {
+    return this.entries();
+  }
+  public forEach(callback: (value: V, key: string, map: ReadonlyMap<string, V>) => void): void {
+    for (const [key, value] of this.entries()) {
+      callback(value, key, this);
+    }
+  }
+}
+
 export function frameIndexOf(
   document: Pick<SegmentationDocument, "frames" | "videos">,
 ): FrameIndex {
@@ -53,6 +173,43 @@ export function frameIndexOf(
     cached.videosLength === document.videos.length
   ) {
     return cached.index;
+  }
+  // A merged table names each camera's list and its version: only changed cameras are rebuilt.
+  const table = sourceFrameTable(document.frames);
+  if (table) {
+    const parts: VideoFrameIndex[] = [];
+    const framesByVideo = new Map<string, SegmentationFrame[]>();
+    const framesOfVideo = new Map<string, SegmentationFrame[]>();
+    const frameByVideoIndex = new Map<string, Map<number, SegmentationFrame>>();
+    for (const [videoId, { frames, version }] of table) {
+      let part = videoFrameIndexes.get(frames);
+      if (part?.version !== version) {
+        part = {
+          version,
+          index: (part && appendedVideoIndex(part.index, frames)) ?? videoFrameIndexOf(frames),
+        };
+        videoFrameIndexes.set(frames, part);
+      }
+      parts.push(part.index);
+      framesByVideo.set(videoId, part.index.sorted);
+      framesOfVideo.set(videoId, part.index.ofVideo);
+      frameByVideoIndex.set(videoId, part.index.byIndex);
+    }
+    const index: FrameIndex = {
+      frameById: new CameraMaps(parts.map((part) => part.byId)),
+      videoById: new Map(document.videos.map((video) => [video.id, video])),
+      framesByVideo,
+      positionById: new CameraMaps(parts.map((part) => part.positions)),
+      framesOfVideo,
+      frameByVideoIndex,
+    };
+    frameIndexes.set(document.frames, {
+      length: document.frames.length,
+      videos: document.videos,
+      videosLength: document.videos.length,
+      index,
+    });
+    return index;
   }
   const frameById = new Map<string, SegmentationFrame>();
   const byVideo = new Map<string, SegmentationFrame[]>();

@@ -318,6 +318,22 @@ export default function PlaybackControls(props: {
     [isKeyframeSearchActive, seek],
   );
 
+  const pauseOnScrub = useWorkspaceSlotValues("pauseOnScrub");
+  const scrub = useCallback(
+    (time: Time) => {
+      if (!isKeyframeSearchActive) {
+        if (pauseOnScrub.length > 0) {
+          for (const cancel of pauseOnScrub) {
+            cancel();
+          }
+          pause();
+        }
+        seekIfAllowed(time);
+      }
+    },
+    [pauseOnScrub, isKeyframeSearchActive, pause, seekIfAllowed],
+  );
+
   const togglePlayPause = useCallback(() => {
     if (isKeyframeSearchActive) {
       return;
@@ -569,7 +585,7 @@ export default function PlaybackControls(props: {
           onPointerDown={startTimelineResize}
         />
         <Scrubber
-          onSeek={seekIfAllowed}
+          onSeek={scrub}
           onToolbarHeightChange={setToolbarHeight}
           playback={
             <>

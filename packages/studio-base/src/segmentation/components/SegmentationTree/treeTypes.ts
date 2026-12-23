@@ -27,6 +27,8 @@ export const ROW_ESTIMATE: Record<FlatTreeRow["kind"], number> = {
   note: 20,
 };
 
+export type DeleteScope = "frame" | "all" | "range";
+
 export type TreeDialog =
   | { type: "rename"; node: SegmentationNodeRef }
   | { type: "merge"; nodes: SegmentationNodeRef[] }

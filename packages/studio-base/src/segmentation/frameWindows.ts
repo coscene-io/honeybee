@@ -81,10 +81,11 @@ export function evictFrames(
   };
 }
 
-/** Keys of every annotation (loaded, summarized or unreadable) on `frameIds`. */
+/** Keys of matching annotations (loaded, summarized or unreadable) on `frameIds`. */
 export function frameAnnotationKeys(
   document: SegmentationDocument,
   frameIds: ReadonlySet<string>,
+  instanceIds?: ReadonlySet<string>,
 ): string[] {
   return [
     ...new Set([
@@ -94,5 +95,8 @@ export function frameAnnotationKeys(
         .map(([key]) => key),
       ...Object.keys(document.unreadableObservations ?? {}),
     ]),
-  ].filter((key) => frameIds.has(frameOfKey(key)));
+  ].filter((key) => {
+    const [frameId, instanceId] = JSON.parse(key) as [string, string];
+    return frameIds.has(frameId) && (instanceIds == undefined || instanceIds.has(instanceId));
+  });
 }

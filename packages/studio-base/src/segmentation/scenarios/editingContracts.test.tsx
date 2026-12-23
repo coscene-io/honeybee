@@ -194,6 +194,22 @@ describe("editing contracts", () => {
     runtime.dispose();
   });
 
+  it("reports an empty failed stream without claiming a staged result", async () => {
+    const runtime = await fixture();
+    runtime.service.propagate = async function* () {
+      yield* [];
+      throw new Error("transport failed");
+    };
+    await runtime.store.getState().startPropagation({
+      fromFrameId: "frame-0",
+      instanceId: "instance-1",
+      endTimeNs: "1700000000400000000",
+    });
+    expect(runtime.store.getState().error).toContain("No frames were received");
+    expect(runtime.store.getState().error).not.toContain("staged");
+    runtime.dispose();
+  });
+
   it("identifies a failed stream request, unlocks controls and keeps accepted replacements uncommitted", async () => {
     const runtime = await fixture();
     let requestId: string | undefined;

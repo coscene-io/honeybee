@@ -5,8 +5,9 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import { Button, Stack, Tooltip } from "@mui/material";
-import { memo } from "react";
+import { memo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
@@ -24,6 +25,14 @@ const useStyles = makeStyles()((theme) => ({
     border: `1px solid ${theme.palette.divider}`,
     boxShadow: theme.shadows[2],
     "& .MuiButton-root": { textTransform: "none", minWidth: 0 },
+  },
+  handle: {
+    display: "flex",
+    cursor: "grab",
+    touchAction: "none",
+    userSelect: "none",
+    color: theme.palette.text.secondary,
+    "&:active": { cursor: "grabbing" },
   },
   toolKey: {
     marginLeft: 4,
@@ -142,11 +151,15 @@ function BrushControls({
 
 /** Brush and eraser for masks, and the explicit mask / polygon conversion. */
 export const EditToolRow = memo(function EditToolRow({
+  position,
+  setPosition,
   brushActive,
   brush,
   observationKind,
   actions,
 }: {
+  position: { x: number; y: number };
+  setPosition: (position: { x: number; y: number }) => void;
   brushActive: boolean;
   brush: Brush;
   observationKind: "mask" | "polygons" | undefined;
@@ -154,8 +167,56 @@ export const EditToolRow = memo(function EditToolRow({
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const drag = useRef<{ id: number; x: number; y: number } | undefined>(undefined);
   return (
-    <Stack direction="row" spacing={0.5} data-testid="edit-tools" className={classes.toolRow}>
+    <Stack
+      direction="row"
+      spacing={0.5}
+      data-testid="edit-tools"
+      className={classes.toolRow}
+      style={
+        brushActive
+          ? {
+              transform: `translate(clamp(0px, ${position.x}px, 100cqw - 100%), clamp(0px, ${position.y}px, 100cqh - 100%))`,
+              flexShrink: 0,
+              overflowX: "auto",
+              whiteSpace: "nowrap",
+            }
+          : undefined
+      }
+    >
+      {brushActive && (
+        <span
+          className={classes.handle}
+          title={t("moveBrushToolbar")}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || drag.current) {
+              return;
+            }
+            const row = event.currentTarget.parentElement!;
+            const bounds = row.getBoundingClientRect();
+            const parent = row.parentElement!.getBoundingClientRect();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            drag.current = {
+              id: event.pointerId,
+              x: event.clientX - bounds.left + parent.left,
+              y: event.clientY - bounds.top + parent.top,
+            };
+          }}
+          onPointerMove={(event) => {
+            const start = drag.current;
+            if (start?.id !== event.pointerId) {
+              return;
+            }
+            setPosition({ x: event.clientX - start.x, y: event.clientY - start.y });
+          }}
+          onLostPointerCapture={() => {
+            drag.current = undefined;
+          }}
+        >
+          <DragIndicatorIcon fontSize="small" />
+        </span>
+      )}
       {brushActive && <BrushControls brush={brush} actions={actions} />}
       {observationKind === "mask" && (
         <Button size="small" data-tool="convert-to-polygons" onClick={actions.convertToPolygons}>

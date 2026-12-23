@@ -15,6 +15,7 @@ import {
   maskIou,
   maskRunsFromCounts,
   unionRuns,
+  validateMaskCounts,
 } from "./maskCodec";
 import { maskToSimplePolygons, polygonsToRuns, type PixelPolygon } from "./maskPolygon";
 import codecFixture from "./testing/fixtures/codec.json";
@@ -69,6 +70,27 @@ describe("COCO RLE counts", () => {
     expect(() => maskRunsFromCounts(counts, 640, 360)).toThrow(/bound 640×360/);
     expect(() => maskRunsFromCounts(counts, 0, 0)).toThrow(/positive decoded frame size/);
     expect(() => decodeCounts("0\u0001")).toThrow(/Malformed/);
+  });
+
+  it("validates counts in a single pass and returns the same foreground area as maskRunsFromCounts", () => {
+    for (const item of codecFixture.cases) {
+      const [height, width] = item.size as [number, number];
+      expect(validateMaskCounts(item.counts, width, height)).toBe(
+        maskRunsFromCounts(item.counts, width, height).area,
+      );
+    }
+    for (const item of maskFixture.cases) {
+      const [height, width] = item.size as [number, number];
+      expect(validateMaskCounts(item.counts, width, height)).toBe(item.area);
+    }
+    expect(validateMaskCounts(encodeCounts([100]), 10, 10)).toBe(0);
+    expect(() => validateMaskCounts(maskFixture.cases[0]!.counts, 640, 360)).toThrow(
+      /bound 640×360/,
+    );
+    expect(() => validateMaskCounts(maskFixture.cases[0]!.counts, 0, 0)).toThrow(
+      /positive decoded frame size/,
+    );
+    expect(() => validateMaskCounts("0\u0001", 10, 10)).toThrow(/Malformed/);
   });
 
   it("unions masks in run space", () => {
