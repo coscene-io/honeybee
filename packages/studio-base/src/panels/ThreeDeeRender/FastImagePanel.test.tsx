@@ -521,6 +521,48 @@ describe("FastImagePanel", () => {
     latestContextMenuGetItems = undefined;
   });
 
+  it("refreshes paused FPS when topic metadata changes with unchanged empty stats", () => {
+    const { store } = setupHarness();
+    const topicStats = new Map<string, TopicStats>();
+    const fps = screen.getByTestId("image-topic-frequency");
+    const updateFrequency = (messageFrequency?: number) => {
+      act(() => {
+        store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo", messageFrequency }],
+            topicStats,
+            isPlaying: false,
+          }),
+        });
+      });
+    };
+
+    updateFrequency();
+    expect(fps.textContent).toContain("—");
+    updateFrequency(29.5665);
+    expect(fps.textContent).toContain("29.57 Hz");
+    updateFrequency(24);
+    expect(fps.textContent).toContain("24.00 Hz");
+    updateFrequency(0);
+    expect(fps.textContent).toContain("—");
+  });
+
+  it("keeps the frequency calculated from message statistics when topic metadata changes", () => {
+    const { store } = setupHarness();
+    const topicStats = store.getState().public.playerState.activeData!.topicStats;
+    act(() => {
+      store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({
+          topicStats,
+          topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo", messageFrequency: 24 }],
+        }),
+      });
+    });
+    expect(screen.getByTestId("image-topic-frequency").textContent).toContain("30.00 Hz");
+  });
+
   it("passes 20 borrowed frames to the viewport without React re-renders and updates FPS and diagnostics", () => {
     const stableTopics: Topic[] = [
       { name: "/cam0", schemaName: "foxglove.CompressedVideo" },
