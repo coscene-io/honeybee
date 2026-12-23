@@ -45,6 +45,7 @@ import {
   FrameInstance,
   NormalizedPoint,
   SegmentationDocument,
+  SegmentationFrame,
   SegmentationPatch,
   SegmentationNodeRef,
   SegmentationPolygon,
@@ -129,7 +130,10 @@ export function createSegmentationStore(
   let base: SegmentationDocument | undefined;
   let windowController: AbortController | undefined;
   /** Background playback reads, keyed by window. Aborted when the store is disposed. */
-  const prefetches = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const prefetches = new Map<
+    string,
+    { controller: AbortController; done: Promise<void>; startSec: number; endSec: number }
+  >();
   const abortPrefetches = () => {
     for (const { controller } of prefetches.values()) {
       controller.abort();
@@ -151,6 +155,9 @@ export function createSegmentationStore(
   let disposed = false;
   const isDisposed = () => disposed;
   const loadedFrames = new Set<string>();
+  /** See `setPlaybackWindow`; bumped when playback jumps rather than moving on to the next window. */
+  let playbackWindowSec: number | undefined;
+  let playbackEpoch = 0;
   /** Frames that were loaded and then evicted or invalidated; see `unreadSpan`. */
   const droppedFrames = new Set<string>();
   let transaction: { id: string; labelKey: OperationLabelKey } | undefined;
@@ -232,35 +239,102 @@ export function createSegmentationStore(
       return frames;
     }
     /**
-     * Keeps the geometry of at most `maxLoadedFrames` frames: the ones nearest `anchorSec` (or the
-     * current frame in time when omitted). Frames with unsaved edits stay. Without this a long
-     * recording played through with masks would hold all of its RLE geometry.
+     * Start of the window that playback (every camera at once) shows: the latest one an image
+     * panel reported, else the current frame's. Geometry is kept nearest this window.
      */
-    function evictDistantFrames(anchorSec?: number): void {
+    function activeWindowStart(): number | undefined {
+      if (playbackWindowSec != undefined) {
+        return playbackWindowSec;
+      }
+      const current = sourceFrames().find((frame) => frame.id === get().currentFrameId);
+      return current ? segmentationWindow(current.timestampSec, Infinity).startSec : undefined;
+    }
+    /** True when a window is the one playback shows or the next one it will show. */
+    function nearPlayback(startSec: number, endSec: number): boolean {
+      const anchor = activeWindowStart();
+      return (
+        anchor == undefined ||
+        (endSec >= anchor && startSec <= anchor + 2 * SEGMENTATION_WINDOW_SEC)
+      );
+    }
+    /**
+     * Which of the `considered` frames fit in `maxLoadedFrames`. The current frame and frames with
+     * unsaved edits always stay. Then, in order: `preferred` frames (a window the user asked for),
+     * the frames of every camera in the active window, and the rest by distance from it. Within
+     * each, frames nearer the current frame (else the window start) go first. A read and the eviction after it agree on the same cut, so a frame
+     * dropped for lack of room is not read again until playback moves or room frees up. Undefined
+     * (keep everything) with no active window.
+     */
+    function retainedFrames(
+      considered: (frame: SegmentationFrame) => boolean,
+      preferred?: (frame: SegmentationFrame) => boolean,
+    ): Set<string> | undefined {
+      const anchor = activeWindowStart();
+      if (anchor == undefined) {
+        return undefined;
+      }
+      const limit = options.maxLoadedFrames ?? MAX_LOADED_FRAMES;
+      const end = anchor + SEGMENTATION_WINDOW_SEC;
+      const currentId = get().currentFrameId;
+      const focusSec =
+        sourceFrames().find((frame) => frame.id === currentId)?.timestampSec ?? anchor;
+      const unsaved = framesWithUnsavedEdits();
+      const keep = new Set<string>();
+      const rest: { frame: SegmentationFrame; rank: number; near: number }[] = [];
+      for (const frame of sourceFrames()) {
+        if (!considered(frame)) {
+          continue;
+        }
+        const t = frame.timestampSec;
+        const near = Math.abs(t - focusSec);
+        if (frame.id === currentId || unsaved.has(frame.id)) {
+          keep.add(frame.id);
+        } else if (preferred?.(frame) === true) {
+          rest.push({ frame, rank: -2, near });
+        } else if (t >= anchor && t <= end) {
+          rest.push({ frame, rank: -1, near });
+        } else {
+          rest.push({ frame, rank: t > end ? t - end : anchor - t, near });
+        }
+      }
+      rest.sort((a, b) => {
+        if (a.rank !== b.rank) {
+          return a.rank - b.rank;
+        }
+        if (a.near !== b.near) {
+          return a.near - b.near;
+        }
+        if (a.frame.timestampSec !== b.frame.timestampSec) {
+          return b.frame.timestampSec - a.frame.timestampSec;
+        }
+        return a.frame.id < b.frame.id ? -1 : a.frame.id > b.frame.id ? 1 : 0;
+      });
+      for (const { frame } of rest) {
+        if (keep.size >= limit) {
+          break;
+        }
+        keep.add(frame.id);
+      }
+      return keep;
+    }
+    /**
+     * Keeps the geometry of at most `maxLoadedFrames` frames (see `retainedFrames`). Without this a
+     * long recording played through with masks would hold all of its RLE geometry.
+     */
+    function evictDistantFrames(preferred?: (frame: SegmentationFrame) => boolean): void {
       const limit = options.maxLoadedFrames ?? MAX_LOADED_FRAMES;
       if (!base || loadedFrames.size <= limit) {
         return;
       }
-      const frames = sourceFrames();
-      const current = frames.find((frame) => frame.id === get().currentFrameId);
-      const anchor = anchorSec ?? current?.timestampSec;
-      if (anchor == undefined) {
+      const keep = retainedFrames((frame) => loadedFrames.has(frame.id), preferred);
+      if (!keep) {
         return;
       }
-      const protectedFrames = framesWithUnsavedEdits();
-      // A background read can finish after the user has paused or sought elsewhere.
-      if (current) {
-        protectedFrames.add(current.id);
-      }
-      const candidates = frames
-        .filter((frame) => loadedFrames.has(frame.id) && !protectedFrames.has(frame.id))
-        .sort((a, b) => Math.abs(b.timestampSec - anchor) - Math.abs(a.timestampSec - anchor));
       const evicted = new Set<string>();
-      for (const frame of candidates) {
-        if (loadedFrames.size - evicted.size <= limit) {
-          break;
+      for (const id of loadedFrames) {
+        if (!keep.has(id)) {
+          evicted.add(id);
         }
-        evicted.add(frame.id);
       }
       if (evicted.size === 0) {
         return;
@@ -706,11 +780,30 @@ export function createSegmentationStore(
         }
       },
       isFrameReady(id) {
-        return (
-          !isDisposed() &&
-          get().document?.frames.some((frame) => frame.id === id) === true &&
-          loadedFrames.has(id)
-        );
+        // Loaded ids are only ever frames of the current table (initialize clears them, and frames
+        // are never removed), so this does not scan the table: preview checks run per frame.
+        return !isDisposed() && get().document != undefined && loadedFrames.has(id);
+      },
+      setPlaybackWindow(windowStartSec) {
+        if (windowStartSec === playbackWindowSec) {
+          return;
+        }
+        const movedOn =
+          windowStartSec != undefined &&
+          playbackWindowSec != undefined &&
+          windowStartSec === playbackWindowSec + SEGMENTATION_WINDOW_SEC;
+        playbackWindowSec = windowStartSec;
+        if (movedOn) {
+          return;
+        }
+        ++playbackEpoch;
+        // A jump: background reads for windows playback no longer shows or approaches are void.
+        for (const [prefetchKey, entry] of prefetches) {
+          if (!nearPlayback(entry.startSec, entry.endSec)) {
+            entry.controller.abort();
+            prefetches.delete(prefetchKey);
+          }
+        }
       },
       async retryCurrentFrameWindow() {
         assertNavigation();
@@ -736,11 +829,12 @@ export function createSegmentationStore(
         if (isDisposed() || !current) {
           return;
         }
-        const inRequested = (frame: { videoId: string; timestampSec: number }) =>
-          frame.videoId === videoId &&
-          frame.timestampSec >= windowStartSec &&
-          frame.timestampSec <= windowEndSec;
-        if (sourceFrames().every((frame) => !inRequested(frame) || loadedFrames.has(frame.id))) {
+        const inRange = (frame: { timestampSec: number }) =>
+          frame.timestampSec >= windowStartSec && frame.timestampSec <= windowEndSec;
+        const requested = sourceFrames().filter(
+          (frame) => frame.videoId === videoId && inRange(frame),
+        );
+        if (requested.every((frame) => loadedFrames.has(frame.id))) {
           return;
         }
         const key = JSON.stringify([videoId, windowStartSec, windowEndSec])!;
@@ -749,10 +843,35 @@ export function createSegmentationStore(
           await running.done;
           return;
         }
+        // Past the memory budget, read only the frames that eviction would keep (every camera's
+        // frames of this window count, nearest the active window first), so a full cache does not
+        // read the far end of the window again after each eviction.
+        let wanted = requested;
+        const limit = options.maxLoadedFrames ?? MAX_LOADED_FRAMES;
+        const unloadedInRange = sourceFrames().reduce(
+          (count, frame) => count + (inRange(frame) && !loadedFrames.has(frame.id) ? 1 : 0),
+          0,
+        );
+        if (loadedFrames.size + unloadedInRange > limit) {
+          const keep = retainedFrames((frame) => loadedFrames.has(frame.id) || inRange(frame));
+          if (keep) {
+            wanted = requested.filter((frame) => keep.has(frame.id));
+          }
+        }
+        if (wanted.every((frame) => loadedFrames.has(frame.id))) {
+          return;
+        }
+        const clipped = wanted.length < requested.length;
+        const wantedStart = clipped
+          ? Math.min(...wanted.map((frame) => frame.timestampSec))
+          : windowStartSec;
+        const wantedEnd = clipped
+          ? Math.max(...wanted.map((frame) => frame.timestampSec))
+          : windowEndSec;
         // Frames registered since the window was read: read just their span.
-        const { startSec, endSec } = unreadSpan(videoId, windowStartSec, windowEndSec) ?? {
-          startSec: windowStartSec,
-          endSec: windowEndSec,
+        const { startSec, endSec } = unreadSpan(videoId, wantedStart, wantedEnd) ?? {
+          startSec: wantedStart,
+          endSec: wantedEnd,
         };
         const inWindow = (frame: { videoId: string; timestampSec: number }) =>
           frame.videoId === videoId &&
@@ -760,6 +879,7 @@ export function createSegmentationStore(
           frame.timestampSec <= endSec;
         const controller = new AbortController();
         const epoch = documentEpoch;
+        const playback = playbackEpoch;
         const readStart = saveSeq;
         const done = (async () => {
           try {
@@ -772,6 +892,11 @@ export function createSegmentationStore(
             if (isDisposed() || controller.signal.aborted || !base || epoch !== documentEpoch) {
               return;
             }
+            // Playback jumped elsewhere while this read was out: it must not displace what the
+            // new position shows.
+            if (playback !== playbackEpoch && !nearPlayback(windowStartSec, windowEndSec)) {
+              return;
+            }
             // A frame loaded meanwhile, by the foreground or by an edit, keeps what it has.
             const filled = new Set(
               sourceFrames()
@@ -782,10 +907,7 @@ export function createSegmentationStore(
             for (const id of filled) {
               loadedFrames.add(id);
             }
-            // Anchor eviction on the prefetched window boundary rather than a paused currentFrameId
-            // frozen at playback start, so playing forward evicts past windows instead of the
-            // active and prefetched windows.
-            evictDistantFrames(windowStartSec);
+            evictDistantFrames();
             rebuild();
           } catch {
             // Playback keeps going; the foreground load on pause reports any error.
@@ -795,7 +917,7 @@ export function createSegmentationStore(
             }
           }
         })();
-        prefetches.set(key, { controller, done });
+        prefetches.set(key, { controller, done, startSec: windowStartSec, endSec: windowEndSec });
         await done;
       },
       async loadFrameWindow(videoId, windowStartSec, windowEndSec) {
@@ -838,7 +960,8 @@ export function createSegmentationStore(
           for (const id of windowFrames) {
             loadedFrames.add(id);
           }
-          evictDistantFrames();
+          // The window just asked for stays, even before playback reports it.
+          evictDistantFrames((frame) => windowFrames.has(frame.id));
           rebuild();
         } catch (error) {
           if (!isDisposed() && !controller.signal.aborted) {

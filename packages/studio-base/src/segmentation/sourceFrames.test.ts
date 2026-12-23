@@ -303,3 +303,133 @@ describe("source frame loader registry", () => {
     second.dispose();
   });
 });
+
+describe("cancelling window reads nobody needs", () => {
+  /** A source whose reads never finish: each one stays open until it is unsubscribed. */
+  function pendingSource() {
+    const reads: { startNs: bigint; open: boolean }[] = [];
+    const subscribe: SubscribeMessageRange = (args) => {
+      const read = { startNs: toNanoSec(args.timeRange!.start), open: true };
+      reads.push(read);
+      return () => {
+        read.open = false;
+      };
+    };
+    const loader = createSourceFrameLoader({
+      subscribeMessageRange: subscribe,
+      topic: TOPIC,
+      videoId: "video",
+      startNs: START,
+      endNs: START + 300n * 1_000_000_000n,
+      register: () => {},
+    });
+    const open = () => reads.filter((read) => read.open).map((read) => read.startNs - START);
+    return { loader, reads, open };
+  }
+  const settle = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  const windowNs = (sec: number) => START + BigInt(sec) * 1_000_000_000n;
+
+  it("keeps only the latest window open across consecutive jumps, and none after dispose", async () => {
+    const { loader, reads, open } = pendingSource();
+    let previous: AbortController | undefined;
+    for (let sec = 0; sec <= 200; sec += 20) {
+      // A panel moving to another window drops its previous listing.
+      previous?.abort();
+      const listing = new AbortController();
+      previous = listing;
+      loader
+        .ensureRange(windowNs(sec), windowNs(sec) + SOURCE_FRAME_WINDOW_NS - 1n, {
+          signal: listing.signal,
+        })
+        .catch(() => undefined);
+      await settle();
+      expect(reads.at(-1)?.startNs).toBe(windowNs(sec));
+    }
+    expect(reads).toHaveLength(11);
+    expect(open()).toEqual([200_000_000_000n]);
+    loader.dispose();
+    expect(open()).toEqual([]);
+  });
+
+  it("keeps a read another caller still waits for, or that is asked for again at once", async () => {
+    const { loader, reads, open } = pendingSource();
+    const prefetch = new AbortController();
+    const shown = new AbortController();
+    const range = [windowNs(10), windowNs(10) + SOURCE_FRAME_WINDOW_NS - 1n] as const;
+    loader.ensureRange(...range, { signal: prefetch.signal }).catch(() => undefined);
+    loader.ensureRange(...range, { signal: shown.signal }).catch(() => undefined);
+    await settle();
+    prefetch.abort();
+    await settle();
+    expect(open()).toEqual([10_000_000_000n]);
+    // An effect's cleanup and setup in one commit: the read goes on.
+    shown.abort();
+    const again = new AbortController();
+    loader.ensureRange(...range, { signal: again.signal }).catch(() => undefined);
+    await settle();
+    expect(reads).toHaveLength(1);
+    expect(open()).toEqual([10_000_000_000n]);
+    // A caller without a signal keeps it until it settles.
+    void loader.ensureRange(...range).catch(() => undefined);
+    again.abort();
+    await settle();
+    expect(open()).toEqual([10_000_000_000n]);
+    loader.dispose();
+  });
+
+  it("rejects an aborted caller at once and reads a cancelled window again later", async () => {
+    const { loader, reads, open } = pendingSource();
+    const listing = new AbortController();
+    const waiting = loader.ensureRange(windowNs(0), windowNs(5), { signal: listing.signal });
+    await settle();
+    expect(open()).toEqual([0n]);
+    listing.abort();
+    await expect(waiting).rejects.toMatchObject({ code: "errorStampReadCancelled" });
+    await settle();
+    expect(open()).toEqual([]);
+    loader.ensureRange(windowNs(0), windowNs(5)).catch(() => undefined);
+    await settle();
+    expect(reads).toHaveLength(2);
+    expect(open()).toEqual([0n]);
+    loader.dispose();
+  });
+
+  it("runs at most two window reads at once, and never starts a cancelled waiting one", async () => {
+    const { loader, open } = pendingSource();
+    const listing = new AbortController();
+    for (const sec of [0, 10, 20, 30]) {
+      loader
+        .ensureRange(windowNs(sec), windowNs(sec), { signal: listing.signal })
+        .catch(() => undefined);
+    }
+    await settle();
+    expect(open()).toEqual([0n, 10_000_000_000n]);
+    listing.abort();
+    await settle();
+    expect(open()).toEqual([]);
+    loader.ensureRange(windowNs(40), windowNs(40)).catch(() => undefined);
+    await settle();
+    expect(open()).toEqual([40_000_000_000n]);
+    loader.dispose();
+  });
+});
+
+it("bounds a neighbour search on a sparse camera to the windows asked for", async () => {
+  // About five minutes long; ten frames in the first window, then one at the very end.
+  const times = [...cameraTimes(10), START + 299n * 1_000_000_000n];
+  const { loader, reads } = loaderFor(times);
+  await loader.ensureFollowing(times[0]!, 20, { maxWindows: 2 });
+  const windows = new Set(reads.map(([start]) => (start - START) / SOURCE_FRAME_WINDOW_NS));
+  expect([...windows].sort()).toEqual([0n, 1n]);
+  expect(
+    loader.isLoaded(START + 2n * SOURCE_FRAME_WINDOW_NS, START + 3n * SOURCE_FRAME_WINDOW_NS),
+  ).toBe(false);
+  // Unbounded, the same search reads to the end of the recording.
+  const unbounded = loaderFor(times);
+  await unbounded.loader.ensureFollowing(times[0]!, 20);
+  expect(unbounded.reads.length).toBe(30);
+  loader.dispose();
+  unbounded.loader.dispose();
+});

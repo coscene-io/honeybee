@@ -343,6 +343,46 @@ describe("resize delivery", () => {
     expect(jest.mocked(window.ResizeObserver).mock.calls).toHaveLength(observeCount);
   });
 
+  it("re-measures a row whose content grows under the same key before the next row paints", () => {
+    const tall = (name: string, height: number) => ({
+      key: "row-0",
+      estimatedSize: 180,
+      content: <StatefulRow name={`${name}:${height}`} />,
+    });
+    const first = [tall("event", 130), ...items.slice(1)];
+    const { rerender } = render(<WindowedList items={first} />);
+    const measuredRow = screen.getByText("event:130:0").parentElement!;
+    const nextRow = screen.getByText("row-1:0").parentElement!.parentElement!;
+    act(() => {
+      rectangles.set(measuredRow, { width: 300, height: 130 });
+      notifications.get(measuredRow)!();
+    });
+    flushFrame();
+    expect(nextRow.style.top).toBe("130px");
+    const observeCount = jest.mocked(window.ResizeObserver).mock.calls.length;
+
+    // Same key, index and estimate; the new description makes the row taller.
+    rectangles.set(measuredRow, { width: 300, height: 260 });
+    rerender(<WindowedList items={[tall("event", 260), ...items.slice(1)]} />);
+    // Placed in the same commit: no animation frame runs in between.
+    expect(nextRow.style.top).toBe("260px");
+    expect(jest.mocked(window.ResizeObserver).mock.calls).toHaveLength(observeCount);
+  });
+
+  it("leaves rows with a stable measure key to the observer when their content is rebuilt", () => {
+    const stable = items.map((item) => ({ ...item, measureKey: "row" }));
+    const { rerender } = render(<WindowedList items={stable} />);
+    rectSpy.mockClear();
+    for (let i = 0; i < 3; i++) {
+      rerender(
+        <WindowedList
+          items={stable.map((item) => ({ ...item, content: <StatefulRow name={item.key} /> }))}
+        />,
+      );
+    }
+    expect(rectSpy).not.toHaveBeenCalled();
+  });
+
   it("keeps row observers intact across items array refreshes while still measuring subsequent resizes", () => {
     const { rerender } = render(<WindowedList items={items} />);
     const observeCount = jest.mocked(window.ResizeObserver).mock.calls.length;

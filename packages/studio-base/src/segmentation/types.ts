@@ -253,6 +253,12 @@ export type SegmentationStore = {
   frameWindowError:
     { videoId: string; startSec: number; endSec: number; message: string } | undefined;
   isFrameReady: (frameId: string) => boolean;
+  /**
+   * The start (seconds from the recording start) of the window that playback shows on every
+   * camera, as image panels see it. Geometry nearest it is kept when the cache is full, and a
+   * background read started before playback jumped elsewhere is dropped instead of merged.
+   */
+  setPlaybackWindow: (windowStartSec: number | undefined) => void;
   retryCurrentFrameWindow: () => Promise<void>;
   error: string | undefined;
   /** The service accepts instance merges (`SegmentationService.supportsInstanceMerge`). */

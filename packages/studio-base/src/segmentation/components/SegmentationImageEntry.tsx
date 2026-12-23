@@ -468,8 +468,24 @@ export function SegmentationImageEntry({
     }
     const epoch = ++previewGeneration.current;
     const gate = { stop: false };
+    // Cancels this window's frame listing once the panel moves on (another window, record or
+    // topic, an opened editor or unmount), unless another reader still waits for it.
+    const listing = new AbortController();
     const superseded = () =>
       gate.stop || epoch !== previewGeneration.current || host.session.getState().open;
+    host.session.getState().previewRuntime?.store.getState().setPlaybackWindow(previewWindowStart);
+    // A next-window prefetch is reused when playback moves on into it; one for a window this
+    // position neither shows nor approaches is dropped.
+    for (const [listedKey, prefetch] of previewPrefetchControllers.current) {
+      const prefetchStart = Number(listedKey.slice(listedKey.lastIndexOf("\u0000") + 1));
+      if (
+        prefetchStart !== previewWindowStart &&
+        prefetchStart !== previewWindowStart + SEGMENTATION_WINDOW_SEC
+      ) {
+        prefetch.abort();
+        previewPrefetchControllers.current.delete(listedKey);
+      }
+    }
     void (async () => {
       try {
         const stableRecordId = segmentationSourceKey({
@@ -502,6 +518,7 @@ export function SegmentationImageEntry({
         if (!created) {
           runtime.registerSource(document);
         }
+        runtime.store.getState().setPlaybackWindow(previewWindowStart);
         const { startSec, endSec } = segmentationWindow(previewWindowStart, durationSec);
         const mayHaveAnnotations = await runtime.service.previewWindowMayHaveAnnotations?.(
           videoId,
@@ -550,9 +567,11 @@ export function SegmentationImageEntry({
         if (loader) {
           const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
           try {
-            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n);
+            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+              signal: listing.signal,
+            });
           } catch {
-            // Unsupported or failed: the cached and displayed frames still register.
+            // Cancelled, unsupported or failed: the cached and displayed frames still register.
           }
           if (superseded()) {
             return;
@@ -586,6 +605,7 @@ export function SegmentationImageEntry({
     })();
     return () => {
       gate.stop = true;
+      listing.abort();
     };
   }, [
     previewLoaderFor,
@@ -671,7 +691,9 @@ export function SegmentationImageEntry({
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
         if (loader) {
           const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
-          await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n);
+          await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+            signal: listing.signal,
+          });
         }
         if (isAborted()) {
           return;
@@ -943,6 +965,7 @@ export function SegmentationImageEntry({
       frame.timestampSec;
     const windowStart = segmentationWindow(frame.timestampSec, durationSec).startSec;
     const nextWindowStart = windowStart + SEGMENTATION_WINDOW_SEC;
+    state.setPlaybackWindow(windowStart);
     const prefetch = (offsetSec: number, { skipEmpty = false }: { skipEmpty?: boolean } = {}) => {
       if (offsetSec >= durationSec) {
         return;

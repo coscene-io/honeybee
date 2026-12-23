@@ -156,10 +156,11 @@ describe("loaded frame geometry", () => {
     expect(geometryOf(roomy, "frame-0")).toBeGreaterThan(0);
   });
 
-  it("anchors eviction on the prefetched window during playback instead of a stale paused frame", async () => {
+  it("anchors eviction on the playback window instead of a stale paused frame", async () => {
     // currentFrameId stays at frame-0 (t=0s) while playback advances and prefetches [20, 24].
     const store = await limited(30);
     expect(store.getState().currentFrameId).toBe("frame-0");
+    store.getState().setPlaybackWindow(20);
     await store.getState().prefetchFrameWindow("video-1", 20, 24);
     // The prefetched window [20, 24] stays loaded while distant earlier frames near frame-0 evict.
     expect(store.getState().isFrameReady("frame-110")).toBe(true);
@@ -167,6 +168,187 @@ describe("loaded frame geometry", () => {
     // A late prefetch must leave the paused frame editable without another seek.
     expect(store.getState().isFrameReady("frame-0")).toBe(true);
     expect(store.getState().isFrameReady("frame-1")).toBe(false);
+  });
+});
+
+describe("loaded geometry across cameras and playback jumps", () => {
+  const FPS = 30;
+  /** `cameras` 30 fps cameras with one mask per frame, over the given 10 s windows. */
+  function camerasDocument(cameras: number, windowStarts: number[]) {
+    const seed = createSeedDocument();
+    const videos = Array.from({ length: cameras }, (_, camera) => ({
+      ...seed.videos[0]!,
+      id: `cam-${camera}`,
+      topic: `/cam/${camera}`,
+      name: `cam ${camera}`,
+      durationSec: 600,
+      fps: FPS,
+    }));
+    const frames = [];
+    const annotations: Record<string, FrameInstance> = {};
+    for (const video of videos) {
+      for (const start of windowStarts) {
+        for (let index = 0; index < 10 * FPS; index++) {
+          const at = start * FPS + index;
+          const id = `${video.id}:${at}`;
+          frames.push({
+            id,
+            videoId: video.id,
+            index: at,
+            timestampSec: at / FPS,
+            logTimeNs: String(1_700_000_000_000_000_000n + (BigInt(at) * 1_000_000_000n) / 30n),
+            imageUrl: "",
+          });
+          annotations[frameInstanceKey(id, "instance-1")] = {
+            frameId: id,
+            instanceId: "instance-1",
+            kind: "polygons",
+            polygons: [{ id: `polygon-${id}`, points: triangle, topic: video.topic }],
+          };
+        }
+      }
+    }
+    return {
+      ...seed,
+      videos,
+      frames,
+      instances: seed.instances.filter((instance) => instance.id === "instance-1"),
+      annotations,
+      annotationSummaries: {},
+    };
+  }
+  async function camerasStore(cameras: number, windowStarts: number[], maxLoadedFrames?: number) {
+    const document = camerasDocument(cameras, windowStarts);
+    const service = createMockSegmentationService({
+      document,
+      controls: { delayMs: 0, streamDelayMs: 0 },
+    });
+    const store = createSegmentationStore(
+      service,
+      maxLoadedFrames == undefined ? {} : { maxLoadedFrames },
+    );
+    await store.getState().initialize();
+    const videos = document.videos.map((video) => video.id);
+    const ready = (from: number, to: number) =>
+      store
+        .getState()
+        .document!.frames.filter(
+          (frame) =>
+            frame.timestampSec >= from &&
+            frame.timestampSec < to &&
+            store.getState().isFrameReady(frame.id),
+        ).length;
+    const loadedCount = () =>
+      store.getState().document!.frames.filter((frame) => store.getState().isFrameReady(frame.id))
+        .length;
+    const prefetchAll = async (start: number) => {
+      for (const video of videos) {
+        await store.getState().prefetchFrameWindow(video, start, start + 10);
+      }
+    };
+    return { service, store, videos, ready, loadedCount, prefetchAll };
+  }
+
+  it.each([undefined, 1000])(
+    "a late read for a window playback left never evicts the masks shown after a jump (limit %s)",
+    async (limit) => {
+      const { service, store, videos, ready, loadedCount, prefetchAll } = await camerasStore(
+        3,
+        [0, 10, 20, 30, 180],
+        limit,
+      );
+      // An unsaved edit far from where playback goes stays loaded.
+      store.getState().addPolygon("instance-1", triangle);
+      const edited = store.getState().currentFrameId!;
+      for (const start of [0, 10, 20]) {
+        store.getState().setPlaybackWindow(start);
+        await prefetchAll(start);
+      }
+      // The reads of [30, 40] are held while playback jumps to 180 s.
+      const held = deferred();
+      const read = service.loadFrameWindow.bind(service);
+      const spy = jest.spyOn(service, "loadFrameWindow").mockImplementation(async (...args) => {
+        if (args[1] === 30) {
+          await held.promise;
+        }
+        return await read(...args);
+      });
+      const late = Promise.all(
+        videos.map(async (video) => {
+          await store.getState().prefetchFrameWindow(video, 30, 40);
+        }),
+      );
+      store.getState().setPlaybackWindow(180);
+      await prefetchAll(180);
+      expect(ready(180, 190)).toBe(900);
+      held.resolve();
+      await late;
+      expect(ready(180, 190)).toBe(900);
+      // (Frames at exactly 30 s belong to [20, 30] as well.)
+      expect(ready(30.01, 40)).toBe(0);
+      expect(store.getState().isFrameReady(edited)).toBe(true);
+      expect(loadedCount()).toBeLessThanOrEqual(limit ?? 3000);
+      spy.mockRestore();
+    },
+  );
+
+  it("reads only what fits of the next window once the cache is full, and not again", async () => {
+    const { service, store, videos, ready, loadedCount, prefetchAll } = await camerasStore(
+      6,
+      [0, 10],
+    );
+    store.getState().setPlaybackWindow(0);
+    await prefetchAll(0);
+    await prefetchAll(10);
+    // Every camera's shown window stays whole; the next one gets what is left of the budget.
+    expect(ready(0, 10)).toBe(1800);
+    expect(loadedCount()).toBeLessThanOrEqual(3000);
+    expect(ready(10, 20)).toBeGreaterThan(1000);
+    const perCamera = videos.map(
+      (video) =>
+        store
+          .getState()
+          .document!.frames.filter(
+            (frame) =>
+              frame.videoId === video &&
+              frame.timestampSec >= 10 &&
+              store.getState().isFrameReady(frame.id),
+          ).length,
+    );
+    expect(Math.max(...perCamera) - Math.min(...perCamera)).toBeLessThanOrEqual(1);
+    const read = jest.spyOn(service, "loadFrameWindow");
+    for (let round = 0; round < 5; round++) {
+      await prefetchAll(10);
+    }
+    expect(read).not.toHaveBeenCalled();
+    // Playback moving on frees the room: the rest of the window is read then.
+    store.getState().setPlaybackWindow(10);
+    await prefetchAll(10);
+    expect(ready(10, 20)).toBe(1800);
+  });
+
+  it("checks a frame's readiness without scanning the growing frame table", async () => {
+    const { store, prefetchAll } = await camerasStore(1, [0, 10, 20, 30, 40, 50]);
+    for (const start of [0, 10, 20, 30, 40, 50]) {
+      store.getState().setPlaybackWindow(start);
+      await prefetchAll(start);
+    }
+    const shown = store
+      .getState()
+      .document!.frames.filter((frame) => frame.timestampSec >= 50 && frame.timestampSec < 60);
+    expect(shown).toHaveLength(300);
+    const some = jest.spyOn(Array.prototype, "some");
+    const find = jest.spyOn(Array.prototype, "find");
+    let ready: boolean[];
+    try {
+      ready = shown.map((frame) => store.getState().isFrameReady(frame.id));
+    } finally {
+      some.mockRestore();
+      find.mockRestore();
+    }
+    expect(ready.every(Boolean)).toBe(true);
+    expect(some).not.toHaveBeenCalled();
+    expect(find).not.toHaveBeenCalled();
   });
 });
 

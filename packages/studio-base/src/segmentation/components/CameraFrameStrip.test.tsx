@@ -9,10 +9,17 @@
 import { ThemeProvider } from "@mui/material/styles";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 
+import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
+import type { SubscribeMessageRange } from "@foxglove/studio-base/players/types";
 import { createMuiTheme } from "@foxglove/theme";
 
-import { CameraFrameStrip } from "./CameraFrameStrip";
+import { CameraFrameStrip, preloadCameraStrip } from "./CameraFrameStrip";
 import { frameInstanceKey } from "../service";
+import {
+  createSourceFrameLoader,
+  createSourceFrameLoaders,
+  SOURCE_FRAME_WINDOW_NS,
+} from "../sourceFrames";
 import { render, testHost, installSegmentationTestHost } from "../testing/host";
 import { allowSlowRunner } from "../testing/slowRunner";
 import type { SegmentationDocument, SegmentationFrame } from "../types";
@@ -89,8 +96,14 @@ describe("CameraFrameStrip", () => {
     const group = screen.getByRole("group", { name: "front, 20 frames on each side" });
     const cells = group.querySelectorAll("button");
     expect(cells).toHaveLength(41);
-    expect(ensurePreceding).toHaveBeenCalledWith(BigInt(frames[30]!.logTimeNs), 20);
-    expect(ensureFollowing).toHaveBeenCalledWith(BigInt(frames[30]!.logTimeNs), 20);
+    expect(ensurePreceding).toHaveBeenCalledWith(BigInt(frames[30]!.logTimeNs), 20, {
+      signal: expect.any(AbortSignal),
+      maxWindows: 2,
+    });
+    expect(ensureFollowing).toHaveBeenCalledWith(BigInt(frames[30]!.logTimeNs), 20, {
+      signal: expect.any(AbortSignal),
+      maxWindows: 2,
+    });
     expect(cells[23]!.dataset.state).toBe("annotated");
     expect(cells[26]!.dataset.state).toBe("unloaded");
     expect(cells[26]!.disabled).toBe(true);
@@ -155,5 +168,55 @@ describe("CameraFrameStrip", () => {
       finishRead();
     });
     expect(cells[22]!.dataset.state).toBe("empty");
+  });
+});
+
+describe("preloadCameraStrip", () => {
+  it("reads a bounded span around a sparse camera's frame and stops when aborted", async () => {
+    // Five minutes long; the camera has frames only in its first second.
+    const frames = headFrames(10);
+    const endNs = BASE + 300n * 1_000_000_000n;
+    const reads: { startNs: bigint; open: boolean }[] = [];
+    const subscribe: SubscribeMessageRange = (args) => {
+      const startNs = toNanoSec(args.timeRange!.start);
+      const endRead = toNanoSec(args.timeRange!.end);
+      const read = { startNs, open: true };
+      reads.push(read);
+      void args.onNewRangeIterator(
+        (async function* () {
+          yield frames
+            .map((frame) => BigInt(frame.logTimeNs))
+            .filter((at) => at >= startNs && at <= endRead)
+            .map((at) => ({
+              topic: "/head",
+              receiveTime: fromNanoSec(at),
+              message: { timestamp: fromNanoSec(at) },
+              schemaName: "foxglove.CompressedVideo",
+              sizeInBytes: 0,
+            }));
+        })(),
+      );
+      return () => {
+        read.open = false;
+      };
+    };
+    const loader = createSourceFrameLoader({
+      subscribeMessageRange: subscribe,
+      topic: "/head",
+      videoId: "head",
+      startNs: BASE,
+      endNs,
+      register: () => {},
+    });
+    const loaders = createSourceFrameLoaders();
+    loaders.register(loader);
+    const controller = new AbortController();
+    preloadCameraStrip(documentWith(frames, []), frames[0]!.id, loaders, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const windows = new Set(reads.map((read) => (read.startNs - BASE) / SOURCE_FRAME_WINDOW_NS));
+    expect([...windows].sort()).toEqual([0n, 1n]);
+    controller.abort();
+    expect(reads.filter((read) => read.open)).toEqual([]);
+    loader.dispose();
   });
 });

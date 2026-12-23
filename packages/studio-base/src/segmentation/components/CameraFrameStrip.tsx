@@ -66,26 +66,36 @@ export function cameraStripVisible(
 }
 
 /**
+ * Windows a strip reads in each direction on its own, its frame's window included. A sparse camera
+ * would otherwise be read window by window to the end of the recording to find 20 frames; cells
+ * past this stay unknown until navigation reads further.
+ */
+const CAMERA_STRIP_PRELOAD_WINDOWS = 2;
+
+/**
  * Starts reading the camera's source frames around `frameId`, so a strip far from the focused
  * camera fills in. The tree calls this for every strip, including ones scrolled out of view.
+ * Aborting `signal` drops the reads nothing else waits for.
  */
 export function preloadCameraStrip(
   document: SegmentationDocument,
   frameId: string,
   sourceFrames: SourceFrameLoaders,
+  signal?: AbortSignal,
 ): void {
   const current = frameIndexOf(document).frameById.get(frameId);
   const loader = current ? sourceFrames.get(current.videoId) : undefined;
   if (!current || !loader) {
     return;
   }
-  preloadNeighbors(loader, BigInt(current.logTimeNs));
+  preloadNeighbors(loader, BigInt(current.logTimeNs), signal);
 }
 
-function preloadNeighbors(loader: SourceFrameLoader, center: bigint): void {
+function preloadNeighbors(loader: SourceFrameLoader, center: bigint, signal?: AbortSignal): void {
+  const options = { signal, maxWindows: CAMERA_STRIP_PRELOAD_WINDOWS };
   void Promise.all([
-    loader.ensurePreceding(center, CAMERA_STRIP_RADIUS),
-    loader.ensureFollowing(center, CAMERA_STRIP_RADIUS),
+    loader.ensurePreceding(center, CAMERA_STRIP_RADIUS, options),
+    loader.ensureFollowing(center, CAMERA_STRIP_RADIUS, options),
   ]).catch(() => undefined);
 }
 
@@ -132,9 +142,14 @@ export const CameraFrameStrip = memo(function CameraFrameStrip({
   const loader = current ? sourceFrames.get(current.videoId) : undefined;
   const logTimeNs = current?.logTimeNs;
   useEffect(() => {
-    if (loader && logTimeNs != undefined) {
-      preloadNeighbors(loader, BigInt(logTimeNs));
+    if (!loader || logTimeNs == undefined) {
+      return;
     }
+    const controller = new AbortController();
+    preloadNeighbors(loader, BigInt(logTimeNs), controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loader, logTimeNs]);
   const cells = cameraStripCells(document, instanceId, frameId, sourceFrames);
   const labels = useMemo(() => {

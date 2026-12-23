@@ -340,6 +340,47 @@ it("binds a preview frame lister, so the tree's strips know the listed window's 
   expect(host.sourceFrames.get(videoId()!)).toBeUndefined();
 });
 
+it("cancels the frame listing of each window the preview leaves, and all of it on unmount", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = createMockSegmentationService({
+    document: {
+      record: { id: "source", name: "test" },
+      videos: [],
+      frames: [],
+      classes: [],
+      instances: [],
+      annotations: {},
+      annotationSummaries: {},
+    },
+    controls: { delayMs: 0, streamDelayMs: 0 },
+  });
+  // Listings never finish, as with a slow remote source.
+  const reads: { startSec: number; open: boolean }[] = [];
+  pipeline.subscribeMessageRange = ({ timeRange }) => {
+    const read = { startSec: Number(toNanoSec(timeRange!.start)) / 1e9, open: true };
+    reads.push(read);
+    return () => {
+      read.open = false;
+    };
+  };
+  pipeline.playerState.activeData.endTime = fromNanoSec(300_000_000_000n);
+  pipeline.playerState.activeData.currentTime = fromNanoSec(2_000_000_000n);
+  const f = fixture("recorded", service);
+  for (let sec = 0; sec <= 200; sec += 20) {
+    pipeline.playerState.activeData.currentTime = fromNanoSec(BigInt(sec + 2) * 1_000_000_000n);
+    f.rerender(f.view());
+    await waitFor(() => {
+      expect(reads.some((read) => read.startSec === sec)).toBe(true);
+    });
+  }
+  expect(new Set(reads.map((read) => read.startSec)).size).toBe(11);
+  await waitFor(() => {
+    expect(reads.filter((read) => read.open).map((read) => read.startSec)).toEqual([200]);
+  });
+  f.unmount();
+  expect(reads.filter((read) => read.open)).toEqual([]);
+});
+
 it("uses the sparse presentation index and actual decoded first/last frame, without a duration+1 phantom", async () => {
   const f = fixture();
   const runtime = await open("maximize");

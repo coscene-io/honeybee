@@ -136,9 +136,14 @@ export function useStripPreload({
     if (!current || stripFramesKey === "") {
       return;
     }
+    // Another frame, camera or record, or a closed sidebar, stops the reads for this one.
+    const controller = new AbortController();
     for (const id of stripFramesKey.split("\u0000")) {
-      preloadCameraStrip(current, id, sourceFrames);
+      preloadCameraStrip(current, id, sourceFrames, controller.signal);
     }
+    return () => {
+      controller.abort();
+    };
   }, [stripFramesKey, sourceFrames]);
 }
 

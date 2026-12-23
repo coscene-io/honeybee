@@ -18,7 +18,19 @@ import {
 } from "react";
 import { VariableSizeList, type ListChildComponentProps } from "react-window";
 
-export type WindowedItem = { key: string; estimatedSize: number; content: React.ReactNode };
+export type WindowedItem = {
+  key: string;
+  estimatedSize: number;
+  content: React.ReactNode;
+  /**
+   * Changes whenever the content may change height under the same key; the row then re-measures
+   * in the commit that shows the new content, before paint, so the next row never overlaps it.
+   * Omitted, every new `content` counts as a change. Rows whose content is rebuilt on each render
+   * without changing height pass something stable and leave real resizes to the observer, which
+   * corrects the layout a frame later.
+   */
+  measureKey?: unknown;
+};
 export type WindowedScrollRequest = { key: string };
 /** Where a vertical list is scrolled to. */
 export type WindowedView = {
@@ -180,6 +192,7 @@ const Row = memo(function Row({
     }
     return;
   }, [retained]);
+  const measureNow = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     const element = ref.current;
     if (element == undefined || horizontal) {
@@ -191,8 +204,22 @@ const Row = memo(function Row({
         measureRef.current(index, size);
       }
     };
-    return observeSize(element, update);
+    measureNow.current = update;
+    const stop = observeSize(element, update);
+    return () => {
+      measureNow.current = undefined;
+      stop();
+    };
   }, [horizontal, index, item.estimatedSize, item.key]);
+  // New content can change the height without a resize the observer reports before paint.
+  const measureKey = item.measureKey ?? item.content;
+  const measuredKey = useRef(measureKey);
+  useLayoutEffect(() => {
+    if (measuredKey.current !== measureKey) {
+      measuredKey.current = measureKey;
+      measureNow.current?.();
+    }
+  }, [measureKey]);
   return (
     <div
       style={style}
