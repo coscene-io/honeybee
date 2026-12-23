@@ -10,6 +10,8 @@ import type { TFunction } from "i18next";
 import { TreeNote } from "./PresenceStrip";
 import { TreeRow } from "./TreeRow";
 import { presenceCellsOf } from "./treeLogic";
+import { isPinned, orderedByPins } from "./treePins";
+import type { TreePins } from "./treePins";
 import type { TreeRowActions } from "./treeRowActions";
 import type { FlatTreeRow } from "./treeTypes";
 import { hasAnnotationCoverage, type RecordTimeline } from "../../annotationCoverage";
@@ -43,6 +45,8 @@ export type RowContext = {
   cameraOrder: readonly string[];
   overview: boolean;
   collapsed: string[];
+  /** Temporary pins; they only change the order and the pin marker of rows. */
+  pins: TreePins;
   currentFrameId: string | undefined;
   drawing: boolean;
   disabled: boolean;
@@ -65,6 +69,7 @@ type RowSpec = {
   color: string;
   detail: string;
   level: number;
+  pinned?: boolean;
   presence?: "present" | "absent";
   strip?: string;
   stripName?: string;
@@ -84,6 +89,7 @@ function rowElement(ctx: RowContext, spec: RowSpec): React.JSX.Element {
     <TreeRow
       key={key}
       {...spec}
+      pinned={node.type !== "polygon" && isPinned(ctx.pins, node.type, node.id)}
       selected={checked}
       indeterminate={indeterminate}
       focused={ctx.focus?.id === node.id && ctx.focus.type === node.type}
@@ -369,8 +375,9 @@ function pushClassRows(
  */
 export function buildFlatRows(ctx: RowContext): FlatTreeRow[] {
   const rows: FlatTreeRow[] = [];
-  const grouped = instancesByClass(ctx.document.instances);
-  for (const category of ctx.document.classes) {
+  const ordered = orderedByPins(ctx.document, ctx.pins);
+  const grouped = instancesByClass(ordered.instances);
+  for (const category of ordered.classes) {
     pushClassRows(ctx, rows, category, grouped.get(category.id) ?? []);
   }
   return rows;

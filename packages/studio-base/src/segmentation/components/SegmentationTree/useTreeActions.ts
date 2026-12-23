@@ -26,6 +26,7 @@ type Deps = {
   drag: TreeDragState;
   creation: ClassCreationState;
   setCollapsed: Dispatch<SetStateAction<string[]>>;
+  togglePinned: (type: "class" | "instance", id: string) => void;
   setSelecting: Dispatch<SetStateAction<boolean>>;
   onPointerActivate: (() => void) | undefined;
 };
@@ -223,7 +224,7 @@ export function useToolbarActions(deps: Deps): TreeToolbarActions {
 }
 
 /** Handlers for the per-node context menu. */
-export function useMenuActions({ env, dlg }: Deps): TreeMenuActions {
+export function useMenuActions({ env, dlg, togglePinned }: Deps): TreeMenuActions {
   return useStableActions<TreeMenuActions>({
     close: () => {
       dlg.setMenu(undefined);
@@ -250,6 +251,12 @@ export function useMenuActions({ env, dlg }: Deps): TreeMenuActions {
     },
     move: (menu) => {
       dlg.open({ type: "move", node: menu.node });
+    },
+    togglePin: (menu) => {
+      if (menu.node.type !== "polygon") {
+        togglePinned(menu.node.type, menu.node.id);
+      }
+      dlg.setMenu(undefined);
     },
     drawAnother: (menu) => {
       const owner = env.document ? polygonInstance(env.document, menu.node.id) : undefined;

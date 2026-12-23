@@ -10,6 +10,10 @@ import type { Dispatch, SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import type { StoreApi } from "zustand";
 
+import { useStableCallback } from "@foxglove/studio-base/hooks/useStableCallback";
+
+import { noPins, pinsForRecord, togglePin } from "./treePins";
+import type { TreePins } from "./treePins";
 import { useTreeState } from "./treeState";
 import type { TreeEnv } from "./treeState";
 import { useTreeIndex } from "./useTreeIndex";
@@ -23,6 +27,9 @@ export type TreeShell = {
   hintId: string;
   collapsed: string[];
   setCollapsed: Dispatch<SetStateAction<string[]>>;
+  /** Temporary pins of the open record (memory only). */
+  pins: TreePins;
+  togglePinned: (type: "class" | "instance", id: string) => void;
   setSelecting: Dispatch<SetStateAction<boolean>>;
   error: string | undefined;
   setError: (message: string | undefined) => void;
@@ -52,6 +59,12 @@ export function useTreeShell({
   const locked = hardLocked || editLocked;
   const [selecting, setSelecting] = useState(false);
   const [collapsed, setCollapsed] = useState<string[]>([]);
+  const [pinState, setPinState] = useState<TreePins>(noPins);
+  const recordId = document?.record.id;
+  const pins = pinsForRecord(pinState, recordId);
+  const togglePinned = useStableCallback((type: "class" | "instance", id: string) => {
+    setPinState((previous) => togglePin(previous, recordId, type, id));
+  });
   const [error, setError] = useState<string>();
   const env: TreeEnv = {
     store,
@@ -85,6 +98,8 @@ export function useTreeShell({
     hintId,
     collapsed,
     setCollapsed,
+    pins,
+    togglePinned,
     setSelecting,
     error,
     setError,

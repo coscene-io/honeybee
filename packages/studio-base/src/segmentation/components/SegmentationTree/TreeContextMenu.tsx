@@ -29,6 +29,7 @@ export type TreeMenuActions = {
   rename: (menu: TreeMenu) => void;
   merge: (menu: TreeMenu) => void;
   move: (menu: TreeMenu) => void;
+  togglePin: (menu: TreeMenu) => void;
   drawAnother: (menu: TreeMenu) => void;
   deleteNode: (menu: TreeMenu, scope: "frame" | "all") => void;
   deleteClass: (menu: TreeMenu) => void;
@@ -37,6 +38,8 @@ export type TreeMenuActions = {
 type TreeContextMenuProps = {
   menu: TreeMenu | undefined;
   availability: ContextMenuAvailability | undefined;
+  /** Whether the menu's node is pinned. */
+  pinned: boolean;
   actions: TreeMenuActions;
 };
 
@@ -44,6 +47,7 @@ type TreeContextMenuProps = {
 export const TreeContextMenu = memo(function TreeContextMenu({
   menu,
   availability,
+  pinned,
   actions,
 }: TreeContextMenuProps): React.JSX.Element {
   const { classes } = useStyles();
@@ -132,6 +136,11 @@ export const TreeContextMenu = memo(function TreeContextMenu({
           },
           availability?.move,
         )}
+      {menu &&
+        type !== "polygon" &&
+        renderItem("pin", pinned ? t("unpinNode") : t("pinNode"), () => {
+          actions.togglePin(menu);
+        })}
       {menu &&
         type === "polygon" &&
         renderItem(

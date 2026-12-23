@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import PushPinIcon from "@mui/icons-material/PushPin";
 import {
   Box,
   Button,
@@ -67,6 +68,7 @@ const useStyles = makeStyles()((theme) => ({
     justifyContent: "flex-start",
     overflow: "hidden",
   },
+  pinMark: { flex: "none", fontSize: 14, color: theme.palette.text.secondary },
   labelStack: { minWidth: 0, alignItems: "flex-start" },
   label: { maxWidth: 160 },
   addButton: {
@@ -99,6 +101,8 @@ export type TreeRowProps = {
   color: string;
   detail: string;
   level: number;
+  /** Temporarily pinned to the top of its list (display order only). */
+  pinned?: boolean;
   selected: boolean;
   indeterminate: boolean;
   focused: boolean;
@@ -229,6 +233,7 @@ type RowBodyProps = Pick<
   | "color"
   | "detail"
   | "presence"
+  | "pinned"
   | "strip"
   | "stripName"
   | "hintId"
@@ -243,6 +248,7 @@ function RowBody({
   color,
   detail,
   presence,
+  pinned,
   strip,
   stripName,
   hintId,
@@ -258,6 +264,13 @@ function RowBody({
   return (
     <>
       <Box className={classes.dot} style={{ backgroundColor: color }} />
+      {pinned === true && (
+        <PushPinIcon
+          className={classes.pinMark}
+          titleAccess={t("pinnedMark")}
+          data-testid={`pin-${node.id}`}
+        />
+      )}
       <Button
         size="small"
         color="inherit"
@@ -312,6 +325,7 @@ export const TreeRow = memo(function TreeRow({
   editLocked,
   disabled,
   presence,
+  pinned,
   strip,
   stripName,
   hintId,
@@ -400,6 +414,7 @@ export const TreeRow = memo(function TreeRow({
             color={color}
             detail={detail}
             presence={presence}
+            pinned={pinned}
             strip={strip}
             stripName={stripName}
             hintId={hintId}
