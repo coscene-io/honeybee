@@ -30,9 +30,16 @@ export type PackedDatasetData = {
   strings: string[];
   /** Exceptional values which cannot be represented by the compact 64-bit columns. */
   fallbackValues: OriginalValue[];
+  /**
+   * Optional per-point membership mask for synced time-window highlighting (1 = inside window,
+   * 0 = outside window). Omitted when time-window highlighting is not active.
+   */
+  inWindow?: Uint8Array;
 };
 
-export type UnpackedDatum = { x: number; y: number; value?: OriginalValue };
+export type PackedPointWindowState = "inside" | "outside";
+
+export type UnpackedDatum = { x: number; y: number; value?: OriginalValue; inWindow?: boolean };
 
 /** Builds an exact-sized, transferable viewport buffer without allocating a Datum per point. */
 export class PackedDatasetWriter {
@@ -42,16 +49,35 @@ export class PackedDatasetWriter {
   readonly #strings: string[] = [];
   readonly #stringIds = new Map<string, number>();
   readonly #fallbackValues: OriginalValue[] = [];
+  #inWindow?: Uint8Array;
 
-  public constructor(length: number) {
+  public constructor(length: number, options?: { trackInWindow?: boolean }) {
     this.#points = new Float64Array(length * 2);
     this.#valueKinds = new Uint8Array(length);
     this.#valuePayloads = new BigUint64Array(length);
+    if (options?.trackInWindow === true) {
+      this.#inWindow = new Uint8Array(length);
+    }
   }
 
-  public set(index: number, x: number, y: number, value?: OriginalValue): void {
+  public set(
+    index: number,
+    x: number,
+    y: number,
+    value?: OriginalValue,
+    windowState?: PackedPointWindowState,
+  ): void {
     this.#points[index * 2] = x;
     this.#points[index * 2 + 1] = y;
+    if (windowState != undefined) {
+      if (!this.#inWindow) {
+        this.#inWindow = new Uint8Array(this.#valueKinds.length);
+        this.#inWindow.fill(1);
+      }
+      this.#inWindow[index] = windowState === "inside" ? 1 : 0;
+    } else if (this.#inWindow) {
+      this.#inWindow[index] = 1;
+    }
 
     if (value == undefined) {
       this.#valueKinds[index] = PackedValueKind.Undefined;
@@ -115,6 +141,7 @@ export class PackedDatasetWriter {
       valuePayloads: this.#valuePayloads,
       strings: this.#strings,
       fallbackValues: this.#fallbackValues,
+      ...(this.#inWindow ? { inWindow: this.#inWindow } : undefined),
     };
   }
 
@@ -171,7 +198,16 @@ export function unpackPackedDatasetData(data: PackedDatasetData): UnpackedDatum[
         break;
     }
 
-    result[index] = value == undefined ? { x, y } : { x, y, value };
+    const inWindow = data.inWindow ? data.inWindow[index] !== 0 : undefined;
+    if (value == undefined && inWindow == undefined) {
+      result[index] = { x, y };
+    } else if (inWindow == undefined) {
+      result[index] = { x, y, value };
+    } else if (value == undefined) {
+      result[index] = { x, y, inWindow };
+    } else {
+      result[index] = { x, y, value, inWindow };
+    }
   }
   return result;
 }
@@ -205,9 +241,13 @@ export function restoreUnpackedDataAccessor(dataset: { packedData?: PackedDatase
 export function getPackedDatasetTransferables(data: PackedDatasetData): ArrayBuffer[] {
   // These columns are constructed locally with a numeric length, so their backing stores cannot
   // be SharedArrayBuffers. Avoid `instanceof ArrayBuffer`, which fails across browser/Jest realms.
-  return [
+  const buffers: ArrayBuffer[] = [
     data.points.buffer as ArrayBuffer,
     data.valueKinds.buffer as ArrayBuffer,
     data.valuePayloads.buffer as ArrayBuffer,
   ];
+  if (data.inWindow) {
+    buffers.push(data.inWindow.buffer as ArrayBuffer);
+  }
+  return buffers;
 }

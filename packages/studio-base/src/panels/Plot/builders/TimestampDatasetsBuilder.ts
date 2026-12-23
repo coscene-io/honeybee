@@ -28,6 +28,7 @@ import {
   CsvDataset,
   GetViewportDatasetsResult,
   IDatasetsBuilder,
+  LatchedSeriesValue,
   MAX_CSV_DATUMS_PER_CHUNK,
   normalizeCsvChunkSize,
   SeriesItem,
@@ -573,6 +574,30 @@ export class TimestampDatasetsBuilder implements IDatasetsBuilder {
       return undefined;
     }
     return lifetime.abortController.signal.aborted ? undefined : range;
+  }
+
+  public async getLatchedValuesAtX(x: number): Promise<readonly LatchedSeriesValue[]> {
+    if (this.#destroyed || !Number.isFinite(x)) {
+      return [];
+    }
+    const dispatch = this.#takePendingDispatch();
+    const lifetime = this.#lifetime;
+    let values;
+    try {
+      values = await this.#enqueueRemote(async () => {
+        const { remote } = await lifetime.leasePromise;
+        if (dispatch.length > 0) {
+          await remote.applyActions(dispatch);
+        }
+        return await remote.getLatchedValuesAtX(x);
+      });
+    } catch (error) {
+      if (!lifetime.abortController.signal.aborted) {
+        throw error;
+      }
+      return [];
+    }
+    return lifetime.abortController.signal.aborted ? [] : values;
   }
 
   async #resetTopicStorage(

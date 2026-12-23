@@ -6,7 +6,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import { allocatePointBudgets } from "@foxglove/den/collection";
-import { compare } from "@foxglove/rostime";
+import { compare, subtract as subtractTime, toSec } from "@foxglove/rostime";
 import { Immutable, Time } from "@foxglove/studio";
 import {
   downsampleScatter,
@@ -32,10 +32,15 @@ import {
   normalizeCsvChunkSize,
   SeriesConfigKey,
   SeriesItem,
+  SyncedTimeWindow,
   Viewport,
 } from "./IDatasetsBuilder";
 import type { Dataset } from "../ChartRenderer";
-import { attachUnpackedDataAccessor, PackedDatasetWriter } from "../PackedDataset";
+import {
+  attachUnpackedDataAccessor,
+  PackedDatasetWriter,
+  PackedPointWindowState,
+} from "../PackedDataset";
 import { OriginalValue } from "../datum";
 
 export type { ValueItem } from "./CustomValueStore";
@@ -197,12 +202,14 @@ export class CustomDatasetsBuilderImpl {
 
     const preparedPlans = plans.map((plan) => {
       const bounds = getPlanBounds(this.#xValues, plan);
+      const yAxisID = plan.series.config.yAxisID ?? "y";
+      const requestedYBounds = yAxisID === "y1" ? viewport.bounds.y1 : viewport.bounds.y;
       const downsampleViewport = {
         width: Math.max(1, viewport.size.width),
         height: Math.max(1, viewport.size.height),
         bounds: {
           x: resolveBounds(viewport.bounds.x, bounds.x),
-          y: resolveBounds(viewport.bounds.y, bounds.y),
+          y: resolveBounds(requestedYBounds, bounds.y),
         },
       };
       const lineStats = plan.series.config.showLine
@@ -219,6 +226,7 @@ export class CustomDatasetsBuilderImpl {
       preparedPlans.map(({ budgetWeight }) => budgetWeight),
       MAX_POINTS,
     );
+    const timeHighlightWindow = viewport.timeHighlightWindow;
     const datasets: Dataset[] = [];
     for (let planIndex = 0; planIndex < preparedPlans.length; planIndex++) {
       const { plan, downsampleViewport, lineStats, budgetWeight } = preparedPlans[planIndex]!;
@@ -236,6 +244,7 @@ export class CustomDatasetsBuilderImpl {
           lineStats!,
           budget,
           queryStats,
+          timeHighlightWindow,
         );
       } else if (plan.count <= budget) {
         indices = Array.from({ length: plan.count }, (_, index) => index);
@@ -248,15 +257,36 @@ export class CustomDatasetsBuilderImpl {
             queryStats,
           ),
           downsampleViewport,
+          timeHighlightWindow == undefined
+            ? undefined
+            : (index) => {
+                const { xStore, storeIndex } = getPlanPoint(this.#xValues, plan, index);
+                return (
+                  classifyTimeHighlightWindow(
+                    xStore.getReceiveTime(storeIndex),
+                    timeHighlightWindow,
+                  ) === "inside"
+                );
+              },
         );
       }
 
-      const writer = new PackedDatasetWriter(indices.length);
+      const writer =
+        timeHighlightWindow != undefined
+          ? new PackedDatasetWriter(indices.length, { trackInWindow: true })
+          : new PackedDatasetWriter(indices.length);
       for (let outputIndex = 0; outputIndex < indices.length; outputIndex++) {
         const point = getPlanPoint(this.#xValues, plan, indices[outputIndex]!);
         const x = point.xStore.getValue(point.storeIndex);
         const y = point.yStore.getValue(point.storeIndex);
-        writer.set(outputIndex, x, y, point.yStore.getOriginalValue(point.storeIndex));
+        const originalValue = point.yStore.getOriginalValue(point.storeIndex);
+        if (timeHighlightWindow != undefined) {
+          const sampleTime = point.xStore.getReceiveTime(point.storeIndex);
+          const windowState = classifyTimeHighlightWindow(sampleTime, timeHighlightWindow);
+          writer.set(outputIndex, x, y, originalValue, windowState);
+        } else {
+          writer.set(outputIndex, x, y, originalValue);
+        }
       }
 
       datasets[series.config.configIndex] = attachUnpackedDataAccessor({
@@ -270,6 +300,7 @@ export class CustomDatasetsBuilderImpl {
           ? series.config.contrastColor
           : series.config.color,
         pointBorderColor: "transparent",
+        yAxisID: series.config.yAxisID ?? "y",
         packedData: writer.finish(),
       });
     }
@@ -966,6 +997,16 @@ function getLastReceiveTime(store: {
   return store.length > 0 ? store.getReceiveTime(store.length - 1) : undefined;
 }
 
+function classifyTimeHighlightWindow(
+  sampleTime: Immutable<Time>,
+  timeHighlightWindow: Immutable<SyncedTimeWindow>,
+): PackedPointWindowState {
+  const relSec = toSec(subtractTime(sampleTime, timeHighlightWindow.startTime));
+  return relSec >= timeHighlightWindow.bounds.min && relSec <= timeHighlightWindow.bounds.max
+    ? "inside"
+    : "outside";
+}
+
 function getPlanPoint(
   xValues: { current: CompactNumericStore; full: CompactNumericStore },
   plan: PairedSeriesPlan,
@@ -1140,6 +1181,7 @@ function selectViewportLineIndices(
   stats: ViewportLineStats,
   budget: number,
   queryStats: CustomDatasetQueryStats,
+  timeWindow: Immutable<SyncedTimeWindow> | undefined,
 ): number[] {
   const { count: visibleCount, hasDiscontinuity } = stats;
   if (budget <= 0 || visibleCount <= 0) {
@@ -1154,7 +1196,9 @@ function selectViewportLineIndices(
   // A sampled finite pair can need one NaN sentinel between it. Reserving half the budget keeps
   // those sentinels within the same hard global limit.
   const samplingBudget = hasDiscontinuity ? Math.floor((budget + 1) / 2) : budget;
-  const bucketCount = Math.max(1, Math.floor(samplingBudget / 6));
+  // Leave room for the highlighted segment's endpoints alongside the geometry extrema.
+  const pointsPerBucket = timeWindow == undefined ? 6 : 8;
+  const bucketCount = Math.max(1, Math.floor(samplingBudget / pointsPerBucket));
   const buckets = new Array<LineSampleBucket | undefined>(bucketCount);
   let visibleOrdinal = 0;
   forEachViewportLineIndex(
@@ -1203,23 +1247,27 @@ function selectViewportLineIndices(
           bucket.maxYValue = y;
         }
       }
+      if (
+        timeWindow != undefined &&
+        classifyTimeHighlightWindow(point.xStore.getReceiveTime(point.storeIndex), timeWindow) ===
+          "inside"
+      ) {
+        bucket.firstInWindow ??= index;
+        bucket.lastInWindow = index;
+      }
       visibleOrdinal++;
     },
     queryStats,
   );
-
-  if (samplingBudget < 6) {
-    const bucket = buckets[0];
-    const indices = bucket ? selectSmallBudgetBucketIndices(bucket, samplingBudget) : [];
-    return preserveLineDiscontinuities(xValues, plan, indices, queryStats);
-  }
 
   const result: number[] = [];
   for (const bucket of buckets) {
     if (!bucket) {
       continue;
     }
-    const bucketIndices = [
+    const candidates = [
+      bucket.firstInWindow,
+      bucket.lastInWindow,
       bucket.first,
       bucket.last,
       bucket.minX,
@@ -1227,17 +1275,24 @@ function selectViewportLineIndices(
       bucket.minY,
       bucket.maxY,
     ];
-    bucketIndices.sort((left, right) => left - right);
-    for (const index of bucketIndices) {
-      if (result[result.length - 1] !== index) {
-        result.push(index);
+    const bucketIndices: number[] = [];
+    for (const index of candidates) {
+      if (index != undefined && !bucketIndices.includes(index)) {
+        bucketIndices.push(index);
+        if (bucketIndices.length === samplingBudget) {
+          break;
+        }
       }
     }
+    bucketIndices.sort((left, right) => left - right);
+    result.push(...bucketIndices);
   }
   return preserveLineDiscontinuities(xValues, plan, result, queryStats);
 }
 
 type LineSampleBucket = {
+  firstInWindow?: number;
+  lastInWindow?: number;
   first: number;
   last: number;
   minX: number;
@@ -1249,18 +1304,6 @@ type LineSampleBucket = {
   minYValue: number;
   maxYValue: number;
 };
-
-function selectSmallBudgetBucketIndices(bucket: LineSampleBucket, budget: number): number[] {
-  const priority = [bucket.first, bucket.last, bucket.minX, bucket.maxX, bucket.minY, bucket.maxY];
-  const selected = new Set<number>();
-  for (const index of priority) {
-    selected.add(index);
-    if (selected.size === budget) {
-      break;
-    }
-  }
-  return [...selected].sort((left, right) => left - right);
-}
 
 function forEachViewportLineIndex(
   xValues: { current: CompactNumericStore; full: CompactNumericStore },

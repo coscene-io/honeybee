@@ -19,7 +19,10 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
+import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import tinycolor from "tinycolor2";
+import { keyframes } from "tss-react";
 import { makeStyles } from "tss-react/mui";
 import { v4 as uuid } from "uuid";
 
@@ -70,6 +73,19 @@ const useStyles = makeStyles<void, "error">()((theme, _params, classes) => ({
       outline: `1px ${theme.palette.error.main} solid`,
       outlineOffset: -1,
     },
+  },
+
+  focusedField: {
+    animation: `
+      ${keyframes`
+      from {
+        background-color: ${tinycolor(theme.palette.primary.main).setAlpha(0.3).toRgbString()};
+      }
+      to {
+        background-color: transparent;
+      }`}
+      0.5s ease-in-out
+    `,
   },
 
   multiLabelWrapper: {
@@ -637,15 +653,24 @@ function FieldLabel({ field }: { field: Immutable<SettingsTreeField> }): React.J
 function FieldEditorComponent({
   actionHandler,
   field,
+  focused = false,
   path,
 }: {
   actionHandler: (action: SettingsTreeAction) => void;
   field: Immutable<SettingsTreeField>;
+  focused?: boolean;
   path: readonly string[];
 }): React.JSX.Element {
   const indent = Math.min(path.length, 4);
   const paddingLeft = 0.75 + 2 * (indent - 1);
   const { classes, cx } = useStyles();
+  const fieldWrapperRef = useRef<HTMLDivElement>(ReactNull);
+
+  useEffect(() => {
+    if (focused && typeof fieldWrapperRef.current?.scrollIntoView === "function") {
+      fieldWrapperRef.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [focused]);
 
   const { renderSettingsStatusButton } = useAppContext();
 
@@ -660,6 +685,7 @@ function FieldEditorComponent({
         gap={0.5}
         paddingLeft={paddingLeft}
         fullHeight
+        className={cx({ [classes.focusedField]: focused })}
       >
         {statusButton}
         {field.error && (
@@ -673,7 +699,13 @@ function FieldEditorComponent({
         )}
         <FieldLabel field={field} />
       </Stack>
-      <div className={cx(classes.fieldWrapper, { [classes.error]: field.error != undefined })}>
+      <div
+        ref={fieldWrapperRef}
+        className={cx(classes.fieldWrapper, {
+          [classes.error]: field.error != undefined,
+          [classes.focusedField]: focused,
+        })}
+      >
         <FieldInput actionHandler={actionHandler} field={field} path={path} />
       </div>
       <Stack paddingBottom={0.25} style={{ gridColumn: "span 2" }} />

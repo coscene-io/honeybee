@@ -6,13 +6,15 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import {
-  Dismiss12Regular,
   Add12Regular,
+  Dismiss12Regular,
   ErrorCircle16Filled,
+  Eye16Regular,
+  EyeOff16Regular,
   Square12Filled,
   Square12Regular,
 } from "@fluentui/react-icons";
-import { ButtonBase, Checkbox, Tooltip, Typography, buttonBaseClasses } from "@mui/material";
+import { ButtonBase, Tooltip, Typography, buttonBaseClasses } from "@mui/material";
 import { MouseEventHandler } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -24,12 +26,16 @@ import { useSelectedPanels } from "@foxglove/studio-base/context/CurrentLayoutCo
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { getLineColor } from "@foxglove/studio-base/util/plotColors";
 
-import { PlotPath, plotPathDisplayName } from "./config";
+import { PlotPath, plotPathDisplayName, resolvePlotPathYAxisID } from "./config";
 
 type PlotLegendRowProps = Immutable<{
   hasMismatchedDataLength: boolean;
+  highlighted?: boolean;
   index: number;
+  onClickColor?: () => void;
   onClickPath: () => void;
+  onHoverStart?: () => void;
+  onHoverEnd?: () => void;
   path: PlotPath;
   paths: PlotPath[];
   value?: unknown;
@@ -39,107 +45,129 @@ type PlotLegendRowProps = Immutable<{
 
 export const ROW_HEIGHT = 30;
 
-const useStyles = makeStyles<void, "plotName" | "actionButton">()((theme, _params, classes) => ({
-  root: {
-    display: "contents",
-    cursor: "pointer",
+const useStyles = makeStyles<void, "plotName" | "actionButton" | "hoverOnlyButton">()(
+  (theme, _params, classes) => ({
+    root: {
+      display: "contents",
+      cursor: "pointer",
 
-    "&:hover": {
+      "&:hover": {
+        "& > *": {
+          backgroundColor: theme.palette.background.paper,
+          backgroundImage: `linear-gradient(${[
+            "0deg",
+            theme.palette.action.hover,
+            theme.palette.action.hover,
+          ].join(" ,")})`,
+        },
+      },
+      ":not(:hover)": {
+        [`& .${classes.hoverOnlyButton}`]: {
+          opacity: 0,
+        },
+      },
+    },
+
+    highlighted: {
       "& > *": {
         backgroundColor: theme.palette.background.paper,
         backgroundImage: `linear-gradient(${[
           "0deg",
-          theme.palette.action.hover,
-          theme.palette.action.hover,
+          theme.palette.action.selected,
+          theme.palette.action.selected,
         ].join(" ,")})`,
       },
     },
-    ":not(:hover)": {
-      [`& .${classes.actionButton}`]: {
-        opacity: 0,
+
+    showPlotValue: {
+      [`.${classes.plotName}`]: {
+        gridColumn: "span 1",
+        padding: theme.spacing(0, 1.5, 0, 0.5),
       },
     },
-  },
 
-  showPlotValue: {
-    [`.${classes.plotName}`]: {
-      gridColumn: "span 1",
-      padding: theme.spacing(0, 1.5, 0, 0.5),
+    listIcon: {
+      display: "flex",
+      alignItems: "center",
+      position: "sticky",
+      height: ROW_HEIGHT,
+      left: 0,
     },
-  },
 
-  listIcon: {
-    display: "flex",
-    alignItems: "center",
-    position: "sticky",
-    height: ROW_HEIGHT,
-    left: 0,
-  },
-
-  checkbox: {
-    height: ROW_HEIGHT,
-    width: ROW_HEIGHT,
-    borderRadius: 0,
-
-    ":hover": {
-      backgroundColor: theme.palette.action.hover,
-    },
-  },
-
-  disabledPathLabel: {
-    opacity: 0.5,
-  },
-
-  plotName: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    justifySelf: "stretch",
-    gap: theme.spacing(0.5),
-    height: ROW_HEIGHT,
-    paddingInline: theme.spacing(0.75, 2.5),
-    gridColumn: "span 2",
-    fontFeatureSettings: `${theme.typography.fontFeatureSettings}, "zero"`,
-
-    ".MuiTypography-root": {
-      whiteSpace: "nowrap",
-    },
-  },
-
-  plotValue: {
-    display: "flex",
-    alignItems: "center",
-    justifySelf: "stretch",
-    height: ROW_HEIGHT,
-    padding: theme.spacing(0.25, 1, 0.25, 0.25),
-    whiteSpace: "pre-wrap",
-  },
-
-  errorIcon: {
-    color: theme.palette.error.main,
-  },
-
-  actionButton: {
-    display: "flex",
-    justifyContent: "center",
-    alignItems: "center",
-    position: "sticky",
-    right: 0,
-
-    [`.${buttonBaseClasses.root}`]: {
+    swatchButton: {
       height: ROW_HEIGHT,
       width: ROW_HEIGHT,
+      borderRadius: 0,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
 
       ":hover": {
         backgroundColor: theme.palette.action.hover,
       },
     },
-  },
 
-  layout1: {
-    flex: "auto",
-  },
-}));
+    disabledPathLabel: {
+      opacity: 0.5,
+    },
+
+    plotName: {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      justifySelf: "stretch",
+      gap: theme.spacing(0.5),
+      height: ROW_HEIGHT,
+      paddingInline: theme.spacing(0.75, 2.5),
+      gridColumn: "span 2",
+      fontFeatureSettings: `${theme.typography.fontFeatureSettings}, "zero"`,
+
+      ".MuiTypography-root": {
+        whiteSpace: "nowrap",
+      },
+    },
+
+    plotValue: {
+      display: "flex",
+      alignItems: "center",
+      justifySelf: "stretch",
+      height: ROW_HEIGHT,
+      padding: theme.spacing(0.25, 1, 0.25, 0.25),
+      whiteSpace: "pre-wrap",
+    },
+
+    errorIcon: {
+      color: theme.palette.error.main,
+    },
+
+    actionButton: {
+      display: "flex",
+      justifyContent: "center",
+      alignItems: "center",
+      position: "sticky",
+      right: 0,
+
+      [`.${buttonBaseClasses.root}`]: {
+        height: ROW_HEIGHT,
+        width: 24,
+
+        ":hover": {
+          backgroundColor: theme.palette.action.hover,
+        },
+      },
+    },
+
+    hoverOnlyButton: {},
+
+    disabledVisibilityButton: {
+      opacity: 0.65,
+    },
+
+    layout1: {
+      flex: "auto",
+    },
+  }),
+);
 
 function renderValue(value: unknown): string | number | undefined {
   switch (typeof value) {
@@ -161,8 +189,12 @@ function renderValue(value: unknown): string | number | undefined {
 
 export function PlotLegendRow({
   hasMismatchedDataLength,
+  highlighted = false,
   index,
+  onClickColor,
   onClickPath,
+  onHoverStart,
+  onHoverEnd,
   path,
   paths,
   savePaths,
@@ -177,6 +209,28 @@ export function PlotLegendRow({
 
   // When there are no series configured we render an extra row to show an "add series" button.
   const isAddSeriesRow = paths.length === 0;
+
+  const handleToggleVisibility: MouseEventHandler<HTMLButtonElement> = (ev) => {
+    ev.stopPropagation();
+
+    const newPaths = paths.slice();
+    const newPath = newPaths[index];
+    if (newPath) {
+      newPaths[index] = { ...newPath, enabled: !newPath.enabled };
+      savePaths(newPaths);
+    }
+  };
+
+  const handleClickColorSwatch: MouseEventHandler<HTMLButtonElement> = (ev) => {
+    ev.stopPropagation();
+    setSelectedPanelIds([panelId]);
+    openPanelSettings();
+    if (onClickColor) {
+      onClickColor();
+    } else {
+      onClickPath();
+    }
+  };
 
   const handleDeletePath: MouseEventHandler<HTMLButtonElement> = (ev) => {
     // Deleting a path is a "quick action" and we want to avoid opening the settings sidebar
@@ -193,12 +247,27 @@ export function PlotLegendRow({
   };
 
   const showPlotValuesInLegend = value != undefined;
+  const lineColor = getLineColor(path.color, index);
 
   return (
     <div
       className={cx(classes.root, {
+        [classes.highlighted]: highlighted,
         [classes.showPlotValue]: showPlotValuesInLegend,
       })}
+      data-testid={`plot-legend-row-${index}`}
+      data-highlighted={highlighted ? "true" : undefined}
+      data-yaxis={isAddSeriesRow ? undefined : resolvePlotPathYAxisID(path)}
+      onMouseEnter={() => {
+        if (!isAddSeriesRow) {
+          onHoverStart?.();
+        }
+      }}
+      onMouseLeave={() => {
+        if (!isAddSeriesRow) {
+          onHoverEnd?.();
+        }
+      }}
       onClick={() => {
         setSelectedPanelIds([panelId]);
         openPanelSettings();
@@ -206,27 +275,16 @@ export function PlotLegendRow({
       }}
     >
       <div className={classes.listIcon}>
-        <Checkbox
-          className={classes.checkbox}
-          checked={path.enabled}
-          size="small"
-          title="Toggle visibility"
-          style={{ color: getLineColor(path.color, index) }}
-          icon={<Square12Regular />}
-          checkedIcon={<Square12Filled />}
-          onClick={(event) => {
-            event.stopPropagation();
-          }} // prevent toggling from opening settings
-          onChange={() => {
-            const newPaths = paths.slice();
-            const newPath = newPaths[index];
-
-            if (newPath) {
-              newPaths[index] = { ...newPath, enabled: !newPath.enabled };
-            }
-            savePaths(newPaths);
-          }}
-        />
+        <ButtonBase
+          className={classes.swatchButton}
+          data-testid={`plot-legend-color-${index}`}
+          title={isAddSeriesRow ? t("addSeries") : t("editSeriesColor")}
+          aria-label={isAddSeriesRow ? t("addSeries") : t("editSeriesColor")}
+          style={{ color: lineColor }}
+          onClick={handleClickColorSwatch}
+        >
+          {path.enabled ? <Square12Filled /> : <Square12Regular />}
+        </ButtonBase>
       </div>
       <div
         className={classes.plotName}
@@ -260,14 +318,40 @@ export function PlotLegendRow({
         </div>
       )}
       <div className={classes.actionButton}>
-        {index === paths.length ? (
-          <ButtonBase title="Add series" aria-label="Add series" onClick={onClickPath}>
+        {isAddSeriesRow ? (
+          <ButtonBase
+            className={classes.hoverOnlyButton}
+            title={t("addSeries")}
+            aria-label={t("addSeries")}
+            onClick={onClickPath}
+          >
             <Add12Regular />
           </ButtonBase>
         ) : (
-          <ButtonBase title="Delete series" aria-label="Delete series" onClick={handleDeletePath}>
-            <Dismiss12Regular />
-          </ButtonBase>
+          <>
+            <ButtonBase
+              className={cx({
+                [classes.hoverOnlyButton]: path.enabled,
+                [classes.disabledVisibilityButton]: !path.enabled,
+              })}
+              data-testid={`plot-legend-visibility-${index}`}
+              title={path.enabled ? t("hideSeries") : t("showSeries")}
+              aria-label={path.enabled ? t("hideSeries") : t("showSeries")}
+              aria-pressed={!path.enabled}
+              onClick={handleToggleVisibility}
+            >
+              {path.enabled ? <Eye16Regular /> : <EyeOff16Regular />}
+            </ButtonBase>
+            <ButtonBase
+              className={classes.hoverOnlyButton}
+              data-testid={`plot-legend-delete-${index}`}
+              title={t("deleteSeries")}
+              aria-label={t("deleteSeries")}
+              onClick={handleDeletePath}
+            >
+              <Dismiss12Regular />
+            </ButtonBase>
+          </>
         )}
       </div>
     </div>

@@ -325,16 +325,21 @@ function NodeEditorComponent(props: NodeEditorProps): React.JSX.Element {
   const fieldEditors = useMemo(
     () =>
       filterMap(Object.entries(fields ?? {}), ([key, field]) => {
-        return field ? (
+        if (!field) {
+          return undefined;
+        }
+        const fieldPath = makeStablePath(props.path, key);
+        return (
           <FieldEditor
             key={key}
             field={field}
-            path={makeStablePath(props.path, key)}
+            focused={_.isEqual(focusedPath, fieldPath)}
+            path={fieldPath}
             actionHandler={actionHandler}
           />
-        ) : undefined;
+        );
       }),
-    [actionHandler, fields, props.path],
+    [actionHandler, fields, focusedPath, props.path],
   );
 
   const filterFn = useMemo(() => {
