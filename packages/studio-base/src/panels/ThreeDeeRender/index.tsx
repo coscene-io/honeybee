@@ -544,6 +544,9 @@ function ShownPictureCover({
   );
 }
 
+/** How long a paused switch waits for the 3D renderer's first frame before asking for it again. */
+const RENDERER_FIRST_FRAME_RETRY_MS = 2500;
+
 /** Longest the camera's video track is held for a renderer that has not drawn yet. */
 const RENDERER_HANDOFF_TIMEOUT_MS = 15_000;
 
@@ -623,8 +626,22 @@ function useRendererHandoff(
   useEffect(() => {
     if (ready) {
       releaseRef.current?.();
+      return;
     }
-  }, [ready]);
+    // Paused, the 3D renderer takes its first frame from the held track. If that track has no
+    // frame to hand over, nothing else will read one, as the player's topics did not change: ask
+    // the player once to read the current frame again.
+    const timer = setTimeout(() => {
+      const pipeline = getMessagePipeline();
+      const data = pipeline.playerState.activeData;
+      if (data != undefined && !data.isPlaying) {
+        pipeline.seekPlayback?.(data.currentTime);
+      }
+    }, RENDERER_FIRST_FRAME_RETRY_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [getMessagePipeline, ready]);
 }
 
 function MaskImagePanel({

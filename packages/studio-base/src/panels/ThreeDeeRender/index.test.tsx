@@ -28,9 +28,15 @@ import { ImagePanel, shouldUseThreeDeeRenderer } from "./index";
 
 jest.mock("./ThreeDeeRender", () => ({ ThreeDeeRender: () => ReactNull }));
 const mockSetSubscriptions = jest.fn();
+const mockSeekPlayback = jest.fn();
 let mockPresence = "PRESENT";
+let mockIsPlaying = false;
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
-  useMessagePipelineGetter: () => () => ({ setSubscriptions: mockSetSubscriptions }),
+  useMessagePipelineGetter: () => () => ({
+    setSubscriptions: mockSetSubscriptions,
+    seekPlayback: mockSeekPlayback,
+    playerState: { activeData: { isPlaying: mockIsPlaying, currentTime: { sec: 7, nsec: 0 } } },
+  }),
   useMessagePipeline: (selector: (state: unknown) => unknown) =>
     selector({ playerState: { presence: mockPresence } }),
 }));
@@ -143,6 +149,8 @@ describe("Image panel rollout gate", () => {
     mockAdapterProps.mockClear();
     mockFastImagePanelProps.mockClear();
     mockSetSubscriptions.mockClear();
+    mockSeekPlayback.mockClear();
+    mockIsPlaying = false;
     mockPresence = "PRESENT";
   });
 
@@ -430,6 +438,47 @@ describe("Image panel rollout gate", () => {
       });
       expectMasks(host);
       expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    });
+
+    it("asks the player for the current frame again if the 3D renderer gets none while paused", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      try {
+        startedAt = undefined;
+        const host = await renderWithMasksFlag();
+        expectMasks(host);
+        expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+        act(() => {
+          jest.advanceTimersByTime(2400);
+        });
+        expect(mockSeekPlayback).not.toHaveBeenCalled();
+        act(() => {
+          jest.advanceTimersByTime(200);
+        });
+        expect(mockSeekPlayback).toHaveBeenCalledTimes(1);
+        expect(mockSeekPlayback).toHaveBeenCalledWith({ sec: 7, nsec: 0 });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("does not ask again once the 3D renderer has drawn", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      try {
+        startedAt = undefined;
+        const host = await renderWithMasksFlag();
+        expectMasks(host);
+        const staged = mockStagedBridges.at(-1)!;
+        act(() => {
+          staged.publish({ imageMetadata: () => ({}) } as unknown as SegmentationRendererSources);
+          staged.notifyFrame();
+        });
+        act(() => {
+          jest.advanceTimersByTime(5000);
+        });
+        expect(mockSeekPlayback).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it("does not switch a camera whose masks are not expected (polygons only)", async () => {
