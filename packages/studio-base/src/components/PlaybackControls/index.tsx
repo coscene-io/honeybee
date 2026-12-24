@@ -61,6 +61,7 @@ import {
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { useWorkspaceSlotValues } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+import { isPlainChord } from "@foxglove/studio-base/keybindings/chord";
 import { Player, PlayerPresence } from "@foxglove/studio-base/players/types";
 
 import PlaybackTimeDisplay from "./PlaybackTimeDisplay";
@@ -68,7 +69,7 @@ import Scrubber from "./Scrubber";
 import SeekStepControls, { MIN_SEEK_STEP_MS, MAX_SEEK_STEP_MS } from "./SeekStepControls";
 import { TIMELINE_TOOLBAR_HEIGHT_PX } from "./TimelineToolbar";
 import { TIMELINE_MIN_HEIGHT_PX } from "./constants";
-import { SHORTCUTS, ShortcutHint } from "./keyboardShortcuts";
+import { CommandShortcutHint } from "./keyboardShortcuts";
 import { DIRECTION, jumpSeek } from "./sharedHelpers";
 
 const TIMELINE_MAX_HEIGHT_RATIO = 0.8;
@@ -606,9 +607,9 @@ export default function PlaybackControls(props: {
                 size="small"
                 aria-label={t("seekToStart", { ns: "general" })}
                 title={
-                  <ShortcutHint
+                  <CommandShortcutHint
                     label={t("seekToStart", { ns: "general" })}
-                    keys={SHORTCUTS.seekToStart}
+                    commands={["playback.seekToStart"]}
                   />
                 }
                 icon={<ArrowPrevious20Regular />}
@@ -619,7 +620,13 @@ export default function PlaybackControls(props: {
                 disabled={disableControls}
                 size="small"
                 aria-label={seekBackwardLabel}
-                title={<ShortcutHint label={seekBackwardLabel} keys={SHORTCUTS.seekBackward} />}
+                title={
+                  <CommandShortcutHint
+                    label={seekBackwardLabel}
+                    commands={["playback.stepBackward"]}
+                    chords={isPlainChord}
+                  />
+                }
                 icon={<Previous20Regular />}
                 activeIcon={<Previous20Filled />}
                 onClick={() => {
@@ -634,9 +641,9 @@ export default function PlaybackControls(props: {
                   isPlaying ? t("pause", { ns: "general" }) : t("play", { ns: "general" })
                 }
                 title={
-                  <ShortcutHint
+                  <CommandShortcutHint
                     label={isPlaying ? t("pause", { ns: "general" }) : t("play", { ns: "general" })}
-                    keys={SHORTCUTS.playPause}
+                    commands={["playback.togglePlay"]}
                   />
                 }
                 onClick={togglePlayPause}
@@ -647,7 +654,13 @@ export default function PlaybackControls(props: {
                 disabled={disableControls}
                 size="small"
                 aria-label={seekForwardLabel}
-                title={<ShortcutHint label={seekForwardLabel} keys={SHORTCUTS.seekForward} />}
+                title={
+                  <CommandShortcutHint
+                    label={seekForwardLabel}
+                    commands={["playback.stepForward"]}
+                    chords={isPlainChord}
+                  />
+                }
                 icon={<Next20Regular />}
                 activeIcon={<Next20Filled />}
                 onClick={() => {

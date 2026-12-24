@@ -22,7 +22,6 @@ import { flatTreeRows } from "./flatTreeRows";
 import { confirmDialog } from "./treeCommands";
 import { contextMenuAvailability, toolbarActionAvailability } from "./treeLogic";
 import { isPinned } from "./treePins";
-import { forwardCanvasShortcut } from "./treeShortcuts";
 import { useMenuActions, useRowActions, useToolbarActions } from "./useTreeActions";
 import { useClassCreation, useTreeDialog, useTreeDrag } from "./useTreeDialog";
 import { useInteractionReset, useStripPreload } from "./useTreeIndex";
@@ -181,12 +180,7 @@ export function SegmentationTree({
     : undefined;
 
   return (
-    <Stack
-      spacing={1}
-      className={classes.root}
-      onKeyDown={forwardCanvasShortcut}
-      {...{ [SEGMENTATION_TREE_ATTRIBUTE]: "" }}
-    >
+    <Stack spacing={1} className={classes.root} {...{ [SEGMENTATION_TREE_ATTRIBUTE]: "" }}>
       <TreeToolbar
         instanceCount={document?.instances.length ?? 0}
         viewMode={state.viewMode}

@@ -10,8 +10,8 @@ import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import { ShortcutHint } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
+import { useCommandShortcut } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 
-import { SEGMENTATION_SHORTCUTS } from "../../shortcuts";
 import {
   FAB_SIZE,
   FLOATING_EDGE,
@@ -84,13 +84,14 @@ export function ResetViewButton({
 }): React.JSX.Element {
   const { classes, cx } = useStyles();
   const { t } = useTranslation("segmentation");
+  const fitKeys = useCommandShortcut("segmentation.view.fit");
   const title =
     lock === "propagating" ? (
       ""
     ) : lock === "loading" ? (
       t("resetViewLockedLoading")
     ) : (
-      <ShortcutHint label={t("resetView")} keys={SEGMENTATION_SHORTCUTS.fit} />
+      <ShortcutHint label={t("resetView")} keys={fitKeys} />
     );
   return (
     <Tooltip placement="top" title={title}>

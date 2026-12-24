@@ -13,19 +13,21 @@ import { makeStyles } from "tss-react/mui";
 
 import { useMessagePipeline } from "@foxglove/studio-base/components/MessagePipeline";
 import PlaybackSpeedSlider from "@foxglove/studio-base/components/PlaybackControls/PlaybackSpeedSlider";
-import {
-  SHORTCUTS,
-  ShortcutHint,
-} from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
+import { CommandShortcutHint } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
 import { formatPlaybackSpeed } from "@foxglove/studio-base/components/playbackSpeed";
 import {
   WorkspaceContextStore,
   useWorkspaceStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
+import type { Chord } from "@foxglove/studio-base/keybindings/chord";
 import { PlaybackSpeed } from "@foxglove/studio-base/players/types";
 
 const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackControls.speed;
+
+const SPEED_COMMANDS = ["playback.speedDown", "playback.speedUp"];
+/** − and + (Shift + =); the unshifted = also speeds up but is not shown. */
+const speedChord = (chord: Chord): boolean => chord.code !== "Equal" || chord.shift === true;
 
 const useStyles = makeStyles()((theme) => ({
   button: {
@@ -80,9 +82,10 @@ function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element
     <>
       <Tooltip
         title={
-          <ShortcutHint
+          <CommandShortcutHint
             label={t("playbackSpeed", { ns: "general" })}
-            keys={SHORTCUTS.playbackSpeed}
+            commands={SPEED_COMMANDS}
+            chords={speedChord}
           />
         }
       >

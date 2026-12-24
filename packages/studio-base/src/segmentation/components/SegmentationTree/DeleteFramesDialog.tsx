@@ -32,7 +32,7 @@ import {
 } from "./deleteFramesLogic";
 import { segmentationErrorText } from "../../errors";
 import { frameAnnotationKeys, frameOfKey } from "../../frameWindows";
-import { undoShortcutLabel } from "../../shortcuts";
+import { useUndoShortcutLabel } from "../../shortcuts";
 import type { SourceFrameLoaders } from "../../sourceFrames";
 import type { SegmentationStore } from "../../types";
 
@@ -99,6 +99,7 @@ export function DeleteFramesForm({
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const undoLabel = useUndoShortcutLabel();
   const document = useStore(store, (state) => state.document);
   const currentFrameId = useStore(store, (state) => state.currentFrameId);
   const [before, setBefore] = useState(DEFAULT_BEFORE);
@@ -257,7 +258,7 @@ export function DeleteFramesForm({
         )}
         <Typography variant="body2">
           {t(selection ? "deleteSelectedFramesHint" : "deleteFramesHint", {
-            undo: undoShortcutLabel(),
+            undo: undoLabel,
           })}
         </Typography>
         <div className={classes.fields}>

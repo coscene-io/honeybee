@@ -16,6 +16,7 @@
 
 import { ReactElement, useCallback, useEffect, useRef } from "react";
 
+import { isImeComposition } from "@foxglove/studio-base/keybindings/chord";
 import { reportLegacyCommand } from "@foxglove/studio-base/keybindings/shadow";
 
 import { inputOwnerPassesKey, isInputOwnedTarget } from "./inputOwnership";
@@ -85,6 +86,10 @@ export default function KeyListener(props: Props): ReactElement {
         return;
       }
       const { target, type } = event;
+      if (isImeComposition(event)) {
+        // Keys of an IME composition (Chinese input) build text; they are never shortcuts.
+        return;
+      }
       if (props.global === true && isInputOwnedTarget(target)) {
         // A region marked with data-owns-input (see inputOwnership.ts) owns its keys. Native
         // listeners can run before React's handlers in the region, so ownership is checked even

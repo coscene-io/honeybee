@@ -10,30 +10,32 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "i18next";
 
-import {
-  WorkspaceSlotsProvider,
-  createWorkspaceSlotsStore,
-  registerWorkspaceSlot,
-} from "@foxglove/studio-base/context/WorkspaceSlots";
+import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
+import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { createKeybindingRegistry } from "@foxglove/studio-base/keybindings/registry";
+import { KeybindingPriority } from "@foxglove/studio-base/keybindings/types";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
+import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockAppConfiguration";
 
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import { ShortcutsHelpButton } from "./ShortcutsHelpButton";
 
 describe("KeyboardShortcutsDialog", () => {
-  let slots = createWorkspaceSlotsStore();
+  let registry = createKeybindingRegistry();
   let initiallyOpen = false;
   const Providers = ({ children }: { children: React.ReactNode }) => (
     <WorkspaceContextProvider
       disablePersistence
       initialState={{ dialogs: { keyboardShortcuts: { open: initiallyOpen } } }}
     >
-      <WorkspaceSlotsProvider store={slots}>{children}</WorkspaceSlotsProvider>
+      <AppConfigurationContext.Provider value={makeMockAppConfiguration()}>
+        <KeybindingsProvider registry={registry}>{children}</KeybindingsProvider>
+      </AppConfigurationContext.Provider>
     </WorkspaceContextProvider>
   );
 
   beforeEach(async () => {
-    slots = createWorkspaceSlotsStore();
+    registry = createKeybindingRegistry();
     initiallyOpen = false;
     await i18n.changeLanguage("en");
   });
@@ -62,22 +64,47 @@ describe("KeyboardShortcutsDialog", () => {
     });
   });
 
-  it("adds a column registered through WorkspaceSlots and drops it on unregister", () => {
+  it("lists the app's keys from the registry, as the user has them bound", () => {
     initiallyOpen = true;
     render(<KeyboardShortcutsDialog />, { wrapper: Providers });
-    expect(screen.queryByText("Feature column")).toBeNull();
-    let unregister = () => {};
+    expect(screen.getByText("Play / pause")).toBeTruthy();
+    expect(screen.getByText("Space")).toBeTruthy();
+    expect(screen.getAllByText("Home")).toHaveLength(1);
+  });
+
+  it("adds a feature's help column and drops it when the feature goes", () => {
+    initiallyOpen = true;
+    render(<KeyboardShortcutsDialog />, { wrapper: Providers });
+    expect(screen.queryByText("shortcutColumnTitle")).toBeNull();
+    const title = (key: string) => ({ ns: "test", key });
+    let remove = () => {};
     act(() => {
-      unregister = registerWorkspaceSlot(slots, "shortcutColumns", "test", {
-        title: "Feature column",
-        sections: [{ title: "Feature section", rows: [{ label: "Do it", keys: ["X"] }] }],
+      remove = registry.contribute("feature", {
+        commands: [
+          {
+            id: "feature.doIt",
+            title: title("doIt"),
+            category: "feature",
+            priority: KeybindingPriority.tool,
+          },
+        ],
+        bindings: [{ command: "feature.doIt", chord: { key: "x" } }],
+        help: [
+          {
+            id: "feature",
+            column: { id: "feature", title: title("Feature column"), order: 1 },
+            title: title("Feature section"),
+            order: 0,
+            rows: [{ title: title("Do it"), commands: ["feature.doIt"] }],
+          },
+        ],
       });
     });
     expect(screen.getByText("Feature column")).toBeTruthy();
     expect(screen.getByText("Do it")).toBeTruthy();
     expect(screen.getByText("X")).toBeTruthy();
     act(() => {
-      unregister();
+      remove();
     });
     expect(screen.queryByText("Feature column")).toBeNull();
   });

@@ -7,6 +7,7 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -34,6 +35,7 @@ import type {
   CommandHandlerOptions,
   ContextProvider,
   KeybindingContribution,
+  TitleRef,
 } from "./types";
 
 const KeybindingRegistryContext = createContext<KeybindingRegistry | undefined>(undefined);
@@ -160,7 +162,12 @@ export function useKeybindingContext(
   }, [registry, prefix, scoped, hasFallback]);
 }
 
-const EMPTY: ResolvedKeybindings = resolveKeybindings({ contributions: {}, org: [], user: [] });
+/** Outside a provider (a control rendered on its own), the app's default keys. */
+const APP_DEFAULTS: ResolvedKeybindings = resolveKeybindings({
+  contributions: { app: APP_KEYBINDINGS },
+  org: [],
+  user: [],
+});
 const noSubscribe = () => () => {};
 
 /** Commands and their chords after merging the layers; re-renders when they change. */
@@ -169,7 +176,22 @@ export function useResolvedKeybindings(): ResolvedKeybindings {
   const state = useSyncExternalStore(registry ? registry.store.subscribe : noSubscribe, () =>
     registry?.store.getState(),
   );
-  return state ? resolveKeybindings(state) : EMPTY;
+  return state ? resolveKeybindings(state) : APP_DEFAULTS;
+}
+
+/**
+ * Translates a command or help title. Titles name keys of the feature that owns them, which the
+ * typed `t` of one namespace cannot know statically.
+ */
+export function useTitleTranslation(): (title: TitleRef) => string {
+  const { t } = useTranslation();
+  return useCallback(
+    (title: TitleRef) =>
+      (t as unknown as (key: string, options: { ns: string }) => string)(title.key, {
+        ns: title.ns,
+      }),
+    [t],
+  );
 }
 
 /** The words chord labels use in the current language. */
@@ -179,20 +201,34 @@ export function useChordWords(): ChordWords {
 }
 
 /**
- * The chips a command shows in tooltips and the help: its current chords, labelled for this
- * platform and language. Empty when the command is unbound or unknown.
+ * The chips commands show in tooltips and the help: their current chords, labelled for this
+ * platform and language. Empty when they are unbound or unknown.
  */
-export function useCommandShortcut(
-  command: string,
+export function useCommandShortcuts(
+  commands: readonly string[],
   filter?: (chord: Chord) => boolean,
 ): readonly string[] {
   const { bindings } = useResolvedKeybindings();
   const words = useChordWords();
+  const key = commands.join("\n");
   return useMemo(
     () =>
-      bindings
-        .filter((binding) => binding.command.id === command && (filter?.(binding.chord) ?? true))
-        .map((binding) => formatChord(binding.chord, currentPlatform, words)),
-    [bindings, command, filter, words],
+      key
+        .split("\n")
+        .flatMap((command) =>
+          bindings.filter(
+            (binding) => binding.command.id === command && (filter?.(binding.chord) ?? true),
+          ),
+        )
+        .map((binding) => formatChord(binding.chord, currentPlatform(), words)),
+    [bindings, key, filter, words],
   );
+}
+
+/** `useCommandShortcuts` of one command. */
+export function useCommandShortcut(
+  command: string,
+  filter?: (chord: Chord) => boolean,
+): readonly string[] {
+  return useCommandShortcuts([command], filter);
 }

@@ -14,7 +14,6 @@ import { isTimelineKeyboardEvent } from "@foxglove/studio-base/components/Playba
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 
 import { setup } from "./canvas";
-import { useBodyBrushKeys } from "../../bodyBrushKeys";
 import { SegmentationCanvas } from "../../components/SegmentationCanvas/SegmentationCanvas";
 import { SegmentationTree } from "../../components/SegmentationTree/SegmentationTree";
 import type { DecodedSegmentationFrame } from "../../runtime";
@@ -41,6 +40,7 @@ export type KeyPress = {
   altKey?: boolean;
   ctrlKey?: boolean;
   metaKey?: boolean;
+  isComposing?: boolean;
 };
 
 const hasModifier = (event: KeyboardEvent) => event.ctrlKey || event.metaKey || event.altKey;
@@ -215,7 +215,6 @@ function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): Re
     }),
     [record],
   );
-  useBodyBrushKeys({ active: true });
   return (
     <>
       <KeyListener global keyDownHandlers={workspace} commands={WORKSPACE_COMMANDS} />

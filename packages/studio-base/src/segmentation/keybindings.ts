@@ -347,17 +347,18 @@ const HELP: HelpSection[] = [
   },
 ];
 
-/** The annotation commands, their default chords and their help column. */
+/** The annotation commands and their default chords; the canvas runs them. */
 export const SEGMENTATION_KEYBINDINGS: KeybindingContribution = {
   commands: SPECS.map(({ chords: _chords, title: titleKey, ...command }) => ({
     ...command,
     title: title(titleKey),
     category: "segmentation",
     priority: KeybindingPriority.tool,
-    legacy: true,
   })),
   bindings: SPECS.flatMap((spec) =>
     spec.chords.map(({ when, ...chord }): DefaultKeybinding => ({ command: spec.id, chord, when })),
   ),
-  help: HELP,
 };
+
+/** The annotation column of the shortcuts help, shown while annotating. */
+export const SEGMENTATION_HELP: KeybindingContribution = { commands: [], bindings: [], help: HELP };

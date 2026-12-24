@@ -749,7 +749,7 @@ describe("Delete with nothing finer selected", () => {
     expect(store.getState().stagedOperations).toHaveLength(history + 1);
     expect(store.getState().editing).toBe(false);
     expect(screen.getByTestId("geometry-notice").textContent).toMatch(
-      /Deleted 1 annotation on this frame\. Press (⌘|Ctrl)\+Z to undo\./,
+      /Deleted 1 annotation on this frame\. Press (⌘|Ctrl) \+ Z to undo\./,
     );
     act(() => {
       store.getState().undo();

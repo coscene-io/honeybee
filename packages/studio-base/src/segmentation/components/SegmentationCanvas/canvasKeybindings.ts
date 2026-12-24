@@ -5,12 +5,31 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { useKeybindingContext } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { useMemo, useRef } from "react";
 
+import {
+  useCommandHandlers,
+  useKeybindingContext,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+
+import { canvasCommandHandlers } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
 import { SegmentationContextKey as K } from "../../keybindings";
 import { isSegmentationCanvasTarget } from "../../segmentationInput";
-import { activeCanvasViewport } from "../SegmentationTree/treeShortcuts";
+
+/**
+ * The viewport of the canvas being edited: the focused camera's, else the first. Keys pressed
+ * outside every canvas (the tree, the page body) act on it.
+ */
+export function activeCanvasViewport(): HTMLElement | undefined {
+  return (
+    globalThis.document.querySelector<HTMLElement>(
+      '[data-canvas-focused="true"] [data-testid="segmentation-viewport"]',
+    ) ??
+    globalThis.document.querySelector<HTMLElement>('[data-testid="segmentation-viewport"]') ??
+    undefined
+  );
+}
 
 /** Marks the annotation tree, whose focus is the `segmentation.tree` context. */
 export const SEGMENTATION_TREE_ATTRIBUTE = "data-segmentation-tree";
@@ -62,13 +81,19 @@ export function canvasContextKey(
 }
 
 /**
- * Registers the canvas with the keybinding registry: it answers the `segmentation.*` context for
- * key presses inside it, and for presses outside every canvas while it is the one being edited.
+ * Registers the canvas with the keybinding registry: it answers the `segmentation.*` context and
+ * runs the annotation commands for key presses inside it, and for presses outside every canvas
+ * (the tree, the page body) while it is the one being edited.
  */
 export function useCanvasKeybindings(c: CanvasContext): void {
   const { root, viewport } = c.ui;
-  useKeybindingContext("segmentation.", (key, event) => canvasContextKey(c, key, event), {
+  const latest = useRef(c);
+  latest.current = c;
+  const handlers = useMemo(() => canvasCommandHandlers(() => latest.current), []);
+  const options = {
     scope: () => root.current ?? undefined,
     fallback: () => viewport.current != undefined && activeCanvasViewport() === viewport.current,
-  });
+  };
+  useKeybindingContext("segmentation.", (key, event) => canvasContextKey(c, key, event), options);
+  useCommandHandlers(handlers, options);
 }

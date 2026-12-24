@@ -49,6 +49,7 @@ import {
   useTimelineInteractionState,
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
 import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
+import { useCommandShortcut } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { mergeRefs } from "@foxglove/studio-base/util/mergeRefs";
 import { durationToSeconds } from "@foxglove/studio-base/util/time";
 
@@ -82,7 +83,6 @@ import {
 } from "./eventTimeEdit";
 import { getEventTimeIndex } from "./eventTimeIndex";
 import { frameInput } from "./frameInput";
-import { SHORTCUTS } from "./keyboardShortcuts";
 import {
   layoutMomentTracks,
   type MomentTrackLayout,
@@ -1055,6 +1055,7 @@ function areEventMarksEqual(
 }
 
 function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
+  const createMomentKey = useCommandShortcut("moments.create")[0] ?? "";
   const {
     componentId,
     canWriteEvents,
@@ -2229,7 +2230,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
               <EventCreateInactiveIcon focusable="false" />
             </span>
             <span className={classes.emptyEventHintText}>
-              {t("emptyTimelineHint", { shortcut: SHORTCUTS.createMoment[0] })}
+              {t("emptyTimelineHint", { shortcut: createMomentKey })}
             </span>
           </div>
         )}
@@ -2307,6 +2308,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
     [
       canWriteEvents,
       classes,
+      createMomentKey,
       tickClasses,
       contextMenu?.event.event.name,
       eventDrag,

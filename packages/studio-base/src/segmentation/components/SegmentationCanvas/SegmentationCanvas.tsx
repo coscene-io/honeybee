@@ -26,6 +26,7 @@ import { useCanvasActions } from "./useCanvasActions";
 import { useCanvasEffects } from "./useCanvasEffects";
 import { useSegmentationHost, useSegmentationSession } from "../../segmentationHostContext";
 import { segmentationViewportProps } from "../../segmentationInput";
+import { useUndoShortcutLabel } from "../../shortcuts";
 
 const useStyles = makeStyles()(() => ({
   root: {
@@ -52,6 +53,7 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
   const ui = useCanvasUi(props.viewportRef);
   const host = useSegmentationHost();
   const openShortcuts = useWorkspaceActions().dialogActions.keyboardShortcuts.open;
+  const undoLabel = useUndoShortcutLabel();
   const strokeFrameId = useSegmentationSession((session) => session.strokeFrameId);
   const [derive] = useState(createCanvasDeriver);
   const d = derive({
@@ -68,6 +70,7 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
     store,
     host,
     openShortcuts,
+    undoLabel,
     props: { ...props, disabled, active },
     state,
     ui,
@@ -85,8 +88,6 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
       aria-label={t("canvasLabel")}
       {...segmentationViewportProps}
       className={classes.root}
-      onKeyDown={actions.keyDown}
-      onKeyUp={actions.keyUp}
     >
       <CanvasToolsPanel
         open={ui.toolsOpen}

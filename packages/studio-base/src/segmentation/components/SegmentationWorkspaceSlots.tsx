@@ -16,19 +16,16 @@ import {
   type LeftSidebarSlotItem,
   type MomentValueRenderer,
   type PlaybackStepOverride,
-  type ShortcutColumn,
 } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useKeybindingContribution } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 
-import { useBodyBrushKeys } from "../bodyBrushKeys";
 import { segmentationPlaybackStep, useSegmentationStepLabel } from "../cameraFrames";
 import { useSegmentationEnabled } from "../featureFlag";
-import { SEGMENTATION_KEYBINDINGS } from "../keybindings";
+import { SEGMENTATION_HELP, SEGMENTATION_KEYBINDINGS } from "../keybindings";
 import { cancelPropagationReplay } from "../propagationAutoplay";
 import { useSegmentationHost, useSegmentationSession } from "../segmentationHostContext";
 import { takeProfileSwitchNotice } from "../segmentationProfile";
-import { getSegmentationShortcuts } from "../shortcuts";
 import type { SegmentationStore } from "../types";
 import {
   ActiveMomentReference,
@@ -76,7 +73,6 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
   const { t } = useTranslation("segmentation");
   const host = useSegmentationHost();
   const annotating = useSegmentationSession((state) => state.open);
-  useBodyBrushKeys({ active: annotating });
   useKeybindingContribution(SLOT_ID, SEGMENTATION_KEYBINDINGS);
   const referenceRuntime = useSegmentationSession(selectMomentReferenceRuntime);
   // Annotations are read and saved only through the AnnotationService: a cloud record is needed.
@@ -121,24 +117,7 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
   );
   useWorkspaceSlot("playbackStep", SLOT_ID, playbackStep);
 
-  const shortcutColumn = useMemo<ShortcutColumn | undefined>(() => {
-    if (!annotating) {
-      return undefined;
-    }
-    const { sections } = getSegmentationShortcuts(navigator.userAgent, {
-      drag: t("shortcutDrag"),
-      click: t("shortcutClick"),
-      numpadOne: t("shortcutNumpadOne"),
-    });
-    return {
-      title: t("shortcutColumnTitle"),
-      sections: sections.map((section) => ({
-        title: t(section.titleKey),
-        rows: section.rows.map((row) => ({ label: t(row.labelKey), keys: row.keys })),
-      })),
-    };
-  }, [annotating, t]);
-  useWorkspaceSlot("shortcutColumns", SLOT_ID, shortcutColumn);
+  useKeybindingContribution(`${SLOT_ID}.help`, annotating ? SEGMENTATION_HELP : undefined);
 
   // Annotation is fixed to one transcode quality and switches the page to it: say so once the page
   // is back.

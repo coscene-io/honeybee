@@ -16,8 +16,9 @@
  *   stable: the numpad (NumLock off reports `End`), Option/Alt chords on macOS (Option+1 is `¡`),
  *   and keys bound by position such as `Equal` / `Minus` / `Backquote`.
  *
- * `mod` is ⌘ on macOS and Ctrl elsewhere. Modifiers not named must not be held, except Shift
- * for single symbols (above).
+ * `mod` reads as ⌘ on macOS and Ctrl elsewhere, and matches either key on every platform (as the
+ * annotation canvas always has: Ctrl+Z also undoes on a Mac). Modifiers not named must not be
+ * held, except Shift for single symbols (above).
  */
 export type Chord = {
   key?: string;
@@ -33,9 +34,10 @@ export function platformOf(userAgent: string): Platform {
   return /Mac|iPhone|iPad/.test(userAgent) ? "mac" : "other";
 }
 
-export const currentPlatform: Platform = platformOf(
-  typeof navigator !== "undefined" ? navigator.userAgent : "",
-);
+/** The platform the page runs on, read from the user agent. */
+export function currentPlatform(): Platform {
+  return platformOf(typeof navigator !== "undefined" ? navigator.userAgent : "");
+}
 
 type ChordEvent = Pick<
   KeyboardEvent,
@@ -57,14 +59,9 @@ function keyMatches(chordKey: string, event: ChordEvent): boolean {
   return event.key === chordKey;
 }
 
-export function chordMatches(
-  chord: Chord,
-  event: ChordEvent,
-  platform: Platform = currentPlatform,
-): boolean {
-  const primary = platform === "mac" ? event.metaKey : event.ctrlKey;
-  const secondary = platform === "mac" ? event.ctrlKey : event.metaKey;
-  if (primary !== (chord.mod === true) || secondary || event.altKey !== (chord.alt === true)) {
+export function chordMatches(chord: Chord, event: ChordEvent): boolean {
+  const mod = event.ctrlKey || event.metaKey;
+  if (mod !== (chord.mod === true) || event.altKey !== (chord.alt === true)) {
     return false;
   }
   if (chord.code != undefined) {
@@ -94,7 +91,6 @@ const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "C
  */
 export function chordFromEvent(
   event: ChordEvent & Pick<KeyboardEvent, "isComposing" | "keyCode">,
-  platform: Platform = currentPlatform,
 ): Chord | undefined {
   if (
     isImeComposition(event) ||
@@ -104,7 +100,7 @@ export function chordFromEvent(
   ) {
     return undefined;
   }
-  const mod = platform === "mac" ? event.metaKey : event.ctrlKey;
+  const mod = event.ctrlKey || event.metaKey;
   const chord: Chord = {
     ...(mod && { mod: true }),
     ...(event.altKey && { alt: true }),
@@ -119,6 +115,16 @@ export function chordFromEvent(
     return { ...chord, key: event.key };
   }
   return { ...chord, key: event.key, ...(event.shiftKey && { shift: true }) };
+}
+
+/** No Shift or Alt: the plain form of a key, e.g. ← of ← / Shift + ← / Alt + ←. */
+export function isPlainChord(chord: Chord): boolean {
+  return chord.shift !== true && chord.alt !== true;
+}
+
+/** The label of the platform's primary modifier: ⌘ on macOS, Ctrl elsewhere. */
+export function modLabel(platform: Platform = currentPlatform()): string {
+  return platform === "mac" ? "⌘" : "Ctrl";
 }
 
 /** A canonical string for a chord, equal for chords that match the same key presses. */
@@ -187,13 +193,13 @@ function targetLabel(chord: Chord, words: ChordWords): string {
 /** How a chord reads on this platform: "⌘ + Shift + Z", "Option + 1", "Numpad 1". */
 export function formatChord(
   chord: Chord,
-  platform: Platform = currentPlatform,
+  platform: Platform = currentPlatform(),
   words: ChordWords = DEFAULT_WORDS,
 ): string {
   // Shift+= is how "+" is typed; it reads as "+".
   const plus = chord.code === "Equal" && chord.shift === true;
   const parts = [
-    chord.mod === true && (platform === "mac" ? "⌘" : "Ctrl"),
+    chord.mod === true && modLabel(platform),
     chord.alt === true && (platform === "mac" ? "Option" : "Alt"),
     chord.shift === true && !plus && !(chord.key != undefined && isSymbol(chord.key)) && "Shift",
     plus ? "+" : targetLabel(chord, words),

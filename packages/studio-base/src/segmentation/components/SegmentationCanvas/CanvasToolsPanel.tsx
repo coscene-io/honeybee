@@ -18,8 +18,8 @@ import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import { ShortcutKeys } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
+import { useCommandShortcut } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 
-import { SEGMENTATION_SHORTCUTS } from "../../shortcuts";
 import { FAB_SIZE, FLOATING_EDGE, floatingSurface } from "../floatingLayout";
 
 const useStyles = makeStyles()((theme) => ({
@@ -202,12 +202,13 @@ function ZoomStepper({
 function ToolButton({
   icon,
   label,
-  shortcut,
+  command,
   ...rest
 }: {
   icon: React.ReactNode;
   label: string;
-  shortcut?: React.ComponentProps<typeof ShortcutKeys>["keys"];
+  /** The command whose current keys the button shows. */
+  command?: string;
   disabled?: boolean;
   onClick: () => void;
   "aria-label"?: string;
@@ -216,10 +217,11 @@ function ToolButton({
   "data-keep-control-focus"?: boolean;
 }): React.JSX.Element {
   const { classes } = useStyles();
+  const shortcut = useCommandShortcut(command ?? "");
   return (
     <Button className={classes.menuButton} startIcon={icon} {...rest}>
       {label}
-      {shortcut && (
+      {shortcut.length > 0 && (
         <span className={classes.menuKeys}>
           <ShortcutKeys keys={shortcut} />
         </span>
@@ -264,7 +266,7 @@ function ToolsPanel({
         icon={<FitScreenIcon />}
         label={t("fitCanvas")}
         aria-label={t("fitCanvas")}
-        shortcut={SEGMENTATION_SHORTCUTS.fit}
+        command="segmentation.view.fit"
         disabled={navigationLocked}
         data-tool="fit"
         onClick={actions.fit}
@@ -273,7 +275,7 @@ function ToolsPanel({
         icon={<CenterFocusStrongIcon />}
         label={t("fitSelection")}
         aria-label={t("fitSelection")}
-        shortcut={SEGMENTATION_SHORTCUTS.fitSelection}
+        command="segmentation.view.fitSelection"
         disabled={navigationLocked || !hasFocus}
         data-tool="fit-selection"
         onClick={actions.fitSelection}
@@ -281,7 +283,7 @@ function ToolsPanel({
       <ToolButton
         icon={<AspectRatioIcon />}
         label={t("actualSize")}
-        shortcut={SEGMENTATION_SHORTCUTS.actualSize}
+        command="segmentation.view.actualSize"
         disabled={navigationLocked}
         data-tool="actual"
         onClick={actions.actualSize}
@@ -291,7 +293,7 @@ function ToolsPanel({
         label={t("pan")}
         aria-label={t("pan")}
         aria-pressed={panTool}
-        shortcut={SEGMENTATION_SHORTCUTS.panTool}
+        command="segmentation.view.panTool"
         disabled={navigationLocked}
         data-tool="pan"
         onClick={actions.togglePan}

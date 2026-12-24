@@ -9,50 +9,8 @@ import { alpha } from "@mui/material";
 import { Fragment } from "react";
 import { makeStyles } from "tss-react/mui";
 
-export function isMacUserAgent(userAgent: string): boolean {
-  return /Mac|iPhone|iPad/.test(userAgent);
-}
-
-const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
-
-export const isMac = isMacUserAgent(userAgent);
-
-/** Platform-specific modifier symbol: ⌘ on macOS, Ctrl elsewhere. */
-export const MOD = isMac ? "⌘" : "Ctrl";
-
-export function getCreateMomentShortcut(currentUserAgent: string): "Option + 1" | "Alt + 1" {
-  return isMacUserAgent(currentUserAgent) ? "Option + 1" : "Alt + 1";
-}
-
-/**
- * Keyboard shortcut definitions, keyed by action. Each value is a list of interchangeable
- * shortcuts rendered as separate key chips joined by "/" — e.g. ["←", "→"] reads "← / →".
- * Combined chords stay one chip ("Alt + 1").
- *
- * This is the single source of truth shared by the keyboard shortcuts help dialog
- * (ShortcutsHelpButton) and the per-control tooltips (Scrubber, PlaybackControls,
- * PlaybackSpeedControls), so the two never drift apart.
- *
- * `zoomCursor` interpolates the localized "scroll" word, so it's built at the call site where the
- * translation is available rather than stored here.
- */
-export const SHORTCUTS = {
-  playPause: ["Space"],
-  seekBackward: ["←"],
-  seekForward: ["→"],
-  seekStep: ["←", "→"],
-  seekToStart: ["Home"],
-  playbackSpeed: ["−", "+"],
-  selectMoment: ["↑", "↓"],
-  seekToMoment: ["Enter"],
-  createMoment: [getCreateMomentShortcut(userAgent)],
-  setInOut: ["I", "O"],
-  deleteMoment: ["Delete", "Backspace"],
-  zoom: [`${MOD} + =`, `${MOD} + −`],
-  zoomIn: [`${MOD} + =`],
-  zoomOut: [`${MOD} + −`],
-  zoomFit: ["Shift + Z"],
-} as const;
+import { useCommandShortcuts } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import type { Chord } from "@foxglove/studio-base/keybindings/chord";
 
 const useStyles = makeStyles()((theme) => ({
   keyGroup: {
@@ -141,4 +99,22 @@ export function ShortcutHint({
       <ShortcutKeys keys={keys} variant="tooltip" />
     </span>
   );
+}
+
+/**
+ * A control's tooltip with the keys currently bound to its commands (the keybinding registry), so
+ * a key the user rebinds shows here too.
+ */
+export function CommandShortcutHint({
+  label,
+  commands,
+  chords,
+}: {
+  label: string;
+  commands: readonly string[];
+  /** Shows only these chords, e.g. without the Shift variants of a step. */
+  chords?: (chord: Chord) => boolean;
+}): React.JSX.Element {
+  const keys = useCommandShortcuts(commands, chords);
+  return <ShortcutHint label={label} keys={keys} />;
 }

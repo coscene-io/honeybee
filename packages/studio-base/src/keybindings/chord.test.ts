@@ -33,11 +33,7 @@ describe("chordMatches", () => {
 
   it("falls back to the physical key on a non-Latin layout", () => {
     expect(
-      chordMatches(
-        { key: "z", mod: true },
-        press({ key: "я", code: "KeyZ", ctrlKey: true }),
-        "other",
-      ),
+      chordMatches({ key: "z", mod: true }, press({ key: "я", code: "KeyZ", ctrlKey: true })),
     ).toBe(true);
     expect(chordMatches({ key: "z" }, press({ key: "x", code: "KeyZ" }))).toBe(false);
   });
@@ -61,29 +57,27 @@ describe("chordMatches", () => {
 
   it("matches Option+1 on macOS by code although the key is ¡", () => {
     const mark: Chord = { code: "Digit1", alt: true };
-    expect(chordMatches(mark, press({ key: "¡", code: "Digit1", altKey: true }), "mac")).toBe(true);
-    expect(chordMatches(mark, press({ key: "1", code: "Digit1" }), "mac")).toBe(false);
+    expect(chordMatches(mark, press({ key: "¡", code: "Digit1", altKey: true }))).toBe(true);
+    expect(chordMatches(mark, press({ key: "1", code: "Digit1" }))).toBe(false);
     expect(
       chordMatches(mark, press({ key: "!", code: "Digit1", altKey: true, shiftKey: true })),
     ).toBe(false);
   });
 
-  it("reads Mod as ⌘ on macOS and Ctrl elsewhere, and refuses the other one", () => {
+  it("matches Mod with ⌘ or Ctrl, and a chord without Mod with neither", () => {
     const undo: Chord = { key: "z", mod: true };
-    expect(chordMatches(undo, press({ key: "z", metaKey: true }), "mac")).toBe(true);
-    expect(chordMatches(undo, press({ key: "z", ctrlKey: true }), "mac")).toBe(false);
-    expect(chordMatches(undo, press({ key: "z", ctrlKey: true }), "other")).toBe(true);
-    expect(chordMatches(undo, press({ key: "z", ctrlKey: true, metaKey: true }), "other")).toBe(
-      false,
-    );
-    expect(chordMatches({ key: "z" }, press({ key: "z", ctrlKey: true }), "other")).toBe(false);
+    expect(chordMatches(undo, press({ key: "z", metaKey: true }))).toBe(true);
+    expect(chordMatches(undo, press({ key: "z", ctrlKey: true }))).toBe(true);
+    expect(chordMatches(undo, press({ key: "z" }))).toBe(false);
+    expect(chordMatches({ key: "z" }, press({ key: "z", ctrlKey: true }))).toBe(false);
+    expect(chordMatches({ key: "z" }, press({ key: "z", metaKey: true }))).toBe(false);
   });
 });
 
 describe("chordFromEvent", () => {
   const record = (init: Press & { isComposing?: boolean; keyCode?: number }) =>
     // eslint-disable-next-line @typescript-eslint/no-deprecated -- Safari's IME signal is keyCode 229.
-    chordFromEvent({ isComposing: false, keyCode: 0, ...press(init), ...init }, "mac");
+    chordFromEvent({ isComposing: false, keyCode: 0, ...press(init), ...init });
 
   it("records letters, symbols, numpad and Option chords the way they match", () => {
     expect(record({ key: "B", code: "KeyB", shiftKey: true })).toEqual({ key: "b", shift: true });

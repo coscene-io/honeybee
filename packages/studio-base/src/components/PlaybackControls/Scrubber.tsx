@@ -60,6 +60,7 @@ import {
   useWorkspaceStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
+import { modLabel } from "@foxglove/studio-base/keybindings/chord";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { getDomainConfig } from "@foxglove/studio-base/util/appConfig";
 
@@ -81,7 +82,7 @@ import {
   TIMELINE_BAG_OVERLAY_TOP_PX,
 } from "./constants";
 import { timelineDurationSeconds } from "./eventTimeContainment";
-import { MOD, SHORTCUTS, ShortcutHint } from "./keyboardShortcuts";
+import { CommandShortcutHint, ShortcutHint } from "./keyboardShortcuts";
 import {
   DEFAULT_MOMENT_TIMELINE_SETTINGS,
   EMPTY_TRACK_VIEW,
@@ -403,7 +404,7 @@ function EventButton({
       aria-label={label}
       disabled={disableControls}
       size="small"
-      title={<ShortcutHint label={label} keys={SHORTCUTS.createMoment} />}
+      title={<CommandShortcutHint label={label} commands={["moments.create"]} />}
       icon={<EventIcon />}
       onClick={dispatchCreateMomentShortcut}
     >
@@ -1313,7 +1314,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
             <HoverableIconButton
               size="small"
               aria-label={t("zoomOut")}
-              title={<ShortcutHint label={t("zoomOut")} keys={SHORTCUTS.zoomOut} />}
+              title={<CommandShortcutHint label={t("zoomOut")} commands={["timeline.zoomOut"]} />}
               disabled={disableZoomControls || zoomPercent <= ZOOM_PERCENT_EPSILON}
               icon={<ZoomOutIcon className={classes.zoomIcon} />}
               onClick={(event) => {
@@ -1331,7 +1332,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
               title={
                 <ShortcutHint
                   label={t("shortcutZoomCursor")}
-                  keys={[`${MOD} + ${t("mouseWheel")}`]}
+                  keys={[`${modLabel()} + ${t("mouseWheel")}`]}
                 />
               }
             >
@@ -1356,7 +1357,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
             <HoverableIconButton
               size="small"
               aria-label={t("zoomIn")}
-              title={<ShortcutHint label={t("zoomIn")} keys={SHORTCUTS.zoomIn} />}
+              title={<CommandShortcutHint label={t("zoomIn")} commands={["timeline.zoomIn"]} />}
               disabled={disableZoomControls || zoomPercent >= 100 - ZOOM_PERCENT_EPSILON}
               icon={<ZoomInIcon className={classes.zoomIcon} />}
               onClick={(event) => {
@@ -1371,7 +1372,9 @@ export default function Scrubber(props: Props): React.JSX.Element {
         fit={({ showLabel }) => (
           <HoverableIconButton
             size="small"
-            title={<ShortcutHint label={t("shortcutZoomFit")} keys={SHORTCUTS.zoomFit} />}
+            title={
+              <CommandShortcutHint label={t("shortcutZoomFit")} commands={["timeline.zoomFit"]} />
+            }
             aria-label={t("shortcutZoomFit")}
             icon={<FitScreenIcon fontSize="small" />}
             onClick={resetZoom}

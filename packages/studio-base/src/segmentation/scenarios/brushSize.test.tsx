@@ -10,7 +10,6 @@ import { act, cleanup, fireEvent, screen, within } from "@testing-library/react"
 
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 
-import { forwardBodyBrushKey } from "../bodyBrushKeys";
 import { SegmentationCanvas } from "../components/SegmentationCanvas/SegmentationCanvas";
 import type { DecodedSegmentationFrame } from "../runtime";
 import { render } from "../testing/host";
@@ -301,10 +300,8 @@ describe("brush keys and focus", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const press = (init: KeyboardEventInit, target: HTMLElement = document.body) => {
-      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
       act(() => {
-        target.dispatchEvent(event);
-        forwardBodyBrushKey(event);
+        fireEvent.keyDown(target, init);
       });
     };
     expect(mode()).toBe("paint");

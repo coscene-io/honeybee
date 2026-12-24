@@ -258,24 +258,18 @@ describe("mask edit", () => {
     expect(store.getState().document!.annotations[key]!.kind).toBe("mask");
   });
 
-  it("forwards view and history shortcuts from the tree to the canvas", async () => {
+  it("runs view and history shortcuts from the tree on the canvas", async () => {
     const { store, container } = await editor(fixture());
-    const viewportKeys: string[] = [];
-    screen
-      .getByTestId("segmentation-viewport")
-      .addEventListener("keydown", (event) =>
-        viewportKeys.push(`${event.shiftKey ? "Shift+" : ""}${event.key}`),
-      );
     const row = container.querySelector('[data-node-id="instance-1"]')!;
     act(() => {
       store.getState().renameInstance("instance-1", "renamed");
     });
     expect(store.getState().stagedOperations).toHaveLength(1);
-    fireEvent.keyDown(row, { key: "F", shiftKey: true });
-    fireEvent.keyDown(row, { key: "z", metaKey: true });
-    // Arrows and Enter stay with the tree and the app.
-    fireEvent.keyDown(row, { key: "ArrowRight" });
-    expect(viewportKeys).toEqual(["Shift+F", "z"]);
+    // fireEvent returns false once a command took the key.
+    expect(fireEvent.keyDown(row, { key: "F", code: "KeyF", shiftKey: true })).toBe(false);
+    expect(fireEvent.keyDown(row, { key: "z", code: "KeyZ", metaKey: true })).toBe(false);
     expect(store.getState().stagedOperations).toHaveLength(0);
+    // Arrows and Enter stay with the tree and the app.
+    expect(fireEvent.keyDown(row, { key: "ArrowRight", code: "ArrowRight" })).toBe(true);
   });
 });

@@ -13,11 +13,20 @@ import { makeStyles } from "tss-react/mui";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import {
-  useWorkspaceSlotValues,
-  type ShortcutSection,
-} from "@foxglove/studio-base/context/WorkspaceSlots";
+  useChordWords,
+  useResolvedKeybindings,
+  useTitleTranslation,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { currentPlatform, formatChord } from "@foxglove/studio-base/keybindings/chord";
+import type { HelpSection } from "@foxglove/studio-base/keybindings/types";
 
-import { MOD, SHORTCUTS, ShortcutKeys } from "./keyboardShortcuts";
+import { ShortcutKeys } from "./keyboardShortcuts";
+
+type ShortcutSection = {
+  title: string;
+  rows: readonly { label: string; keys: readonly string[] }[];
+};
+type ShortcutColumn = { id: string; title?: string; sections: readonly ShortcutSection[] };
 
 const useStyles = makeStyles()((theme) => ({
   section: {
@@ -57,9 +66,49 @@ const useStyles = makeStyles()((theme) => ({
   },
 }));
 
+/** The help's columns: the registry's help sections, with each row's current keys. */
+function useShortcutColumns(): readonly ShortcutColumn[] {
+  const { t } = useTranslation();
+  const label = useTitleTranslation();
+  const words = useChordWords();
+  const { help, bindings } = useResolvedKeybindings();
+  return useMemo(() => {
+    const keysOf = (row: HelpSection["rows"][number]) => [
+      ...(row.commands ?? []).flatMap((command) =>
+        bindings
+          .filter((binding) => binding.command.id === command)
+          .filter((binding) => row.chords?.(binding.chord) ?? true)
+          .map((binding) => formatChord(binding.chord, currentPlatform(), words)),
+      ),
+      ...(row.gestures?.(t, currentPlatform()) ?? []),
+    ];
+    const columns: ShortcutColumn[] = [];
+    for (const section of help) {
+      let column = columns.find((entry) => entry.id === section.column.id);
+      if (!column) {
+        column = {
+          id: section.column.id,
+          title: section.column.title ? label(section.column.title) : undefined,
+          sections: [],
+        };
+        columns.push(column);
+      }
+      const rows = section.rows
+        .map((row) => ({ label: label(row.title), keys: keysOf(row) }))
+        .filter((row) => row.keys.length > 0);
+      if (rows.length > 0) {
+        column.sections = [...column.sections, { title: label(section.title), rows }];
+      }
+    }
+    return columns.filter((column) => column.sections.length > 0);
+  }, [bindings, help, label, t, words]);
+}
+
 /**
- * The one keyboard shortcuts dialog; the Workspace mounts it once and anything opens it with
- * the workspace dialog actions (`dialogActions.keyboardShortcuts.open`). Features add a column through WorkspaceSlots `shortcutColumns`.
+ * The one keyboard shortcuts dialog; the Workspace mounts it once and anything opens it with the
+ * workspace dialog actions (`dialogActions.keyboardShortcuts.open`). Its rows and keys come from
+ * the keybinding registry: a feature adds a column with the help sections it contributes, and a
+ * key the user rebinds shows here as bound.
  */
 export function KeyboardShortcutsDialog(): React.JSX.Element {
   const { classes } = useStyles();
@@ -67,48 +116,7 @@ export function KeyboardShortcutsDialog(): React.JSX.Element {
   const open = useWorkspaceStore((store) => store.dialogs.keyboardShortcuts.open);
   const { dialogActions } = useWorkspaceActions();
   const closeKeyboardShortcuts = dialogActions.keyboardShortcuts.close;
-  const extraColumns = useWorkspaceSlotValues("shortcutColumns");
-
-  // Rows reference the shared SHORTCUTS definitions so the dialog stays in sync with the per-control
-  // tooltips. The zoom-at-cursor row interpolates the localized "scroll" word, so it's built here.
-  const sections = useMemo(
-    (): readonly ShortcutSection[] =>
-      (
-        [
-          {
-            titleKey: "shortcutsSectionPlayback",
-            rows: [
-              { keys: SHORTCUTS.playPause, labelKey: "shortcutPlayPause" },
-              { keys: SHORTCUTS.seekStep, labelKey: "shortcutSeekStep" },
-              { keys: SHORTCUTS.seekToStart, labelKey: "shortcutSeekToStart" },
-              { keys: SHORTCUTS.playbackSpeed, labelKey: "shortcutPlaybackSpeed" },
-            ],
-          },
-          {
-            titleKey: "shortcutsSectionMoments",
-            rows: [
-              { keys: SHORTCUTS.selectMoment, labelKey: "shortcutSelectMoment" },
-              { keys: SHORTCUTS.seekToMoment, labelKey: "shortcutSeekToMoment" },
-              { keys: SHORTCUTS.createMoment, labelKey: "shortcutCreateMoment" },
-              { keys: SHORTCUTS.setInOut, labelKey: "shortcutSetInOut" },
-              { keys: SHORTCUTS.deleteMoment, labelKey: "shortcutDeleteMoment" },
-            ],
-          },
-          {
-            titleKey: "shortcutsSectionTimeline",
-            rows: [
-              { keys: SHORTCUTS.zoom, labelKey: "shortcutZoom" },
-              { keys: SHORTCUTS.zoomFit, labelKey: "shortcutZoomFit" },
-              { keys: [`${MOD} + ${t("mouseWheel")}`], labelKey: "shortcutZoomCursor" },
-            ],
-          },
-        ] as const
-      ).map((section) => ({
-        title: t(section.titleKey),
-        rows: section.rows.map((row) => ({ label: t(row.labelKey), keys: row.keys })),
-      })),
-    [t],
-  );
+  const columns = useShortcutColumns();
 
   const renderSections = (list: readonly ShortcutSection[]) =>
     list.map((section) => (
@@ -131,26 +139,23 @@ export function KeyboardShortcutsDialog(): React.JSX.Element {
     <Dialog
       open={open}
       onClose={closeKeyboardShortcuts}
-      maxWidth={extraColumns.length > 0 ? "md" : "xs"}
+      maxWidth={columns.length > 1 ? "md" : "xs"}
       fullWidth
     >
       <DialogTitle>{t("keyboardShortcuts")}</DialogTitle>
       <DialogContent>
-        {extraColumns.length > 0 ? (
-          <div className={classes.columns}>
-            <div>{renderSections(sections)}</div>
-            {extraColumns.map((column) => (
-              <div key={column.title}>
+        <div className={columns.length > 1 ? classes.columns : undefined}>
+          {columns.map((column) => (
+            <div key={column.id}>
+              {column.title != undefined && (
                 <Typography variant="subtitle2" className={classes.columnTitle}>
                   {column.title}
                 </Typography>
-                {renderSections(column.sections)}
-              </div>
-            ))}
-          </div>
-        ) : (
-          renderSections(sections)
-        )}
+              )}
+              {renderSections(column.sections)}
+            </div>
+          ))}
+        </div>
       </DialogContent>
     </Dialog>
   );

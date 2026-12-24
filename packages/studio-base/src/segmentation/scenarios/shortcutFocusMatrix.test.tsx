@@ -150,17 +150,19 @@ const MATRIX: Record<FocusPosition, Row> = {
     // The row's own Enter leaves edit mode; it is the tree's key, not a shortcut.
     enter: ["segmentation.edit.toggle"],
   },
-  // Nothing focused: brush keys go to the edited canvas (#1662). [ / ] still toggle the sidebars:
-  // the Workspace listener on document sees them before the page-body forwarding on window.
+  // Nothing focused: brush keys go to the edited canvas (#1662).
   body: {
     ...APP_WIDE,
-    // A Plot panel's global B runs first and its preventDefault stops the forwarding.
-    b: ["plot.zoomXY"],
+    // Changed by the registry (phase 2): on #1662 a Plot panel's global B ran first and its
+    // preventDefault stopped the forwarding to the canvas, so B only switched the Plot zoom mode.
+    b: ["segmentation.brush.paint"],
     e: ["segmentation.brush.erase"],
     numpad1: ["segmentation.brush.toggle"],
     numpad1NumLockOff: ["segmentation.brush.toggle"],
-    bracketLeft: ["layout.toggleLeftSidebar"],
-    bracketRight: ["layout.toggleRightSidebar"],
+    // Changed by the registry (phase 2): on #1662 the Workspace's [ / ] on document ran before
+    // the page-body forwarding and toggled a sidebar. While the brush paints, [ / ] size it.
+    bracketLeft: ["segmentation.brush.smaller"],
+    bracketRight: ["segmentation.brush.larger"],
     up: ["segmentation.brush.larger"],
     down: ["segmentation.brush.smaller"],
     space: ["playback.togglePlay"],
@@ -239,14 +241,11 @@ const CELLS = Object.entries(MATRIX).flatMap(([position, row]) =>
 );
 
 /**
- * Cells where the registry's choice and what the app does still differ, each a known quirk of
- * #1662 the registry fixes once it owns the key (see the cell's comment).
+ * Cells where the registry's choice and what the app does still differ. Phase 1 listed the three
+ * page-body quirks of #1662 here (B behind a Plot panel, [ and ]); the registry owns those keys
+ * since phase 2.
  */
-const SHADOW_DISAGREEMENTS = new Set<string>([
-  "body + b",
-  "body + bracketLeft",
-  "body + bracketRight",
-]);
+const SHADOW_DISAGREEMENTS = new Set<string>();
 
 describe("keyboard focus contract", () => {
   it.each(CELLS)("$position + $key runs $commands", async ({ position, key, commands }) => {
@@ -281,5 +280,18 @@ describe("keyboard focus contract", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("IME composition", () => {
+  // Chinese input: while a composition is open, the keys build the text, never a shortcut. Brush
+  // keys now also work with nothing focused, where an IME can still be composing.
+  it.each(["canvas", "body"] as const)("runs no shortcut from the %s", async (position) => {
+    const contract = await shortcutContract();
+    contract.focus(position);
+    for (const key of ["b", "e", "numpad1", "bracketLeft", "up", "space", "help"] as const) {
+      expect(contract.press({ ...KEYS[key], isComposing: true })).toEqual([]);
+    }
+    await contract.settle();
   });
 });

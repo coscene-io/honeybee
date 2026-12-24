@@ -13,13 +13,16 @@ import { useContext } from "react";
 import { createStore, type StoreApi } from "zustand";
 
 import { KeyboardShortcutsDialog } from "@foxglove/studio-base/components/PlaybackControls/KeyboardShortcutsDialog";
+import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import { CoreDataContext, type CoreDataStore } from "@foxglove/studio-base/context/CoreDataContext";
 import {
   WorkspaceSlotsProvider,
   createWorkspaceSlotsStore,
 } from "@foxglove/studio-base/context/WorkspaceSlots";
+import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
 import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
+import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockAppConfiguration";
 
 import { SEGMENTATION_FEATURE_FLAG } from "../featureFlag";
 import { endSegmentationSession, type SegmentationRuntime } from "../runtime";
@@ -66,6 +69,8 @@ function Child(): React.JSX.Element {
   return <div data-testid="child" />;
 }
 
+const appConfiguration = makeMockAppConfiguration();
+
 /** The workspace around the extension, as the Workspace mounts it. */
 function tree(extra?: React.ReactNode): React.JSX.Element {
   return (
@@ -75,10 +80,14 @@ function tree(extra?: React.ReactNode): React.JSX.Element {
           disablePersistence
           initialState={{ dialogs: { keyboardShortcuts: { open: shortcutsOpen } } }}
         >
-          <SegmentationWorkspaceExtension>
-            <Child />
-            {extra}
-          </SegmentationWorkspaceExtension>
+          <AppConfigurationContext.Provider value={appConfiguration}>
+            <KeybindingsProvider>
+              <SegmentationWorkspaceExtension>
+                <Child />
+                {extra}
+              </SegmentationWorkspaceExtension>
+            </KeybindingsProvider>
+          </AppConfigurationContext.Provider>
         </WorkspaceContextProvider>
       </WorkspaceSlotsProvider>
     </CoreDataContext.Provider>
@@ -132,7 +141,6 @@ it("has no host and registers nothing while the rollout flag is off, even on a c
   expect(state.appBarItems).toEqual({});
   expect(state.leftSidebarItems).toEqual({});
   expect(state.playbackStep).toEqual({});
-  expect(state.shortcutColumns).toEqual({});
   expect(state.momentValueRenderers).toEqual({});
 });
 
