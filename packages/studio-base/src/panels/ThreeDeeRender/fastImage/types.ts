@@ -20,6 +20,7 @@ import type {
 import type { Annotation } from "../renderables/ImageMode/annotations/types";
 import type { AnyImage } from "../renderables/Images/ImageTypes";
 import type { CameraInfo } from "../ros";
+import type { FastImageMaskSource } from "./FastImageMaskSampler";
 
 export type { ParticipantViewportState };
 
@@ -74,6 +75,8 @@ export type FastImageViewportCallbacks = {
 export interface IFastImageViewport {
   mount(container: HTMLElement): void;
   dispose(): void;
+  /** Masks for this camera, drawn by the shared compositor. Undefined leaves the image unchanged. */
+  setMaskSource(source: FastImageMaskSource | undefined): void;
   setTabVisible(visible: boolean): void;
   setSettings(settings: FastImageViewSettings): void;
   setCameraInfo(info: CameraInfo | undefined): void;

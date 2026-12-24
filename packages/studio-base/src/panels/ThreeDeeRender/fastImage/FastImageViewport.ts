@@ -12,6 +12,8 @@ import type { NativeImageView } from "@foxglove/studio-base/segmentation/nativeI
 import { palette } from "@foxglove/theme";
 
 import { AnnotationOverlay2D } from "./AnnotationOverlay2D";
+import type { FastImageMaskSource } from "./FastImageMaskSampler";
+import { FastImageMaskSampler } from "./FastImageMaskSampler";
 import { ImageViewTransform } from "./ImageViewTransform";
 import { type CompositeSource, getSharedImageCompositor } from "./SharedImageCompositor";
 import type {
@@ -200,6 +202,9 @@ export class FastImageViewport implements IFastImageViewport {
 
   private retainedFrame: FastImageInputFrame | undefined;
   private displayedMeta: FastImageFrameMeta | undefined;
+  private maskSampler: FastImageMaskSampler | undefined;
+  /** This camera has masks, so the frame is composited in WebGL2 instead of Canvas2D / WebGPU. */
+  private maskWantsCompositor = false;
   private frameCounter = 0;
   private decodedIdentityFrame = -1;
   private decodedIdentity: object | undefined;
@@ -313,6 +318,9 @@ export class FastImageViewport implements IFastImageViewport {
       return;
     }
     this.disposed = true;
+    this.maskSampler?.dispose();
+    this.maskSampler = undefined;
+    this.maskWantsCompositor = false;
     this.stopDragListeners();
 
     this.unobserveIntersection?.();
@@ -397,6 +405,18 @@ export class FastImageViewport implements IFastImageViewport {
     }
   }
 
+  public setMaskSource(source: FastImageMaskSource | undefined): void {
+    this.maskSampler?.dispose();
+    this.maskSampler = undefined;
+    this.maskWantsCompositor = false;
+    if (source) {
+      this.maskSampler = new FastImageMaskSampler(source, () => {
+        this.onMaskChanged();
+      });
+    }
+    this.onMaskChanged();
+  }
+
   public setCameraInfo(info: CameraInfo | undefined): void {
     if (this.transform.setCameraInfo(info)) {
       this.cachedNeedsTier2 = this.needsTier2Compositor();
@@ -430,6 +450,8 @@ export class FastImageViewport implements IFastImageViewport {
       }
       return;
     }
+
+    this.syncMaskTier();
 
     // Steady-state Tier-1 borrowed VideoFrame path: cached geometry,
     // 0 DOM reads, and 2 native Canvas2D calls (setTransform + drawImage) when full-bleed.
@@ -752,8 +774,27 @@ export class FastImageViewport implements IFastImageViewport {
     return (
       this.transform.hasDistortion() ||
       this.settings.brightness !== INITIAL_BRIGHTNESS ||
-      this.settings.contrast !== INITIAL_CONTRAST
+      this.settings.contrast !== INITIAL_CONTRAST ||
+      this.maskWantsCompositor
     );
+  }
+
+  private syncMaskTier(): void {
+    const wants = this.maskSampler?.wantsCompositor() ?? false;
+    if (wants === this.maskWantsCompositor) {
+      return;
+    }
+    this.maskWantsCompositor = wants;
+    this.cachedNeedsTier2 = this.needsTier2Compositor();
+  }
+
+  private onMaskChanged(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.maskWantsCompositor = this.maskSampler?.wantsCompositor() ?? false;
+    this.cachedNeedsTier2 = this.needsTier2Compositor();
+    this.redrawRetainedOrBackground();
   }
 
   private ensureTier1DrawPlan(sourceWidth: number, sourceHeight: number): boolean {
@@ -855,6 +896,11 @@ export class FastImageViewport implements IFastImageViewport {
           brightnessOffset: clampBrightness(this.settings.brightness),
           contrastGain: clampContrast(this.settings.contrast),
           backgroundRgba: this.bgRgba,
+          forceWebGl2: this.maskWantsCompositor,
+          mask:
+            this.maskWantsCompositor && this.displayedMeta
+              ? this.maskSampler?.resolve(this.displayedMeta.receiveTime)
+              : undefined,
         },
         ctx,
       );

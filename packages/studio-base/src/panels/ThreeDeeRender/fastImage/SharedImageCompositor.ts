@@ -15,6 +15,7 @@ import {
   type UndistortedPlaneBounds,
   hasNonZeroDistortion,
 } from "./ImageViewTransform";
+import { type CompositeMaskDraw, MaskGlOverlay } from "./compositeMask";
 
 export type CompositeSource = VideoFrame | ImageBitmap | ImageData;
 
@@ -34,6 +35,13 @@ export type CompositeRenderRequest = Readonly<{
   contrastGain: number;
   /** Clear / out-of-bounds color in sRGB [0..1]. */
   backgroundRgba: readonly [number, number, number, number];
+  /**
+   * Skip the WebGPU zero-copy path. Set when this panel is drawing masks: the WGSL shader has no
+   * integer textures, so a mask must not silently disappear on that path.
+   */
+  forceWebGl2?: boolean;
+  /** Mask for this exact frame. Absent: draw the image only, even if forceWebGl2 is set. */
+  mask?: CompositeMaskDraw;
 }>;
 
 const VERTEX_SHADER_GL2 = `#version 300 es
@@ -337,6 +345,16 @@ export class SharedImageCompositor {
 
   private disposed = false;
   private enableWebGpu: boolean;
+  private maskGl: MaskGlOverlay | undefined;
+  private videoBytesUploaded = 0;
+  private videoUploads = 0;
+  private cachedMaxTextureSize: number | undefined;
+  private gpuTiming = false;
+  private gpuTimerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | undefined;
+  private gpuTimerProbed = false;
+  private pendingGpuQueries: WebGLQuery[] = [];
+  private gpuTimeNs = 0;
+  private gpuTimeSamples = 0;
 
   public constructor(options: { enableWebGpu?: boolean } = {}) {
     this.enableWebGpu = options.enableWebGpu ?? true;
@@ -354,6 +372,63 @@ export class SharedImageCompositor {
 
   public isContextLost(): boolean {
     return this.glLost;
+  }
+
+  /** GL limit, or Infinity when the context does not exist yet (the upload checks again). */
+  public maxTextureSize(): number {
+    if (this.cachedMaxTextureSize != undefined) {
+      return this.cachedMaxTextureSize;
+    }
+    const gl = this.gl;
+    if (!gl || this.glLost || gl.isContextLost()) {
+      return Number.POSITIVE_INFINITY;
+    }
+    const size = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    if (typeof size !== "number" || !(size > 0)) {
+      return Number.POSITIVE_INFINITY;
+    }
+    this.cachedMaxTextureSize = size;
+    return size;
+  }
+
+  public releaseMaskOwner(owner: object): void {
+    this.maskGl?.release(owner);
+  }
+
+  /** `on` arms EXT_disjoint_timer_query_webgl2 around WebGL draws. Default off. */
+  public setGpuTiming(mode: "on" | "off"): void {
+    this.gpuTiming = mode === "on";
+  }
+
+  public copyUploadStats(): {
+    videoBytes: number;
+    videoUploads: number;
+    maskBytes: number;
+    maskUploads: number;
+    maskResidentBytes: number;
+    maskTextureCount: number;
+    gpuTimeMs: number;
+    gpuTimeSamples: number;
+    gpuTimingAvailable: boolean;
+  } {
+    return {
+      videoBytes: this.videoBytesUploaded,
+      videoUploads: this.videoUploads,
+      maskBytes: this.maskGl?.uploadedBytes() ?? 0,
+      maskUploads: this.maskGl?.uploadCount() ?? 0,
+      maskResidentBytes: this.maskGl?.residentBytes() ?? 0,
+      maskTextureCount: this.maskGl?.textureCount() ?? 0,
+      gpuTimeMs: this.gpuTimeNs / 1e6,
+      gpuTimeSamples: this.gpuTimeSamples,
+      gpuTimingAvailable: this.gpuTimerExt != undefined,
+    };
+  }
+
+  public resetUploadStats(): void {
+    this.videoBytesUploaded = 0;
+    this.videoUploads = 0;
+    this.gpuTimeNs = 0;
+    this.gpuTimeSamples = 0;
   }
 
   private isDisposed(): boolean {
@@ -379,13 +454,15 @@ export class SharedImageCompositor {
       return false;
     }
 
-    // Kick off async WebGPU initialization once when VideoFrame is used.
-    if (this.enableWebGpu && !this.gpuInitStarted && isVideoFrame(req.source)) {
+    // A mask has no WebGPU shader (no integer textures). Don't start that device just for a masked
+    // panel, and never take the zero-copy path for a frame that must show a mask.
+    const webGlOnly = req.mask != undefined || req.forceWebGl2 === true;
+    if (this.enableWebGpu && !this.gpuInitStarted && isVideoFrame(req.source) && !webGlOnly) {
       this.tryInitWebGpu();
     }
 
     // Prefer zero-copy WebGPU `importExternalTexture` when ready for VideoFrame sources.
-    if (this.gpuReady && isVideoFrame(req.source)) {
+    if (!webGlOnly && this.gpuReady && isVideoFrame(req.source)) {
       if (this.renderWebGpu(req, targetCtx)) {
         return true;
       }
@@ -405,6 +482,8 @@ export class SharedImageCompositor {
     }
     this.gl = undefined;
 
+    this.maskGl?.dispose();
+    this.maskGl = undefined;
     this.gpuUniformBuffer?.destroy();
     this.gpuUniformBuffer = undefined;
     this.gpuDevice?.destroy();
@@ -423,6 +502,12 @@ export class SharedImageCompositor {
     this.glVao = undefined;
     this.glLocs = undefined;
     this.glTextures.length = 0;
+    this.cachedMaxTextureSize = undefined;
+    this.maskGl?.onContextLost();
+    this.maskGl = undefined;
+    this.pendingGpuQueries = [];
+    this.gpuTimerExt = undefined;
+    this.gpuTimerProbed = false;
   };
 
   private onGlContextRestored = (): void => {
@@ -614,8 +699,43 @@ export class SharedImageCompositor {
         );
         texEntry.allocated = true;
       }
+      this.videoUploads += 1;
+      this.videoBytesUploaded += req.sourceWidth * req.sourceHeight * 4;
     } catch {
       return false;
+    }
+
+    if (req.mask) {
+      this.maskGl ??= new MaskGlOverlay(gl);
+      const query = this.beginGpuTimer(gl);
+      let drew = false;
+      try {
+        drew = this.maskGl.render({
+          mask: req.mask,
+          videoTexture: texEntry.texture,
+          vao: this.glVao,
+          targetWidth: req.targetWidth,
+          targetHeight: req.targetHeight,
+          frustum: req.frustum,
+          rotation: req.rotation,
+          cameraModel: req.cameraModel,
+          planeBounds: req.planeBounds,
+          sourceWidth: req.sourceWidth,
+          sourceHeight: req.sourceHeight,
+          brightnessOffset: req.brightnessOffset,
+          contrastGain: req.contrastGain,
+          backgroundRgba: req.backgroundRgba,
+        });
+      } finally {
+        this.endGpuTimer(gl, query);
+      }
+      if (drew) {
+        this.blitToTarget(targetCtx, req);
+        return true;
+      }
+      gl.useProgram(this.glProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texEntry.texture);
     }
 
     const locs = this.glLocs;
@@ -661,17 +781,30 @@ export class SharedImageCompositor {
       req.backgroundRgba[3],
     );
 
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const query = this.beginGpuTimer(gl);
+    try {
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    } finally {
+      this.endGpuTimer(gl, query);
+    }
+    this.blitToTarget(targetCtx, req);
+    return true;
+  }
 
+  private blitToTarget(targetCtx: CanvasRenderingContext2D, req: CompositeRenderRequest): void {
+    const canvas = this.glCanvas;
+    if (!canvas) {
+      return;
+    }
     // Blit out of our shared WebGL2 canvas onto the target 2D canvas without allocating
     // another WebGL context on the panel canvas.
     targetCtx.setTransform(1, 0, 0, 1, 0, 0);
     if (
       typeof OffscreenCanvas !== "undefined" &&
-      this.glCanvas instanceof OffscreenCanvas &&
-      typeof this.glCanvas.transferToImageBitmap === "function"
+      canvas instanceof OffscreenCanvas &&
+      typeof canvas.transferToImageBitmap === "function"
     ) {
-      const bitmap = this.glCanvas.transferToImageBitmap();
+      const bitmap = canvas.transferToImageBitmap();
       try {
         targetCtx.drawImage(bitmap, 0, 0, req.targetWidth, req.targetHeight);
       } finally {
@@ -679,7 +812,7 @@ export class SharedImageCompositor {
       }
     } else {
       targetCtx.drawImage(
-        this.glCanvas,
+        canvas,
         0,
         0,
         req.targetWidth,
@@ -690,7 +823,55 @@ export class SharedImageCompositor {
         req.targetHeight,
       );
     }
-    return true;
+  }
+
+  private beginGpuTimer(gl: WebGL2RenderingContext): WebGLQuery | undefined {
+    if (!this.gpuTiming) {
+      return undefined;
+    }
+    if (!this.gpuTimerProbed) {
+      this.gpuTimerProbed = true;
+      this.gpuTimerExt = gl.getExtension("EXT_disjoint_timer_query_webgl2") as
+        { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | undefined;
+    }
+    const ext = this.gpuTimerExt;
+    if (!ext || this.pendingGpuQueries.length >= 4) {
+      return undefined;
+    }
+    this.pollGpuTimers(gl);
+    const query = gl.createQuery();
+    gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
+    return query;
+  }
+
+  private endGpuTimer(gl: WebGL2RenderingContext, query: WebGLQuery | undefined): void {
+    const ext = this.gpuTimerExt;
+    if (!query || !ext) {
+      return;
+    }
+    gl.endQuery(ext.TIME_ELAPSED_EXT);
+    this.pendingGpuQueries.push(query);
+  }
+
+  private pollGpuTimers(gl: WebGL2RenderingContext): void {
+    const ext = this.gpuTimerExt;
+    if (!ext || this.pendingGpuQueries.length === 0) {
+      return;
+    }
+    const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT) === true;
+    const still: WebGLQuery[] = [];
+    for (const query of this.pendingGpuQueries) {
+      if (disjoint || gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE) === true) {
+        if (!disjoint) {
+          this.gpuTimeNs += gl.getQueryParameter(query, gl.QUERY_RESULT) as number;
+          this.gpuTimeSamples += 1;
+        }
+        gl.deleteQuery(query);
+      } else {
+        still.push(query);
+      }
+    }
+    this.pendingGpuQueries = still;
   }
 
   private tryInitWebGpu(): void {
@@ -921,7 +1102,21 @@ export function getSharedImageCompositor(): SharedImageCompositor {
   return sharedCompositor;
 }
 
+/** The live compositor, if a panel has already created it. Does not create one. */
+export function peekSharedImageCompositor(): SharedImageCompositor | undefined {
+  return sharedCompositor;
+}
+
 export function disposeSharedImageCompositor(): void {
   sharedCompositor?.dispose();
   sharedCompositor = undefined;
+}
+
+if (typeof window !== "undefined") {
+  // Page bench API. String keys, so the names are not private identifiers.
+  const page = window as unknown as Record<string, unknown>;
+  page["__fastImageCompositorStats"] = () => getSharedImageCompositor().copyUploadStats();
+  page["__setFastImageGpuTiming"] = (mode: "on" | "off") => {
+    getSharedImageCompositor().setGpuTiming(mode);
+  };
 }

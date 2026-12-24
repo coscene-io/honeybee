@@ -127,6 +127,8 @@ import {
   type IFastImageViewport,
   type PickedAnnotation2D,
 } from "./fastImage";
+import type { FastImageMaskSource } from "./fastImage/FastImageMaskSampler";
+import { getSharedImageCompositor } from "./fastImage/SharedImageCompositor";
 import {
   COMPRESSED_IMAGE_DATATYPES,
   COMPRESSED_VIDEO_DATATYPES,
@@ -315,6 +317,11 @@ export type FastImagePanelProps = {
   segmentation?: SegmentationPanelBridge;
   /** Called when the user interacts with 3D-only settings (e.g. Transforms on a calibrated panel). */
   onRequestThreeDeeEscalation?: () => void;
+  /**
+   * Draw this camera's masks in the shared compositor and stay on FastImage. Off (the default)
+   * leaves the switch to the 3D renderer untouched.
+   */
+  drawSegmentationMasks?: boolean;
   /** Optional viewport factory override for deterministic unit testing. */
   createViewport?: (
     callbacks: ConstructorParameters<typeof FastImageViewport>[0],
@@ -623,6 +630,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     segmentation,
     onRequestThreeDeeEscalation,
     createViewport,
+    drawSegmentationMasks = false,
   } = props;
 
   const { classes } = useStyles();
@@ -1723,6 +1731,28 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Viewport mounts once for panel lifetime (or configTooNew change).
   }, [configTooNew, createViewport, panelId]);
+
+  // Masks stay on this imperative viewport. The subscription lives in the sampler, not React, so a
+  // document update redraws the last frame without committing the panel.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || configTooNew || !drawSegmentationMasks || !segmentation) {
+      viewport?.setMaskSource(undefined);
+      return;
+    }
+    const bridge = segmentation;
+    const source: FastImageMaskSource = {
+      topic: () => latestSettingsRef.current.imageTopic,
+      overlay: bridge.maskOverlay,
+      controls: bridge.maskOverlayControls,
+      planes: bridge.maskPlanes,
+      maxTextureSize: () => getSharedImageCompositor().maxTextureSize(),
+    };
+    viewport.setMaskSource(source);
+    return () => {
+      viewport.setMaskSource(undefined);
+    };
+  }, [configTooNew, drawSegmentationMasks, segmentation]);
 
   // Propagate TabVisibilityContext changes to FastImageViewport -> SyncPresentationCoordinator.
   useEffect(() => {

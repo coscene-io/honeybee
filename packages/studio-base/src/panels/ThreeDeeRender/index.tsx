@@ -51,6 +51,10 @@ import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRender
 import { createStagedSegmentationBridge } from "@foxglove/studio-base/panels/ThreeDeeRender/stagedSegmentationBridge";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
+import {
+  fastImageMaskOverlayEnabled,
+  subscribeFastImageMaskOverlay,
+} from "@foxglove/studio-base/segmentation/fastImageMaskSetting";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
 import type {
   SegmentationMaskOverlaySource,
@@ -319,6 +323,16 @@ function ImagePanelContent(
 
   const segmentation = props.segmentation;
   const imageTopic = (props.config.imageMode as { imageTopic?: string } | undefined)?.imageTopic;
+  const [fastImageMaskSetting] = useAppConfigurationValue<boolean>(
+    AppSetting.FASTIMAGE_MASK_OVERLAY,
+  );
+  // Explicitly on: masks stay in FastImage. Unset stays the 3D-renderer switch. A same-document
+  // toggle (window.__setFastImageMaskOverlay) re-renders without a reload.
+  const drawMasksOnFastImage = useSyncExternalStore(
+    subscribeFastImageMaskOverlay,
+    () => fastImageMaskOverlayEnabled(fastImageMaskSetting),
+    () => false,
+  );
   const lastKnownMaskLogTimeNsRef = useRef<string | undefined>(undefined);
   const prevTopicForMaskCacheRef = useRef<string | undefined>(imageTopic);
   if (prevTopicForMaskCacheRef.current !== imageTopic) {
@@ -326,18 +340,28 @@ function ImagePanelContent(
     lastKnownMaskLogTimeNsRef.current = undefined;
   }
   const subscribeMaskOverlay = useCallback(
-    (onStoreChange: () => void) => segmentation?.maskOverlay.subscribe(onStoreChange) ?? (() => {}),
-    [segmentation],
+    (onStoreChange: () => void) => {
+      // While FastImage draws the masks there is nothing to switch, and a document update must
+      // not re-render this panel (that would drop the zero-React fast path).
+      if (drawMasksOnFastImage) {
+        return () => {};
+      }
+      return segmentation?.maskOverlay.subscribe(onStoreChange) ?? (() => {});
+    },
+    [drawMasksOnFastImage, segmentation],
   );
   // Masks on screen, or expected on this camera (its timeline shows annotations): the renderer
   // that draws them starts while they load instead of after the first one arrives.
   const getMasksWanted = useCallback(() => {
+    if (drawMasksOnFastImage) {
+      return false;
+    }
     const source = segmentation?.maskOverlay.get();
     return (
       hasActiveMaskOverlayForTopic(source, imageTopic, lastKnownMaskLogTimeNsRef) ||
       (imageTopic != undefined && source?.expects?.(imageTopic) === true)
     );
-  }, [imageTopic, segmentation]);
+  }, [drawMasksOnFastImage, imageTopic, segmentation]);
   const masksWanted = useSyncExternalStore(subscribeMaskOverlay, getMasksWanted, () => false);
 
   const [forceThreeDeeOverlay, setForceThreeDeeOverlay] = useState(false);
@@ -374,9 +398,12 @@ function ImagePanelContent(
       additionalToolbarIcons={props.additionalToolbarIcons}
       segmentation={segmentation}
       onRequestThreeDeeEscalation={requestThreeDeeEscalation}
+      drawSegmentationMasks={drawMasksOnFastImage}
     />
   );
-  if (segmentation == undefined) {
+  // Masks are not a reason to leave FastImage while the flag is on, so there is no renderer
+  // handoff and this panel stays an imperative participant.
+  if (segmentation == undefined || drawMasksOnFastImage) {
     return fastPanel;
   }
   return (
