@@ -3176,6 +3176,14 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         viewportRef.current?.getCanvasElement()?.getBoundingClientRect() ?? new DOMRect(),
       subscriptions: () => [...lastSubscriptionsRef.current],
       snapshot: () => {
+        // The old pixels can outlive a seek until the next blit. They must never become a
+        // new renderer's cover, even when the switch starts after lastSeekTime changed.
+        if (
+          isTopicManagedNow(latestSettingsRef.current.imageTopic) &&
+          lastCommittedEpochRef.current !== latestSyncCoordinatorRef.current?.getEpoch()
+        ) {
+          return undefined;
+        }
         const canvas = viewportRef.current?.getCanvasElement();
         if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
           return undefined;

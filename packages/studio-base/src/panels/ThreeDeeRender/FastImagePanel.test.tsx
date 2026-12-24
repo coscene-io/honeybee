@@ -1161,6 +1161,10 @@ describe("FastImagePanel", () => {
     viewport.canvas.width = 640;
     expect(publishedSources!.imageMetadata()).toBeDefined();
 
+    // The old canvas still has pixels while didSeek is making its way through React.
+    harness.syncCoordinator.setEpoch(2);
+    expect(publishedSources!.snapshot?.()).toBeUndefined();
+
     // Seek invalidates capture until next frame paints.
     act(() => {
       harness.store.getState().dispatch({

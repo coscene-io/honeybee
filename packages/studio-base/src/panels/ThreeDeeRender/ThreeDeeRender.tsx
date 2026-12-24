@@ -280,6 +280,10 @@ export function ThreeDeeRender(props: {
         playbackContextRef.current.unstable_getPlaybackIsPlaying?.() ?? false;
       newRenderer.acquireKeyframeSearchLock = () =>
         playbackContextRef.current.unstable_acquireKeyframeSearchLock?.() ?? (() => {});
+      // setTopics can register the video track synchronously, before the publish effect runs.
+      if (segmentation?.ready?.() === false) {
+        newRenderer.setSegmentationBridge(segmentation);
+      }
       const latest = latestRenderStateRef.current;
       if (latest != undefined) {
         rendererWorkRef.current = processRenderState(newRenderer, {
@@ -333,6 +337,7 @@ export function ThreeDeeRender(props: {
     playbackContextRef,
     syncCoordinatorRef,
     syncPanelIdRef,
+    segmentation,
   ]);
 
   // Combined effect for renderer setup operations
@@ -1071,6 +1076,10 @@ export function ThreeDeeRender(props: {
       segmentation.notifyFrame();
     };
     renderer.on("endFrame", onFrame);
+    if (segmentation.ready?.() === false) {
+      // A paused commit can already have drawn before this effect subscribed.
+      segmentation.notifyFrame();
+    }
     return () => {
       unpublish();
       renderer.setSegmentationBridge(undefined);

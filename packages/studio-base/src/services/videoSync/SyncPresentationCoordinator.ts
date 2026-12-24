@@ -78,6 +78,7 @@ const DEFAULT_VIEWPORT: ParticipantViewportState = Object.freeze({
 
 type PanelParticipantRecord = {
   panelId: string;
+  handoff?: ParticipantRegistrationOptions["handoff"];
   diagnosticsPanelId: string;
   mode: "imperative" | "three-dee";
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
@@ -372,6 +373,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     const existing = this.participants.get(panelId);
     const record: PanelParticipantRecord = {
       panelId,
+      handoff: options?.handoff,
       diagnosticsPanelId: options?.diagnosticsPanelId ?? existing?.diagnosticsPanelId ?? panelId,
       mode: options?.mode ?? existing?.mode ?? "three-dee",
       onImperativeCommit: options?.onImperativeCommit ?? existing?.onImperativeCommit,
@@ -407,38 +409,22 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         this.syncTopicVisibility(topic);
         this.rebalanceDynamicRingSlots();
 
+        // A stand-in needs no pixels. In particular it must not cancel a pending seek or
+        // start a decoder replay just because the previous renderer is about to unmount.
+        if (record.handoff === "hold") {
+          continue;
+        }
         if (!this.isPlaying && this.lastKnownTimeNs != undefined) {
-          // If the track already holds a ready paused frame, commit it directly without resetting
-          // peer panels! Otherwise recover cleanly via warm GOP / lookback.
-          const pausedClone = track.clonePausedFrame();
-          if (pausedClone != undefined) {
-            closeVideoFrameSafe(pausedClone.frame);
-            pausedClone.onFrameClosed();
-            this.pausedSeek = {
-              epoch: this.epoch,
-              targetTimeNs: this.lastKnownTimeNs,
-              source: "late-join",
-              committed: false,
-            };
-            this.tryCommitPausedSeek();
-          } else {
-            this.pausedSeek = {
-              epoch: this.epoch,
-              targetTimeNs: this.lastKnownTimeNs,
-              source: "late-join",
-              committed: false,
-            };
-            if (track.getState() !== "SEEK_RECOVERING") {
-              const previousFrame = track.getLastCommittedEvent();
-              track.onDiscontinuity(this.epoch, "seek", this.lastKnownTimeNs);
-              track.onSeekBackfill(
-                this.epoch,
-                this.lastKnownTimeNs,
-                previousFrame == undefined ? [] : [previousFrame],
-              );
-            }
-            this.tryCommitPausedSeek();
+          if (record.handoff != undefined) {
+            // setTopics runs immediately before the renderer's synthetic didSeek. Let it
+            // clear normally, then deliver the paused image to all replacements together.
+            const epoch = this.epoch;
+            queueMicrotask(() => {
+              this.joinPausedHandoff(record, track, epoch);
+            });
+            continue;
           }
+          this.presentPausedJoin(track, this.lastKnownTimeNs);
         } else if (this.isPlaying && alreadyExisted && this.lastKnownTimeNs != undefined) {
           // Codex #12 fix: ensure a late-joining panel during playback receives a fresh frame
           // immediately rather than staying blank on `unchanged: true`!
@@ -704,45 +690,97 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return { needsRewind };
   }
 
-  /**
-   * Re-delivers (or recovers from warm GOP / lookback) the current paused frame for a single
-   * managed video topic without disturbing sibling cameras. Returns true when handled.
-   */
-  public retryPausedTopic(topic: string): boolean {
-    if (this.disposed || this.isPlaying || this.lastKnownTimeNs == undefined) {
-      return false;
+  private joinPausedHandoff(
+    record: PanelParticipantRecord,
+    track: TopicVideoTrack,
+    epoch: number,
+  ): void {
+    const { panelId, handoff } = record;
+    if (
+      this.disposed ||
+      this.isPlaying ||
+      epoch !== this.epoch ||
+      this.tracks.get(track.topic) !== track ||
+      this.participants.get(panelId) !== record ||
+      handoff == undefined ||
+      handoff === "hold" ||
+      handoff.ready() ||
+      this.panelLastFrameSeq.has(panelTopicKey(panelId, track.topic))
+    ) {
+      return;
     }
+    // A registration after the commit's slots were built missed that frame. Wait for its
+    // owner to flush or cancel it instead of replacing the commit under the other panels.
+    const pending = this.pendingCommits.values().next().value;
+    if (pending != undefined) {
+      void this.awaitCommitSettled(pending.commitId).then(() => {
+        this.joinPausedHandoff(record, track, epoch);
+      });
+      return;
+    }
+    const targetTimeNs = this.lastKnownTimeNs;
+    if (targetTimeNs == undefined || track.getState() === "SEEK_RECOVERING") {
+      return;
+    }
+    if (this.pausedSeek?.committed === false) {
+      // The pending seek will build slots for all participants. Only a brand-new track
+      // that missed its backfill still needs to start reading.
+      if (track.getState() === "IDLE") {
+        track.onDiscontinuity(epoch, "seek", targetTimeNs);
+        track.onSeekBackfill(epoch, targetTimeNs, []);
+      }
+      return;
+    }
+    this.presentPausedJoin(track, targetTimeNs);
+  }
+
+  /** A managed topic never needs a player-wide seek, even when its own seek is still pending. */
+  public retryPausedTopic(topic: string): boolean {
     const track = this.tracks.get(topic);
     if (track == undefined) {
       return false;
     }
-    const subscribers = this.topicSubscribers.get(topic);
-    if (subscribers != undefined) {
-      for (const panelId of subscribers) {
+    if (
+      this.isPlaying ||
+      this.lastKnownTimeNs == undefined ||
+      this.pendingCommits.size > 0 ||
+      this.pausedSeek?.committed === false ||
+      track.getState() === "SEEK_RECOVERING"
+    ) {
+      return true;
+    }
+    let waiting = false;
+    for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+      const handoff = this.participants.get(panelId)?.handoff;
+      if (handoff != undefined && handoff !== "hold" && !handoff.ready()) {
         this.panelLastFrameSeq.delete(panelTopicKey(panelId, topic));
+        waiting = true;
       }
     }
+    if (waiting) {
+      this.presentPausedJoin(track, this.lastKnownTimeNs);
+    }
+    return true;
+  }
+
+  /** Reuse a retained paused frame, otherwise recover this track via warm GOP / lookback. */
+  private presentPausedJoin(track: TopicVideoTrack, targetTimeNs: bigint): void {
     const pausedClone = track.clonePausedFrame();
     if (pausedClone != undefined) {
       closeVideoFrameSafe(pausedClone.frame);
       pausedClone.onFrameClosed();
-    } else if (track.getState() !== "SEEK_RECOVERING") {
+    }
+    this.pausedSeek = { epoch: this.epoch, targetTimeNs, source: "late-join", committed: false };
+    if (pausedClone == undefined && track.getState() !== "SEEK_RECOVERING") {
       const previousFrame = track.getLastCommittedEvent();
-      track.onDiscontinuity(this.epoch, "seek", this.lastKnownTimeNs);
+      track.onDiscontinuity(this.epoch, "seek", targetTimeNs);
       track.onSeekBackfill(
         this.epoch,
-        this.lastKnownTimeNs,
+        targetTimeNs,
         previousFrame == undefined ? [] : [previousFrame],
       );
     }
-    this.pausedSeek = {
-      epoch: this.epoch,
-      targetTimeNs: this.lastKnownTimeNs,
-      source: "late-join",
-      committed: false,
-    };
     this.tryCommitPausedSeek();
-    return true;
   }
 
   /**
@@ -2295,11 +2333,10 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     slot: TopicPresentationSlot,
   ): void {
     if (slot.status === "ready" || slot.status === "stale_source") {
-      const key = panelTopicKey(panelId, topic);
       if (slot.status === "stale_source" && slot.clearDisplay) {
-        this.panelLastFrameSeq.delete(key);
-      } else if (slot.frame != undefined || this.panelLastFrameSeq.has(key)) {
-        this.panelLastFrameSeq.set(key, slot.frameSeq);
+        this.panelLastFrameSeq.delete(panelTopicKey(panelId, topic));
+      } else {
+        this.panelLastFrameSeq.set(panelTopicKey(panelId, topic), slot.frameSeq);
       }
     }
   }

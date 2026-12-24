@@ -1866,6 +1866,89 @@ describe("videoSync pipeline", () => {
 });
 
 describe("SyncPresentationCoordinator playback start time & renderer handoff", () => {
+  it("does not replace a real seek waiting for a sibling panel with a paused retry", async () => {
+    const rafs: Array<() => void> = [];
+    const coordinator = new SyncPresentationCoordinator({
+      scheduleRaf: (callback) => rafs.push(callback),
+      cancelRaf: () => {},
+      decoderFactory: () => new MockStreamDecoder(),
+    });
+    coordinator.setAttachedToPlayer("attached");
+    const onDirectCommit = jest.fn();
+    coordinator.registerParticipant("3d", "/other", { onDirectCommit });
+    coordinator.registerParticipant("camera", "/camera", { mode: "imperative" });
+    const epoch = coordinator.onDiscontinuity("seek", 100n * MS);
+    coordinator.onSeekBackfill(epoch, 100n * MS, [
+      makeH264Event("/camera", 100, "key"),
+      makeH264Event("/other", 100, "key"),
+    ]);
+    await flushMicrotasks(10);
+    const commitId = coordinator.getPendingCommitIdForPanel("3d")!;
+    expect(commitId).toBeDefined();
+    expect(onDirectCommit).toHaveBeenCalledWith(expect.objectContaining({ requiresDidSeek: true }));
+    coordinator.registerParticipant("holder", "/camera", { mode: "imperative", handoff: "hold" });
+    coordinator.registerParticipant("replacement", "/camera", {
+      handoff: { ready: () => false },
+      onDirectCommit: jest.fn(),
+    });
+    coordinator.retryPausedTopic("/camera");
+    await flushMicrotasks(16);
+    expect(coordinator.isCommitActive(commitId)).toBe(true);
+    expect(onDirectCommit).toHaveBeenCalledTimes(1);
+
+    // The real seek presents first. A receiver that missed its slots gets the frame afterwards.
+    closeSlotIfNeeded(coordinator.claimCommitSlot(commitId, "3d", "/other"));
+    const rendered = coordinator.awaitCommitRender(commitId, "3d", () => {});
+    rafs.shift()!();
+    await rendered;
+    await flushMicrotasks();
+    const handoffId = coordinator.getPendingCommitIdForPanel("replacement")!;
+    expect(handoffId).toBeGreaterThan(commitId);
+    const slot = coordinator.claimCommitSlot(handoffId, "replacement", "/camera");
+    expect(slot).toMatchObject({ status: "ready", receiveTimeNs: 100n * MS, unchanged: false });
+    closeSlotIfNeeded(slot);
+    coordinator.dispose();
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+  });
+
+  it("drops a queued handoff when a real seek starts in the same turn", async () => {
+    const rafs: Array<() => void> = [];
+    const coordinator = new SyncPresentationCoordinator({
+      scheduleRaf: (callback) => rafs.push(callback),
+      cancelRaf: () => {},
+      decoderFactory: () => new MockStreamDecoder(),
+    });
+    coordinator.setAttachedToPlayer("attached");
+    coordinator.registerParticipant("fast", "/camera", { mode: "imperative" });
+    const initial = coordinator.onDiscontinuity("seek", 100n * MS);
+    coordinator.onSeekBackfill(initial, 100n * MS, [makeH264Event("/camera", 100, "key")]);
+    await flushMicrotasks(12);
+    rafs.shift()!();
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(1);
+
+    const onDirectCommit = jest.fn();
+    coordinator.registerParticipant("replacement", "/camera", {
+      handoff: { ready: () => false },
+      onDirectCommit,
+    });
+    const next = coordinator.onDiscontinuity("seek", 50n * MS);
+    await flushMicrotasks();
+    expect(onDirectCommit).not.toHaveBeenCalled();
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    coordinator.onSeekBackfill(next, 50n * MS, [makeH264Event("/camera", 50, "key")]);
+    await flushMicrotasks(12);
+    expect(onDirectCommit).toHaveBeenCalledTimes(1);
+    expect(onDirectCommit).toHaveBeenCalledWith(
+      expect.objectContaining({ requiresDidSeek: true, targetTimeNs: 50n * MS }),
+    );
+    const id = coordinator.getPendingCommitIdForPanel("replacement")!;
+    const slot = coordinator.claimCommitSlot(id, "replacement", "/camera");
+    expect(slot).toMatchObject({ status: "ready", receiveTimeNs: 50n * MS });
+    closeSlotIfNeeded(slot);
+    coordinator.dispose();
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+  });
+
   it("records when playback starts via injected clock and forgets it on pause/detach/dispose", () => {
     let clock = 1000;
     const coordinator = new SyncPresentationCoordinator({ now: () => clock });
@@ -1932,10 +2015,10 @@ describe("SyncPresentationCoordinator playback start time & renderer handoff", (
     flushRafs();
     siblingImperative.mockClear();
 
-    // Stand-in holds /cam0 while fast-cam0 leaves, then two retained 3D panels join /cam0 back-to-back
-    // before the first commit's rAF fires (cancelling commit 1). Both must receive real VideoFrames!
+    // The stand-in must not trigger its own commit. Both receivers join the same paused commit.
     coordinator.registerParticipant("fast-cam0\u0000renderer-handoff", "/cam0", {
       mode: "imperative",
+      handoff: "hold",
       onImperativeCommit: () => {},
     });
     coordinator.unregisterParticipant("fast-cam0", "/cam0");
@@ -1954,12 +2037,19 @@ describe("SyncPresentationCoordinator playback start time & renderer handoff", (
     };
 
     coordinator.registerParticipant("3d-A", "/cam0", {
+      handoff: { ready: () => false },
       onDirectCommit: onDirect("3d-A", receivedA),
     });
-    // Register second retained panel on the same topic BEFORE rAF flushes commit 1.
+    // Register a second retained panel on the same topic before the initial didSeek.
     coordinator.registerParticipant("3d-B", "/cam0", {
+      handoff: { ready: () => receivedB.length > 0 },
       onDirectCommit: onDirect("3d-B", receivedB),
     });
+    expect(receivedA).toHaveLength(0);
+    expect(receivedB).toHaveLength(0);
+    expect(rafQueue).toHaveLength(0);
+    await flushMicrotasks();
+    expect(rafQueue).toHaveLength(1);
     flushRafs();
 
     expect(receivedA.some((s) => s.status === "ready" && s.frame != undefined)).toBe(true);
@@ -1970,7 +2060,14 @@ describe("SyncPresentationCoordinator playback start time & renderer handoff", (
     expect(coordinator.retryPausedTopic("/cam0")).toBe(true);
     flushRafs();
     expect(receivedA.some((s) => s.status === "ready" && s.frame != undefined)).toBe(true);
+    expect(receivedB.filter((s) => s.status === "ready" && s.frame != undefined)).toHaveLength(1);
+    for (const [payload] of siblingImperative.mock.calls) {
+      expect(payload.slots.get("/cam1")).toMatchObject({ unchanged: true, frame: undefined });
+    }
     expect(coordinator.retryPausedTopic("/missing")).toBe(false);
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(2);
+    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
 
     coordinator.unregisterParticipant("fast-cam0\u0000renderer-handoff", "/cam0");
     coordinator.dispose();
@@ -2018,10 +2115,14 @@ describe("SyncPresentationCoordinator playback start time & renderer handoff", (
 
     coordinator.registerParticipant("fast-cam0\u0000renderer-handoff", "/cam0", {
       mode: "imperative",
+      handoff: "hold",
       onImperativeCommit: () => {},
     });
     coordinator.unregisterParticipant("fast-cam0", "/cam0");
-    coordinator.registerParticipant("3d-cam0", "/cam0", { onDirectCommit: () => {} });
+    coordinator.registerParticipant("3d-cam0", "/cam0", {
+      handoff: { ready: () => false },
+      onDirectCommit: () => {},
+    });
 
     clock = 25;
     const tick = await coordinator.preparePresentation({

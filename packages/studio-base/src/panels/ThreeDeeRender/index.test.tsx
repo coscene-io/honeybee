@@ -33,11 +33,15 @@ const mockSeekPlayback = jest.fn();
 let mockPresence = "PRESENT";
 let mockIsPlaying = false;
 let mockBackfillPending = false;
+let mockEpoch = 1;
+let mockPlayerId = "player";
 let mockLastSeekTime: number | undefined;
 const mockPipelineGetter = () => ({
   setSubscriptions: mockSetSubscriptions,
   seekPlayback: mockSeekPlayback,
   playerState: {
+    presence: mockPresence,
+    playerId: mockPlayerId,
     activeData: {
       isPlaying: mockIsPlaying,
       currentTime: { sec: 7, nsec: 0 },
@@ -174,6 +178,8 @@ describe("Image panel rollout gate", () => {
     mockIsPlaying = false;
     mockPresence = "PRESENT";
     mockBackfillPending = false;
+    mockPlayerId = "player";
+    mockEpoch = 1;
     mockLastSeekTime = undefined;
   });
 
@@ -351,6 +357,7 @@ describe("Image panel rollout gate", () => {
     const registered = new Set<string>();
     const coordinator = {
       getManagedVideoTopics: () => new Set(["/camera"]),
+      getEpoch: () => mockEpoch,
       getPlaybackStartedAtMs: () => undefined,
       registerParticipant: jest.fn((panelId: string) => {
         registered.add(panelId);
@@ -382,12 +389,14 @@ describe("Image panel rollout gate", () => {
 
   describe("switching around the start of playback", () => {
     let startedAt: number | undefined;
+    const retry = jest.fn(() => false);
     const coordinator = {
       getManagedVideoTopics: () => new Set<string>(),
+      getEpoch: () => mockEpoch,
       getPlaybackStartedAtMs: () => startedAt,
       registerParticipant: jest.fn(),
       unregisterParticipant: jest.fn(),
-      retryPausedTopic: jest.fn(() => false),
+      retryPausedTopic: retry,
     } as unknown as SyncPresentationCoordinator;
     const expectMasks = (host: ReturnType<typeof createSegmentationHost>) => {
       act(() => {
@@ -537,6 +546,7 @@ describe("Image panel rollout gate", () => {
         const retryPausedTopic = jest.fn(() => true);
         const managedCoordinator = {
           getManagedVideoTopics: () => new Set(["/camera"]),
+          getEpoch: () => mockEpoch,
           getPlaybackStartedAtMs: () => startedAt,
           registerParticipant: jest.fn(),
           unregisterParticipant: jest.fn(),
@@ -559,6 +569,60 @@ describe("Image panel rollout gate", () => {
       }
     });
 
+    it.each([
+      [
+        "seek backfill",
+        () => {
+          mockBackfillPending = true;
+        },
+      ],
+      [
+        "new sync epoch",
+        () => {
+          mockEpoch++;
+        },
+      ],
+      [
+        "new player",
+        () => {
+          mockPlayerId = "next";
+        },
+      ],
+      [
+        "new seek time",
+        () => {
+          mockLastSeekTime = 123;
+        },
+      ],
+      [
+        "buffering",
+        () => {
+          mockPresence = "BUFFERING";
+        },
+      ],
+      [
+        "playing",
+        () => {
+          mockIsPlaying = true;
+        },
+      ],
+    ] as const)("does not retry an obsolete switch during %s", async (_label, change) => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      try {
+        startedAt = undefined;
+        retry.mockClear();
+        expectMasks(await renderWithMasksFlag());
+        change();
+        act(() => {
+          jest.advanceTimersByTime(2600);
+        });
+        expect(retry).not.toHaveBeenCalled();
+        expect(mockSeekPlayback).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it("releases the stand-in after the 15s handoff timeout if the 3D renderer never draws", async () => {
       jest.useFakeTimers({ doNotFake: ["performance"] });
       try {
@@ -566,6 +630,7 @@ describe("Image panel rollout gate", () => {
         const unregisterParticipant = jest.fn();
         const managedCoordinator = {
           getManagedVideoTopics: () => new Set(["/camera"]),
+          getEpoch: () => mockEpoch,
           getPlaybackStartedAtMs: () => undefined,
           registerParticipant: jest.fn(),
           unregisterParticipant,
@@ -655,6 +720,7 @@ describe("Image panel rollout gate", () => {
     const registerParticipant = jest.fn();
     const coordinator = {
       getManagedVideoTopics: () => new Set(["/camera"]),
+      getEpoch: () => mockEpoch,
       getPlaybackStartedAtMs: () => undefined,
       registerParticipant,
       unregisterParticipant: jest.fn(),
@@ -688,6 +754,7 @@ describe("Image panel rollout gate", () => {
     const registerParticipant = jest.fn();
     const coordinator = {
       getManagedVideoTopics: () => new Set(["/camera"]),
+      getEpoch: () => mockEpoch,
       getPlaybackStartedAtMs: () => undefined,
       registerParticipant,
       unregisterParticipant: jest.fn(),
@@ -737,6 +804,7 @@ describe("Image panel rollout gate", () => {
     const registered = new Set<string>();
     const coordinator = {
       getManagedVideoTopics: () => new Set(["/camera"]),
+      getEpoch: () => mockEpoch,
       getPlaybackStartedAtMs: () => undefined,
       registerParticipant: jest.fn((panelId: string) => {
         registered.add(panelId);
@@ -792,6 +860,34 @@ describe("Image panel rollout gate", () => {
       mockStagedBridges[1]!.notifyFrame();
     });
     expect(registered.size).toBe(0);
+  });
+
+  it("does not encode a stale frame when the fast renderer declined a snapshot", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const { host } = renderOnSource();
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    const fastBridge = (
+      mockFastImagePanelProps.mock.calls.at(-1)![0] as { segmentation: SegmentationPanelBridge }
+    ).segmentation;
+    const image = jest.fn();
+    fastBridge.publish({
+      imageMetadata: () => ({}),
+      image,
+      bounds: () => new DOMRect(0, 30, 320, 240),
+      snapshot: () => undefined,
+    } as unknown as SegmentationRendererSources);
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("staged-image-picture")).toBeNull();
+    expect(image).not.toHaveBeenCalled();
   });
 
   it("covers the switch with a copy of the canvas when the frame itself is gone", async () => {

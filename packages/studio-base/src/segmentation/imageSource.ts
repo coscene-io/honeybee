@@ -227,6 +227,8 @@ export type SegmentationMaskLayerOptions = {
  * 3D and Image panels.
  */
 export type SegmentationPanelBridge = {
+  /** Only a staged renderer reports whether it has drawn its first picture. */
+  ready?: () => boolean;
   /** Masks to draw, from the host. */
   maskOverlay: SegmentationMaskOverlay;
   /** Local canvas settings mirrored to this panel's GPU layer. */

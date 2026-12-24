@@ -471,15 +471,12 @@ function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }
       setSwitched(true);
       return;
     }
-    if (startedAt == undefined) {
+    if (startedAt == undefined || holdForPlayer) {
       // Waiting on player buffering/seek-backfill: the presence/seek change renders this again.
       return;
     }
+    // If the deadline passed between render and this effect we still need one recheck.
     const remainingMs = startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
-    if (remainingMs <= 0) {
-      // Hold window elapsed while waiting on buffering/seek-backfill.
-      return;
-    }
     const timer = setTimeout(
       () => {
         recheck((count) => count + 1);
@@ -516,9 +513,10 @@ function captureShownPicture(segmentation: SegmentationPanelBridge): ShownPictur
       return undefined;
     }
     // What is on the canvas, whether or not the renderer still holds the frame it came from.
-    const canvas = sources.snapshot?.();
-    if (canvas) {
-      return { bounds, canvas };
+    if (sources.snapshot != undefined) {
+      // A renderer can decline a snapshot when its pixels belong to an old seek.
+      const canvas = sources.snapshot();
+      return canvas == undefined ? undefined : { bounds, canvas };
     }
     if (sources.imageMetadata() == undefined) {
       return undefined;
@@ -621,6 +619,7 @@ function useRendererHandoff(
     if (holdsTrack) {
       syncCoordinator.registerParticipant(holderId, imageTopic, {
         mode: "imperative",
+        handoff: "hold",
         diagnosticsPanelId: panelId,
         onImperativeCommit: () => {
           // Holds the track only; the 3D renderer presents the frames.
@@ -669,10 +668,21 @@ function useRendererHandoff(
     // frame to hand over, nothing else will read one, as the player's topics did not change: ask
     // the coordinator to re-deliver or recover this camera alone (IterablePlayer ignores same-time
     // seeks), falling back to seekPlayback only for unmanaged topics.
+    const { playerId, activeData } = getMessagePipeline().playerState;
+    const lastSeekTime = activeData?.lastSeekTime;
+    const epoch = syncCoordinator?.getEpoch();
     const timer = setTimeout(() => {
       const pipeline = getMessagePipeline();
       const data = pipeline.playerState.activeData;
-      if (data == undefined || data.isPlaying) {
+      if (
+        data == undefined ||
+        data.isPlaying ||
+        pipeline.playerState.playerId !== playerId ||
+        pipeline.playerState.presence === PlayerPresence.BUFFERING ||
+        data.acceptedSeek?.backfillPending === true ||
+        data.lastSeekTime !== lastSeekTime ||
+        syncCoordinator?.getEpoch() !== epoch
+      ) {
         return;
       }
       if (syncCoordinator?.retryPausedTopic(imageTopic) === true) {
@@ -747,9 +757,12 @@ function MaskImagePanel({
   return (
     <div ref={stageRef} style={STAGE_STYLE} data-testid="staged-image-panel">
       <TierThreeImageAdapterContent {...panelProps} segmentation={staged} />
-      {!ready && shownPicture != undefined && placement != undefined && (
-        <ShownPictureCover picture={shownPicture} placement={placement} />
-      )}
+      {!ready &&
+        lastSeekTime === initialSeekTimeRef.current &&
+        shownPicture != undefined &&
+        placement != undefined && (
+          <ShownPictureCover picture={shownPicture} placement={placement} />
+        )}
     </div>
   );
 }
