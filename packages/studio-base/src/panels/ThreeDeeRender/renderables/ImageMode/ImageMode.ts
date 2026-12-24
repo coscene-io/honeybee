@@ -163,6 +163,7 @@ export class ImageMode
   #compressedVideoController: CompressedVideoController | undefined;
   #syncRegisteredTopic: string | undefined;
   #observedSeekEpoch: number | undefined;
+  #stagedSyncEpoch: number | undefined;
   #deferredDirectCommit: { commitId: number; epoch: number } | undefined;
   #synchronize: boolean;
   #directlyDisplayedSeekImages = new WeakSet<AnyImage>();
@@ -449,14 +450,25 @@ export class ImageMode
   }
 
   public override handleSeek(): void {
+    const topic = this.#compressedVideoTopic;
+    if (topic != undefined && this.#isTopicManagedBySync(topic)) {
+      const currentEpoch = this.renderer.syncCoordinator!.getEpoch();
+      const preserveInitialSyncFrame =
+        this.#observedSeekEpoch == undefined && this.#stagedSyncEpoch === currentEpoch;
+      this.#observedSeekEpoch = currentEpoch;
+      if (preserveInitialSyncFrame) {
+        // Initial mount's setTopics() can synchronously register and stage the current epoch's
+        // paused frame right before the synthetic initial didSeek runs; keep that frame intact.
+        return;
+      }
+      this.#blockSegmentationCaptureOfCurrentImage();
+      this.#segmentationCapture = undefined;
+      this.imageRenderable?.invalidateImage();
+      return;
+    }
     this.#blockSegmentationCaptureOfCurrentImage();
     this.#segmentationCapture = undefined;
     this.imageRenderable?.invalidateImage();
-    const topic = this.#compressedVideoTopic;
-    if (topic != undefined && this.#isTopicManagedBySync(topic)) {
-      this.#observedSeekEpoch = this.renderer.syncCoordinator!.getEpoch();
-      return;
-    }
     if (topic == undefined) {
       return;
     }
@@ -464,17 +476,26 @@ export class ImageMode
   }
 
   public override removeAllRenderables(options: RemoveAllRenderablesOptions = {}): void {
-    this.#blockSegmentationCaptureOfCurrentImage();
-    this.#segmentationCapture = undefined;
-    // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
-    // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
-    // so the old image will continue displaying until the new one has been decoded.
-    if (this.#removeImageTimeout == undefined) {
-      this.#removeImageTimeout = setTimeout(() => {
-        this.#removeImageTimeout = undefined;
-        this.#removeImageRenderable();
-        this.renderer.queueAnimationFrame();
-      }, REMOVE_IMAGE_TIMEOUT_MS);
+    const topic = this.#compressedVideoTopic;
+    const preserveInitialSyncFrame =
+      options.reason === "seek" &&
+      topic != undefined &&
+      this.#isTopicManagedBySync(topic) &&
+      this.#observedSeekEpoch == undefined &&
+      this.#stagedSyncEpoch === this.renderer.syncCoordinator?.getEpoch();
+    if (!preserveInitialSyncFrame) {
+      this.#blockSegmentationCaptureOfCurrentImage();
+      this.#segmentationCapture = undefined;
+      // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
+      // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
+      // so the old image will continue displaying until the new one has been decoded.
+      if (this.#removeImageTimeout == undefined) {
+        this.#removeImageTimeout = setTimeout(() => {
+          this.#removeImageTimeout = undefined;
+          this.#removeImageRenderable();
+          this.renderer.queueAnimationFrame();
+        }, REMOVE_IMAGE_TIMEOUT_MS);
+      }
     }
     // A seek immediately replaces this recovery in handleSeek, which must acquire
     // the new playback lock before releasing the previous one.
@@ -613,6 +634,7 @@ export class ImageMode
     const registeredTopic = this.#syncRegisteredTopic;
     this.#syncRegisteredTopic = undefined;
     this.#observedSeekEpoch = undefined;
+    this.#stagedSyncEpoch = undefined;
     this.#deferredDirectCommit = undefined;
     this.#clearSyncHudItems();
     const panelId = this.renderer.syncPanelId;
@@ -760,6 +782,7 @@ export class ImageMode
     onFrameClosed: (() => void) | undefined,
     coordinator: IRenderer["syncCoordinator"],
   ): void {
+    this.#stagedSyncEpoch = coordinator?.getEpoch();
     const receiveTime = toNanoSec(event.receiveTime);
     const renderable = this.#getImageRenderable(
       topic,

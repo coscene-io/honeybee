@@ -866,6 +866,7 @@ export function createSegmentationServiceForClient(options: {
     wires: Promise<WireFrame[]>;
     controller: AbortController;
     expiry?: ReturnType<typeof setTimeout>;
+    cleanupSignal?: () => void;
   };
   /** Early window listings not consumed yet, by camera and wire range. */
   const wirePrefetches = new Map<string, WirePrefetch>();
@@ -878,6 +879,8 @@ export function createSegmentationServiceForClient(options: {
     }
     wirePrefetches.delete(key);
     clearTimeout(entry.expiry);
+    entry.cleanupSignal?.();
+    entry.cleanupSignal = undefined;
     entry.controller.abort();
   }
   function takeWirePrefetch(
@@ -892,6 +895,8 @@ export function createSegmentationServiceForClient(options: {
     }
     wirePrefetches.delete(key);
     clearTimeout(entry.expiry);
+    entry.cleanupSignal?.();
+    entry.cleanupSignal = undefined;
     return entry;
   }
 
@@ -922,6 +927,9 @@ export function createSegmentationServiceForClient(options: {
       try {
         wireFrames = await raceAbort(early.wires, signal);
       } catch {
+        if (signal?.aborted === true) {
+          early.controller.abort();
+        }
         throwIfAborted(signal);
         // The early listing failed or was dropped by its caller: list again below.
       }
@@ -1661,6 +1669,9 @@ export function createSegmentationServiceForClient(options: {
       diagnostics.loadedFrames = 0;
       occluded.clear();
       opaqueWires.clear();
+      for (const key of [...wirePrefetches.keys()]) {
+        dropWirePrefetch(key);
+      }
       // The timeline only feeds the tree's strips and the preview's window check; neither needs it
       // before the first masks. Read it in the background and publish it when it lands, so a long
       // timeline (one range per frame and instance pages in series) does not hold the first window.
@@ -1675,18 +1686,22 @@ export function createSegmentationServiceForClient(options: {
         annotationSummaries: { ...summaries },
       };
     },
-    prefetchWindowWires(videoId, startSec, endSec, signal) {
+    prefetchWindowWires(videoId, startSec, endSec, signal): Promise<boolean> | undefined {
       validateFrameWindow(startSec, endSec);
       const topic = doc.videos.find((video) => video.id === videoId)?.topic;
       if (signal?.aborted === true || topic == undefined || topic === "") {
-        return;
+        return undefined;
       }
       // The same wire range loadFrameWindow reads for this window.
       const from = windowBoundaryMicros(startNs, startSec);
       const to = windowBoundaryMicros(startNs, endSec) + 1n;
       const key = wirePrefetchKey(videoId, from, to);
-      if (wirePrefetches.has(key)) {
-        return;
+      const existing = wirePrefetches.get(key);
+      if (existing) {
+        return existing.wires.then(
+          (wires) => wires.length > 0,
+          () => true,
+        );
       }
       const controller = new AbortController();
       const entry: WirePrefetch = {
@@ -1695,15 +1710,19 @@ export function createSegmentationServiceForClient(options: {
         controller,
       };
       // Settled either way here; a consumer awaits it again and handles the failure.
-      entry.wires.then(
+      const hasObservations = entry.wires.then(
         (wires) => {
           noteMaskTopic(topic, wires);
+          return wires.length > 0;
         },
         () => {
           if (wirePrefetches.get(key) === entry) {
             wirePrefetches.delete(key);
             clearTimeout(entry.expiry);
+            entry.cleanupSignal?.();
+            entry.cleanupSignal = undefined;
           }
+          return true;
         },
       );
       // Unclaimed listings (frames already loaded, a window left behind) do not pile up.
@@ -1712,16 +1731,19 @@ export function createSegmentationServiceForClient(options: {
           dropWirePrefetch(key);
         }
       }, WIRE_PREFETCH_TTL_MS);
-      signal?.addEventListener(
-        "abort",
-        () => {
+      if (signal != undefined) {
+        const onAbort = () => {
           if (wirePrefetches.get(key) === entry) {
             dropWirePrefetch(key);
           }
-        },
-        { once: true },
-      );
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanupSignal = () => {
+          signal.removeEventListener("abort", onAbort);
+        };
+      }
       wirePrefetches.set(key, entry);
+      return hasObservations;
     },
     async previewWindowMayHaveAnnotations(videoId, startSec, endSec) {
       // Saving invalidates the old timeline. Refresh it on the next preview of this camera.

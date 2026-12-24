@@ -6,7 +6,8 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { createContext, useContext } from "react";
 
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
@@ -31,14 +32,32 @@ const mockSetSubscriptions = jest.fn();
 const mockSeekPlayback = jest.fn();
 let mockPresence = "PRESENT";
 let mockIsPlaying = false;
+let mockBackfillPending = false;
+let mockLastSeekTime: number | undefined;
+const mockPipelineGetter = () => ({
+  setSubscriptions: mockSetSubscriptions,
+  seekPlayback: mockSeekPlayback,
+  playerState: {
+    activeData: {
+      isPlaying: mockIsPlaying,
+      currentTime: { sec: 7, nsec: 0 },
+      lastSeekTime: mockLastSeekTime,
+      acceptedSeek: mockBackfillPending ? { backfillPending: true } : undefined,
+    },
+  },
+});
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
-  useMessagePipelineGetter: () => () => ({
-    setSubscriptions: mockSetSubscriptions,
-    seekPlayback: mockSeekPlayback,
-    playerState: { activeData: { isPlaying: mockIsPlaying, currentTime: { sec: 7, nsec: 0 } } },
-  }),
+  useMessagePipelineGetter: () => mockPipelineGetter,
   useMessagePipeline: (selector: (state: unknown) => unknown) =>
-    selector({ playerState: { presence: mockPresence } }),
+    selector({
+      playerState: {
+        presence: mockPresence,
+        activeData: {
+          lastSeekTime: mockLastSeekTime,
+          acceptedSeek: mockBackfillPending ? { backfillPending: true } : undefined,
+        },
+      },
+    }),
 }));
 // The bridges handed to staged 3D renderers, to play the renderer's side in tests.
 const mockStagedBridges: Array<
@@ -76,8 +95,9 @@ jest.mock("@foxglove/studio-base/components/Panel", () => ({
   __esModule: true,
   default: (component: unknown) => component,
 }));
+const TestPanelIdContext = createContext("Image!1");
 jest.mock("@foxglove/studio-base/components/PanelContext", () => ({
-  usePanelContext: () => ({ id: "Image!1", enterFullscreen: jest.fn() }),
+  usePanelContext: () => ({ id: useContext(TestPanelIdContext), enterFullscreen: jest.fn() }),
 }));
 jest.mock("@foxglove/studio-base/components/PanelExtensionAdapter", () => ({
   PanelExtensionAdapter: (props: Record<string, unknown>) => {
@@ -144,6 +164,7 @@ function renderOnSource(
 
 describe("Image panel rollout gate", () => {
   afterEach(() => {
+    cleanup();
     appConfig.get.mockReset();
     window.cosConfig = undefined;
     mockAdapterProps.mockClear();
@@ -152,6 +173,8 @@ describe("Image panel rollout gate", () => {
     mockSeekPlayback.mockClear();
     mockIsPlaying = false;
     mockPresence = "PRESENT";
+    mockBackfillPending = false;
+    mockLastSeekTime = undefined;
   });
 
   it("restores the previous Image renderer when synchronized playback is disabled", () => {
@@ -364,6 +387,7 @@ describe("Image panel rollout gate", () => {
       getPlaybackStartedAtMs: () => startedAt,
       registerParticipant: jest.fn(),
       unregisterParticipant: jest.fn(),
+      retryPausedTopic: jest.fn(() => false),
     } as unknown as SyncPresentationCoordinator;
     const expectMasks = (host: ReturnType<typeof createSegmentationHost>) => {
       act(() => {
@@ -490,6 +514,284 @@ describe("Image panel rollout gate", () => {
       expect(screen.getByTestId("image-renderer")).toBeTruthy();
       expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
     });
+
+    it("holds a switch while seek backfill is pending and switches once it settles", async () => {
+      startedAt = undefined;
+      mockBackfillPending = true;
+      const host = await renderWithMasksFlag();
+      expectMasks(host);
+      expect(screen.getByTestId("image-renderer")).toBeTruthy();
+      expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+      mockBackfillPending = false;
+      act(() => {
+        host.maskOverlay.set(undefined);
+      });
+      expectMasks(host);
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    });
+
+    it("retries the single managed paused topic via syncCoordinator instead of seekPlayback", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      try {
+        startedAt = undefined;
+        const retryPausedTopic = jest.fn(() => true);
+        const managedCoordinator = {
+          getManagedVideoTopics: () => new Set(["/camera"]),
+          getPlaybackStartedAtMs: () => startedAt,
+          registerParticipant: jest.fn(),
+          unregisterParticipant: jest.fn(),
+          retryPausedTopic,
+        } as unknown as SyncPresentationCoordinator;
+        window.cosConfig = {
+          FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+        } as typeof window.cosConfig;
+        const { host } = renderOnSource(undefined, "available", undefined, managedCoordinator);
+        expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+        expectMasks(host!);
+        act(() => {
+          jest.advanceTimersByTime(2600);
+        });
+        expect(retryPausedTopic).toHaveBeenCalledTimes(1);
+        expect(retryPausedTopic).toHaveBeenCalledWith("/camera");
+        expect(mockSeekPlayback).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("releases the stand-in after the 15s handoff timeout if the 3D renderer never draws", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      try {
+        startedAt = undefined;
+        const unregisterParticipant = jest.fn();
+        const managedCoordinator = {
+          getManagedVideoTopics: () => new Set(["/camera"]),
+          getPlaybackStartedAtMs: () => undefined,
+          registerParticipant: jest.fn(),
+          unregisterParticipant,
+          retryPausedTopic: jest.fn(() => true),
+        } as unknown as SyncPresentationCoordinator;
+        window.cosConfig = {
+          FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+        } as typeof window.cosConfig;
+        const { host } = renderOnSource(undefined, "available", undefined, managedCoordinator);
+        expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+        expectMasks(host!);
+        expect(unregisterParticipant).not.toHaveBeenCalled();
+        act(() => {
+          jest.advanceTimersByTime(15_000);
+        });
+        expect(unregisterParticipant).toHaveBeenCalledWith(
+          expect.stringContaining("renderer-handoff"),
+          "/camera",
+        );
+        expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
+          expect.stringContaining("renderer-handoff"),
+          [],
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  it("clears the snapshot canvas on ready and drops a stale cover if a seek happens during switch", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    mockLastSeekTime = 100;
+    const host = createSegmentationHost();
+    const core = createCoreDataSourceStore();
+    const view = () => (
+      <AppConfigurationContext.Provider value={appConfig}>
+        <CoreDataContext.Provider value={core}>
+          <SegmentationHostContext.Provider value={host}>
+            <Image config={{ imageMode: { imageTopic: "/camera" } }} saveConfig={jest.fn()} />
+          </SegmentationHostContext.Provider>
+        </CoreDataContext.Provider>
+      </AppConfigurationContext.Provider>
+    );
+    const { rerender } = render(view());
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    const fastBridge = (
+      mockFastImagePanelProps.mock.calls.at(-1)![0] as { segmentation: SegmentationPanelBridge }
+    ).segmentation;
+    const copy = document.createElement("canvas");
+    copy.width = 640;
+    copy.height = 360;
+    fastBridge.publish({
+      imageMetadata: () => undefined,
+      image: () => undefined,
+      bounds: () => new DOMRect(0, 30, 320, 240),
+      snapshot: () => copy,
+    } as unknown as SegmentationRendererSources);
+    act(() => {
+      host.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(screen.getByTestId("staged-image-picture").contains(copy)).toBe(true);
+    // A seek occurs before the 3D renderer draws: never leave the pre-seek cover on screen.
+    mockLastSeekTime = 200;
+    rerender(view());
+    expect(screen.queryByTestId("staged-image-picture")).toBeNull();
+    expect(copy.width).toBe(0);
+    expect(copy.height).toBe(0);
+  });
+
+  it("mounts directly without a stand-in when reopening a panel whose camera already expects masks", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const host = createSegmentationHost();
+    host.maskOverlay.set({
+      expects: (topic) => topic === "/camera",
+      frame: () => undefined,
+      upcoming: () => [],
+    });
+    const core = createCoreDataSourceStore();
+    const registerParticipant = jest.fn();
+    const coordinator = {
+      getManagedVideoTopics: () => new Set(["/camera"]),
+      getPlaybackStartedAtMs: () => undefined,
+      registerParticipant,
+      unregisterParticipant: jest.fn(),
+      retryPausedTopic: jest.fn(),
+    } as unknown as SyncPresentationCoordinator;
+    render(
+      <AppConfigurationContext.Provider value={appConfig}>
+        <CoreDataContext.Provider value={core}>
+          <SegmentationHostContext.Provider value={host}>
+            <SyncPresentationContext.Provider value={coordinator}>
+              <Image config={{ imageMode: { imageTopic: "/camera" } }} saveConfig={jest.fn()} />
+            </SyncPresentationContext.Provider>
+          </SegmentationHostContext.Provider>
+        </CoreDataContext.Provider>
+      </AppConfigurationContext.Provider>,
+    );
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("staged-image-picture")).toBeNull();
+    // No fast renderer was replaced, so no stand-in subscription or coordinator track hold is registered.
+    expect(mockSetSubscriptions).not.toHaveBeenCalled();
+    expect(registerParticipant).not.toHaveBeenCalled();
+  });
+
+  it("does not re-acquire a stand-in when calibration changes on an already-ready 3D panel", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const host = createSegmentationHost();
+    const core = createCoreDataSourceStore();
+    const registerParticipant = jest.fn();
+    const coordinator = {
+      getManagedVideoTopics: () => new Set(["/camera"]),
+      getPlaybackStartedAtMs: () => undefined,
+      registerParticipant,
+      unregisterParticipant: jest.fn(),
+    } as unknown as SyncPresentationCoordinator;
+    const view = (calibrationTopic?: string) => (
+      <AppConfigurationContext.Provider value={appConfig}>
+        <CoreDataContext.Provider value={core}>
+          <SegmentationHostContext.Provider value={host}>
+            <SyncPresentationContext.Provider value={coordinator}>
+              <Image
+                config={{ imageMode: { imageTopic: "/camera", calibrationTopic } }}
+                saveConfig={jest.fn()}
+              />
+            </SyncPresentationContext.Provider>
+          </SegmentationHostContext.Provider>
+        </CoreDataContext.Provider>
+      </AppConfigurationContext.Provider>
+    );
+    const { rerender } = render(view(undefined));
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    act(() => {
+      host.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    const staged = mockStagedBridges.at(-1)!;
+    act(() => {
+      staged.publish({ imageMetadata: () => ({}) } as unknown as SegmentationRendererSources);
+      staged.notifyFrame();
+    });
+    mockSetSubscriptions.mockClear();
+    registerParticipant.mockClear();
+
+    rerender(view("/camera/info"));
+    expect(mockSetSubscriptions).not.toHaveBeenCalled();
+    expect(registerParticipant).not.toHaveBeenCalled();
+  });
+
+  it("keeps independent stand-ins when two Image panels view the same topic", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const host = createSegmentationHost();
+    const core = createCoreDataSourceStore();
+    const registered = new Set<string>();
+    const coordinator = {
+      getManagedVideoTopics: () => new Set(["/camera"]),
+      getPlaybackStartedAtMs: () => undefined,
+      registerParticipant: jest.fn((panelId: string) => {
+        registered.add(panelId);
+      }),
+      unregisterParticipant: jest.fn((panelId: string) => {
+        registered.delete(panelId);
+      }),
+    } as unknown as SyncPresentationCoordinator;
+    const PanelSlot = ({ id }: { id: string }) => (
+      <TestPanelIdContext.Provider value={id}>
+        <Image config={{ imageMode: { imageTopic: "/camera" } }} saveConfig={jest.fn()} />
+      </TestPanelIdContext.Provider>
+    );
+    mockStagedBridges.length = 0;
+    render(
+      <AppConfigurationContext.Provider value={appConfig}>
+        <CoreDataContext.Provider value={core}>
+          <SegmentationHostContext.Provider value={host}>
+            <SyncPresentationContext.Provider value={coordinator}>
+              <PanelSlot id="Image!A" />
+              <PanelSlot id="Image!B" />
+            </SyncPresentationContext.Provider>
+          </SegmentationHostContext.Provider>
+        </CoreDataContext.Provider>
+      </AppConfigurationContext.Provider>,
+    );
+    expect(await screen.findAllByTestId("segmentation-entry")).toHaveLength(2);
+    act(() => {
+      host.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(registered.has("Image!A\u0000renderer-handoff")).toBe(true);
+    expect(registered.has("Image!B\u0000renderer-handoff")).toBe(true);
+    expect(mockStagedBridges).toHaveLength(2);
+
+    // First panel draws: only its stand-in releases; the second stays held.
+    act(() => {
+      mockStagedBridges[0]!.publish({
+        imageMetadata: () => ({}),
+      } as unknown as SegmentationRendererSources);
+      mockStagedBridges[0]!.notifyFrame();
+    });
+    expect(registered.has("Image!A\u0000renderer-handoff")).toBe(false);
+    expect(registered.has("Image!B\u0000renderer-handoff")).toBe(true);
+
+    act(() => {
+      mockStagedBridges[1]!.publish({
+        imageMetadata: () => ({}),
+      } as unknown as SegmentationRendererSources);
+      mockStagedBridges[1]!.notifyFrame();
+    });
+    expect(registered.size).toBe(0);
   });
 
   it("covers the switch with a copy of the canvas when the frame itself is gone", async () => {

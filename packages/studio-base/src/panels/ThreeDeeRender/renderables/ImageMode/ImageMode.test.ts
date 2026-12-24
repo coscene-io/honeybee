@@ -1639,4 +1639,99 @@ describe("ImageMode compressed video seek replay", () => {
       (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
     }
   });
+
+  it("preserves an initial-mount paused sync frame when synthetic didSeek runs immediately after registration", () => {
+    class LocalMockVideoFrame {
+      public readonly displayWidth = 640;
+      public readonly displayHeight = 360;
+      public readonly close = jest.fn();
+    }
+    const originalVideoFrame = (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame;
+    (globalThis as unknown as { VideoFrame: typeof LocalMockVideoFrame }).VideoFrame =
+      LocalMockVideoFrame;
+
+    try {
+      const renderer = makeRenderer({ topics: [] });
+      (renderer as unknown as { animationFrame: () => void }).animationFrame = jest.fn();
+      let epoch = 1;
+      const frame = new LocalMockVideoFrame();
+      let pendingRender: (() => void) | undefined;
+      let commitActive = true;
+
+      renderer.syncPanelId = "panel-initial-sync-mount";
+      renderer.syncCoordinator = {
+        getEpoch: () => epoch,
+        isTopicManaged: jest.fn((topic: string) => topic === "/camera"),
+        registerParticipant: jest.fn(
+          (
+            _panelId: string,
+            _topic: string,
+            opts?: {
+              onDirectCommit?: (meta: {
+                commitId: number;
+                targetTimeNs: bigint;
+                requiresDidSeek: boolean;
+              }) => void;
+            },
+          ) => {
+            // Simulates SyncPresentationCoordinator synchronously delivering a held paused frame
+            // during renderer.setTopics() right before processMessageEvents({ didSeek: true }).
+            opts?.onDirectCommit?.({
+              commitId: 1,
+              targetTimeNs: 1_000_000_000n,
+              requiresDidSeek: false,
+            });
+          },
+        ),
+        unregisterParticipant: jest.fn(),
+        claimCommitSlot: jest.fn(() => ({
+          status: "ready" as const,
+          frame: frame as unknown as VideoFrame,
+          event: makeVideoMessage(1_000_000_000n, "key"),
+        })),
+        awaitCommitRender: jest.fn(
+          async (_commitId: number, _panelId: string, renderFn: () => void) => {
+            pendingRender = renderFn;
+          },
+        ),
+        isCommitActive: jest.fn(() => commitActive),
+        isCommitCancelled: jest.fn(() => false),
+        cachedFrames: jest.fn(() => []),
+      } as unknown as IRenderer["syncCoordinator"];
+
+      const imageMode = new TestImageMode(renderer);
+      const videoTopic = {
+        name: "/camera",
+        schemaName: "foxglove.CompressedVideo",
+        messageCount: 1,
+        messageFrequency: 30,
+      };
+      renderer.topics = [videoTopic];
+      renderer.topicsByName = new Map([[videoTopic.name, videoTopic]]);
+      renderer.emit("topicsChanged", renderer);
+      const renderable = imageMode.currentImageRenderable();
+      expect(renderable).toBeDefined();
+      const invalidateSpy = jest.spyOn(renderable!, "invalidateImage");
+
+      // Synthetic initial didSeek right before the staged commit's rAF fires: must NOT wipe it.
+      imageMode.removeAllRenderables({ reason: "seek" });
+      imageMode.handleSeek();
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(frame.close).not.toHaveBeenCalled();
+
+      // Commit's rAF fires cleanly.
+      commitActive = false;
+      pendingRender?.();
+
+      // A genuine subsequent seek on a new epoch invalidates as usual.
+      epoch = 2;
+      imageMode.removeAllRenderables({ reason: "seek" });
+      imageMode.handleSeek();
+      expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+      imageMode.dispose();
+    } finally {
+      (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+    }
+  });
 });

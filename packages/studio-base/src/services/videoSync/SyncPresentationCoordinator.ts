@@ -273,6 +273,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     if (attached && this.config.enabled) {
       this.ensureTracksForSubscribers();
     } else if (!attached) {
+      this.playbackStartedAtMs = undefined;
       this.abortActiveCoalescedRanges();
       this.clearPausedSeek();
       this.cancelAllPendingCommits();
@@ -704,7 +705,48 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   }
 
   /**
-   * When playback last started (`performance.now()`), or undefined while paused. Set as the player
+   * Re-delivers (or recovers from warm GOP / lookback) the current paused frame for a single
+   * managed video topic without disturbing sibling cameras. Returns true when handled.
+   */
+  public retryPausedTopic(topic: string): boolean {
+    if (this.disposed || this.isPlaying || this.lastKnownTimeNs == undefined) {
+      return false;
+    }
+    const track = this.tracks.get(topic);
+    if (track == undefined) {
+      return false;
+    }
+    const subscribers = this.topicSubscribers.get(topic);
+    if (subscribers != undefined) {
+      for (const panelId of subscribers) {
+        this.panelLastFrameSeq.delete(panelTopicKey(panelId, topic));
+      }
+    }
+    const pausedClone = track.clonePausedFrame();
+    if (pausedClone != undefined) {
+      closeVideoFrameSafe(pausedClone.frame);
+      pausedClone.onFrameClosed();
+    } else if (track.getState() !== "SEEK_RECOVERING") {
+      const previousFrame = track.getLastCommittedEvent();
+      track.onDiscontinuity(this.epoch, "seek", this.lastKnownTimeNs);
+      track.onSeekBackfill(
+        this.epoch,
+        this.lastKnownTimeNs,
+        previousFrame == undefined ? [] : [previousFrame],
+      );
+    }
+    this.pausedSeek = {
+      epoch: this.epoch,
+      targetTimeNs: this.lastKnownTimeNs,
+      source: "late-join",
+      committed: false,
+    };
+    this.tryCommitPausedSeek();
+    return true;
+  }
+
+  /**
+   * When playback last started (`this.now()`), or undefined while paused. Set as the player
    * starts, before its next state reaches the panels (`activeData.isPlaying`).
    */
   public getPlaybackStartedAtMs(): number | undefined {
@@ -717,8 +759,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.isPlaying = isPlaying;
     if (!isPlaying) {
       this.playbackStartedAtMs = undefined;
-    } else if (!wasPlaying) {
-      this.playbackStartedAtMs = performance.now();
+    } else if (!wasPlaying || this.playbackStartedAtMs == undefined) {
+      this.playbackStartedAtMs = this.now();
     }
     if (speed !== this.scheduler.getTargetSpeed()) {
       this.scheduler.setTargetSpeed(speed);
@@ -1255,6 +1297,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
     this.disposed = true;
+    this.playbackStartedAtMs = undefined;
     this.abortActiveCoalescedRanges();
     this.clearPausedSeek();
     this.plannedTargetsNs = [];
@@ -2252,10 +2295,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     slot: TopicPresentationSlot,
   ): void {
     if (slot.status === "ready" || slot.status === "stale_source") {
+      const key = panelTopicKey(panelId, topic);
       if (slot.status === "stale_source" && slot.clearDisplay) {
-        this.panelLastFrameSeq.delete(panelTopicKey(panelId, topic));
-      } else {
-        this.panelLastFrameSeq.set(panelTopicKey(panelId, topic), slot.frameSeq);
+        this.panelLastFrameSeq.delete(key);
+      } else if (slot.frame != undefined || this.panelLastFrameSeq.has(key)) {
+        this.panelLastFrameSeq.set(key, slot.frameSeq);
       }
     }
   }

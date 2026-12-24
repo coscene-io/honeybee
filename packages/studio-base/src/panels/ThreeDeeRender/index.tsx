@@ -421,11 +421,19 @@ function StagedImagePanel({
   masksWanted: boolean;
   fastPanel: React.JSX.Element;
 }): React.JSX.Element {
+  const hadFastRendererRef = useRef(false);
   const switchNow = useSwitchOutsidePlaybackStart({ masksWanted });
   if (!switchNow) {
+    hadFastRendererRef.current = true;
     return fastPanel;
   }
-  return <MaskImagePanel panelProps={panelProps} segmentation={segmentation} />;
+  return (
+    <MaskImagePanel
+      panelProps={panelProps}
+      segmentation={segmentation}
+      handoff={hadFastRendererRef.current}
+    />
+  );
 }
 
 /** No renderer switch starts this soon after playback starts. */
@@ -441,16 +449,19 @@ const PLAYBACK_START_SWITCH_HOLD_MS = 1000;
  */
 function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }): boolean {
   const syncCoordinator = useContext(SyncPresentationContext);
-  // Buffering also holds a switch: the new renderer would join while the player refills.
-  const buffering = useMessagePipeline(
-    (state) => state.playerState.presence === PlayerPresence.BUFFERING,
+  // Buffering or an in-flight seek backfill also holds a switch: the new renderer would join
+  // while the player refills or while cached frames still belong to the pre-seek position.
+  const holdForPlayer = useMessagePipeline(
+    (state) =>
+      state.playerState.presence === PlayerPresence.BUFFERING ||
+      state.playerState.activeData?.acceptedSeek?.backfillPending === true,
   );
   const [switched, setSwitched] = useState(false);
-  const [, recheck] = useState(0);
+  const [recheckCount, recheck] = useState(0);
   const startedAt = syncCoordinator?.getPlaybackStartedAtMs();
   const holdMs =
     startedAt == undefined ? 0 : startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
-  const switchNow = masksWanted && (switched || (holdMs <= 0 && !buffering));
+  const switchNow = masksWanted && (switched || (holdMs <= 0 && !holdForPlayer));
   useEffect(() => {
     if (!masksWanted) {
       setSwitched(false);
@@ -460,20 +471,25 @@ function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }
       setSwitched(true);
       return;
     }
-    if (holdMs <= 0) {
-      // Buffering: the presence change renders this again.
+    if (startedAt == undefined) {
+      // Waiting on player buffering/seek-backfill: the presence/seek change renders this again.
+      return;
+    }
+    const remainingMs = startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
+    if (remainingMs <= 0) {
+      // Hold window elapsed while waiting on buffering/seek-backfill.
       return;
     }
     const timer = setTimeout(
       () => {
         recheck((count) => count + 1);
       },
-      Math.max(1, Math.ceil(holdMs)),
+      Math.max(1, Math.ceil(remainingMs)),
     );
     return () => {
       clearTimeout(timer);
     };
-  }, [buffering, holdMs, masksWanted, switchNow]);
+  }, [holdForPlayer, masksWanted, recheckCount, startedAt, switchNow]);
   return switchNow;
 }
 
@@ -483,6 +499,12 @@ type ShownPicture = {
   canvas?: HTMLCanvasElement;
   url?: string;
 };
+function disposeShownPicture(picture: ShownPicture | undefined): void {
+  if (picture?.canvas != undefined) {
+    picture.canvas.width = 0;
+    picture.canvas.height = 0;
+  }
+}
 function captureShownPicture(segmentation: SegmentationPanelBridge): ShownPicture | undefined {
   const sources = segmentation.sources();
   if (sources == undefined) {
@@ -563,7 +585,7 @@ const RENDERER_HANDOFF_TIMEOUT_MS = 15_000;
 function useRendererHandoff(
   panelProps: PanelContentProps,
   segmentation: SegmentationPanelBridge,
-  { ready }: { ready: boolean },
+  { handoff, ready }: { handoff: boolean; ready: boolean },
 ): void {
   const syncCoordinator = useContext(SyncPresentationContext);
   const getMessagePipeline = useMessagePipelineGetter();
@@ -577,8 +599,11 @@ function useRendererHandoff(
   const imageTopic = imageMode?.imageTopic;
   const calibrationTopic = imageMode?.calibrationTopic;
   const releaseRef = useRef<(() => void) | undefined>(undefined);
+  // Once the 3D renderer is ready (or if it mounted directly without replacing a fast renderer),
+  // later topic/calibration edits must not re-acquire a stand-in.
+  const handoffDoneRef = useRef(!handoff);
   useLayoutEffect(() => {
-    if (imageTopic == undefined) {
+    if (!handoff || handoffDoneRef.current || imageTopic == undefined) {
       return;
     }
     const holderId = `${panelId}\u0000renderer-handoff`;
@@ -622,38 +647,63 @@ function useRendererHandoff(
         releaseRef.current = undefined;
       }
     };
-  }, [calibrationTopic, getMessagePipeline, imageTopic, panelId, segmentation, syncCoordinator]);
+  }, [
+    calibrationTopic,
+    getMessagePipeline,
+    handoff,
+    imageTopic,
+    panelId,
+    segmentation,
+    syncCoordinator,
+  ]);
   useEffect(() => {
     if (ready) {
+      handoffDoneRef.current = true;
       releaseRef.current?.();
+      return;
+    }
+    if (!handoff || imageTopic == undefined) {
       return;
     }
     // Paused, the 3D renderer takes its first frame from the held track. If that track has no
     // frame to hand over, nothing else will read one, as the player's topics did not change: ask
-    // the player once to read the current frame again.
+    // the coordinator to re-deliver or recover this camera alone (IterablePlayer ignores same-time
+    // seeks), falling back to seekPlayback only for unmanaged topics.
     const timer = setTimeout(() => {
       const pipeline = getMessagePipeline();
       const data = pipeline.playerState.activeData;
-      if (data != undefined && !data.isPlaying) {
-        pipeline.seekPlayback?.(data.currentTime);
+      if (data == undefined || data.isPlaying) {
+        return;
       }
+      if (syncCoordinator?.retryPausedTopic(imageTopic) === true) {
+        return;
+      }
+      pipeline.seekPlayback?.(data.currentTime);
     }, RENDERER_FIRST_FRAME_RETRY_MS);
     return () => {
       clearTimeout(timer);
     };
-  }, [getMessagePipeline, ready]);
+  }, [getMessagePipeline, handoff, imageTopic, ready, syncCoordinator]);
 }
 
 function MaskImagePanel({
   panelProps,
   segmentation,
+  handoff,
 }: {
   panelProps: PanelContentProps;
   segmentation: SegmentationPanelBridge;
+  handoff: boolean;
 }): React.JSX.Element {
   // Read while rendering the switch, before the fast renderer unmounts and withdraws it.
-  const [shownPicture] = useState(() => captureShownPicture(segmentation));
+  const [shownPicture, setShownPicture] = useState<ShownPicture | undefined>(() =>
+    handoff ? captureShownPicture(segmentation) : undefined,
+  );
+  const shownPictureRef = useRef(shownPicture);
+  shownPictureRef.current = shownPicture;
   const [ready, setReady] = useState(false);
+  const lastSeekTime = useMessagePipeline((state) => state.playerState.activeData?.lastSeekTime);
+  const initialSeekTimeRef = useRef(lastSeekTime);
   const staged = useMemo(
     () =>
       createStagedSegmentationBridge(segmentation, () => {
@@ -661,7 +711,24 @@ function MaskImagePanel({
       }),
     [segmentation],
   );
-  useRendererHandoff(panelProps, segmentation, { ready });
+  useRendererHandoff(panelProps, segmentation, { handoff, ready });
+  // Release the snapshot canvas as soon as the 3D renderer draws, or if a seek moves away from
+  // the picture's timestamp before it does (never show a pre-seek frame after seeking).
+  useEffect(() => {
+    if (shownPicture == undefined) {
+      return;
+    }
+    if (ready || lastSeekTime !== initialSeekTimeRef.current) {
+      disposeShownPicture(shownPicture);
+      setShownPicture(undefined);
+    }
+  }, [lastSeekTime, ready, shownPicture]);
+  useEffect(
+    () => () => {
+      disposeShownPicture(shownPictureRef.current);
+    },
+    [],
+  );
   const stageRef = useRef<HTMLDivElement>(ReactNull);
   const [placement, setPlacement] = useState<CSSProperties | undefined>(undefined);
   useLayoutEffect(() => {

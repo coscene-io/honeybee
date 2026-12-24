@@ -361,6 +361,56 @@ it("lists a window's observations while its frame times are still being read", a
   });
 });
 
+it("stops reading an empty camera's frame times once its early listing returns no observations", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = emptyPreviewService();
+  const resolveEmptyCallbacks: Array<() => void> = [];
+  service.prefetchWindowWires = jest.fn(
+    async () =>
+      await new Promise<boolean>((resolve) => {
+        resolveEmptyCallbacks.push(() => {
+          resolve(false);
+        });
+      }),
+  );
+  const geometry = jest.spyOn(service, "loadFrameWindow");
+  let activeSubscriptions = 0;
+  let totalSubscriptions = 0;
+  pipeline.subscribeMessageRange = ({ onNewRangeIterator }) => {
+    totalSubscriptions++;
+    activeSubscriptions++;
+    let closed = false;
+    void onNewRangeIterator(
+      (async function* () {
+        await new Promise(() => {});
+        yield [];
+      })(),
+    );
+    return () => {
+      if (!closed) {
+        closed = true;
+        activeSubscriptions--;
+      }
+    };
+  };
+  pipeline.playerState.activeData.endTime = fromNanoSec(30_000_000_000n);
+  pipeline.playerState.activeData.currentTime = fromNanoSec(2_000_000_000n);
+  const f = fixture("recorded", service);
+  await waitFor(() => {
+    expect(totalSubscriptions).toBeGreaterThan(0);
+    expect(resolveEmptyCallbacks.length).toBeGreaterThan(0);
+  });
+  expect(activeSubscriptions).toBeGreaterThan(0);
+  for (const finishEmpty of resolveEmptyCallbacks) {
+    finishEmpty();
+  }
+  await waitFor(() => {
+    expect(activeSubscriptions).toBe(0);
+  });
+  expect(geometry).not.toHaveBeenCalled();
+  f.unmount();
+});
+
 it("reads the window on screen before the next one at the start of playback", async () => {
   mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
   const service = emptyPreviewService();

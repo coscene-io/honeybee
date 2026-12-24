@@ -169,10 +169,10 @@ function startEarlyWires(
   windowStart: number,
   durationSec: number,
   listing: AbortController,
-): void {
+): Promise<boolean> | undefined {
   const service = runtime.service;
   if (service.prefetchWindowWires == undefined) {
-    return;
+    return undefined;
   }
   const state = runtime.store.getState();
   const frames = state.document?.frames.filter((frame) => frame.videoId === videoId) ?? [];
@@ -185,13 +185,14 @@ function startEarlyWires(
       durationSec,
     )
   ) {
-    return;
+    return undefined;
   }
   const { startSec, endSec } = segmentationWindow(windowStart, durationSec);
   try {
-    service.prefetchWindowWires(videoId, startSec, endSec, listing.signal);
+    return service.prefetchWindowWires(videoId, startSec, endSec, listing.signal) ?? undefined;
   } catch {
     // Best effort: the window's own read lists it again.
+    return undefined;
   }
 }
 
@@ -623,19 +624,59 @@ export function SegmentationImageEntry({
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, toNanoSec(data.endTime));
         const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
         // List the window's observations while its frame times are read; they are matched to
-        // frames only once those are registered, so neither has to wait for the other.
-        startEarlyWires(runtime, videoId, loader, fromNs, previewWindowStart, durationSec, listing);
-        if (loader) {
-          try {
-            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
-              signal: listing.signal,
-            });
-          } catch {
-            // Cancelled, unsupported or failed: the cached and displayed frames still register.
+        // frames only once those are registered, so neither has to wait for the other. If the
+        // listing proves this window has no observations, stop reading its frame times right away
+        // so empty cameras do not download 10 s of video streams while the timeline is pending.
+        const stampsAbort = new AbortController();
+        const abortStamps = () => {
+          stampsAbort.abort();
+        };
+        listing.signal.addEventListener("abort", abortStamps, { once: true });
+        const earlyState = { empty: false };
+        const earlyWires = startEarlyWires(
+          runtime,
+          videoId,
+          loader,
+          fromNs,
+          previewWindowStart,
+          durationSec,
+          listing,
+        );
+        void earlyWires?.then((hasObservations) => {
+          if (!hasObservations) {
+            earlyState.empty = true;
+            stampsAbort.abort();
           }
-          if (superseded()) {
-            return;
+        });
+        try {
+          if (loader) {
+            try {
+              await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+                signal: stampsAbort.signal,
+              });
+            } catch {
+              // Cancelled (e.g. empty window or superseded), unsupported or failed: the cached and
+              // displayed frames still register.
+            }
+            if (superseded()) {
+              return;
+            }
           }
+        } finally {
+          listing.signal.removeEventListener("abort", abortStamps);
+        }
+        if (earlyState.empty) {
+          setHasPreviewFrames(
+            runtime.store
+              .getState()
+              .document?.frames.some(
+                (frame) =>
+                  frame.videoId === videoId &&
+                  frame.timestampSec >= startSec &&
+                  frame.timestampSec <= endSec,
+              ) ?? false,
+          );
+          return;
         }
         runtime.registerSource({
           videos: document.videos,
@@ -764,7 +805,13 @@ export function SegmentationImageEntry({
         }
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
         const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
-        startEarlyWires(
+        const stampsAbort = new AbortController();
+        const abortStamps = () => {
+          stampsAbort.abort();
+        };
+        listing.signal.addEventListener("abort", abortStamps, { once: true });
+        const earlyState = { empty: false };
+        const earlyWires = startEarlyWires(
           runtime,
           videoId,
           loader,
@@ -773,12 +820,22 @@ export function SegmentationImageEntry({
           durationSec,
           listing,
         );
-        if (loader) {
-          await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
-            signal: listing.signal,
-          });
+        void earlyWires?.then((hasObservations) => {
+          if (!hasObservations) {
+            earlyState.empty = true;
+            stampsAbort.abort();
+          }
+        });
+        try {
+          if (loader) {
+            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+              signal: stampsAbort.signal,
+            });
+          }
+        } finally {
+          listing.signal.removeEventListener("abort", abortStamps);
         }
-        if (isAborted()) {
+        if (isAborted() || earlyState.empty) {
           return;
         }
         const state = runtime.store.getState();

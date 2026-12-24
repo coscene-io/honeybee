@@ -1521,7 +1521,11 @@ export class TopicVideoTrack {
 
   /** A transferred candidate was discarded before it reached the panel. */
   public discardUnpresentedFrame(): void {
-    if (this.lastCommitted != undefined && !this.ring.hasFrameSeq(this.lastCommitted.frameSeq)) {
+    if (
+      this.lastCommitted != undefined &&
+      !this.ring.hasFrameSeq(this.lastCommitted.frameSeq) &&
+      this.pausedFrame?.frameSeq !== this.lastCommitted.frameSeq
+    ) {
       this.nonRetainedSubmitted.add(this.lastCommitted.frameSeq);
       this.lastCommitted = undefined;
     }

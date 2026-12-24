@@ -2904,7 +2904,7 @@ describe("first masks of a window", () => {
     const published = jest.fn();
     service.subscribeTimeline(published);
     expect(service.expectsMasks(TOPIC)).toBe(false);
-    service.prefetchWindowWires!("video", 0, 5);
+    void service.prefetchWindowWires!("video", 0, 5);
     await waitUntil(() => service.expectsMasks(TOPIC));
     expect(published).toHaveBeenCalled();
     expect(service.expectsMasks("/other/topic")).toBe(false);
@@ -2914,7 +2914,7 @@ describe("first masks of a window", () => {
     const { server, service } = setup(sourceDocument([]));
     seedServer(server);
     await loadWithTimeline(service);
-    service.prefetchWindowWires!("video", 0, 5);
+    void service.prefetchWindowWires!("video", 0, 5);
     await waitUntil(() => server.listFrames.length === 1);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(service.expectsMasks(TOPIC)).toBe(false);
@@ -2929,7 +2929,7 @@ describe("first masks of a window", () => {
     const { server, service } = setup(sourceDocument([]));
     seedServer(server);
     await loadWithTimeline(service);
-    service.prefetchWindowWires!("video", 0, 5);
+    void service.prefetchWindowWires!("video", 0, 5);
     await waitUntil(() => server.listFrames.length === 1);
     // Let the listing's answer land before any frame of the window is known.
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2949,7 +2949,7 @@ describe("first masks of a window", () => {
     server.holdNextListFrames = new Promise((resolve) => {
       release = resolve;
     });
-    service.prefetchWindowWires!("video", 0, 5);
+    void service.prefetchWindowWires!("video", 0, 5);
     await waitUntil(() => server.listFrames.length === 1);
     const registered = sourceDocument();
     service.updateSourceMetadata!({ videos: registered.videos, frames: registered.frames });
@@ -2964,7 +2964,7 @@ describe("first masks of a window", () => {
     const { server, service } = setup(sourceDocument([]));
     seedServer(server);
     await loadWithTimeline(service);
-    service.prefetchWindowWires!("video", 0, 5);
+    void service.prefetchWindowWires!("video", 0, 5);
     await waitUntil(() => server.listFrames.length === 1);
     // Every frame but the observation's own is registered.
     const registered = sourceDocument();
@@ -2981,10 +2981,23 @@ describe("first masks of a window", () => {
     seedServer(server);
     await loadWithTimeline(service);
     const controller = new AbortController();
-    service.prefetchWindowWires!("video", 0, 5, controller.signal);
+    void service.prefetchWindowWires!("video", 0, 5, controller.signal);
     controller.abort();
     const frameWindow = await service.loadFrameWindow("video", 0, 5);
     expect(annotated(frameWindow)).toEqual([frameInstanceKey(document.frames[1]!.id, OTHER_ID)]);
     expect(server.listFrames).toHaveLength(2);
+  });
+
+  it("reports whether an early window listing found observations, and drops stale prefetches on reload", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    await loadWithTimeline(service);
+    // Empty window resolves false so preview frame-time reads can stop early.
+    await expect(service.prefetchWindowWires!("video", 0, 5)).resolves.toBe(false);
+    // Reload drops stale unclaimed wire prefetches.
+    seedServer(server);
+    await loadWithTimeline(service);
+    await expect(service.prefetchWindowWires!("video", 0, 5)).resolves.toBe(true);
+    expect(server.listFrames).toHaveLength(2);
+    service.dispose!();
   });
 });
