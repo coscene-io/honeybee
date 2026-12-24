@@ -207,6 +207,7 @@ function noticeActions(c: CanvasContext): NoticeActions {
       if (instanceId != undefined) {
         run(c, () => {
           c.state.convertToMask(instanceId);
+          focusViewport(c);
         });
       }
     },

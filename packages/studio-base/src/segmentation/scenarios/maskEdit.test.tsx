@@ -161,6 +161,9 @@ describe("mask edit", () => {
     pointer(canvas(), "pointerdown", 600, 400);
     pointer(canvas(), "pointermove", 650, 400);
     expect(canvas().querySelector('[data-testid="brush-stroke"]')).not.toBeNull();
+    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" });
+    fireEvent.keyDown(canvas(), { key: "ArrowUp" });
+    expect(screen.getByText("18px")).toBeDefined();
     pointer(canvas(), "pointerup", 650, 400);
     const painted = area();
     expect(painted).toBeGreaterThan(before);
@@ -244,7 +247,14 @@ describe("mask edit", () => {
     expect(polygonsOf(store.getState().document!.annotations[key])).toHaveLength(2);
     // Polygon observations offer the reverse conversion instead of the brush.
     expect(screen.queryByRole("button", { name: /Brush/ })).toBeNull();
-    fireEvent.click(globalThis.document.querySelector('[data-tool="convert-to-mask"]')!);
+    const convert = globalThis.document.querySelector<HTMLButtonElement>(
+      '[data-tool="convert-to-mask"]',
+    )!;
+    act(() => {
+      convert.focus();
+    });
+    fireEvent.click(convert);
+    expect(globalThis.document.activeElement).toBe(screen.getByTestId("segmentation-viewport"));
     expect(store.getState().document!.annotations[key]!.kind).toBe("mask");
   });
 

@@ -118,33 +118,36 @@ function BrushControls({
           ["erase", t("eraser"), "E"],
         ] as const
       ).map(([mode, label, key]) => (
-        <Button
-          key={mode}
-          size="small"
-          aria-pressed={brush.mode === mode}
-          variant={brush.mode === mode ? "contained" : "text"}
-          data-brush-mode={mode}
-          onClick={() => {
-            actions.setBrushMode(mode);
-          }}
-        >
-          {label} <span className={classes.toolKey}>{key}</span>
-        </Button>
+        <Tooltip key={mode} describeChild title={t("brushModeHint", { mode: label })}>
+          <Button
+            size="small"
+            aria-pressed={brush.mode === mode}
+            variant={brush.mode === mode ? "contained" : "text"}
+            data-brush-mode={mode}
+            onClick={() => {
+              actions.setBrushMode(mode);
+            }}
+          >
+            {label} <span className={classes.toolKey}>{key}</span>
+          </Button>
+        </Tooltip>
       ))}
-      <label className={classes.toolLabel}>
-        {t("size")}
-        <input
-          aria-label={t("brushSize")}
-          type="range"
-          min={BRUSH_RADIUS_MIN}
-          max={BRUSH_RADIUS_MAX}
-          value={brush.radius}
-          onChange={(event) => {
-            actions.setBrushRadius(Number(event.target.value));
-          }}
-        />
-        <span className={classes.toolKey}>{brush.radius}px</span>
-      </label>
+      <Tooltip describeChild title={t("brushSizeHint")}>
+        <label className={classes.toolLabel}>
+          {t("size")}
+          <input
+            aria-label={t("brushSize")}
+            type="range"
+            min={BRUSH_RADIUS_MIN}
+            max={BRUSH_RADIUS_MAX}
+            value={brush.radius}
+            onChange={(event) => {
+              actions.setBrushRadius(Number(event.target.value));
+            }}
+          />
+          <span className={classes.toolKey}>{brush.radius}px</span>
+        </label>
+      </Tooltip>
     </>
   );
 }

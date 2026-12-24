@@ -161,7 +161,10 @@ export function initialBrushRadius({
   return clampBrushRadius(screen * ratio);
 }
 
-/** Brush key bindings: B paints, E erases, [ and ] shrink and grow the radius (1-200 px). */
+/**
+ * Brush key bindings: B paints, E erases, [ / ↓ shrink and ] / ↑ grow the radius (1-200 px).
+ * The numpad 1 key (matched by `code`, see `brushToggled`) switches between brush and eraser.
+ */
 export function brushAfterKey(current: Brush, rawKey: string): Brush {
   const key = rawKey.toLowerCase();
   if (key === "b") {
@@ -174,10 +177,15 @@ export function brushAfterKey(current: Brush, rawKey: string): Brush {
     ...current,
     // At least one pixel per press, so ] grows a 1 px brush (1 × 1.25 rounds back to 1).
     radius:
-      key === "]"
+      key === "]" || key === "arrowup"
         ? clampBrushRadius(Math.max(current.radius + 1, current.radius * 1.25))
         : clampBrushRadius(Math.min(current.radius - 1, current.radius * 0.8)),
   };
+}
+
+/** Numpad 1: the brush becomes the eraser and the eraser the brush. */
+export function brushToggled(current: Brush): Brush {
+  return { ...current, mode: current.mode === "paint" ? "erase" : "paint" };
 }
 
 const sameVertex = (a: VertexRef, b: VertexRef): boolean =>
