@@ -10,9 +10,9 @@
  * shortcuts (KeyListener) and the panel context menu stay out of its way.
  *
  * Mark the region with `data-owns-input`, through `inputOwnerProps`. Its value is a JSON array of
- * `KeyboardEvent.key` values (JSON, because `" "` is itself a key) that still reach global shortcut
- * listeners when the event comes from the region's own surface (not from a native control inside
- * it), and the region did not consume the event first.
+ * `KeyboardEvent.key` values or Alt+code chords, e.g. Alt+Digit1 (JSON preserves the Space key).
+ * They reach global listeners only from the region's own surface, outside native controls,
+ * and only if the region did not consume the event first.
  *
  * Shared code depends only on this module, never on the feature that owns the region.
  */
@@ -69,12 +69,16 @@ export function isInputOwnerSurfaceTarget(target: EventTarget | null): boolean {
   return !(target.closest('[role="button"]') instanceof HTMLElement);
 }
 
-/** Whether a global listener may handle `key` for a target inside an input-owning region. */
-// eslint-disable-next-line no-restricted-syntax -- DOM Event.target is nullable.
-export function inputOwnerPassesKey(target: EventTarget | null, key: string): boolean {
+/** Whether a global listener may handle an event from an input-owning region. */
+export function inputOwnerPassesKey(event: KeyboardEvent): boolean {
+  const { target, key, code, altKey, ctrlKey, metaKey, shiftKey } = event;
   const owner = inputOwner(target);
   if (owner == undefined || !isInputOwnerSurfaceTarget(target)) {
     return false;
   }
-  return passedKeys(owner).includes(key);
+  const keys = passedKeys(owner);
+  return (
+    keys.includes(key) ||
+    (altKey && !ctrlKey && !metaKey && !shiftKey && keys.includes(`Alt+${code}`))
+  );
 }
