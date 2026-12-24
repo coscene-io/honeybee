@@ -343,7 +343,20 @@ describe("Image panel rollout gate", () => {
     });
     expect(screen.queryByTestId("staged-image-picture")).toBeNull();
     expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-    // Released once the 3D renderer draws.
+    // A cached picture can arrive before context.subscribe. Dropping the stand-in in
+    // that gap would seek every camera and lock the play button during keyframe search.
+    expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
+      expect.stringContaining("renderer-handoff"),
+      fastSubscriptions,
+    );
+    act(() => {
+      staged.onSubscriptions?.([]);
+      staged.onSubscriptions?.([{ topic: "/other" }]);
+    });
+    expect(mockSetSubscriptions).toHaveBeenCalledTimes(1);
+    act(() => {
+      staged.onSubscriptions?.(fastSubscriptions);
+    });
     expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
       expect.stringContaining("renderer-handoff"),
       [],
@@ -378,6 +391,11 @@ describe("Image panel rollout gate", () => {
     // A stand-in keeps the track from being disposed between the two renderers.
     expect([...registered].some((id) => id.includes("renderer-handoff"))).toBe(true);
     const staged = mockStagedBridges.at(-1)!;
+    // The reverse order is also possible. Keep the video track until the first picture.
+    act(() => {
+      staged.onSubscriptions?.([{ topic: "/camera" }]);
+    });
+    expect([...registered].some((id) => id.includes("renderer-handoff"))).toBe(true);
     act(() => {
       staged.publish({
         imageMetadata: () => ({}),
@@ -494,7 +512,7 @@ describe("Image panel rollout gate", () => {
       }
     });
 
-    it("does not ask again once the 3D renderer has drawn", async () => {
+    it("does not retry a drawn picture but bounds the wait for a missing subscription", async () => {
       jest.useFakeTimers({ doNotFake: ["performance"] });
       try {
         startedAt = undefined;
@@ -508,6 +526,15 @@ describe("Image panel rollout gate", () => {
         act(() => {
           jest.advanceTimersByTime(5000);
         });
+        expect(mockSeekPlayback).not.toHaveBeenCalled();
+        expect(mockSetSubscriptions).toHaveBeenCalledTimes(1);
+        act(() => {
+          jest.advanceTimersByTime(10_000);
+        });
+        expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
+          expect.stringContaining("renderer-handoff"),
+          [],
+        );
         expect(mockSeekPlayback).not.toHaveBeenCalled();
       } finally {
         jest.useRealTimers();
@@ -784,6 +811,7 @@ describe("Image panel rollout gate", () => {
     });
     const staged = mockStagedBridges.at(-1)!;
     act(() => {
+      staged.onSubscriptions?.([{ topic: "/camera" }]);
       staged.publish({ imageMetadata: () => ({}) } as unknown as SegmentationRendererSources);
       staged.notifyFrame();
     });
@@ -843,21 +871,24 @@ describe("Image panel rollout gate", () => {
     expect(registered.has("Image!B\u0000renderer-handoff")).toBe(true);
     expect(mockStagedBridges).toHaveLength(2);
 
-    // First panel draws: only its stand-in releases; the second stays held.
+    // Both draw from the held track, but only the first has installed its real subscription.
     act(() => {
+      mockStagedBridges[0]!.onSubscriptions?.([{ topic: "/camera" }]);
       mockStagedBridges[0]!.publish({
         imageMetadata: () => ({}),
       } as unknown as SegmentationRendererSources);
       mockStagedBridges[0]!.notifyFrame();
     });
-    expect(registered.has("Image!A\u0000renderer-handoff")).toBe(false);
-    expect(registered.has("Image!B\u0000renderer-handoff")).toBe(true);
-
     act(() => {
       mockStagedBridges[1]!.publish({
         imageMetadata: () => ({}),
       } as unknown as SegmentationRendererSources);
       mockStagedBridges[1]!.notifyFrame();
+    });
+    expect(registered.has("Image!A\u0000renderer-handoff")).toBe(false);
+    expect(registered.has("Image!B\u0000renderer-handoff")).toBe(true);
+    act(() => {
+      mockStagedBridges[1]!.onSubscriptions?.([{ topic: "/camera" }]);
     });
     expect(registered.size).toBe(0);
   });

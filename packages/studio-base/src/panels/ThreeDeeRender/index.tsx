@@ -24,6 +24,7 @@ import {
 import { DeepPartial } from "ts-essentials";
 
 import { useCrash } from "@foxglove/hooks";
+import type { Subscription } from "@foxglove/studio";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { CaptureErrorBoundary } from "@foxglove/studio-base/components/CaptureErrorBoundary";
 import {
@@ -578,12 +579,20 @@ const RENDERER_HANDOFF_TIMEOUT_MS = 15_000;
  * and build it again: playback of every camera then stalls until data is read and a keyframe
  * decoded again, and every camera's picture is dropped and recovered. A stand-in holds both, from
  * before the fast renderer leaves (a layout effect, ahead of its passive cleanup) until the 3D
- * renderer has drawn its first picture.
+ * renderer has both drawn its first picture and subscribed to the camera.
  */
 function useRendererHandoff(
   panelProps: PanelContentProps,
   segmentation: SegmentationPanelBridge,
-  { handoff, ready }: { handoff: boolean; ready: boolean },
+  {
+    handoff,
+    ready,
+    subscriptions,
+  }: {
+    handoff: boolean;
+    ready: boolean;
+    subscriptions: readonly Subscription[];
+  },
 ): void {
   const syncCoordinator = useContext(SyncPresentationContext);
   const getMessagePipeline = useMessagePipelineGetter();
@@ -655,13 +664,19 @@ function useRendererHandoff(
     segmentation,
     syncCoordinator,
   ]);
+  const subscribed = subscriptions.some((sub) => sub.topic === imageTopic);
   useEffect(() => {
     if (ready) {
       handoffDoneRef.current = true;
-      releaseRef.current?.();
-      return;
+      // The held track can draw a cached frame before context.subscribe runs. An early
+      // release would drop the topic, seek every camera and lock playback during backfill.
+      if (subscribed) {
+        releaseRef.current?.();
+      }
     }
-    if (!handoff || imageTopic == undefined) {
+  }, [ready, subscribed]);
+  useEffect(() => {
+    if (ready || !handoff || imageTopic == undefined) {
       return;
     }
     // Paused, the 3D renderer takes its first frame from the held track. If that track has no
@@ -712,16 +727,20 @@ function MaskImagePanel({
   const shownPictureRef = useRef(shownPicture);
   shownPictureRef.current = shownPicture;
   const [ready, setReady] = useState(false);
+  const [subscriptions, setSubscriptions] = useState<readonly Subscription[]>([]);
   const lastSeekTime = useMessagePipeline((state) => state.playerState.activeData?.lastSeekTime);
   const initialSeekTimeRef = useRef(lastSeekTime);
   const staged = useMemo(
     () =>
-      createStagedSegmentationBridge(segmentation, () => {
-        setReady(true);
-      }),
-    [segmentation],
+      createStagedSegmentationBridge(
+        handoff ? { ...segmentation, onSubscriptions: setSubscriptions } : segmentation,
+        () => {
+          setReady(true);
+        },
+      ),
+    [handoff, segmentation],
   );
-  useRendererHandoff(panelProps, segmentation, { handoff, ready });
+  useRendererHandoff(panelProps, segmentation, { handoff, ready, subscriptions });
   // Release the snapshot canvas as soon as the 3D renderer draws, or if a seek moves away from
   // the picture's timestamp before it does (never show a pre-seek frame after seeking).
   useEffect(() => {

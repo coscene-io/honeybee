@@ -8,7 +8,7 @@
 import type { StoreApi } from "zustand/vanilla";
 
 import { toNanoSec, type Time } from "@foxglove/rostime";
-import type { MessageEvent } from "@foxglove/studio";
+import type { MessageEvent, Subscription } from "@foxglove/studio";
 import type { ImageRenderable } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
 import type { PlayerURLState, SubscribePayload } from "@foxglove/studio-base/players/types";
 
@@ -229,6 +229,8 @@ export type SegmentationMaskLayerOptions = {
 export type SegmentationPanelBridge = {
   /** Only a staged renderer reports whether it has drawn its first picture. */
   ready?: () => boolean;
+  /** A replacing renderer reports the topics it has actually subscribed to, even before it draws. */
+  onSubscriptions?: (subscriptions: readonly Subscription[]) => void;
   /** Masks to draw, from the host. */
   maskOverlay: SegmentationMaskOverlay;
   /** Local canvas settings mirrored to this panel's GPU layer. */

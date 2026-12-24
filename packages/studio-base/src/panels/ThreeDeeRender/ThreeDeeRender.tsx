@@ -699,13 +699,15 @@ export function ThreeDeeRender(props: {
   ]);
 
   // Notify the extension context when our subscription list changes
+  const onSubscriptions = segmentation?.onSubscriptions;
   useEffect(() => {
     if (!topicsToSubscribe) {
       return;
     }
     log.debug(`Subscribing to [${topicsToSubscribe.map((t) => JSON.stringify(t)).join(", ")}]`);
     context.subscribe(topicsToSubscribe);
-  }, [context, topicsToSubscribe]);
+    onSubscriptions?.(topicsToSubscribe);
+  }, [context, topicsToSubscribe, onSubscriptions]);
 
   useEffect(() => {
     if (renderer) {
