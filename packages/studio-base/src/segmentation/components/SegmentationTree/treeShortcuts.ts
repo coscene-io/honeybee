@@ -13,7 +13,8 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
  * Focus stays on the tree's + after it starts a drawing, and the drawing help names P. They act on
  * the canvas that holds the edit; Delete / Backspace deletes the selected annotation on the
  * current frame there. Tree-only keys (Enter, typing in a name field) and keys with a different
- * meaning here (Space plays, arrows step frames) stay with the tree and the app.
+ * meaning here (Space plays, ←/→ step frames, ↑/↓ move the selection, numpad 1 and the
+ * brush size keys belong to the canvas) stay with the tree and the app.
  */
 const TREE_FORWARDED_KEYS = new Set([
   "f",

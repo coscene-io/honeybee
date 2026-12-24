@@ -128,3 +128,73 @@ describe("initial brush size", () => {
     expect(radius()).toBe(20);
   });
 });
+
+describe("brush keyboard shortcuts", () => {
+  const mode = () =>
+    screen
+      .getByTestId("edit-tools")
+      .querySelector("[data-brush-mode][aria-pressed=true]")
+      ?.getAttribute("data-brush-mode");
+
+  it("toggles the brush and the eraser with numpad 1, not with the main row's 1", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    expect(mode()).toBe("paint");
+    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" });
+    expect(mode()).toBe("erase");
+    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" });
+    expect(mode()).toBe("paint");
+    // NumLock off: the key is "End", the code is still Numpad1.
+    fireEvent.keyDown(canvas(), { key: "End", code: "Numpad1" });
+    expect(mode()).toBe("erase");
+    fireEvent.keyDown(canvas(), { key: "1", code: "Digit1" });
+    expect(mode()).toBe("erase");
+    // A held key toggles once; Alt+numpad 1 belongs to the app.
+    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", repeat: true });
+    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", altKey: true });
+    expect(mode()).toBe("erase");
+  });
+
+  it("grows with ↑ and shrinks with ↓, within 1-200 px", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    expect(radius()).toBe(11);
+    fireEvent.keyDown(canvas(), { key: "ArrowUp" });
+    expect(radius()).toBe(14);
+    fireEvent.keyDown(canvas(), { key: "ArrowDown" });
+    expect(radius()).toBe(11);
+    for (let i = 0; i < 40; i++) {
+      fireEvent.keyDown(canvas(), { key: "ArrowDown" });
+    }
+    expect(radius()).toBe(1);
+    for (let i = 0; i < 60; i++) {
+      fireEvent.keyDown(canvas(), { key: "ArrowUp" });
+    }
+    expect(radius()).toBe(200);
+  });
+
+  it("leaves ←/→ to the playback shortcuts, which step the edited camera's frames", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    for (const key of ["ArrowLeft", "ArrowRight"]) {
+      const notPrevented = fireEvent.keyDown(canvas(), { key });
+      expect(notPrevented).toBe(true);
+    }
+    expect(radius()).toBe(11);
+  });
+
+  it("does nothing outside brush editing or from a text field", async () => {
+    const { enterBrush, leaveBrush } = await brushEditor();
+    enterBrush();
+    leaveBrush();
+    expect(fireEvent.keyDown(canvas(), { key: "ArrowUp" })).toBe(true);
+    expect(fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" })).toBe(true);
+    enterBrush();
+    const input = document.createElement("input");
+    canvas().parentElement?.appendChild(input);
+    expect(fireEvent.keyDown(input, { key: "ArrowUp" })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "1", code: "Numpad1" })).toBe(true);
+    expect(radius()).toBe(11);
+    expect(mode()).toBe("paint");
+  });
+});

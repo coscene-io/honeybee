@@ -124,6 +124,7 @@ function BrushControls({
           aria-pressed={brush.mode === mode}
           variant={brush.mode === mode ? "contained" : "text"}
           data-brush-mode={mode}
+          title={t("brushModeHint", { mode: label })}
           onClick={() => {
             actions.setBrushMode(mode);
           }}
@@ -131,7 +132,7 @@ function BrushControls({
           {label} <span className={classes.toolKey}>{key}</span>
         </Button>
       ))}
-      <label className={classes.toolLabel}>
+      <label className={classes.toolLabel} title={t("brushSizeHint")}>
         {t("size")}
         <input
           aria-label={t("brushSize")}

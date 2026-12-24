@@ -16,7 +16,7 @@ import {
   setBrushRadiusByUser,
   switchTool,
 } from "./canvasActions";
-import { brushAfterKey, panKeyDelta, toScreen } from "./canvasMath";
+import { brushAfterKey, brushToggled, panKeyDelta, toScreen } from "./canvasMath";
 import type { Drag } from "./canvasTypes";
 import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
@@ -162,12 +162,32 @@ const creationToolKey: KeyHandler = (c, event) => {
   return true;
 };
 
+/**
+ * B / E pick the brush or eraser, numpad 1 (`code`, not the main row's 1, which Alt+1 uses for
+ * moments) toggles between them, and [ ] or ↓ ↑ change the size. ↑/↓ are the brush's only while
+ * nothing else claims the arrows (selected vertices nudge, Space pans); ←/→ stay with playback.
+ */
 const brushKey: KeyHandler = (c, event) => {
-  if (!c.d.brushActive || !["b", "B", "e", "E", "[", "]"].includes(event.key)) {
+  if (!c.d.brushActive) {
+    return false;
+  }
+  const { peekOriginal, space } = c.ui;
+  const sizeArrow =
+    (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+    !event.shiftKey &&
+    !peekOriginal &&
+    !space.current &&
+    c.d.selectedEditable.length === 0;
+  const toggle = event.code === "Numpad1" && !event.shiftKey;
+  if (!toggle && !sizeArrow && !["b", "B", "e", "E", "[", "]"].includes(event.key)) {
     return false;
   }
   consume(event);
-  if (event.key === "[" || event.key === "]") {
+  if (toggle) {
+    if (!event.repeat) {
+      c.ui.setBrush(brushToggled);
+    }
+  } else if (sizeArrow || event.key === "[" || event.key === "]") {
     setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, event.key).radius);
   } else {
     c.ui.setBrush((current) => brushAfterKey(current, event.key));

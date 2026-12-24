@@ -77,6 +77,14 @@ export function getSegmentationShortcuts(
         ],
       },
       {
+        titleKey: "shortcutSectionBrush",
+        rows: [
+          { labelKey: "shortcutBrushEraser", keys: ["B", "E"] },
+          { labelKey: "shortcutBrushToggle", keys: ["Numpad 1"] },
+          { labelKey: "shortcutBrushSize", keys: ["↓", "↑", "[", "]"] },
+        ],
+      },
+      {
         titleKey: "shortcutSectionHistory",
         rows: [
           { labelKey: "shortcutUndo", keys: [`${mod} + Z`] },
