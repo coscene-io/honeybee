@@ -119,6 +119,13 @@ const ZOOM_PERCENT_EPSILON = 1e-6;
 const TIMELINE_TOOLTIP_OFFSET_PX: number = 8;
 const TIMELINE_TOOLTIP_VIEWPORT_PADDING_PX: number = 8;
 
+/** The keybinding commands of the timeline zoom keys, for the registry's shadow mode. */
+const TIMELINE_ZOOM_COMMANDS = {
+  Equal: "timeline.zoomIn",
+  Minus: "timeline.zoomOut",
+  KeyZ: "timeline.zoomFit",
+};
+
 function isTimelineZoomEnabled(): boolean {
   return true;
 }
@@ -1235,7 +1242,13 @@ export default function Scrubber(props: Props): React.JSX.Element {
       // otherwise cancel the focus; capture phase so a child stopPropagation can't block it.
       onPointerDownCapture={onScrubberPointerDownCapture}
     >
-      {isTimelineZoomEnabled() && <KeyListener global keyDownHandlers={zoomKeyDownHandlers} />}
+      {isTimelineZoomEnabled() && (
+        <KeyListener
+          global
+          keyDownHandlers={zoomKeyDownHandlers}
+          commands={TIMELINE_ZOOM_COMMANDS}
+        />
+      )}
       <TimelineHoverTooltip ref={hoverTooltipRef} />
       <TimelineToolbar
         onHeightChange={props.onToolbarHeightChange}

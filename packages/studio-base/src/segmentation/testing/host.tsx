@@ -19,6 +19,14 @@ import {
   WorkspaceSlotsProvider,
   createWorkspaceSlotsStore,
 } from "@foxglove/studio-base/context/WorkspaceSlots";
+import {
+  KeybindingsProvider,
+  useKeybindingContribution,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import {
+  createKeybindingRegistry,
+  type KeybindingRegistry,
+} from "@foxglove/studio-base/keybindings/registry";
 import DialogsProvider from "@foxglove/studio-base/providers/DialogsProvider";
 import { makeWorkspaceContextInitialState } from "@foxglove/studio-base/providers/WorkspaceContextProvider";
 import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockAppConfiguration";
@@ -28,6 +36,7 @@ import type {
   SegmentationPanelBridge,
   SegmentationRendererSources,
 } from "../imageSource";
+import { SEGMENTATION_KEYBINDINGS } from "../keybindings";
 import { createSegmentationPanelBridge } from "../panelBridge";
 import { createSegmentationHost } from "../segmentationHost";
 import { SegmentationHostContext, type SegmentationHost } from "../segmentationHostContext";
@@ -40,6 +49,7 @@ const createWorkspaceStore = () =>
 /** One workspace per test, so separately rendered trees see the same dialogs. */
 let workspace = createWorkspaceStore();
 let appConfiguration = makeMockAppConfiguration();
+let keybindings = createKeybindingRegistry();
 
 /**
  * Gives every test of the calling file a fresh host (created before it, disposed after it). Call
@@ -58,6 +68,7 @@ export function installSegmentationTestHost(): void {
     slots = createWorkspaceSlotsStore();
     workspace = createWorkspaceStore();
     appConfiguration = makeMockAppConfiguration();
+    keybindings = createKeybindingRegistry();
   });
   afterAll(() => {
     current?.dispose();
@@ -78,6 +89,22 @@ export function testSlots(): typeof slots {
   return slots;
 }
 
+/** The app configuration of the running test. Tests only. */
+export function testAppConfiguration(): typeof appConfiguration {
+  return appConfiguration;
+}
+
+/** The keybinding registry of the running test. Tests only. */
+export function testKeybindings(): KeybindingRegistry {
+  return keybindings;
+}
+
+/** The annotation commands, as the workspace slots contribute them in the app. */
+function SegmentationKeybindings(): ReactNull {
+  useKeybindingContribution("segmentation", SEGMENTATION_KEYBINDINGS);
+  return ReactNull;
+}
+
 /** Renders the open dialogs, as the app root does. */
 function Dialogs(): React.JSX.Element {
   const dialogs = useDialogs((store) => store.dialogs);
@@ -96,12 +123,15 @@ export function TestHostProvider({ children }: { children?: ReactNode }): React.
     <WorkspaceSlotsProvider store={slots}>
       <WorkspaceContext.Provider value={workspace}>
         <AppConfigurationContext.Provider value={appConfiguration}>
-          <DialogsProvider>
-            <SegmentationHostContext.Provider value={testHost()}>
-              {children}
-            </SegmentationHostContext.Provider>
-            <Dialogs />
-          </DialogsProvider>
+          <KeybindingsProvider registry={keybindings}>
+            <SegmentationKeybindings />
+            <DialogsProvider>
+              <SegmentationHostContext.Provider value={testHost()}>
+                {children}
+              </SegmentationHostContext.Provider>
+              <Dialogs />
+            </DialogsProvider>
+          </KeybindingsProvider>
         </AppConfigurationContext.Provider>
       </WorkspaceContext.Provider>
     </WorkspaceSlotsProvider>

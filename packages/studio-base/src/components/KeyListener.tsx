@@ -16,14 +16,24 @@
 
 import { ReactElement, useCallback, useEffect, useRef } from "react";
 
+import { reportLegacyCommand } from "@foxglove/studio-base/keybindings/shadow";
+
 import { inputOwnerPassesKey, isInputOwnedTarget } from "./inputOwnership";
 
 // Invoke handler for matching key.
 // By default, preventDefault() is invoked on the event. Return false to allow the default.
 type KeyHandlers = Record<string, (event: KeyboardEvent) => void | boolean | undefined>;
 
+/**
+ * The keybinding command a handler ran, for the registry's shadow mode (see keybindings/shadow.ts):
+ * an id, or a function of the event for handlers that run different commands.
+ */
+type CommandIds = Readonly<Record<string, string | ((event: KeyboardEvent) => string | undefined)>>;
+
 type Props = {
   global?: boolean;
+  /** Command ids of `keyDownHandlers`, keyed alike. */
+  commands?: CommandIds;
   keyDownHandlers?: KeyHandlers;
   keyPressHandlers?: KeyHandlers;
   keyUpHandlers?: KeyHandlers;
@@ -37,18 +47,24 @@ const preventedByKeyListener = new WeakSet<KeyboardEvent>();
 function callHandlers(
   handlers: KeyHandlers | undefined,
   event: KeyboardEvent,
-  { global }: { global: boolean },
+  { global, commands }: { global: boolean; commands?: CommandIds },
 ): void {
   if (!handlers) {
     return;
   }
 
-  const handler = handlers[event.key] ?? handlers[event.code];
+  const name = handlers[event.key] != undefined ? event.key : event.code;
+  const handler = handlers[name];
 
   if (typeof handler === "function") {
     let preventDefault = true;
     try {
       preventDefault = handler(event) ?? true;
+      const command = commands?.[name];
+      const id = typeof command === "function" ? command(event) : command;
+      if (id != undefined && preventDefault) {
+        reportLegacyCommand(event, id);
+      }
     } finally {
       if (preventDefault) {
         if (global) {
@@ -93,7 +109,10 @@ export default function KeyListener(props: Props): ReactElement {
 
       switch (type) {
         case "keydown":
-          callHandlers(props.keyDownHandlers, event, { global: props.global === true });
+          callHandlers(props.keyDownHandlers, event, {
+            global: props.global === true,
+            commands: props.commands,
+          });
           break;
         case "keypress":
           callHandlers(props.keyPressHandlers, event, { global: props.global === true });
@@ -105,7 +124,13 @@ export default function KeyListener(props: Props): ReactElement {
           break;
       }
     },
-    [props.global, props.keyDownHandlers, props.keyPressHandlers, props.keyUpHandlers],
+    [
+      props.global,
+      props.commands,
+      props.keyDownHandlers,
+      props.keyPressHandlers,
+      props.keyUpHandlers,
+    ],
   );
 
   useEffect(() => {

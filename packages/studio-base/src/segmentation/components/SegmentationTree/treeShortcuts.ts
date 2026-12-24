@@ -7,6 +7,8 @@
 
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
+import { forwardLegacyReports } from "@foxglove/studio-base/keybindings/shadow";
+
 /**
  * Canvas shortcuts that also apply with focus in the tree: view (F, Shift+F, 0, +/-, hold O),
  * history (Cmd/Ctrl+Z, Shift+Z, Y), help (?), and while drawing P / Q (switch tool) and Esc.
@@ -82,6 +84,7 @@ export function forwardCanvasShortcut(event: ReactKeyboardEvent<HTMLElement>): v
     cancelable: true,
   });
   viewport.dispatchEvent(forwarded);
+  forwardLegacyReports(forwarded, event.nativeEvent);
   if (forwarded.defaultPrevented) {
     event.preventDefault();
     event.stopPropagation();

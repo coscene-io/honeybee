@@ -69,6 +69,13 @@ import { OpenSiblingPanel, PanelConfig, SaveConfig } from "@foxglove/studio-base
 import { TAB_PANEL_TYPE } from "@foxglove/studio-base/util/globalConstants";
 import { getPanelTypeFromId } from "@foxglove/studio-base/util/layout";
 
+/** The keybinding commands of the panel keys, for the registry's shadow mode. */
+const PANEL_COMMANDS = {
+  a: (event: KeyboardEvent) => (event.metaKey ? "panels.selectAll" : undefined),
+  Backquote: "panels.quickActions",
+  "~": "panels.quickActions",
+};
+
 const useStyles = makeStyles()((theme) => ({
   perfInfo: {
     position: "absolute",
@@ -628,7 +635,12 @@ export default function Panel<
             setMessagePathDropConfig,
           }}
         >
-          <KeyListener global keyUpHandlers={keyUpHandlers} keyDownHandlers={keyDownHandlers} />
+          <KeyListener
+            global
+            keyUpHandlers={keyUpHandlers}
+            keyDownHandlers={keyDownHandlers}
+            commands={PANEL_COMMANDS}
+          />
           {fullscreen && <KeyListener global keyDownHandlers={fullScreenKeyHandlers} />}
           <Transition
             in={fullscreen}

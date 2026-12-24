@@ -121,6 +121,9 @@ type ElementAtPixelArgs = {
   canvasY: number;
 };
 
+/** The keybinding commands of the zoom-mode keys, for the registry's shadow mode. */
+const PLOT_COMMANDS = { v: "plot.zoomY", b: "plot.zoomXY" };
+
 const selectGlobalBounds = (store: TimelineInteractionStateStore) => store.globalBounds;
 const selectSetGlobalBounds = (store: TimelineInteractionStateStore) => store.setGlobalBounds;
 
@@ -1047,7 +1050,12 @@ export function Plot(props: Props): React.JSX.Element {
         )}
         <PanelContextMenu getItems={getPanelContextMenuItems} />
       </Stack>
-      <KeyListener global keyDownHandlers={keyDownHandlers} keyUpHandlers={keyUphandlers} />
+      <KeyListener
+        global
+        keyDownHandlers={keyDownHandlers}
+        keyUpHandlers={keyUphandlers}
+        commands={PLOT_COMMANDS}
+      />
     </Stack>
   );
 }

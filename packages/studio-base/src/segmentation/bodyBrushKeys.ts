@@ -7,6 +7,8 @@
 
 import { useEffect } from "react";
 
+import { forwardLegacyReports } from "@foxglove/studio-base/keybindings/shadow";
+
 import { activeCanvasViewport } from "./components/SegmentationTree/treeShortcuts";
 
 const BRUSH_KEYS = new Set(["b", "B", "e", "E", "[", "]", "ArrowUp", "ArrowDown"]);
@@ -45,6 +47,7 @@ export function forwardBodyBrushKey(event: KeyboardEvent): boolean {
     cancelable: true,
   });
   viewport.dispatchEvent(forwarded);
+  forwardLegacyReports(forwarded, event);
   if (forwarded.defaultPrevented) {
     event.preventDefault();
     return true;

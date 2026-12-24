@@ -86,6 +86,7 @@ import { useDefaultWebLaunchPreference } from "@foxglove/studio-base/hooks/useDe
 import useElectronFilesToOpen from "@foxglove/studio-base/hooks/useElectronFilesToOpen";
 import { useHandleFiles } from "@foxglove/studio-base/hooks/useHandleFiles";
 import { Language } from "@foxglove/studio-base/i18n";
+import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import {
   scheduleLegacyMessageCacheDatabaseDeletion,
   scheduleMessageCacheMaintenance,
@@ -174,6 +175,13 @@ const selectUserLoginStatus = (store: UserStore) => store.loginStatus;
 const selectEnableList = (store: CoreDataStore) => store.getEnableList();
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
 const selectPaid = (store: SubscriptionEntitlementStore) => store.paid;
+
+const WORKSPACE_COMMANDS = {
+  "[": "layout.toggleLeftSidebar",
+  "]": "layout.toggleRightSidebar",
+  KeyO: (event: KeyboardEvent) =>
+    event.shiftKey ? "file.openConnection" : event.altKey ? "file.openRemote" : "file.open",
+};
 
 function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
   useCloseLayoutDrawerOnSessionChange();
@@ -490,7 +498,7 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
       <SyncAdapters />
       <KeyboardShortcutsDialog />
       <DeepLinksSyncAdapter deepLinks={props.deepLinks} />
-      <KeyListener global keyDownHandlers={keyDownHandlers} />
+      <KeyListener global keyDownHandlers={keyDownHandlers} commands={WORKSPACE_COMMANDS} />
       <div className={classes.container} ref={containerRef} tabIndex={0}>
         {appBar}
         <Sidebars
@@ -619,9 +627,11 @@ export default function Workspace(props: WorkspaceProps): React.JSX.Element {
       disablePersistence={props.disablePersistence}
     >
       <WorkspaceSlotsProvider>
-        <SegmentationWorkspaceExtension>
-          <WorkspaceContent {...props} />
-        </SegmentationWorkspaceExtension>
+        <KeybindingsProvider>
+          <SegmentationWorkspaceExtension>
+            <WorkspaceContent {...props} />
+          </SegmentationWorkspaceExtension>
+        </KeybindingsProvider>
       </WorkspaceSlotsProvider>
     </WorkspaceContextProvider>
   );

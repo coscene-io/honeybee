@@ -156,6 +156,16 @@ const useStyles = makeStyles<{ minTimelineHeight: number }>()((theme, { minTimel
   },
 }));
 
+/** The keybinding commands of the playback keys, for the registry's shadow mode. */
+const PLAYBACK_COMMANDS = {
+  " ": "playback.togglePlay",
+  ArrowLeft: "playback.stepBackward",
+  ArrowRight: "playback.stepForward",
+  Home: "playback.seekToStart",
+  Minus: "playback.speedDown",
+  Equal: "playback.speedUp",
+};
+
 const selectPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 const selectPlaybackRepeat = (store: WorkspaceContextStore) => store.playbackControls.repeat;
 const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackControls.speed;
@@ -553,7 +563,9 @@ export default function PlaybackControls(props: {
 
   return (
     <>
-      {!seekStepEditing && <KeyListener global keyDownHandlers={keyDownHandlers} />}
+      {!seekStepEditing && (
+        <KeyListener global keyDownHandlers={keyDownHandlers} commands={PLAYBACK_COMMANDS} />
+      )}
       <div
         className={classes.root}
         data-testid="playback-controls"

@@ -1,0 +1,161 @@
+/** @jest-environment jsdom */
+// SPDX-FileCopyrightText: Copyright (C) 2022-2024 Shanghai coScene Information Technology Co., Ltd.<hi@coscene.io>
+// SPDX-License-Identifier: MPL-2.0
+
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/
+
+import { attachKeybindingDispatcher } from "./dispatcher";
+import { createKeybindingRegistry } from "./registry";
+import { reportLegacyCommand } from "./shadow";
+import { KeybindingPriority, type KeybindingContribution } from "./types";
+
+const title = { ns: "test", key: "title" };
+
+const CONTRIBUTION: KeybindingContribution = {
+  commands: [
+    {
+      id: "canvas.brush",
+      title,
+      category: "test",
+      when: "!editableFocus",
+      priority: KeybindingPriority.tool,
+    },
+    {
+      id: "app.sidebar",
+      title,
+      category: "test",
+      when: "!editableFocus",
+      priority: KeybindingPriority.global,
+    },
+    {
+      id: "app.legacy",
+      title,
+      category: "test",
+      when: "!editableFocus",
+      priority: KeybindingPriority.global,
+      legacy: true,
+    },
+    { id: "canvas.pan", title, category: "test", priority: KeybindingPriority.tool },
+  ],
+  bindings: [
+    { command: "canvas.brush", chord: { key: "[" } },
+    { command: "app.sidebar", chord: { key: "[" } },
+    { command: "app.legacy", chord: { key: "l" } },
+    { command: "canvas.pan", chord: { key: " " } },
+  ],
+};
+
+function press(
+  init: KeyboardEventInit,
+  target: EventTarget = document.body,
+  type = "keydown",
+): KeyboardEvent {
+  const event = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+  target.dispatchEvent(event);
+  return event;
+}
+
+describe("keybinding dispatcher", () => {
+  let detach: () => void;
+  const registry = createKeybindingRegistry();
+  let shadowLog = false;
+  beforeAll(() => {
+    registry.contribute("test", CONTRIBUTION);
+    detach = attachKeybindingDispatcher(registry, { shadowLog: () => shadowLog });
+  });
+  afterAll(() => {
+    detach();
+  });
+
+  it("runs the best candidate once, prevents the default and stops the event", () => {
+    const brush = jest.fn();
+    const sidebar = jest.fn();
+    const removeBrush = registry.registerHandler("canvas.brush", { run: brush });
+    const removeSidebar = registry.registerHandler("canvas.brush", { run: () => false });
+    registry.registerHandler("app.sidebar", { run: sidebar });
+    const bubbled = jest.fn();
+    document.addEventListener("keydown", bubbled);
+    const event = press({ key: "[", code: "BracketLeft" });
+    expect(brush).not.toHaveBeenCalled();
+    // The most recent unscoped handler of canvas.brush passed the key on, so the sidebar ran.
+    expect(sidebar).toHaveBeenCalledTimes(1);
+    removeSidebar();
+    press({ key: "[", code: "BracketLeft" });
+    expect(brush).toHaveBeenCalledTimes(1);
+    expect(sidebar).toHaveBeenCalledTimes(1);
+    expect(event.defaultPrevented).toBe(true);
+    expect(bubbled).not.toHaveBeenCalled();
+    document.removeEventListener("keydown", bubbled);
+    removeBrush();
+  });
+
+  it("never runs a shortcut during an IME composition", () => {
+    const brush = jest.fn();
+    const remove = registry.registerHandler("canvas.brush", { run: brush });
+    press({ key: "[", code: "BracketLeft", isComposing: true });
+    const composing = new KeyboardEvent("keydown", {
+      key: "[",
+      code: "BracketLeft",
+      bubbles: true,
+    });
+    Object.defineProperty(composing, "keyCode", { value: 229 });
+    document.body.dispatchEvent(composing);
+    expect(brush).not.toHaveBeenCalled();
+    remove();
+  });
+
+  it("calls a hold command's release with the key that started it", () => {
+    const up = jest.fn();
+    const remove = registry.registerHandler("canvas.pan", { run: () => {}, up });
+    press({ key: " ", code: "Space" });
+    press({ key: " ", code: "Space" }, document.body, "keyup");
+    press({ key: " ", code: "Space" }, document.body, "keyup");
+    expect(up).toHaveBeenCalledTimes(1);
+    remove();
+  });
+
+  it("leaves legacy commands to their listener and logs a disagreement in shadow mode", () => {
+    jest.useFakeTimers();
+    shadowLog = true;
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const legacy = jest.fn((event: KeyboardEvent) => {
+      reportLegacyCommand(event, "app.other");
+    });
+    document.addEventListener("keydown", legacy);
+    const event = press({ key: "l", code: "KeyL" });
+    expect(event.defaultPrevented).toBe(false);
+    expect(legacy).toHaveBeenCalled();
+    jest.runAllTimers();
+    expect(warn.mock.calls.flat().join(" ")).toMatch(/registry app\.legacy, legacy app\.other/);
+    warn.mockClear();
+    document.removeEventListener("keydown", legacy);
+    const agreeing = (e: KeyboardEvent) => {
+      reportLegacyCommand(e, "app.legacy");
+    };
+    document.addEventListener("keydown", agreeing);
+    press({ key: "l", code: "KeyL" });
+    jest.runAllTimers();
+    expect(warn).not.toHaveBeenCalled();
+    document.removeEventListener("keydown", agreeing);
+    shadowLog = false;
+    warn.mockRestore();
+    jest.useRealTimers();
+  });
+
+  it("hands every key to the shortcut recorder while it records", () => {
+    const brush = jest.fn();
+    const remove = registry.registerHandler("canvas.brush", { run: brush });
+    const recorded: string[] = [];
+    registry.capture.current = (event) => {
+      recorded.push(event.key);
+    };
+    const event = press({ key: "[", code: "BracketLeft" });
+    registry.capture.current = undefined;
+    expect(recorded).toEqual(["["]);
+    expect(brush).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(true);
+    remove();
+  });
+});

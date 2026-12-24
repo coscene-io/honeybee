@@ -29,6 +29,7 @@ import { useInteractionReset, useStripPreload } from "./useTreeIndex";
 import { useTreeShell } from "./useTreeShell";
 import type { LiveSegmentationService } from "../../liveService";
 import type { SegmentationStore } from "../../types";
+import { SEGMENTATION_TREE_ATTRIBUTE } from "../SegmentationCanvas/canvasKeybindings";
 
 const useStyles = makeStyles()((theme) => ({
   root: {
@@ -180,7 +181,12 @@ export function SegmentationTree({
     : undefined;
 
   return (
-    <Stack spacing={1} className={classes.root} onKeyDown={forwardCanvasShortcut}>
+    <Stack
+      spacing={1}
+      className={classes.root}
+      onKeyDown={forwardCanvasShortcut}
+      {...{ [SEGMENTATION_TREE_ATTRIBUTE]: "" }}
+    >
       <TreeToolbar
         instanceCount={document?.instances.length ?? 0}
         viewMode={state.viewMode}

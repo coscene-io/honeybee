@@ -238,6 +238,16 @@ const CELLS = Object.entries(MATRIX).flatMap(([position, row]) =>
   })),
 );
 
+/**
+ * Cells where the registry's choice and what the app does still differ, each a known quirk of
+ * #1662 the registry fixes once it owns the key (see the cell's comment).
+ */
+const SHADOW_DISAGREEMENTS = new Set<string>([
+  "body + b",
+  "body + bracketLeft",
+  "body + bracketRight",
+]);
+
 describe("keyboard focus contract", () => {
   it.each(CELLS)("$position + $key runs $commands", async ({ position, key, commands }) => {
     const contract = await shortcutContract();
@@ -248,5 +258,28 @@ describe("keyboard focus contract", () => {
     const ran = contract.press(KEYS[key]);
     await contract.settle();
     expect(ran).toEqual([...commands].sort());
+  });
+
+  it.each(CELLS)("shadow mode agrees: $position + $key", async ({ position, key }) => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const contract = await shortcutContract({ shadowLog: true });
+      contract.focus(position);
+      if (key === "b") {
+        contract.useEraser();
+      }
+      contract.press(KEYS[key]);
+      await contract.settle();
+      const logged = warn.mock.calls
+        .map((call) => call.join(" "))
+        .filter((line) => line.includes("keybindings"));
+      if (SHADOW_DISAGREEMENTS.has(`${position} + ${key}`)) {
+        expect(logged).not.toEqual([]);
+      } else {
+        expect(logged).toEqual([]);
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -17,6 +17,7 @@ import { CanvasToolsPanel } from "./CanvasToolsPanel";
 import { CanvasViewport } from "./CanvasViewport";
 import { MaskConversionDialog } from "./MaskConversionDialog";
 import { createCanvasDeriver } from "./canvasDerive";
+import { useCanvasKeybindings } from "./canvasKeybindings";
 import { useCanvasState } from "./canvasState";
 import type { SegmentationCanvasProps } from "./canvasTypes";
 import { useCanvasUi } from "./canvasUi";
@@ -74,6 +75,7 @@ export function SegmentationCanvas(props: SegmentationCanvasProps): React.JSX.El
     t,
   };
   useCanvasEffects(c);
+  useCanvasKeybindings(c);
   const actions = useCanvasActions(c);
   const menuTarget = ui.contextMenu?.target;
   return (

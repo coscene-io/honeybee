@@ -7,6 +7,8 @@
 
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
+import { reportLegacyCommand } from "@foxglove/studio-base/keybindings/shadow";
+
 import {
   cancelGesture,
   enterEditMode,
@@ -406,6 +408,73 @@ const KEY_HANDLERS: readonly KeyHandler[] = [
   escapeKey,
 ];
 
+const VIEW_COMMANDS: Readonly<Record<string, string>> = {
+  "?": "segmentation.showShortcuts",
+  "+": "segmentation.view.zoomIn",
+  "=": "segmentation.view.zoomIn",
+  "-": "segmentation.view.zoomOut",
+  "0": "segmentation.view.actualSize",
+  f: "segmentation.view.fit",
+  "Shift+f": "segmentation.view.fitSelection",
+  h: "segmentation.view.panTool",
+  o: "segmentation.view.peekOriginal",
+  "Shift+o": "segmentation.view.toggleOriginal",
+};
+
+/** The keybinding command a canvas handler ran, for the registry's shadow mode. */
+function legacyCommand(handler: KeyHandler, event: KeyEvent): string | undefined {
+  const key = event.key.toLowerCase();
+  switch (handler) {
+    case contextMenuKey:
+      return "segmentation.canvas.contextMenu";
+    case spaceKey:
+      return "segmentation.view.temporaryPan";
+    case undoKey:
+      return event.shiftKey ? "segmentation.edit.redo" : "segmentation.edit.undo";
+    case redoKey:
+      return "segmentation.edit.redo";
+    case creationToolKey:
+      return key === "q" ? "segmentation.drawing.quick" : "segmentation.drawing.polygon";
+    case brushKey:
+      return event.code === "Numpad1"
+        ? "segmentation.brush.toggle"
+        : key === "b"
+          ? "segmentation.brush.paint"
+          : key === "e"
+            ? "segmentation.brush.erase"
+            : key === "["
+              ? "segmentation.brush.smaller"
+              : "segmentation.brush.larger";
+    case viewKey:
+      if (key === "f" || key === "o") {
+        return VIEW_COMMANDS[event.shiftKey ? `Shift+${key}` : key];
+      }
+      return VIEW_COMMANDS[key];
+    case enterKey:
+      return "segmentation.edit.toggle";
+    case deleteKey:
+      return "segmentation.edit.delete";
+    case escapeKey:
+      return "segmentation.edit.cancel";
+    default:
+      return undefined;
+  }
+}
+
+/** The keybinding command an arrow key ran on the canvas, for the registry's shadow mode. */
+function arrowCommand(c: CanvasContext, event: KeyEvent): string | undefined {
+  if (c.ui.peekOriginal) {
+    return "segmentation.view.peekHoldsArrows";
+  }
+  if (c.ui.space.current) {
+    return "segmentation.view.arrowPan";
+  }
+  if (c.d.selectedEditable.length > 0) {
+    return event.shiftKey ? "segmentation.vertex.nudgeLarge" : "segmentation.vertex.nudge";
+  }
+  return event.key === "ArrowUp" ? "segmentation.brush.larger" : "segmentation.brush.smaller";
+}
+
 /** Keyboard shortcuts of the canvas, for keys pressed on it (not inside dialogs or menus). */
 export function handleKeyDown(c: CanvasContext, event: KeyEvent): void {
   if (
@@ -416,6 +485,10 @@ export function handleKeyDown(c: CanvasContext, event: KeyEvent): void {
   }
   for (const handler of KEY_HANDLERS) {
     if (handler(c, event)) {
+      const command = handler === arrowKey ? arrowCommand(c, event) : legacyCommand(handler, event);
+      if (command != undefined && event.defaultPrevented) {
+        reportLegacyCommand(event.nativeEvent, command);
+      }
       return;
     }
   }

@@ -194,6 +194,18 @@ const selectRecord = (store: CoreDataStore) => store.record;
 const selectRollingEditEnabled = (store: WorkspaceContextStore) =>
   store.playbackControls.rollingEditEnabled;
 
+/** The keybinding commands of the moment keys, for the registry's shadow mode. */
+const MOMENT_COMMANDS = {
+  Digit1: (event: KeyboardEvent) => (event.altKey ? "moments.create" : undefined),
+  ArrowUp: "moments.selectPrevious",
+  ArrowDown: "moments.selectNext",
+  Enter: "moments.seekToSelected",
+  i: "moments.setStart",
+  o: "moments.setEnd",
+  Delete: "moments.delete",
+  Backspace: "moments.delete",
+};
+
 function ActiveLoopedEventPlaybackSync({
   loopedEvent,
 }: {
@@ -717,7 +729,7 @@ export function EventsSyncAdapter(): React.JSX.Element {
   return (
     <>
       <LoopedEventPlaybackSync />
-      <KeyListener global keyDownHandlers={keyDownHandlers} />
+      <KeyListener global keyDownHandlers={keyDownHandlers} commands={MOMENT_COMMANDS} />
     </>
   );
 }

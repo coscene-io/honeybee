@@ -8,6 +8,7 @@
 import { act, fireEvent, screen, within } from "@testing-library/react";
 import { useMemo } from "react";
 
+import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import { isTimelineKeyboardEvent } from "@foxglove/studio-base/components/PlaybackControls/timelineKeyboardFocus";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
@@ -17,7 +18,7 @@ import { useBodyBrushKeys } from "../../bodyBrushKeys";
 import { SegmentationCanvas } from "../../components/SegmentationCanvas/SegmentationCanvas";
 import { SegmentationTree } from "../../components/SegmentationTree/SegmentationTree";
 import type { DecodedSegmentationFrame } from "../../runtime";
-import { render } from "../../testing/host";
+import { render, testAppConfiguration } from "../../testing/host";
 import { TEST_DECODED_FRAME } from "../../testing/nativeFrame";
 
 /**
@@ -43,6 +44,38 @@ export type KeyPress = {
 };
 
 const hasModifier = (event: KeyboardEvent) => event.ctrlKey || event.metaKey || event.altKey;
+
+// The command ids each listener reports to the registry's shadow mode, as the real ones do.
+const WORKSPACE_COMMANDS = {
+  "[": "layout.toggleLeftSidebar",
+  "]": "layout.toggleRightSidebar",
+  KeyO: (event: KeyboardEvent) =>
+    event.shiftKey ? "file.openConnection" : event.altKey ? "file.openRemote" : "file.open",
+};
+const PLAYBACK_COMMANDS = {
+  " ": "playback.togglePlay",
+  ArrowLeft: "playback.stepBackward",
+  ArrowRight: "playback.stepForward",
+  Home: "playback.seekToStart",
+  Minus: "playback.speedDown",
+  Equal: "playback.speedUp",
+};
+const MOMENT_COMMANDS = {
+  Digit1: (event: KeyboardEvent) => (event.altKey ? "moments.create" : undefined),
+  ArrowUp: "moments.selectPrevious",
+  ArrowDown: "moments.selectNext",
+  Enter: "moments.seekToSelected",
+  i: "moments.setStart",
+  o: "moments.setEnd",
+  Delete: "moments.delete",
+  Backspace: "moments.delete",
+};
+const TIMELINE_ZOOM_COMMANDS = {
+  Equal: "timeline.zoomIn",
+  Minus: "timeline.zoomOut",
+  KeyZ: "timeline.zoomFit",
+};
+const PLOT_COMMANDS = { v: "plot.zoomY", b: "plot.zoomXY" };
 
 /** Workspace, playback, moments, timeline zoom and Plot, as their global KeyListeners are today. */
 function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): React.JSX.Element {
@@ -185,11 +218,11 @@ function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): Re
   useBodyBrushKeys({ active: true });
   return (
     <>
-      <KeyListener global keyDownHandlers={workspace} />
-      <KeyListener global keyDownHandlers={playback} />
-      <KeyListener global keyDownHandlers={moments} />
-      <KeyListener global keyDownHandlers={timelineZoom} />
-      <KeyListener global keyDownHandlers={plot} />
+      <KeyListener global keyDownHandlers={workspace} commands={WORKSPACE_COMMANDS} />
+      <KeyListener global keyDownHandlers={playback} commands={PLAYBACK_COMMANDS} />
+      <KeyListener global keyDownHandlers={moments} commands={MOMENT_COMMANDS} />
+      <KeyListener global keyDownHandlers={timelineZoom} commands={TIMELINE_ZOOM_COMMANDS} />
+      <KeyListener global keyDownHandlers={plot} commands={PLOT_COMMANDS} />
     </>
   );
 }
@@ -220,9 +253,15 @@ export type ShortcutContract = {
   useEraser: () => void;
 };
 
-/** Mounts the contract's page in brush editing, the state every annotation shortcut applies to. */
-export async function shortcutContract(): Promise<ShortcutContract> {
+/**
+ * Mounts the contract's page in brush editing, the state every annotation shortcut applies to.
+ * With `shadowLog`, the registry logs where it disagrees with the listeners it shadows.
+ */
+export async function shortcutContract({
+  shadowLog = false,
+}: { shadowLog?: boolean } = {}): Promise<ShortcutContract> {
   const { store } = await setup();
+  await testAppConfiguration().set(AppSetting.KEYBINDINGS_SHADOW_LOG, shadowLog);
   Object.defineProperty(SVGElement.prototype, "getScreenCTM", {
     configurable: true,
     value: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),

@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright (C) 2022-2024 Shanghai coScene Information Technology Co., Ltd.<hi@coscene.io>
+// SPDX-License-Identifier: MPL-2.0
+
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/
+
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import { useTranslation } from "react-i18next";
+
+import { AppSetting } from "@foxglove/studio-base/AppSetting";
+import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+
+import { APP_KEYBINDINGS } from "./appKeybindings";
+import { currentPlatform, formatChord, type Chord, type ChordWords } from "./chord";
+import { attachKeybindingDispatcher } from "./dispatcher";
+import {
+  createKeybindingRegistry,
+  resolveKeybindings,
+  type KeybindingRegistry,
+  type ResolvedKeybindings,
+} from "./registry";
+import type {
+  CommandHandler,
+  CommandHandlerOptions,
+  ContextProvider,
+  KeybindingContribution,
+} from "./types";
+
+const KeybindingRegistryContext = createContext<KeybindingRegistry | undefined>(undefined);
+
+/**
+ * Owns the keybinding registry and its one document-level dispatcher for everything below it (the
+ * Workspace mounts one). Contributes the app's own commands.
+ */
+export function KeybindingsProvider({
+  children,
+  registry: provided,
+}: {
+  children?: ReactNode;
+  /** Tests pass their own registry to inspect it. */
+  registry?: KeybindingRegistry;
+}): React.JSX.Element {
+  const [owned] = useState(createKeybindingRegistry);
+  const registry = provided ?? owned;
+  const [shadowLog] = useAppConfigurationValue<boolean>(AppSetting.KEYBINDINGS_SHADOW_LOG);
+  const shadowLogRef = useRef(false);
+  shadowLogRef.current = shadowLog === true;
+
+  useEffect(() => registry.contribute("app", APP_KEYBINDINGS), [registry]);
+  useEffect(
+    () => attachKeybindingDispatcher(registry, { shadowLog: () => shadowLogRef.current }),
+    [registry],
+  );
+
+  return (
+    <KeybindingRegistryContext.Provider value={registry}>
+      {children}
+    </KeybindingRegistryContext.Provider>
+  );
+}
+
+/** The registry, or undefined outside a `KeybindingsProvider` (isolated panel tests). */
+export function useKeybindingRegistry(): KeybindingRegistry | undefined {
+  return useContext(KeybindingRegistryContext);
+}
+
+/** Keeps a feature's commands, default chords and help registered while mounted. */
+export function useKeybindingContribution(
+  id: string,
+  contribution: KeybindingContribution | undefined,
+): void {
+  const registry = useKeybindingRegistry();
+  useEffect(
+    () =>
+      registry == undefined || contribution == undefined
+        ? undefined
+        : registry.contribute(id, contribution),
+    [registry, id, contribution],
+  );
+}
+
+/**
+ * Runs these commands while mounted. Handlers may change every render; the latest one runs.
+ * Pass `undefined` for a command to leave it unhandled here.
+ */
+export function useCommandHandlers(
+  handlers: Readonly<Record<string, CommandHandler | undefined>>,
+  options?: CommandHandlerOptions,
+): void {
+  const registry = useKeybindingRegistry();
+  const latest = useRef(handlers);
+  latest.current = handlers;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const ids = Object.keys(handlers)
+    .filter((id) => handlers[id] != undefined)
+    .sort()
+    .join("\n");
+  const scoped = options?.scope != undefined;
+  const hasFallback = options?.fallback != undefined;
+  useEffect(() => {
+    if (!registry || ids === "") {
+      return undefined;
+    }
+    const scopeOptions: CommandHandlerOptions = {
+      ...(scoped && { scope: () => optionsRef.current?.scope?.() }),
+      ...(hasFallback && { fallback: () => optionsRef.current?.fallback?.() === true }),
+    };
+    const removers = ids.split("\n").map((id) =>
+      registry.registerHandler(
+        id,
+        {
+          run: (event) => latest.current[id]?.run(event),
+          up: (event) => {
+            latest.current[id]?.up?.(event);
+          },
+        },
+        scopeOptions,
+      ),
+    );
+    return () => {
+      for (const remove of removers) {
+        remove();
+      }
+    };
+  }, [registry, ids, scoped, hasFallback]);
+}
+
+/** Answers context keys under `prefix` while mounted; the latest provider answers. */
+export function useKeybindingContext(
+  prefix: string,
+  provider: ContextProvider,
+  options?: CommandHandlerOptions,
+): void {
+  const registry = useKeybindingRegistry();
+  const latest = useRef(provider);
+  latest.current = provider;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const scoped = options?.scope != undefined;
+  const hasFallback = options?.fallback != undefined;
+  useEffect(() => {
+    if (!registry) {
+      return undefined;
+    }
+    return registry.registerContext(prefix, (key, event) => latest.current(key, event), {
+      ...(scoped && { scope: () => optionsRef.current?.scope?.() }),
+      ...(hasFallback && { fallback: () => optionsRef.current?.fallback?.() === true }),
+    });
+  }, [registry, prefix, scoped, hasFallback]);
+}
+
+const EMPTY: ResolvedKeybindings = resolveKeybindings({ contributions: {}, org: [], user: [] });
+const noSubscribe = () => () => {};
+
+/** Commands and their chords after merging the layers; re-renders when they change. */
+export function useResolvedKeybindings(): ResolvedKeybindings {
+  const registry = useKeybindingRegistry();
+  const state = useSyncExternalStore(registry ? registry.store.subscribe : noSubscribe, () =>
+    registry?.store.getState(),
+  );
+  return state ? resolveKeybindings(state) : EMPTY;
+}
+
+/** The words chord labels use in the current language. */
+export function useChordWords(): ChordWords {
+  const { t } = useTranslation("keybindings");
+  return useMemo(() => ({ numpad: (digit: string) => t("numpadKey", { digit }) }), [t]);
+}
+
+/**
+ * The chips a command shows in tooltips and the help: its current chords, labelled for this
+ * platform and language. Empty when the command is unbound or unknown.
+ */
+export function useCommandShortcut(
+  command: string,
+  filter?: (chord: Chord) => boolean,
+): readonly string[] {
+  const { bindings } = useResolvedKeybindings();
+  const words = useChordWords();
+  return useMemo(
+    () =>
+      bindings
+        .filter((binding) => binding.command.id === command && (filter?.(binding.chord) ?? true))
+        .map((binding) => formatChord(binding.chord, currentPlatform, words)),
+    [bindings, command, filter, words],
+  );
+}
