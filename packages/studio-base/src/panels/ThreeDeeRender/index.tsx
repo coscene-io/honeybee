@@ -40,6 +40,8 @@ import { SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT } from "@foxglove/studio-base/co
 import { INJECTED_FEATURE_KEYS, useAppContext } from "@foxglove/studio-base/context/AppContext";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopicPublishFrequences";
+import { useKeybindingRegistry } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import type { KeybindingRegistry } from "@foxglove/studio-base/keybindings/registry";
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
 import { reportError } from "@foxglove/studio-base/reportError";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
@@ -75,6 +77,8 @@ type InitPanelArgs = {
   customSceneExtensions?: DeepPartial<SceneExtensionConfig>;
   /** Connects the image to the segmentation editor (feature flag on and a cloud record open). */
   segmentation?: SegmentationPanelBridge;
+  /** The app's keybinding registry; the panel renders in its own React root. */
+  keybindings?: KeybindingRegistry;
 };
 
 function initPanel(args: InitPanelArgs, context: BuiltinPanelExtensionContext) {
@@ -93,6 +97,7 @@ function initPanel(args: InitPanelArgs, context: BuiltinPanelExtensionContext) {
             testOptions={testOptions}
             customSceneExtensions={customSceneExtensions}
             segmentation={args.segmentation}
+            keybindings={args.keybindings}
           />
         </ForwardAnalyticsContextProvider>
       </CaptureErrorBoundary>
@@ -133,6 +138,7 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
   }, [session, panelId, interfaceMode, imageTopic]);
 
   const forwardedAnalytics = useForwardAnalytics();
+  const keybindings = useKeybindingRegistry();
   const { injectedFeatures } = useAppContext();
   const customSceneExtensions = useMemo(() => {
     if (injectedFeatures == undefined) {
@@ -156,6 +162,7 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
         testOptions: { onDownloadImage: props.onDownloadImage, debugPicking: props.debugPicking },
         customSceneExtensions,
         segmentation,
+        keybindings,
       }),
     [
       diagnostics,
@@ -168,6 +175,7 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
       props.debugPicking,
       customSceneExtensions,
       segmentation,
+      keybindings,
     ],
   );
 

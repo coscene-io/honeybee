@@ -76,7 +76,9 @@ const APP_WIDE = {
   digit1: NONE,
   home: ["playback.seekToStart"],
   equal: ["playback.speedUp"],
-  v: ["plot.zoomY"],
+  // Changed in phase 4: V and B switch a Plot's zoom mode only with focus in that Plot (the "plot"
+  // row). On #1662 every Plot took them from anywhere, B included while annotating.
+  v: NONE,
 } as const;
 
 const MATRIX: Record<FocusPosition, Row> = {
@@ -133,7 +135,7 @@ const MATRIX: Record<FocusPosition, Row> = {
   // A tree row: brush keys stay off (by design), view keys such as ? reach the canvas.
   treeRow: {
     ...APP_WIDE,
-    b: ["plot.zoomXY"],
+    b: NONE,
     e: NONE,
     numpad1: NONE,
     numpad1NumLockOff: NONE,
@@ -153,16 +155,16 @@ const MATRIX: Record<FocusPosition, Row> = {
   // Nothing focused: brush keys go to the edited canvas (#1662).
   body: {
     ...APP_WIDE,
-    // #1662 quirk, kept until the Plot panel's keys move to the registry (phase 4): its global B
-    // takes the key first, so B only switches the Plot zoom mode.
-    b: ["plot.zoomXY"],
+    // Changed in phase 4: on #1662 a Plot panel's global B took the key first, so B only switched
+    // the Plot zoom mode.
+    b: ["segmentation.brush.paint"],
     e: ["segmentation.brush.erase"],
     numpad1: ["segmentation.brush.toggle"],
     numpad1NumLockOff: ["segmentation.brush.toggle"],
-    // #1662 quirk, kept until the Workspace's keys move to the registry (phase 4): its [ / ]
-    // take the key first and toggle a sidebar.
-    bracketLeft: ["layout.toggleLeftSidebar"],
-    bracketRight: ["layout.toggleRightSidebar"],
+    // Changed in phase 4: on #1662 the Workspace's [ / ] took the key first and toggled a sidebar.
+    // While the brush paints, [ / ] size it (the sidebar commands' when says so).
+    bracketLeft: ["segmentation.brush.smaller"],
+    bracketRight: ["segmentation.brush.larger"],
     up: ["segmentation.brush.larger"],
     down: ["segmentation.brush.smaller"],
     space: ["playback.togglePlay"],
@@ -174,7 +176,7 @@ const MATRIX: Record<FocusPosition, Row> = {
   // The timeline scrubber: moments take ↑/↓ and Enter.
   timeline: {
     ...APP_WIDE,
-    b: ["plot.zoomXY"],
+    b: NONE,
     e: NONE,
     numpad1: NONE,
     numpad1NumLockOff: NONE,
@@ -191,7 +193,7 @@ const MATRIX: Record<FocusPosition, Row> = {
   // A button of the timeline toolbar: Space presses the button instead of playing.
   timelineToolbarButton: {
     ...APP_WIDE,
-    b: ["plot.zoomXY"],
+    b: NONE,
     e: NONE,
     numpad1: NONE,
     numpad1NumLockOff: NONE,
@@ -200,6 +202,24 @@ const MATRIX: Record<FocusPosition, Row> = {
     up: NONE,
     down: NONE,
     space: NONE,
+    help: NONE,
+    h: NONE,
+    f: NONE,
+    enter: NONE,
+  },
+  // A Plot panel the user clicked (new in phase 4): V / B switch its zoom mode while held.
+  plot: {
+    ...APP_WIDE,
+    b: ["plot.zoomXY"],
+    v: ["plot.zoomY"],
+    e: NONE,
+    numpad1: NONE,
+    numpad1NumLockOff: NONE,
+    bracketLeft: ["layout.toggleLeftSidebar"],
+    bracketRight: ["layout.toggleRightSidebar"],
+    up: NONE,
+    down: NONE,
+    space: ["playback.togglePlay"],
     help: NONE,
     h: NONE,
     f: NONE,
@@ -241,14 +261,11 @@ const CELLS = Object.entries(MATRIX).flatMap(([position, row]) =>
 );
 
 /**
- * Cells where the registry's choice and what the app does still differ: the three page-body quirks
- * of #1662, which the registry fixes once it owns the Workspace and Plot keys (phase 4).
+ * Cells where the registry's choice and what the app does differ. Phases 1 to 3 listed the three
+ * page-body quirks of #1662 here (B behind a Plot panel, [ and ]); nothing has run outside the
+ * registry since phase 4.
  */
-const SHADOW_DISAGREEMENTS = new Set<string>([
-  "body + b",
-  "body + bracketLeft",
-  "body + bracketRight",
-]);
+const SHADOW_DISAGREEMENTS = new Set<string>();
 
 describe("keyboard focus contract", () => {
   it.each(CELLS)("$position + $key runs $commands", async ({ position, key, commands }) => {
@@ -294,6 +311,20 @@ describe("IME composition", () => {
     contract.focus(position);
     for (const key of ["b", "e", "numpad1", "bracketLeft", "up", "space", "help"] as const) {
       expect(contract.press({ ...KEYS[key], isComposing: true })).toEqual([]);
+    }
+    await contract.settle();
+  });
+});
+
+describe("[ and ] outside brush editing", () => {
+  // Changed in phase 4: [ / ] toggle the sidebars unless the brush paints, from the canvas too
+  // (on #1662 the canvas kept them and nothing happened).
+  it("toggle the sidebars from the canvas and the page body", async () => {
+    const contract = await shortcutContract({ brush: false });
+    for (const position of ["canvas", "body"] as const) {
+      contract.focus(position);
+      expect(contract.press(KEYS.bracketLeft)).toEqual(["layout.toggleLeftSidebar"]);
+      expect(contract.press(KEYS.bracketRight)).toEqual(["layout.toggleRightSidebar"]);
     }
     await contract.settle();
   });

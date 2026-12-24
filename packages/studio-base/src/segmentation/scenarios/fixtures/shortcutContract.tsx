@@ -6,10 +6,9 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { act, fireEvent, screen, within } from "@testing-library/react";
-import { useMemo } from "react";
+import { useRef } from "react";
 
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useCommandHandlers } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import type { CommandHandler } from "@foxglove/studio-base/keybindings/types";
@@ -25,15 +24,21 @@ import { TEST_DECODED_FRAME } from "../../testing/nativeFrame";
  * Harness of the keyboard focus contract (`shortcutFocusMatrix.test.tsx`): the annotation tree and
  * canvas as the app mounts them, plus the app-wide shortcuts that compete for the same keys.
  *
- * The app-wide owners (Workspace, playback, moments, timeline zoom, Plot) need a player and a
- * layout. They are stood in for here: registry commands by handlers that record the command id,
- * pre-registry listeners by listeners that keep the owner's keys and guards and record the command
- * id they would run. Canvas commands are observed by their effect.
+ * The app-wide owners (Workspace, playback, moments, timeline zoom, a Plot panel) need a player
+ * and a layout. They are stood in for by command handlers that record the command id; where each
+ * command applies is the real keybinding table. Canvas commands are observed by their effect.
  */
 
 /** Focus positions of the contract, as the annotator reaches them. */
 export type FocusPosition =
-  "canvas" | "sizeSlider" | "treeRow" | "body" | "timeline" | "timelineToolbarButton" | "textInput";
+  | "canvas"
+  | "sizeSlider"
+  | "treeRow"
+  | "body"
+  | "timeline"
+  | "timelineToolbarButton"
+  | "textInput"
+  | "plot";
 
 export type KeyPress = {
   key: string;
@@ -44,15 +49,6 @@ export type KeyPress = {
   metaKey?: boolean;
   isComposing?: boolean;
 };
-
-// The command ids each listener reports to the registry's shadow mode, as the real ones do.
-const WORKSPACE_COMMANDS = {
-  "[": "layout.toggleLeftSidebar",
-  "]": "layout.toggleRightSidebar",
-  KeyO: (event: KeyboardEvent) =>
-    event.shiftKey ? "file.openConnection" : event.altKey ? "file.openRemote" : "file.open",
-};
-const PLOT_COMMANDS = { v: "plot.zoomY", b: "plot.zoomXY" };
 
 /** App commands the registry runs; the harness records them instead of running them. */
 const RECORDED_COMMANDS = [
@@ -72,11 +68,22 @@ const RECORDED_COMMANDS = [
   "timeline.zoomIn",
   "timeline.zoomOut",
   "timeline.zoomFit",
+  "layout.toggleLeftSidebar",
+  "layout.toggleRightSidebar",
+  "file.open",
+  "file.openConnection",
+  "file.openRemote",
 ];
 
-function recordingHandlers(record: (id: string) => void): Record<string, CommandHandler> {
+/** The Plot panel's keys, which apply only with focus in that Plot. */
+const PLOT_COMMANDS = ["plot.zoomY", "plot.zoomXY"];
+
+function recordingHandlers(
+  commands: readonly string[],
+  record: (id: string) => void,
+): Record<string, CommandHandler> {
   return Object.fromEntries(
-    RECORDED_COMMANDS.map((id) => [
+    commands.map((id) => [
       id,
       {
         run: () => {
@@ -88,50 +95,17 @@ function recordingHandlers(record: (id: string) => void): Record<string, Command
 }
 
 /**
- * The app-wide owners as they are mounted today: Workspace and Plot through global KeyListeners,
- * playback, moments and timeline zoom through the registry.
+ * The app-wide owners (Workspace, playback, moments, timeline zoom) and a Plot panel, all through
+ * the registry: their commands are recorded instead of run. Where each applies is the real
+ * keybinding table.
  */
-function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): React.JSX.Element {
-  const workspace = useMemo(
-    () => ({
-      "[": () => {
-        record("layout.toggleLeftSidebar");
-      },
-      "]": () => {
-        record("layout.toggleRightSidebar");
-      },
-      KeyO: (event: KeyboardEvent) => {
-        if (!(event.ctrlKey || event.metaKey)) {
-          return false;
-        }
-        record(
-          event.shiftKey ? "file.openConnection" : event.altKey ? "file.openRemote" : "file.open",
-        );
-        return true;
-      },
-    }),
-    [record],
-  );
-  // Playback, moments and timeline zoom run from the registry (phase 3): their commands are
-  // recorded instead of run. Where each applies is the real keybinding table.
-  useCommandHandlers(recordingHandlers(record));
-  const plot = useMemo(
-    () => ({
-      v: () => {
-        record("plot.zoomY");
-      },
-      b: () => {
-        record("plot.zoomXY");
-      },
-    }),
-    [record],
-  );
-  return (
-    <>
-      <KeyListener global keyDownHandlers={workspace} commands={WORKSPACE_COMMANDS} />
-      <KeyListener global keyDownHandlers={plot} commands={PLOT_COMMANDS} />
-    </>
-  );
+function AppShortcuts({ record }: { record: (id: string) => void }): React.JSX.Element {
+  const plot = useRef<HTMLDivElement>(ReactNull);
+  useCommandHandlers(recordingHandlers(RECORDED_COMMANDS, record));
+  useCommandHandlers(recordingHandlers(PLOT_COMMANDS, record), {
+    scope: () => plot.current ?? undefined,
+  });
+  return <div ref={plot} tabIndex={-1} aria-label="Plot" />;
 }
 
 function HelpProbe(): React.JSX.Element {
@@ -161,12 +135,14 @@ export type ShortcutContract = {
 };
 
 /**
- * Mounts the contract's page in brush editing, the state every annotation shortcut applies to.
+ * Mounts the contract's page in brush editing (unless `brush` is false), the state every
+ * annotation shortcut applies to.
  * With `shadowLog`, the registry logs where it disagrees with the listeners it shadows.
  */
 export async function shortcutContract({
   shadowLog = false,
-}: { shadowLog?: boolean } = {}): Promise<ShortcutContract> {
+  brush = true,
+}: { shadowLog?: boolean; brush?: boolean } = {}): Promise<ShortcutContract> {
   const { store } = await setup();
   await testAppConfiguration().set(AppSetting.KEYBINDINGS_SHADOW_LOG, shadowLog);
   Object.defineProperty(SVGElement.prototype, "getScreenCTM", {
@@ -195,7 +171,7 @@ export async function shortcutContract({
   };
   render(
     <>
-      <LegacyGlobalShortcuts record={record} />
+      <AppShortcuts record={record} />
       <HelpProbe />
       <div data-timeline-scrubber="" tabIndex={0} aria-label="Timeline">
         <div data-timeline-toolbar="">
@@ -208,8 +184,10 @@ export async function shortcutContract({
     </>,
   );
   act(() => {
-    store.getState().setFocus({ type: "instance", id: "instance-empty" });
-    store.getState().setEditing(true);
+    if (brush) {
+      store.getState().setFocus({ type: "instance", id: "instance-empty" });
+      store.getState().setEditing(true);
+    }
   });
   // The view tools show the zoom and the pan tool, which view shortcuts change.
   fireEvent.click(screen.getByRole("button", { name: "View tools" }));
@@ -249,6 +227,8 @@ export async function shortcutContract({
         return screen.getByRole("button", { name: "Next frame" });
       case "textInput":
         return screen.getByRole("textbox", { name: "Instance name" });
+      case "plot":
+        return screen.getByLabelText("Plot");
     }
   };
 
@@ -308,7 +288,7 @@ export async function shortcutContract({
     }
     // Restore what the next press of the same test reads.
     act(() => {
-      if (!store.getState().editing) {
+      if (brush && !store.getState().editing) {
         store.getState().setEditing(true);
       }
     });

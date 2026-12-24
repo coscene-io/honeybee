@@ -19,6 +19,53 @@ export function dispatchKeyDown(
   registry: KeybindingRegistry,
   event: KeyboardEvent,
 ): ShadowOutcome & { handler?: CommandHandler } {
+  const outcome = runCandidates(registry, event);
+  if (outcome.ran != undefined && outcome.handler?.up != undefined) {
+    holdCommand(registry, event.code, outcome.ran, outcome.handler);
+  }
+  return outcome;
+}
+
+/** Hold-to-use commands by the physical key that started them, per registry. */
+type HeldKey = { command: string; handler: CommandHandler };
+const heldKeys = new WeakMap<KeybindingRegistry, Map<string, HeldKey>>();
+
+function holdCommand(
+  registry: KeybindingRegistry,
+  code: string,
+  command: string,
+  handler: CommandHandler,
+): void {
+  const keys = heldKeys.get(registry) ?? new Map<string, HeldKey>();
+  heldKeys.set(registry, keys);
+  keys.set(code, { command, handler });
+  const { commands } = registry.held.getState();
+  if (!commands.includes(command)) {
+    registry.held.setState({ commands: [...commands, command] });
+  }
+}
+
+/** The key that started a hold-to-use command was released: end it. */
+function releaseKey(registry: KeybindingRegistry, event: KeyboardEvent): void {
+  const keys = heldKeys.get(registry);
+  const entry = keys?.get(event.code);
+  if (!keys || !entry) {
+    return;
+  }
+  keys.delete(event.code);
+  const stillHeld = [...keys.values()].some((other) => other.command === entry.command);
+  if (!stillHeld) {
+    registry.held.setState(({ commands }) => ({
+      commands: commands.filter((command) => command !== entry.command),
+    }));
+  }
+  entry.handler.up?.(event);
+}
+
+function runCandidates(
+  registry: KeybindingRegistry,
+  event: KeyboardEvent,
+): ShadowOutcome & { handler?: CommandHandler } {
   for (const binding of registry.candidates(event)) {
     const id = binding.command.id;
     const handler = registry.handlerFor(id, event);
@@ -81,8 +128,6 @@ export function attachKeybindingDispatcher(
   options: { shadowLog: () => boolean },
 ): () => void {
   const target = globalThis.window;
-  // Hold-to-use commands, by the physical key that started them.
-  const held = new Map<string, CommandHandler>();
 
   const record = (event: KeyboardEvent) => {
     if (registry.capture.current) {
@@ -98,26 +143,27 @@ export function attachKeybindingDispatcher(
     const outcome = isHandledByLegacy(event)
       ? { predicted: predictCommand(registry, event) }
       : dispatchKeyDown(registry, event);
-    if (outcome.handler?.up) {
-      held.set(event.code, outcome.handler);
-    }
     if (options.shadowLog()) {
       compareWithLegacy(event, outcome);
     }
   };
   const keyup = (event: KeyboardEvent) => {
-    const handler = held.get(event.code);
-    if (handler) {
-      held.delete(event.code);
-      handler.up?.(event);
+    releaseKey(registry, event);
+  };
+  // A key released while the window had no focus sends no keyup: end every hold.
+  const blur = () => {
+    for (const code of [...(heldKeys.get(registry)?.keys() ?? [])]) {
+      releaseKey(registry, new KeyboardEvent("keyup", { code }));
     }
   };
   target.addEventListener("keydown", record, true);
   target.addEventListener("keydown", keydown);
   target.addEventListener("keyup", keyup);
+  target.addEventListener("blur", blur);
   return () => {
     target.removeEventListener("keydown", record, true);
     target.removeEventListener("keydown", keydown);
     target.removeEventListener("keyup", keyup);
+    target.removeEventListener("blur", blur);
   };
 }

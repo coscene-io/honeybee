@@ -217,6 +217,18 @@ const APP_DEFAULTS: ResolvedKeybindings = resolveKeybindings({
 });
 const noSubscribe = () => () => {};
 
+const NOT_HELD = { commands: [] as readonly string[] };
+
+/** Whether the key of a hold-to-use command is down now. */
+export function useHeldCommand(command: string): boolean {
+  const registry = useKeybindingRegistry();
+  const { commands } = useSyncExternalStore(
+    registry ? registry.held.subscribe : noSubscribe,
+    () => registry?.held.getState() ?? NOT_HELD,
+  );
+  return commands.includes(command);
+}
+
 /** Commands and their chords after merging the layers; re-renders when they change. */
 export function useResolvedKeybindings(): ResolvedKeybindings {
   const registry = useKeybindingRegistry();

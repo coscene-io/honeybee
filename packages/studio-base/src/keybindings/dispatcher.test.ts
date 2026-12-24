@@ -128,9 +128,21 @@ describe("keybinding dispatcher", () => {
     const up = jest.fn();
     const remove = registry.registerHandler("canvas.pan", { run: () => {}, up });
     press({ key: " ", code: "Space" });
+    expect(registry.held.getState().commands).toEqual(["canvas.pan"]);
     press({ key: " ", code: "Space" }, document.body, "keyup");
     press({ key: " ", code: "Space" }, document.body, "keyup");
     expect(up).toHaveBeenCalledTimes(1);
+    expect(registry.held.getState().commands).toEqual([]);
+    remove();
+  });
+
+  it("ends every hold when the window loses focus, which sends no key release", () => {
+    const up = jest.fn();
+    const remove = registry.registerHandler("canvas.pan", { run: () => {}, up });
+    press({ key: " ", code: "Space" });
+    window.dispatchEvent(new Event("blur"));
+    expect(up).toHaveBeenCalledTimes(1);
+    expect(registry.held.getState().commands).toEqual([]);
     remove();
   });
 

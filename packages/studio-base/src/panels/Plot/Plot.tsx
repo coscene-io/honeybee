@@ -20,7 +20,6 @@ import { parseMessagePath } from "@foxglove/message-path";
 import { add as addTimes, fromSec, isTime, toSec } from "@foxglove/rostime";
 import { Immutable } from "@foxglove/studio";
 import { useDataSourceInfo } from "@foxglove/studio-base/PanelAPI";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import { fillInGlobalVariablesInPath } from "@foxglove/studio-base/components/MessagePathSyntax/useCachedGetMessagePathDataItems";
 import {
   MessagePipelineContext,
@@ -48,6 +47,7 @@ import {
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
 import { usePlaybackTimeFormat } from "@foxglove/studio-base/hooks";
 import useGlobalVariables from "@foxglove/studio-base/hooks/useGlobalVariables";
+import { useCommandHandlers } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { VerticalBars } from "@foxglove/studio-base/panels/Plot/VerticalBars";
 import { Bounds1D } from "@foxglove/studio-base/types/Bounds";
 import { SaveConfig } from "@foxglove/studio-base/types/panels";
@@ -95,7 +95,13 @@ const useStyles = makeStyles()((theme) => ({
     },
   },
 
-  canvasDiv: { width: "100%", height: "100%", overflow: "hidden", cursor: "crosshair" },
+  canvasDiv: {
+    width: "100%",
+    height: "100%",
+    overflow: "hidden",
+    cursor: "crosshair",
+    outline: "none",
+  },
 
   verticalBarWrapper: {
     width: "100%",
@@ -120,9 +126,6 @@ type ElementAtPixelArgs = {
   canvasX: number;
   canvasY: number;
 };
-
-/** The keybinding commands of the zoom-mode keys, for the registry's shadow mode. */
-const PLOT_COMMANDS = { v: "plot.zoomY", b: "plot.zoomXY" };
 
 const selectGlobalBounds = (store: TimelineInteractionStateStore) => store.globalBounds;
 const selectSetGlobalBounds = (store: TimelineInteractionStateStore) => store.setGlobalBounds;
@@ -948,29 +951,34 @@ export function Plot(props: Props): React.JSX.Element {
     return values;
   }, [activeTooltip, config.paths.length, config.showPlotValuesInLegend]);
 
-  const { keyDownHandlers, keyUphandlers } = useMemo(() => {
-    return {
-      keyDownHandlers: {
-        v: () => {
+  // Hold V to zoom only the Y axis, B to zoom both; with focus in this Plot (click it), so B does
+  // not also switch every Plot's zoom while the annotation brush is in use.
+  const rootRef = useRef<HTMLDivElement>(ReactNull);
+  useCommandHandlers(
+    {
+      "plot.zoomY": {
+        run: () => {
           coordinator?.setZoomMode("y");
         },
-        b: () => {
+        up: () => {
+          coordinator?.setZoomMode("x");
+        },
+      },
+      "plot.zoomXY": {
+        run: () => {
           coordinator?.setZoomMode("xy");
         },
-      },
-      keyUphandlers: {
-        v: () => {
-          coordinator?.setZoomMode("x");
-        },
-        b: () => {
+        up: () => {
           coordinator?.setZoomMode("x");
         },
       },
-    };
-  }, [coordinator]);
+    },
+    { scope: () => rootRef.current ?? undefined },
+  );
 
   return (
     <Stack
+      ref={rootRef}
       flex="auto"
       alignItems="center"
       justifyContent="center"
@@ -1023,6 +1031,8 @@ export function Plot(props: Props): React.JSX.Element {
             <div
               className={classes.canvasDiv}
               ref={setCanvasDiv}
+              // Clicking the plot focuses it, for its keys (V / B).
+              tabIndex={-1}
               onWheel={onWheel}
               onMouseMove={onMouseMove}
               onMouseOut={onMouseOut}
@@ -1050,12 +1060,6 @@ export function Plot(props: Props): React.JSX.Element {
         )}
         <PanelContextMenu getItems={getPanelContextMenuItems} />
       </Stack>
-      <KeyListener
-        global
-        keyDownHandlers={keyDownHandlers}
-        keyUpHandlers={keyUphandlers}
-        commands={PLOT_COMMANDS}
-      />
     </Stack>
   );
 }

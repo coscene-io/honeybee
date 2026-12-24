@@ -27,6 +27,7 @@ import {
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { BuiltinPanelExtensionContext } from "@foxglove/studio-base/components/PanelExtensionAdapter";
 import { useAnalytics } from "@foxglove/studio-base/context/AnalyticsContext";
+import type { KeybindingRegistry } from "@foxglove/studio-base/keybindings/registry";
 import {
   DEFAULT_SCENE_EXTENSION_CONFIG,
   SceneExtensionConfig,
@@ -163,6 +164,8 @@ export function ThreeDeeRender(props: {
    * over it). Only present when the feature flag is on and a cloud record is open.
    */
   segmentation?: SegmentationPanelBridge;
+  /** The app's keybinding registry, for the panel's keys (3 toggles the perspective). */
+  keybindings?: KeybindingRegistry;
 }): React.JSX.Element {
   const { context, interfaceMode, testOptions, customSceneExtensions, segmentation } = props;
   const segmentationCovers = useSegmentationOverlayCovers(segmentation);
@@ -923,15 +926,22 @@ export function ThreeDeeRender(props: {
     });
   }, [actionHandler, renderer]);
 
-  const onKeyDown = useCallback(
-    (event: React.KeyboardEvent) => {
-      if (event.key === "3" && !(event.metaKey || event.ctrlKey)) {
-        onTogglePerspective();
-        event.stopPropagation();
-        event.preventDefault();
-      }
-    },
-    [onTogglePerspective],
+  // 3 toggles the perspective, with focus in this panel.
+  const { keybindings } = props;
+  const togglePerspectiveRef = useRef(onTogglePerspective);
+  togglePerspectiveRef.current = onTogglePerspective;
+  useEffect(
+    () =>
+      keybindings?.registerHandler(
+        "threeDee.togglePerspective",
+        {
+          run: () => {
+            togglePerspectiveRef.current();
+          },
+        },
+        { scope: () => context.panelElement },
+      ),
+    [keybindings, context.panelElement],
   );
 
   const onResetCamera = useCallback(() => {
@@ -1091,7 +1101,7 @@ export function ThreeDeeRender(props: {
 
   return (
     <ThemeProvider isDark={colorScheme === "dark"}>
-      <div style={PANEL_STYLE} onKeyDown={onKeyDown}>
+      <div style={PANEL_STYLE}>
         <canvas
           ref={setCanvas}
           style={{

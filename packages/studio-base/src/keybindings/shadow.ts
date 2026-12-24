@@ -36,13 +36,6 @@ export function reportLegacyCommand(event: Event, command: string): void {
   reports.set(event, [...(reports.get(event) ?? []), command]);
 }
 
-/** Copies what a forwarded (synthetic) key press reported onto the press it was made from. */
-export function forwardLegacyReports(from: Event, to: Event): void {
-  for (const command of reports.get(from) ?? []) {
-    reportLegacyCommand(to, command);
-  }
-}
-
 export type ShadowOutcome = {
   /** What the registry ran itself. */
   ran?: string;

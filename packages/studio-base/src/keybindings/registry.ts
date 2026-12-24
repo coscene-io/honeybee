@@ -194,6 +194,8 @@ export type KeybindingRegistry = {
    * one that serves presses outside every scope. False when nothing on the page runs it.
    */
   execute: (command: string) => boolean;
+  /** Hold-to-use commands whose key is down now (e.g. the panel quick actions while ` is held). */
+  readonly held: StoreApi<{ commands: readonly string[] }>;
   /** While set, every key press goes here instead of to commands (shortcut recording). */
   capture: { current?: (event: KeyboardEvent) => void };
 };
@@ -229,6 +231,7 @@ export function createKeybindingRegistry(): KeybindingRegistry {
     org: [],
     user: [],
   }));
+  const held = createStore<{ commands: readonly string[] }>(() => ({ commands: [] }));
   const handlers = new Map<string, RegisteredHandler[]>();
   const providers: ({ prefix: string; provider: ContextProvider } & CommandHandlerOptions)[] = [];
   const capture: KeybindingRegistry["capture"] = {};
@@ -255,6 +258,7 @@ export function createKeybindingRegistry(): KeybindingRegistry {
 
   return {
     store,
+    held,
     capture,
     contribute: (id, contribution) => {
       store.setState((state) => ({

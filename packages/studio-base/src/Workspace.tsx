@@ -34,7 +34,6 @@ import { MomentSubtitleOverlay } from "@foxglove/studio-base/components/Events/M
 import ExtensionsSettings, {
   ExtensionsSettingsMore,
 } from "@foxglove/studio-base/components/ExtensionsSettings";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   useMessagePipeline,
@@ -86,7 +85,10 @@ import { useDefaultWebLaunchPreference } from "@foxglove/studio-base/hooks/useDe
 import useElectronFilesToOpen from "@foxglove/studio-base/hooks/useElectronFilesToOpen";
 import { useHandleFiles } from "@foxglove/studio-base/hooks/useHandleFiles";
 import { Language } from "@foxglove/studio-base/i18n";
-import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import {
+  KeybindingsProvider,
+  useCommandHandlers,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import {
   scheduleLegacyMessageCacheDatabaseDeletion,
   scheduleMessageCacheMaintenance,
@@ -175,13 +177,6 @@ const selectUserLoginStatus = (store: UserStore) => store.loginStatus;
 const selectEnableList = (store: CoreDataStore) => store.getEnableList();
 const selectDataSource = (state: CoreDataStore) => state.dataSource;
 const selectPaid = (store: SubscriptionEntitlementStore) => store.paid;
-
-const WORKSPACE_COMMANDS = {
-  "[": "layout.toggleLeftSidebar",
-  "]": "layout.toggleRightSidebar",
-  KeyO: (event: KeyboardEvent) =>
-    event.shiftKey ? "file.openConnection" : event.altKey ? "file.openRemote" : "file.open",
-};
 
 function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
   useCloseLayoutDrawerOnSessionChange();
@@ -400,9 +395,6 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
     return filteredItems;
   }, [t, dataSource, enableDebugMode, showDiagnostics, PerformanceSidebarComponent]);
 
-  const keyboardEventHasModifier = (event: KeyboardEvent) =>
-    navigator.userAgent.includes("Mac") ? event.metaKey : event.ctrlKey;
-
   function ExtensionsSidebar() {
     const { t } = useTranslation("workspace");
 
@@ -417,38 +409,35 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
     );
   }
 
-  const keyDownHandlers = useMemo(() => {
-    return {
-      "[": () => {
+  // [ / ] toggle the sidebars (unless the brush is painting, see the keybinding table);
+  // Mod+O opens a local file, Mod+Shift+O connections, Mod+Alt+O the Remote File source.
+  useCommandHandlers({
+    "layout.toggleLeftSidebar": {
+      run: () => {
         sidebarActions.left.setOpen((oldValue) => !oldValue);
       },
-      "]": () => {
+    },
+    "layout.toggleRightSidebar": {
+      run: () => {
         sidebarActions.right.setOpen((oldValue) => !oldValue);
       },
-      // Mod+O opens a local file, Mod+Shift+O opens connections, Mod+Alt+O jumps to Remote File.
-      KeyO: (ev: KeyboardEvent) => {
-        if (!keyboardEventHasModifier(ev)) {
-          return false;
-        }
-        if (ev.shiftKey) {
-          dialogActions.dataSource.open("connection");
-          return true;
-        }
-        if (ev.altKey) {
-          dialogActions.dataSource.open("connection", remoteFileDataSource);
-          return true;
-        }
+    },
+    "file.open": {
+      run: () => {
         void dialogActions.openFile.open().catch(console.error);
-        return true;
       },
-    };
-  }, [
-    dialogActions.dataSource,
-    dialogActions.openFile,
-    remoteFileDataSource,
-    sidebarActions.left,
-    sidebarActions.right,
-  ]);
+    },
+    "file.openConnection": {
+      run: () => {
+        dialogActions.dataSource.open("connection");
+      },
+    },
+    "file.openRemote": {
+      run: () => {
+        dialogActions.dataSource.open("connection", remoteFileDataSource);
+      },
+    },
+  });
 
   const play = useMessagePipeline(selectPlay);
   const playUntil = useMessagePipeline(selectPlayUntil);
@@ -498,7 +487,6 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
       <SyncAdapters />
       <KeyboardShortcutsDialog />
       <DeepLinksSyncAdapter deepLinks={props.deepLinks} />
-      <KeyListener global keyDownHandlers={keyDownHandlers} commands={WORKSPACE_COMMANDS} />
       <div className={classes.container} ref={containerRef} tabIndex={0}>
         {appBar}
         <Sidebars

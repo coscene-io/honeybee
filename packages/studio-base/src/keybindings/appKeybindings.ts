@@ -26,6 +26,13 @@ export const APP_WHEN = "!editableFocus && !rangeWidget && !inputOwner";
 export const APP_SURFACE_WHEN =
   "!editableFocus && !rangeWidget && (!inputOwner || inputOwner.surface)";
 
+/**
+ * [ and ] size the annotation brush while it paints (on the canvas, or with nothing focused);
+ * otherwise, including from the canvas surface, they toggle the sidebars. The brush commands win
+ * by band anyway; the condition says it, so the settings page shows no conflict to resolve.
+ */
+const SIDEBAR_WHEN = `${APP_SURFACE_WHEN} && !(segmentation.brush && (segmentation.canvas || focus.body))`;
+
 const title = (key: string) => ({ ns: "keybindings", key });
 
 type CommandSpec = Omit<CommandDefinition, "title" | "category"> & { chords: readonly Chord[] };
@@ -158,13 +165,13 @@ const GROUPS = [
   group("layout", {
     toggleLeftSidebar: {
       id: "layout.toggleLeftSidebar",
-      when: APP_WHEN,
+      when: SIDEBAR_WHEN,
       priority: global,
       chords: [{ key: "[" }],
     },
     toggleRightSidebar: {
       id: "layout.toggleRightSidebar",
-      when: APP_WHEN,
+      when: SIDEBAR_WHEN,
       priority: global,
       chords: [{ key: "]" }],
     },
@@ -291,18 +298,9 @@ const APP_HELP: HelpSection[] = [
   },
 ];
 
-/** Categories whose keys are still run by their pre-registry KeyListener. */
-const LEGACY_CATEGORIES = new Set(["layout", "panels"]);
-
-/**
- * The app's own commands; the Workspace contributes this table. Keys of `LEGACY_CATEGORIES` stay
- * with their pre-registry listeners (`legacy`) until their owners move their handlers here.
- */
+/** The app's own commands; the Workspace contributes this table. */
 export const APP_KEYBINDINGS: KeybindingContribution = {
-  commands: GROUPS.flatMap((entry) => entry.commands).map((command) => ({
-    ...command,
-    ...(LEGACY_CATEGORIES.has(command.category) && { legacy: true }),
-  })),
+  commands: GROUPS.flatMap((entry) => entry.commands),
   bindings: GROUPS.flatMap((entry) => entry.bindings),
   help: APP_HELP,
 };
