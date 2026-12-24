@@ -8,6 +8,7 @@
 import type { Dispatch, SetStateAction } from "react";
 
 import { useStableActions } from "@foxglove/studio-base/hooks/useStableCallback";
+import { isImeComposition } from "@foxglove/studio-base/keybindings/chord";
 
 import type { TreeMenuActions } from "./TreeContextMenu";
 import type { TreeToolbarActions } from "./TreeToolbar";
@@ -144,6 +145,7 @@ export function useRowActions(deps: Deps): TreeRowActions {
       const { state } = env;
       if (
         event.key !== "Enter" ||
+        isImeComposition(event.nativeEvent) ||
         event.defaultPrevented ||
         env.hardLocked ||
         !ownsRowEvent(event.target, event.currentTarget)

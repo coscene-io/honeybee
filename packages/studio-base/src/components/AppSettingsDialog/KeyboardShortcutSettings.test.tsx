@@ -52,7 +52,7 @@ describe("<KeyboardShortcutSettings />", () => {
   }
   const row = (command: string) =>
     document.querySelector<HTMLElement>(`[data-command="${command}"]`)!;
-  const stored = () => JSON.parse(String(config.get(AppSetting.KEYBINDINGS_USER) ?? "[]"));
+  const stored = () => JSON.parse(String(config.get(AppSetting.KEYBINDINGS_USER))).overrides;
   const record = (command: string, init: KeyboardEventInit) => {
     fireEvent.click(within(row(command)).getByRole("button", { name: /^Add key/ }));
     expect(within(row(command)).getByRole("status").textContent).toMatch(/Press the new key/);
@@ -161,4 +161,35 @@ describe("<KeyboardShortcutSettings />", () => {
     renderSettings();
     expect(screen.getByText(/2 saved shortcut changes could not be read/)).toBeTruthy();
   });
+
+  it("cancels capture when the user goes back to searching", () => {
+    renderSettings();
+    record("segmentation.brush.toggle", { key: "Escape", code: "Escape", isComposing: true });
+    expect(registry.capture.current).toBeDefined();
+    fireEvent.focus(screen.getByRole("textbox", { name: "Search by name or key" }));
+    expect(registry.capture.current).toBeUndefined();
+    expect(config.get(AppSetting.KEYBINDINGS_USER)).toBeUndefined();
+  });
+
+  it("checks the actual layout and numpad aliases for conflicts", () => {
+    renderSettings();
+    record("segmentation.brush.paint", { key: "у", code: "KeyE" });
+    expect(screen.getByRole("alert").textContent).toMatch(/already used by “Eraser”/);
+    record("segmentation.view.fit", { key: "0", code: "Numpad0" });
+    expect(screen.getByRole("alert").textContent).toMatch(/already used by “Actual size/);
+    expect(config.get(AppSetting.KEYBINDINGS_USER)).toBeUndefined();
+  });
+
+  it.each(["{", '{"version":99,"overrides":[]}'])(
+    "allows explicit reset of unreadable data %s",
+    async (value) => {
+      await config.set(AppSetting.KEYBINDINGS_USER, value);
+      renderSettings();
+      expect(screen.getByRole("alert")).toBeTruthy();
+      expect(config.get(AppSetting.KEYBINDINGS_USER)).toBe(value);
+      fireEvent.click(screen.getByRole("button", { name: "Restore all defaults" }));
+      expect(config.get(AppSetting.KEYBINDINGS_USER)).toBeUndefined();
+      expect(screen.queryByRole("alert")).toBeNull();
+    },
+  );
 });

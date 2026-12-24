@@ -11,7 +11,10 @@ import { memo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
-import { useCommandShortcut } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import {
+  useCommandShortcut,
+  useCommandShortcuts,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
 
 import { BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN } from "./canvasMath";
 import type { Brush } from "./canvasTypes";
@@ -126,6 +129,11 @@ function BrushControls({
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const toggle = useCommandShortcut("segmentation.brush.toggle").join(" / ");
+  const sizes = useCommandShortcuts([
+    "segmentation.brush.smaller",
+    "segmentation.brush.larger",
+  ]).join(" / ");
   return (
     <>
       {(
@@ -134,7 +142,11 @@ function BrushControls({
           ["erase", t("eraser"), "segmentation.brush.erase"],
         ] as const
       ).map(([mode, label, command]) => (
-        <Tooltip key={mode} describeChild title={t("brushModeHint", { mode: label })}>
+        <Tooltip
+          key={mode}
+          describeChild
+          title={toggle ? t("brushModeHint", { mode: label, keys: toggle }) : label}
+        >
           <Button
             size="small"
             aria-pressed={brush.mode === mode}
@@ -148,7 +160,7 @@ function BrushControls({
           </Button>
         </Tooltip>
       ))}
-      <Tooltip describeChild title={t("brushSizeHint")}>
+      <Tooltip describeChild title={sizes ? t("brushSizeHint", { keys: sizes }) : t("brushSize")}>
         <label className={classes.toolLabel}>
           {t("size")}
           <input

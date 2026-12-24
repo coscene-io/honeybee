@@ -10,10 +10,10 @@ import type { KeybindingOverride } from "./types";
 
 /**
  * The user's keybinding layer, stored in the `keybindings.user` app setting (this browser's local
- * settings, like the language; never the layout, which is shared). A JSON array with one entry per
+ * settings, like the language; never the layout, which is shared). A versioned JSON object with one entry per
  * changed command, replacing all its chords:
  *
- *   [{ "command": "segmentation.brush.toggle", "chords": [{ "code": "Numpad1" }] }]
+ *   { "version": 1, "overrides": [{ "command": "segmentation.brush.toggle", "chords": [] }] }
  *
  * `"chords": []` turns the shortcut off. Commands that are unknown now are kept, for a feature
  * that loads later.
@@ -22,10 +22,14 @@ export type ParsedUserKeybindings = {
   overrides: readonly KeybindingOverride[];
   /** Entries dropped because they could not be read; the settings page says so. */
   ignored: number;
+  /** A newer schema stays intact until an explicit reset. */
+  unsupportedVersion?: boolean;
 };
 
+const VERSION = 1;
+
 /** The desktop app's menu owns Mod+, (settings); the page never binds it. */
-const RESERVED = new Set([chordId({ key: ",", mod: true })]);
+const RESERVED = new Set([chordId({ key: ",", mod: true }), chordId({ code: "Comma", mod: true })]);
 
 export function isReservedChord(chord: Chord): boolean {
   return RESERVED.has(chordId(chord));
@@ -42,6 +46,14 @@ export function parseUserKeybindings(value: unknown): ParsedUserKeybindings {
   } catch {
     return { overrides: [], ignored: 1 };
   }
+  // The initial unversioned array is upgraded on the next edit. Keep command IDs stable
+  // across label changes and migrate renamed IDs here before resolving contributions.
+  if (typeof parsed === "object" && parsed != undefined && "version" in parsed) {
+    if (parsed.version !== VERSION) {
+      return { overrides: [], ignored: 0, unsupportedVersion: true };
+    }
+    parsed = "overrides" in parsed ? parsed.overrides : undefined;
+  }
   if (!Array.isArray(parsed)) {
     return { overrides: [], ignored: 1 };
   }
@@ -51,7 +63,7 @@ export function parseUserKeybindings(value: unknown): ParsedUserKeybindings {
     const { command, chords } = (entry ?? {}) as { command?: unknown; chords?: unknown };
     if (
       typeof command !== "string" ||
-      command === "" ||
+      command.trim() === "" ||
       !Array.isArray(chords) ||
       !chords.every(isChord) ||
       chords.some(isReservedChord)
@@ -59,7 +71,7 @@ export function parseUserKeybindings(value: unknown): ParsedUserKeybindings {
       ignored++;
       continue;
     }
-    byCommand.set(command, { command, chords });
+    byCommand.set(command, { command, chords: uniqueChords(chords) });
   }
   return { overrides: [...byCommand.values()], ignored };
 }
@@ -68,7 +80,19 @@ export function parseUserKeybindings(value: unknown): ParsedUserKeybindings {
 export function serializeUserKeybindings(
   overrides: readonly KeybindingOverride[],
 ): string | undefined {
-  return overrides.length === 0 ? undefined : JSON.stringify(overrides);
+  return overrides.length === 0 ? undefined : JSON.stringify({ version: VERSION, overrides });
+}
+
+function uniqueChords(chords: readonly Chord[]): Chord[] {
+  const seen = new Set<string>();
+  return chords.filter((chord) => {
+    const id = chordId(chord);
+    if (seen.has(id)) {
+      return false;
+    }
+    seen.add(id);
+    return true;
+  });
 }
 
 function sameChords(a: readonly Chord[], b: readonly Chord[]): boolean {
@@ -90,8 +114,6 @@ export function withCommandChords(
   if (chords == undefined || sameChords(chords, defaults)) {
     return rest;
   }
-  const unique = chords.filter(
-    (chord, index) => chords.findIndex((other) => chordId(other) === chordId(chord)) === index,
-  );
+  const unique = uniqueChords(chords);
   return [...rest, { command, chords: unique }];
 }

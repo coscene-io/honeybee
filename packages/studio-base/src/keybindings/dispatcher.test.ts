@@ -136,6 +136,22 @@ describe("keybinding dispatcher", () => {
     remove();
   });
 
+  it("ends a remapped Command hold when only Meta sends a keyup", () => {
+    const up = jest.fn();
+    const remove = registry.registerHandler("canvas.pan", { run: () => {}, up });
+    const removeAlias = registry.contribute("command-key", {
+      commands: [],
+      bindings: [{ command: "canvas.pan", chord: { key: "g", mod: true } }],
+    });
+    press({ key: "g", code: "KeyG", metaKey: true });
+    press({ key: "Meta", code: "MetaLeft" }, document.body, "keyup");
+    press({ key: "g", code: "KeyG" }, document.body, "keyup");
+    expect(up).toHaveBeenCalledTimes(1);
+    expect(registry.held.getState().commands).toEqual([]);
+    removeAlias();
+    remove();
+  });
+
   it("ends every hold when the window loses focus, which sends no key release", () => {
     const up = jest.fn();
     const remove = registry.registerHandler("canvas.pan", { run: () => {}, up });
@@ -186,6 +202,33 @@ describe("keybinding dispatcher", () => {
     expect(recorded).toEqual(["["]);
     expect(brush).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(true);
+    remove();
+  });
+
+  it("keeps an action held until its last key is released, even inside a stopping control", () => {
+    const up = jest.fn();
+    const run = jest.fn();
+    const remove = registry.registerHandler("canvas.pan", { run, up });
+    const removeAlias = registry.contribute("extra-key", {
+      commands: [],
+      bindings: [{ command: "canvas.pan", chord: { key: "g" } }],
+    });
+    const control = document.createElement("input");
+    document.body.appendChild(control);
+    control.addEventListener("keyup", (event) => {
+      event.stopPropagation();
+    });
+    press({ key: " ", code: "Space" });
+    press({ key: "g", code: "KeyG" });
+    press({ key: "G", code: "KeyG", shiftKey: true, repeat: true }, control);
+    expect(run).toHaveBeenCalledTimes(2);
+    press({ key: " ", code: "Space" }, control, "keyup");
+    expect(up).not.toHaveBeenCalled();
+    press({ key: "G", code: "KeyG", shiftKey: true }, control, "keyup");
+    expect(up).toHaveBeenCalledTimes(1);
+    expect(registry.held.getState().commands).toEqual([]);
+    control.remove();
+    removeAlias();
     remove();
   });
 });

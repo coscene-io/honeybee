@@ -36,8 +36,10 @@ import {
 import {
   chordFromEvent,
   chordId,
+  chordMatches,
   currentPlatform,
   formatChord,
+  isImeComposition,
   type Chord,
 } from "@foxglove/studio-base/keybindings/chord";
 import {
@@ -72,7 +74,8 @@ const useStyles = makeStyles()((theme) => ({
     borderBottom: `1px solid ${theme.palette.divider}`,
     display: "grid",
     gap: theme.spacing(1, 2),
-    gridTemplateColumns: "minmax(0, 1fr) auto",
+    gridTemplateColumns: "minmax(0, 1fr) fit-content(65%)",
+    [theme.breakpoints.down("sm")]: { gridTemplateColumns: "minmax(0, 1fr)" },
     paddingBlock: theme.spacing(0.75),
   },
   title: {
@@ -82,6 +85,7 @@ const useStyles = makeStyles()((theme) => ({
     gap: theme.spacing(1),
   },
   keys: {
+    minWidth: 0,
     alignItems: "center",
     display: "flex",
     flexWrap: "wrap",
@@ -89,6 +93,7 @@ const useStyles = makeStyles()((theme) => ({
     justifyContent: "flex-end",
   },
   key: {
+    maxWidth: "100%",
     fontFamily: theme.typography.fontMonospace,
     fontSize: theme.typography.pxToRem(12),
   },
@@ -105,14 +110,14 @@ const useStyles = makeStyles()((theme) => ({
 /** Categories in the order the page lists them; any other category follows. */
 const CATEGORY_ORDER = ["segmentation", "playback", "moments", "timeline", "layout", "panels"];
 
-const CATEGORY_TITLE_KEYS: Record<string, string> = {
+const CATEGORY_TITLE_KEYS = {
   segmentation: "categorySegmentation",
   playback: "categoryPlayback",
   moments: "categoryMoments",
   timeline: "categoryTimeline",
   layout: "categoryLayout",
   panels: "categoryPanels",
-};
+} as const;
 
 const noSubscribe = () => () => {};
 
@@ -140,7 +145,10 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
   const state = useRegistryState(registry);
   const resolved = useResolvedKeybindings();
   const [stored, setStored] = useAppConfigurationValue<string>(AppSetting.KEYBINDINGS_USER);
-  const { overrides, ignored } = useMemo(() => parseUserKeybindings(stored), [stored]);
+  const { overrides, ignored, unsupportedVersion } = useMemo(
+    () => parseUserKeybindings(stored),
+    [stored],
+  );
   const [query, setQuery] = useState("");
   const [recording, setRecording] = useState<string>();
   const [notice, setNotice] = useState<Notice>();
@@ -160,17 +168,22 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
     void setStored(serializeUserKeybindings(next));
   };
   const setChords = (command: string, chords: readonly Chord[] | undefined) => {
+    setNotice(undefined);
+    setRecording(undefined);
     save(withCommandChords(overrides, command, chords, defaultChords(command)));
   };
 
   // While a row records, the next key press is its new key (the registry runs no command for it).
   useEffect(() => {
-    if (!registry || recording == undefined) {
+    if (!registry || recording == undefined || unsupportedVersion === true) {
       return undefined;
     }
     const command = resolved.commands.get(recording);
+    if (!command) {
+      return undefined;
+    }
     const capture = (event: KeyboardEvent) => {
-      if (event.repeat || command == undefined) {
+      if (event.repeat || isImeComposition(event)) {
         return;
       }
       if (
@@ -193,7 +206,7 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
         return;
       }
       const current = chordsOf(command.id);
-      if (current.some((other) => chordId(other) === chordId(chord))) {
+      if (current.some((other) => chordMatches(other, event))) {
         setNotice(undefined);
         return;
       }
@@ -207,7 +220,7 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
       const binding = proposed?.bindings.find(
         (other) => other.command.id === command.id && chordId(other.chord) === chordId(chord),
       );
-      const conflicts = proposed && binding ? conflictsOf(proposed.bindings, binding) : [];
+      const conflicts = proposed && binding ? conflictsOf(proposed.bindings, binding, event) : [];
       const blocking = conflicts.find((conflict) => conflict.kind === "blocking");
       if (blocking) {
         setNotice({
@@ -267,6 +280,11 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
       }))
       .filter((group) => group.commands.length > 0);
   }, [resolved, search, titleOf, words]);
+  const categoryTitle = (category: string) => {
+    return Object.hasOwn(CATEGORY_TITLE_KEYS, category)
+      ? t(CATEGORY_TITLE_KEYS[category as keyof typeof CATEGORY_TITLE_KEYS])
+      : category;
+  };
   const editableShown = [...resolved.commands.values()].some((c) => c.userEditable === true);
 
   return (
@@ -280,6 +298,9 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
           fullWidth
           value={query}
           placeholder={t("searchShortcuts")}
+          onFocus={() => {
+            setRecording(undefined);
+          }}
           onChange={(event) => {
             setQuery(event.target.value);
           }}
@@ -297,9 +318,10 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
         <Button
           size="small"
           color="inherit"
-          disabled={overrides.length === 0}
+          disabled={overrides.length === 0 && ignored === 0 && unsupportedVersion !== true}
           onClick={() => {
             setNotice(undefined);
+            setRecording(undefined);
             save([]);
           }}
           className={classes.resetAll}
@@ -307,6 +329,7 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
           {t("resetAll")}
         </Button>
       </Stack>
+      {unsupportedVersion === true && <Alert severity="warning">{t("unsupportedVersion")}</Alert>}
       {ignored > 0 && <Alert severity="warning">{t("ignoredEntries", { count: ignored })}</Alert>}
       {notice && (
         <Alert
@@ -325,11 +348,9 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
         </Typography>
       )}
       {groups.map(({ category, commands }) => (
-        <section key={category} aria-label={category}>
+        <section key={category} aria-label={categoryTitle(category)}>
           <Typography variant="caption" component="h3" className={classes.categoryTitle}>
-            {CATEGORY_TITLE_KEYS[category] != undefined
-              ? t(CATEGORY_TITLE_KEYS[category] as "categorySegmentation")
-              : category}
+            {categoryTitle(category)}
           </Typography>
           {commands.every((command) => command.userEditable !== true) && (
             <Typography variant="caption" component="p" color="text.secondary">
@@ -337,9 +358,9 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
             </Typography>
           )}
           {commands.map((command) => {
-            const editable = command.userEditable === true;
+            const editable = command.userEditable === true && unsupportedVersion !== true;
             const chords = chordsOf(command.id);
-            const modified = overrides.some((entry) => entry.command === command.id);
+            const modified = editable && overrides.some((entry) => entry.command === command.id);
             const name = titleOf(command.title);
             const conflict = resolved.bindings
               .filter((binding) => binding.command.id === command.id)
@@ -394,6 +415,9 @@ export function KeyboardShortcutSettings(): React.JSX.Element {
                           size="small"
                           aria-label={`${t("addKey")}: ${name}`}
                           aria-pressed={recording === command.id}
+                          onBlur={() => {
+                            setRecording(undefined);
+                          }}
                           onClick={() => {
                             setNotice(undefined);
                             setRecording((current) =>

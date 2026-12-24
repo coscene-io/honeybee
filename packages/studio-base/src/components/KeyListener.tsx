@@ -17,6 +17,7 @@
 import { ReactElement, useCallback, useEffect, useRef } from "react";
 
 import { isImeComposition } from "@foxglove/studio-base/keybindings/chord";
+import { isEditable } from "@foxglove/studio-base/keybindings/contextKeys";
 import { markHandledByLegacy } from "@foxglove/studio-base/keybindings/shadow";
 
 import { isInputOwnedTarget } from "./inputOwnership";
@@ -69,11 +70,7 @@ export default function KeyListener(props: Props): ReactElement {
         // A region marked with data-owns-input (see inputOwnership.ts) owns its keys.
         return;
       }
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLElement && target.isContentEditable)
-      ) {
+      if (target instanceof Element && isEditable(target)) {
         // The user is typing in an editable field; ignore the event.
         return;
       }

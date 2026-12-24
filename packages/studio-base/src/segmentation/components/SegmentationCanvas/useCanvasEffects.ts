@@ -9,27 +9,19 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 
 import { useStableCallback } from "@foxglove/studio-base/hooks/useStableCallback";
 
-import {
-  cancelGesture,
-  commitPolygonPreview,
-  resetTemporaryInput,
-  sizeBrushForSource,
-} from "./canvasActions";
+import { commitPolygonPreview, resetTemporaryInput, sizeBrushForSource } from "./canvasActions";
 import { removeLastDraftPoint } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
 
 /** Callbacks with a stable identity, for effects that must not re-run when state changes. */
 function useGestureCallbacks(c: CanvasContext) {
-  const cancel = useStableCallback(() => {
-    cancelGesture(c.ui);
-  });
   const reset = useStableCallback(() => {
     resetTemporaryInput(c.ui);
   });
   const commit = useStableCallback(() => {
     commitPolygonPreview(c.store, c.ui);
   });
-  return { cancel, reset, commit };
+  return { reset, commit };
 }
 
 /** Image size, the mask layer's opacity and the screen scale of the image. */
@@ -222,41 +214,21 @@ function useViewResetEffect(
   ]);
 }
 
-/** Window-level key release, blur and tab hide end held-key modes. */
-function useTemporaryInputListeners(
-  c: CanvasContext,
-  callbacks: ReturnType<typeof useGestureCallbacks>,
-): void {
-  const { ui } = c;
-  const { cancel, reset } = callbacks;
-  const { space, setSpaceHeld, setPeekOriginal, drag } = ui;
+/** The dispatcher handles key releases. Blur and tab hide also cancel pointer gestures. */
+function useTemporaryInputListeners(reset: () => void): void {
   useEffect(() => {
     const visibility = () => {
       if (globalThis.document.hidden) {
         reset();
       }
     };
-    const keyup = (event: KeyboardEvent) => {
-      if (event.key === " ") {
-        space.current = false;
-        setSpaceHeld(false);
-        if (drag.current?.type === "pan" && drag.current.temporarySpace) {
-          cancel();
-        }
-      }
-      if (event.key.toLowerCase() === "o") {
-        setPeekOriginal(false);
-      }
-    };
-    window.addEventListener("keyup", keyup);
     window.addEventListener("blur", reset);
     globalThis.document.addEventListener("visibilitychange", visibility);
     return () => {
-      window.removeEventListener("keyup", keyup);
       window.removeEventListener("blur", reset);
       globalThis.document.removeEventListener("visibilitychange", visibility);
     };
-  }, [cancel, reset, space, setSpaceHeld, setPeekOriginal, drag]);
+  }, [reset]);
 }
 
 /** Wheel over the overlay zooms the Image panel's camera underneath. */
@@ -310,6 +282,6 @@ export function useCanvasEffects(c: CanvasContext): void {
   useBrushSizing(c);
   useScopeEffects(c, callbacks.reset);
   useViewResetEffect(c, callbacks);
-  useTemporaryInputListeners(c, callbacks);
+  useTemporaryInputListeners(callbacks.reset);
   useWheelForwarding(c);
 }

@@ -62,7 +62,7 @@ const useStyles = makeStyles()((theme) => ({
   columns: {
     display: "grid",
     gap: theme.spacing(3),
-    gridTemplateColumns: "1fr 1fr",
+    gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
     [theme.breakpoints.down("sm")]: {
       gridTemplateColumns: "1fr",
     },
@@ -85,7 +85,10 @@ function useShortcutColumns(): readonly ShortcutColumn[] {
         bindings
           .filter((binding) => binding.command.id === command)
           .filter((binding) => row.chords?.(binding.chord) ?? true)
-          .map((binding) => formatChord(binding.chord, currentPlatform(), words)),
+          .map((binding) => {
+            const key = formatChord(binding.chord, currentPlatform(), words);
+            return row.gestureSuffix ? `${key} + ${label(row.gestureSuffix)}` : key;
+          }),
       ),
       ...(row.gestures?.(t, currentPlatform()) ?? []),
     ];

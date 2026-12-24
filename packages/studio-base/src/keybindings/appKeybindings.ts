@@ -18,13 +18,13 @@ import {
  * Not typing, not on a slider or scroll bar (which keep their keys), and not inside a region that
  * owns its keys (the annotation canvas).
  */
-export const APP_WHEN = "!editableFocus && !rangeWidget && !inputOwner";
+const APP_FOCUS = "!editableFocus && !rangeWidget && !dialog && !menu";
+export const APP_WHEN = `${APP_FOCUS} && !inputOwner`;
 /**
  * As `APP_WHEN`, but a region's own surface still passes the key on when no command of the
  * region claimed it: ←/→ step frames and Alt+1 marks a moment from the annotation canvas.
  */
-export const APP_SURFACE_WHEN =
-  "!editableFocus && !rangeWidget && (!inputOwner || inputOwner.surface)";
+export const APP_SURFACE_WHEN = `${APP_FOCUS} && (!inputOwner || (inputOwner.surface && !defaultPrevented))`;
 
 /**
  * [ and ] size the annotation brush while it paints (on the canvas, or with nothing focused);
@@ -63,6 +63,7 @@ const GROUPS = [
   group("playback", {
     playPause: {
       id: "playback.togglePlay",
+      repeat: false,
       when: `${APP_WHEN} && !toolbarButton`,
       priority: global,
       chords: [{ key: " " }],
@@ -89,7 +90,7 @@ const GROUPS = [
       id: "playback.speedDown",
       when: APP_WHEN,
       priority: global,
-      chords: [{ code: "Minus" }],
+      chords: [{ code: "Minus" }, { code: "Minus", shift: true }],
     },
     speedUp: {
       id: "playback.speedUp",
@@ -101,6 +102,7 @@ const GROUPS = [
   group("moments", {
     createMoment: {
       id: "moments.create",
+      repeat: false,
       when: APP_SURFACE_WHEN,
       priority: global,
       chords: [{ code: "Digit1", alt: true }],
@@ -125,18 +127,21 @@ const GROUPS = [
     },
     setMomentStart: {
       id: "moments.setStart",
+      repeat: false,
       when: `${APP_WHEN} && timeline.scrubber`,
       priority: region,
       chords: [{ key: "i" }],
     },
     setMomentEnd: {
       id: "moments.setEnd",
+      repeat: false,
       when: `${APP_WHEN} && timeline.scrubber`,
       priority: region,
       chords: [{ key: "o" }],
     },
     deleteMoment: {
       id: "moments.delete",
+      repeat: false,
       when: `${APP_WHEN} && timeline.scrubber`,
       priority: region,
       chords: [{ key: "Delete" }, { key: "Backspace" }],
@@ -147,13 +152,19 @@ const GROUPS = [
       id: "timeline.zoomIn",
       when: `${APP_WHEN} && timeline.scrubber`,
       priority: region,
-      chords: [{ code: "Equal", mod: true }],
+      chords: [
+        { code: "Equal", mod: true },
+        { code: "Equal", mod: true, shift: true },
+      ],
     },
     timelineZoomOut: {
       id: "timeline.zoomOut",
       when: `${APP_WHEN} && timeline.scrubber`,
       priority: region,
-      chords: [{ code: "Minus", mod: true }],
+      chords: [
+        { code: "Minus", mod: true },
+        { code: "Minus", mod: true, shift: true },
+      ],
     },
     timelineZoomFit: {
       id: "timeline.zoomFit",
@@ -165,30 +176,35 @@ const GROUPS = [
   group("layout", {
     toggleLeftSidebar: {
       id: "layout.toggleLeftSidebar",
+      repeat: false,
       when: SIDEBAR_WHEN,
       priority: global,
       chords: [{ key: "[" }],
     },
     toggleRightSidebar: {
       id: "layout.toggleRightSidebar",
+      repeat: false,
       when: SIDEBAR_WHEN,
       priority: global,
       chords: [{ key: "]" }],
     },
     openFile: {
       id: "file.open",
+      repeat: false,
       when: APP_WHEN,
       priority: global,
       chords: [{ code: "KeyO", mod: true }],
     },
     openConnection: {
       id: "file.openConnection",
+      repeat: false,
       when: APP_WHEN,
       priority: global,
       chords: [{ code: "KeyO", mod: true, shift: true }],
     },
     openRemoteFile: {
       id: "file.openRemote",
+      repeat: false,
       when: APP_WHEN,
       priority: global,
       chords: [{ code: "KeyO", mod: true, alt: true }],
@@ -233,7 +249,8 @@ const GROUPS = [
     },
     togglePerspective: {
       id: "threeDee.togglePerspective",
-      when: "!editableFocus",
+      repeat: false,
+      when: APP_WHEN,
       priority: region,
       chords: [{ key: "3" }],
     },
@@ -260,7 +277,7 @@ const APP_HELP: HelpSection[] = [
       {
         title: general("shortcutPlaybackSpeed"),
         commands: ["playback.speedDown", "playback.speedUp"],
-        chords: (chord) => chord.code !== "Equal" || chord.shift === true,
+        chords: (chord) => (chord.code === "Equal" ? chord.shift === true : chord.shift !== true),
       },
     ],
   },
@@ -286,7 +303,11 @@ const APP_HELP: HelpSection[] = [
     title: general("shortcutsSectionTimeline"),
     order: 2,
     rows: [
-      { title: general("shortcutZoom"), commands: ["timeline.zoomIn", "timeline.zoomOut"] },
+      {
+        title: general("shortcutZoom"),
+        commands: ["timeline.zoomIn", "timeline.zoomOut"],
+        chords: isPlainChord,
+      },
       { title: general("shortcutZoomFit"), commands: ["timeline.zoomFit"] },
       {
         title: general("shortcutZoomCursor"),

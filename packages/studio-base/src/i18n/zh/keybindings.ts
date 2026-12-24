@@ -22,6 +22,7 @@ export const keybindings: Partial<TypeOptions["resources"]["keybindings"]> = {
   removeKey: "移除 {{key}}",
   clearKeys: "移除全部按键",
   resetCommand: "恢复默认",
+  unsupportedVersion: "当前版本无法读取已保存的快捷键。全部恢复默认后可重新设置。",
   ignoredEntries_one: "有 {{count}} 条已保存的快捷键改动无法识别，已忽略。",
   ignoredEntries_other: "有 {{count}} 条已保存的快捷键改动无法识别，已忽略。",
   reservedKey: "{{key}} 属于应用菜单，不能在这里使用。",

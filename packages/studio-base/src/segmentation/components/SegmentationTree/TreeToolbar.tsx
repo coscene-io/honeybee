@@ -11,6 +11,8 @@ import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import { useCommandShortcut } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+
 import type { ActionAvailability, ToolbarAvailability } from "./treeLogic";
 import type { SegmentationStore } from "../../types";
 
@@ -112,6 +114,8 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
   const { availability, hintId, actions, onDeleteFrames } = props;
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const original = useCommandShortcut("segmentation.view.toggleOriginal").join(" / ");
+  const eraser = useCommandShortcut("segmentation.brush.erase").join(" / ");
   const reasonOf = (item: ActionAvailability): string =>
     item.disabled && item.reasonKey ? t(item.reasonKey) : "";
   return (
@@ -135,7 +139,10 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
         }}
         disabled={disabled}
       >
-        <ToggleButton value="original" title={`${t("toggleOriginal")} (Shift + O)`}>
+        <ToggleButton
+          value="original"
+          title={original ? `${t("toggleOriginal")} (${original})` : t("toggleOriginal")}
+        >
           {t("original")}
         </ToggleButton>
         <ToggleButton
@@ -154,7 +161,9 @@ export const TreeToolbar = memo(function TreeToolbar(props: TreeToolbarProps): R
       )}
       {!editing && !disabled && viewMode !== "original" && (
         <Typography variant="caption" color="text.secondary">
-          {t("maskEditHint")}
+          {[t("maskEditHint"), eraser && t("maskEraseHint", { keys: eraser })]
+            .filter(Boolean)
+            .join(" ")}
         </Typography>
       )}
       <Box className={classes.toolRow}>

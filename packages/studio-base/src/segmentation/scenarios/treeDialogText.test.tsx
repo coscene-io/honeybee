@@ -46,6 +46,7 @@ describe("rename dialog", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     fireEvent.change(field, { target: { value: "改名" } });
     fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
     expect(screen.getByRole("dialog")).toBeDefined();
     expect(store.getState().document!.instances.find((item) => item.id === "I")?.name).toBe("I");
   });

@@ -321,6 +321,7 @@ function ToolsPanel({
         label={t("keyboardShortcuts")}
         aria-label={t("keyboardShortcuts")}
         data-keep-control-focus
+        command="segmentation.showShortcuts"
         data-tool="shortcuts"
         onClick={actions.openShortcuts}
       />

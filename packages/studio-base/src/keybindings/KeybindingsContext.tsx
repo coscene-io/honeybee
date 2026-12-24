@@ -19,6 +19,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useShallowMemo } from "@foxglove/hooks";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 
@@ -126,28 +127,27 @@ export function useCommandHandlers(
   latest.current = handlers;
   const optionsRef = useRef(options);
   optionsRef.current = options;
-  const ids = Object.keys(handlers)
-    .filter((id) => handlers[id] != undefined)
-    .sort()
-    .join("\n");
+  const ids = useShallowMemo(Object.keys(handlers).filter((id) => handlers[id] != undefined));
+  const holds = useShallowMemo(ids.filter((id) => handlers[id]?.up != undefined));
   const scoped = options?.scope != undefined;
   const hasFallback = options?.fallback != undefined;
   useEffect(() => {
-    if (!registry || ids === "") {
+    if (!registry || ids.length === 0) {
       return undefined;
     }
     const scopeOptions: CommandHandlerOptions = {
       ...(scoped && { scope: () => optionsRef.current?.scope?.() }),
       ...(hasFallback && { fallback: () => optionsRef.current?.fallback?.() === true }),
     };
-    const removers = ids.split("\n").map((id) =>
+    const removers = ids.map((id) =>
       registry.registerHandler(
         id,
         {
-          run: (event) => latest.current[id]?.run(event),
-          up: (event) => {
-            latest.current[id]?.up?.(event);
+          run: (event) => {
+            const handler = latest.current[id];
+            return handler ? handler.run(event) : false;
           },
+          up: holds.includes(id) ? (event) => latest.current[id]?.up?.(event) : undefined,
         },
         scopeOptions,
       ),
@@ -157,7 +157,7 @@ export function useCommandHandlers(
         remove();
       }
     };
-  }, [registry, ids, scoped, hasFallback]);
+  }, [registry, ids, holds, scoped, hasFallback]);
 }
 
 /** Runs a command from a button or menu, as its key would; does nothing outside a provider. */
@@ -225,16 +225,13 @@ const APP_DEFAULTS: ResolvedKeybindings = resolveKeybindings({
 });
 const noSubscribe = () => () => {};
 
-const NOT_HELD = { commands: [] as readonly string[] };
-
 /** Whether the key of a hold-to-use command is down now. */
 export function useHeldCommand(command: string): boolean {
   const registry = useKeybindingRegistry();
-  const { commands } = useSyncExternalStore(
+  return useSyncExternalStore(
     registry ? registry.held.subscribe : noSubscribe,
-    () => registry?.held.getState() ?? NOT_HELD,
+    () => registry?.held.getState().commands.includes(command) ?? false,
   );
-  return commands.includes(command);
 }
 
 /** Commands and their chords after merging the layers; re-renders when they change. */

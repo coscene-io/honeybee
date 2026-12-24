@@ -59,8 +59,8 @@ const NATIVE_CONTROL_SELECTOR = [
   '[role="treeitem"]',
 ].join(", ");
 
-function isEditable(target: Element): boolean {
-  if (target.closest('input, textarea, select, [role="textbox"]') != undefined) {
+export function isEditable(target: Element): boolean {
+  if (target.closest('input, textarea, select, [role="textbox"], .monaco-editor') != undefined) {
     return true;
   }
   const editable = target.closest("[contenteditable]");
@@ -86,9 +86,9 @@ export function domContextKey(key: string, event: KeyboardEvent): boolean | unde
         ) != undefined
       );
     case DomContextKey.dialog:
-      return target?.closest('[role="dialog"], [role="alertdialog"]') != undefined;
+      return target?.closest('dialog, [role="dialog"], [role="alertdialog"]') != undefined;
     case DomContextKey.menu:
-      return target?.closest('[role="menu"]') != undefined;
+      return target?.closest('[role="menu"], [role="listbox"]') != undefined;
     case DomContextKey.compositeWidget:
       return (
         target?.closest(

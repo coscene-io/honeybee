@@ -16,7 +16,8 @@ const useStyles = makeStyles()((theme) => ({
   keyGroup: {
     alignItems: "center",
     display: "inline-flex",
-    flex: "0 0 auto",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
     gap: theme.spacing(0.5),
   },
   keySeparator: {
@@ -67,7 +68,7 @@ export function ShortcutKeys({
   return (
     <span className={classes.keyGroup}>
       {keys.map((key, index) => (
-        <Fragment key={key}>
+        <Fragment key={`${key}-${index}`}>
           {index > 0 && (
             <span className={cx(classes.keySeparator, { [classes.keySeparatorOnDark]: onDark })}>
               /

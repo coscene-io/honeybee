@@ -38,6 +38,8 @@ export type CommandDefinition = {
   /** Where the command applies. Chords a user binds to it apply there too. */
   when?: string;
   priority: number;
+  /** Ignore auto-repeat for toggles and actions that require a separate press. */
+  repeat?: boolean;
   /** The user may bind other keys to it in the shortcut settings. */
   userEditable?: boolean;
   /** An internal key reservation: not listed in the settings or the help. */
@@ -103,6 +105,8 @@ export type HelpRow = {
   commands?: readonly string[];
   /** Shows only the chords that pass, e.g. the Shift variants of a step. */
   chords?: (chord: Chord) => boolean;
+  /** Adds a gesture to each bound key, as in "Space + drag". */
+  gestureSuffix?: TitleRef;
   /** Pointer gestures and other chips that are not key bindings, e.g. "Space + drag". */
   gestures?: (t: TFunction, platform: Platform) => readonly string[];
 };

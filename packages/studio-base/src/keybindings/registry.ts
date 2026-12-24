@@ -79,7 +79,13 @@ export function resolveKeybindings(state: KeybindingRegistryState): ResolvedKeyb
       }
       chords.set(
         command.id,
-        override.chords.map((chord) => ({ chord, source })),
+        override.chords.map((chord) => ({
+          chord,
+          source,
+          // Editing a sibling chord must not lift this chord's guard (e.g. brush vs vertex).
+          when: chords.get(command.id)?.find((entry) => chordId(entry.chord) === chordId(chord))
+            ?.when,
+        })),
       );
     }
   };
@@ -136,13 +142,15 @@ export type KeybindingConflict = {
 export function conflictsOf(
   bindings: readonly ResolvedKeybinding[],
   binding: Pick<ResolvedKeybinding, "command" | "chord" | "when" | "priority">,
+  /** While recording, the actual layout also reveals overlaps between key and code. */
+  event?: KeyboardEvent,
 ): KeybindingConflict[] {
   const id = chordId(binding.chord);
   return bindings
     .filter(
       (other) =>
         other.command.id !== binding.command.id &&
-        chordId(other.chord) === id &&
+        (chordId(other.chord) === id || (event != undefined && chordMatches(other.chord, event))) &&
         mayOverlap(other.when, binding.when),
     )
     .map((other) => {
@@ -217,12 +225,15 @@ function pickScoped<T extends CommandHandlerOptions>(
     const scope = entry.scope?.();
     return target != undefined && scope?.contains(target) === true;
   });
-  return (
-    inScope ??
-    list.filter((entry) => entry.scope == undefined).at(-1) ??
-    list.find((entry) => entry.fallback?.() === true) ??
-    "out-of-scope"
-  );
+  if (inScope) {
+    return inScope;
+  }
+  for (let index = list.length - 1; index >= 0; index--) {
+    if (list[index]!.scope == undefined) {
+      return list[index];
+    }
+  }
+  return list.find((entry) => entry.fallback?.() === true) ?? "out-of-scope";
 }
 
 export function createKeybindingRegistry(): KeybindingRegistry {

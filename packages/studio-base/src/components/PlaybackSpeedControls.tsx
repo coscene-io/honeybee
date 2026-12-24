@@ -27,7 +27,8 @@ const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackCont
 
 const SPEED_COMMANDS = ["playback.speedDown", "playback.speedUp"];
 /** − and + (Shift + =); the unshifted = also speeds up but is not shown. */
-const speedChord = (chord: Chord): boolean => chord.code !== "Equal" || chord.shift === true;
+const speedChord = (chord: Chord): boolean =>
+  chord.code === "Equal" ? chord.shift === true : chord.shift !== true;
 
 const useStyles = makeStyles()((theme) => ({
   button: {

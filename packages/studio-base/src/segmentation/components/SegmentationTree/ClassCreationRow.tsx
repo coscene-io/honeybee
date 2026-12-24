@@ -10,6 +10,8 @@ import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import { isImeComposition } from "@foxglove/studio-base/keybindings/chord";
+
 const useStyles = makeStyles()((theme) => ({
   creationRow: {
     marginTop: theme.spacing(1),
@@ -56,6 +58,9 @@ export const ClassCreationRow = memo(function ClassCreationRow({
           onName(event.target.value);
         }}
         onKeyDown={(event) => {
+          if (isImeComposition(event.nativeEvent)) {
+            return;
+          }
           if (event.key === "Enter") {
             event.preventDefault();
             event.stopPropagation();

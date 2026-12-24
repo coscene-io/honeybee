@@ -57,7 +57,25 @@ describe("user keybindings", () => {
   it("stores nothing for an empty layer", () => {
     expect(serializeUserKeybindings([])).toBeUndefined();
     expect(serializeUserKeybindings([{ command: "x", chords: [] }])).toBe(
-      '[{"command":"x","chords":[]}]',
+      '{"version":1,"overrides":[{"command":"x","chords":[]}]}',
     );
+  });
+
+  it("upgrades arrays on write, preserves absent commands and rejects future versions", () => {
+    const entry = { command: "missing.feature", chords: [{ key: "a" }] };
+    const parsed = parseUserKeybindings(
+      JSON.stringify([
+        { ...entry, chords: [{ key: "a" }, { key: "A" }] },
+        { command: "bad", chords: [{ key: "z", mod: "true" }] },
+        { command: "reserved", chords: [{ code: "Comma", mod: true }] },
+      ]),
+    );
+    expect(parsed).toEqual({ overrides: [entry], ignored: 2 });
+    const saved = serializeUserKeybindings(parsed.overrides);
+    expect(parseUserKeybindings(saved)).toEqual({ overrides: [entry], ignored: 0 });
+    expect(parseUserKeybindings({ version: 2, overrides: [entry] })).toMatchObject({
+      overrides: [],
+      unsupportedVersion: true,
+    });
   });
 });

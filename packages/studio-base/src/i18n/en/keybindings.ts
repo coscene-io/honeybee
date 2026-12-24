@@ -22,6 +22,8 @@ export const keybindings = {
   removeKey: "Remove {{key}}",
   clearKeys: "Remove all keys",
   resetCommand: "Restore default",
+  unsupportedVersion:
+    "These shortcuts were saved by a different version. Restore all defaults to replace them.",
   ignoredEntries_one: "{{count}} saved shortcut change could not be read and is ignored.",
   ignoredEntries_other: "{{count}} saved shortcut changes could not be read and are ignored.",
   reservedKey: "{{key}} belongs to the app menu and cannot be used here.",

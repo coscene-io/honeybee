@@ -12,7 +12,7 @@ export const segmentation = {
   actualSize: "Actual size 100%",
   addInstanceTo: "Add instance to {{name}}",
   addInstanceTooltip: "Add instance",
-  addThreeVertices: "Add at least 3 vertices before pressing Enter.",
+  addThreeVertices: "Add at least 3 vertices to finish.",
   affectedClassIds: "Affected class IDs",
   affectedClauseSeparator: "; ",
   affectedInstanceIds: "Affected instance IDs",
@@ -40,9 +40,9 @@ export const segmentation = {
   blockedQueue_one: "{{count}} more change is waiting. Resolve the failed submission first.",
   blockedQueue_other: "{{count}} more changes are waiting. Resolve the failed submission first.",
   brush: "Brush",
-  brushModeHint: "{{mode}} · Numpad 1 switches brush and eraser",
+  brushModeHint: "{{mode}} · {{keys}} switches brush and eraser",
   brushSize: "Brush size",
-  brushSizeHint: "↑ / ↓ or [ / ] change the size",
+  brushSizeHint: "{{keys}} change the size",
   cameraPolygonLabel: "{{camera}} · Polygon {{positionNumber}}",
   cancel: "Cancel",
   canvasLabel: "Segmentation canvas",
@@ -163,7 +163,7 @@ export const segmentation = {
   effectiveRange: "Effective propagation range",
   endAnnotation: "End annotation",
   endAnnotationDraftHint:
-    "There is an unfinished drawing draft on the canvas. Press Enter to finish it, or discard it to end.",
+    "There is an unfinished drawing draft on the canvas. Finish it or discard it before ending.",
   endAnnotationDraftNotSubmitted:
     "The unfinished drawing draft on the canvas will not be submitted.",
   endAnnotationFailedCount_one:
@@ -320,7 +320,7 @@ export const segmentation = {
   lockRunning_other: "Propagating live · {{count}} frames received",
   lockStopping_one: "Stopping propagation, waiting for the service · {{count}} frame received",
   lockStopping_other: "Stopping propagation, waiting for the service · {{count}} frames received",
-  maskStillComputing: "Still computing the mask. Press Enter again in a moment.",
+  maskStillComputing: "Still computing the mask. Try again in a moment.",
   maximizeAndEdit: "Maximize and edit spatial annotation",
   merge: "Merge",
   mergeHint:
@@ -385,7 +385,7 @@ export const segmentation = {
   pointerUnmapped: "The pointer cannot be mapped to this frame. Use Fit and try again.",
   polygon: "Polygon",
   polygonHelp:
-    "Click to add vertices. Backspace or Ctrl/⌘+Z removes the last vertex, Enter finishes with at least 3 points; Esc cancels and adds nothing. Q switches to quick annotation.",
+    "Click to add vertices. You need at least 3 points to finish. Cancel to discard the draft.",
   polygonLabel: "Polygon {{positionNumber}}",
   polygonMinVertices: "A polygon must keep at least 3 vertices.",
   polygonRasterized:
@@ -426,8 +426,7 @@ export const segmentation = {
   queueEmpty: "Submitted batches appear here; you can keep editing.",
   quickClickFirst:
     "Click the target first (left click adds a positive point, right click or Shift+left click a negative one).",
-  quickHelp:
-    "Quick annotation: click the object (positive point); right-click or Shift+click to exclude (negative point). Backspace or Ctrl/⌘+Z removes the last point, Enter saves the mask, Esc cancels. P switches to polygon drawing.",
+  quickHelp: "Click the object to include it. Right-click or Shift+click to exclude a point.",
   quickSam: "Quick (SAM)",
   quickWaiting: "Selecting region…",
   retryQuick: "Retry",
@@ -568,7 +567,8 @@ export const segmentation = {
   shortcutUndo: "Undo",
   moveBrushToolbar: "Move brush toolbar",
   toggleOriginal: "Toggle original image",
-  maskEditHint: "Double-click a mask to edit it. Press E to erase.",
+  maskEraseHint: "Press {{keys}} to erase.",
+  maskEditHint: "Double-click a mask to edit it.",
   shortcutViewOriginal: "View original (hold)",
   shortcutZoom: "Zoom in / out",
   showBatchScope: "Show batch scope",

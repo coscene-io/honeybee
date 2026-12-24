@@ -814,6 +814,7 @@ describe("<EventsSyncAdapter />", () => {
       rerender(content({ hidden: false }));
       await act(async () => {
         fireEvent.keyDown(screen.getByTestId("keyboard-timeline"), { key });
+        fireEvent.keyDown(screen.getByTestId("keyboard-timeline"), { key, repeat: true });
       });
       expect(updateEvent).toHaveBeenCalledTimes(1);
     },
@@ -1043,6 +1044,10 @@ describe("<EventsSyncAdapter />", () => {
       expect(pausePlayback).not.toHaveBeenCalled();
 
       rerender(content(fromSec(end)));
+      await act(async () => {
+        fireEvent.keyDown(document, { ...shortcut, repeat: true });
+      });
+      expect(eventsStore.getState().eventMarks).toHaveLength(1);
       await act(async () => {
         fireEvent.keyDown(document, shortcut);
       });

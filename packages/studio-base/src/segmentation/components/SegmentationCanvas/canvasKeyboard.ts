@@ -154,8 +154,8 @@ const brush =
   };
 
 /** Numpad 1 swaps the brush and the eraser; holding it swaps once. */
-const toggleBrush: CanvasCommand = (c, event) => {
-  if (canUseBrush(c) && !event.repeat) {
+const toggleBrush: CanvasCommand = (c) => {
+  if (canUseBrush(c)) {
     c.ui.setBrush(brushToggled);
   }
 };
@@ -341,11 +341,9 @@ export function canvasCommandHandlers(
       },
     },
     "segmentation.view.toggleOriginal": command(
-      view((c, event) => {
+      view((c) => {
         cancelGesture(c.ui);
-        if (!event.repeat) {
-          c.store.getState().toggleOriginal();
-        }
+        c.store.getState().toggleOriginal();
       }),
     ),
     // Selected points move directly; no separate "point editing" step is needed.

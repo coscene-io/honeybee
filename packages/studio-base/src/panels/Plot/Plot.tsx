@@ -954,24 +954,22 @@ export function Plot(props: Props): React.JSX.Element {
   // Hold V to zoom only the Y axis, B to zoom both; with focus in this Plot (click it), so B does
   // not also switch every Plot's zoom while the annotation brush is in use.
   const rootRef = useRef<HTMLDivElement>(ReactNull);
+  // If both keys are held, releasing one restores the mode of the other.
+  const zoomKeys = useRef(new Set<"y" | "xy">());
+  const holdZoom = (mode: "y" | "xy") => ({
+    run: () => {
+      zoomKeys.current.add(mode);
+      coordinator?.setZoomMode(mode);
+    },
+    up: () => {
+      zoomKeys.current.delete(mode);
+      coordinator?.setZoomMode([...zoomKeys.current].at(-1) ?? "x");
+    },
+  });
   useCommandHandlers(
     {
-      "plot.zoomY": {
-        run: () => {
-          coordinator?.setZoomMode("y");
-        },
-        up: () => {
-          coordinator?.setZoomMode("x");
-        },
-      },
-      "plot.zoomXY": {
-        run: () => {
-          coordinator?.setZoomMode("xy");
-        },
-        up: () => {
-          coordinator?.setZoomMode("x");
-        },
-      },
+      "plot.zoomY": holdZoom("y"),
+      "plot.zoomXY": holdZoom("xy"),
     },
     { scope: () => rootRef.current ?? undefined },
   );

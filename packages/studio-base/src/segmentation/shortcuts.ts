@@ -5,15 +5,12 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { useTranslation } from "react-i18next";
+
 import { useCommandShortcut } from "@foxglove/studio-base/keybindings/KeybindingsContext";
-import { formatChord } from "@foxglove/studio-base/keybindings/chord";
 
-const DEFAULT_UNDO = formatChord({ key: "z", mod: true });
-
-/**
- * The undo chord as the user has it bound, for hints such as "press ⌘ + Z to undo". The default
- * chord if undo has none (the hint still names the default key the app bar's Undo shows).
- */
+/** Point to the app bar's Undo button if the user has removed every undo key. */
 export function useUndoShortcutLabel(): string {
-  return useCommandShortcut("segmentation.edit.undo")[0] ?? DEFAULT_UNDO;
+  const { t } = useTranslation("segmentation");
+  return useCommandShortcut("segmentation.edit.undo")[0] ?? t("undoAnnotation");
 }

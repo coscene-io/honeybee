@@ -88,7 +88,7 @@ describe("segmentation editor", () => {
     pointer(canvas, "pointerdown", 96, 54);
     pointer(canvas, "pointerdown", 384, 54);
     fireEvent.keyDown(screen.getByLabelText("Segmentation canvas"), { key: "Enter" });
-    expect(screen.getByText("Add at least 3 vertices before pressing Enter.")).toBeDefined();
+    expect(screen.getByText("Add at least 3 vertices to finish.")).toBeDefined();
     expect(store.getState().drawing?.instanceId).toBe(instance.id);
     pointer(canvas, "pointerdown", 240, 270);
     fireEvent.keyDown(screen.getByLabelText("Segmentation canvas"), { key: "Enter" });
@@ -490,20 +490,16 @@ describe("segmentation editor", () => {
     const viewport = screen.getByTestId("segmentation-viewport");
     pointer(screen.getByRole("img", { name: "Frame polygons" }), "pointerdown", 100, 100);
     fireEvent.keyDown(screen.getByLabelText("Segmentation canvas"), { key: "Enter" });
-    expect(
-      viewport.contains(screen.getByText("Add at least 3 vertices before pressing Enter.")),
-    ).toBe(true);
+    expect(viewport.contains(screen.getByText("Add at least 3 vertices to finish."))).toBe(true);
     const notices = screen.getByTestId("canvas-notices");
     expect(getComputedStyle(notices).position).toBe("absolute");
     expect(within(notices).getAllByRole("alert")).toHaveLength(2);
     fireEvent.click(
       within(within(notices).getAllByRole("alert")[0]!).getByRole("button", { name: "Close" }),
     );
-    expect(screen.queryByText("Add at least 3 vertices before pressing Enter.")).toBeNull();
+    expect(screen.queryByText("Add at least 3 vertices to finish.")).toBeNull();
     expect(
-      screen.getByText(
-        /Click to add vertices. Backspace or Ctrl\/⌘\+Z removes the last vertex, Enter finishes/,
-      ),
+      screen.getByText(/Click to add vertices.*Undo .*Backspace.*Finish polygon \(Enter\)/),
     ).toBeDefined();
   });
 
@@ -717,6 +713,10 @@ describe("segmentation editor", () => {
     fireEvent.click(screen.getByRole("button", { name: "New" }));
     const input = screen.getByLabelText("Class name");
     fireEvent.change(input, { target: { value: "  Bicycle  " } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Escape", keyCode: 229 });
+    expect(store.getState().document).toBe(existing);
+    expect(screen.getByLabelText("Class name")).toBe(input);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(store.getState().document!.classes.some((category) => category.name === "Bicycle")).toBe(
       true,

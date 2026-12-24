@@ -130,4 +130,27 @@ describe("chord labels and identity", () => {
     expect(isChord({ key: "b", shift: "yes" })).toBe(false);
     expect(isChord("b")).toBe(false);
   });
+
+  it("round trips Cyrillic letters, shifted digits and top-row digits without taking the numpad", () => {
+    for (const init of [
+      { key: "и", code: "KeyB" },
+      { key: "И", code: "KeyB", shiftKey: true },
+      { key: "0", code: "Digit0", shiftKey: true },
+      { key: "1", code: "Digit1" },
+    ]) {
+      const event = { ...press(init), isComposing: false, keyCode: 0 };
+      const chord = chordFromEvent(event)!;
+      expect(chordMatches(chord, event)).toBe(true);
+      expect(chordMatches(chord, press({ key: "1", code: "Numpad1" }))).toBe(false);
+    }
+    expect(chordMatches({ key: "0" }, press({ key: "0", shiftKey: true }))).toBe(true);
+    expect(chordMatches({ key: "b" }, press({ key: "Dead", code: "KeyB" }))).toBe(false);
+    const altGraph = {
+      ...press({ key: "ø", code: "KeyO", ctrlKey: true, altKey: true }),
+      getModifierState: () => true,
+    };
+    expect(chordMatches({ mod: true, alt: true, code: "KeyO" }, altGraph)).toBe(false);
+    const altGraphPress = { ...altGraph, isComposing: false, keyCode: 0 };
+    expect(chordFromEvent(altGraphPress)).toBeUndefined();
+  });
 });

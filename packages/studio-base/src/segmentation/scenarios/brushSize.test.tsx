@@ -188,6 +188,7 @@ describe("brush keyboard shortcuts", () => {
     fireEvent.keyDown(screen.getByRole("slider"), { ...digit, altKey: true });
     expect(mark).not.toHaveBeenCalled();
     fireEvent.keyDown(canvas(), { ...digit, altKey: true });
+    fireEvent.keyDown(canvas(), { ...digit, altKey: true, repeat: true });
     fireEvent.keyDown(canvas(), { key: "¡", code: "Digit1", altKey: true });
     expect(mark).toHaveBeenCalledTimes(2);
     expect(mode()).toBe("paint");
@@ -319,5 +320,22 @@ describe("brush keys and focus", () => {
     press({ key: "e", code: "KeyE", metaKey: true });
     press({ key: "x", code: "KeyX" });
     expect(mode()).toBe("paint");
+  });
+
+  it("releases remapped pan on its own key, not the old Space key", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    act(() => {
+      testKeybindings().setUserOverrides([
+        { command: "segmentation.view.temporaryPan", chords: [{ key: "g" }] },
+      ]);
+    });
+    fireEvent.keyDown(canvas(), { key: "g", code: "KeyG" });
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    fireEvent.keyDown(canvas(), { key: "ArrowUp", code: "ArrowUp" });
+    expect(radius()).toBe(11);
+    fireEvent.keyUp(window, { key: "g", code: "KeyG" });
+    fireEvent.keyDown(canvas(), { key: "ArrowUp", code: "ArrowUp" });
+    expect(radius()).toBe(14);
   });
 });

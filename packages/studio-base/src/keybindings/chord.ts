@@ -9,7 +9,7 @@
  * One key press, as a binding names it. Exactly one of `key` and `code` is set:
  *
  * - `key` matches `KeyboardEvent.key`. Letters match case-insensitively, and on a non-Latin layout
- *   (Russian, Greek…) fall back to the physical `Key*` code. Single symbols such as `?`, `+` and
+ *   (Russian, Greek…) fall back to the physical `Key*` code. Digits and symbols such as `?`, `+` and
  *   `[` ignore Shift, which the symbol itself already implies. Named keys (`ArrowLeft`, `Enter`,
  *   `Escape`, `Delete`, `Home`, `F10`…) and `" "` (Space) match as written.
  * - `code` matches the physical `KeyboardEvent.code`. Use it where the produced character is not
@@ -42,11 +42,19 @@ export function currentPlatform(): Platform {
 type ChordEvent = Pick<
   KeyboardEvent,
   "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"
->;
+> &
+  Partial<Pick<KeyboardEvent, "getModifierState">>;
+
+function isAltGraph(event: ChordEvent): boolean {
+  // Windows exposes AltGr as Ctrl+Alt, including on keys used to type punctuation.
+  return event.ctrlKey && event.altKey && event.getModifierState?.("AltGraph") === true;
+}
 
 const isLetter = (value: string) => /^[a-z]$/i.test(value);
-/** A single printed symbol (not a letter or digit) such as `?`, `+`, `[`. */
-const isSymbol = (value: string) => value.length === 1 && !/^[a-z0-9 ]$/i.test(value);
+/** A printed symbol or digit, including digits typed with Shift on AZERTY. */
+const isSymbol = (value: string) => value.length === 1 && !/^[a-z ]$/i.test(value);
+
+const isLayoutLetter = (key: string) => /^\p{Letter}$/u.test(key) && !isLetter(key);
 
 function keyMatches(chordKey: string, event: ChordEvent): boolean {
   if (isLetter(chordKey)) {
@@ -54,14 +62,14 @@ function keyMatches(chordKey: string, event: ChordEvent): boolean {
       return true;
     }
     // A non-Latin layout types another letter on the same physical key.
-    return !/^[\x20-\x7e]$/.test(event.key) && event.code === `Key${chordKey.toUpperCase()}`;
+    return isLayoutLetter(event.key) && event.code === `Key${chordKey.toUpperCase()}`;
   }
   return event.key === chordKey;
 }
 
 export function chordMatches(chord: Chord, event: ChordEvent): boolean {
   const mod = event.ctrlKey || event.metaKey;
-  if (mod !== (chord.mod === true) || event.altKey !== (chord.alt === true)) {
+  if (mod !== (chord.mod === true) || event.altKey !== (chord.alt === true) || isAltGraph(event)) {
     return false;
   }
   if (chord.code != undefined) {
@@ -94,6 +102,9 @@ export function chordFromEvent(
 ): Chord | undefined {
   if (
     isImeComposition(event) ||
+    isAltGraph(event) ||
+    event.key === "" ||
+    event.key === "Process" ||
     MODIFIER_KEYS.has(event.key) ||
     event.key === "Dead" ||
     event.key === "Unidentified"
@@ -105,8 +116,20 @@ export function chordFromEvent(
     ...(mod && { mod: true }),
     ...(event.altKey && { alt: true }),
   };
-  if (event.code.startsWith("Numpad") || event.altKey || event.code === "Backquote") {
-    return { ...chord, code: event.code, ...(event.shiftKey && { shift: true }) };
+  // A digit recorded on the top row must not steal the corresponding numpad command.
+  const topRow = /^Digit[0-9]$/.test(event.code) && event.key === event.code.slice(5);
+  if (topRow || event.code.startsWith("Numpad") || event.altKey || event.code === "Backquote") {
+    return event.code === ""
+      ? undefined
+      : { ...chord, code: event.code, ...(event.shiftKey && { shift: true }) };
+  }
+  // Use the same fallback as keyMatches: a Cyrillic letter on KeyB must conflict with B.
+  if (isLayoutLetter(event.key) && /^Key[A-Z]$/.test(event.code)) {
+    return {
+      ...chord,
+      key: event.code.slice(3).toLowerCase(),
+      ...(event.shiftKey && { shift: true }),
+    };
   }
   if (isLetter(event.key)) {
     return { ...chord, key: event.key.toLowerCase(), ...(event.shiftKey && { shift: true }) };
@@ -144,11 +167,17 @@ export function isChord(value: unknown): value is Chord {
     return false;
   }
   const { key, code, mod, alt, shift } = value as Record<string, unknown>;
-  const flags = [mod, alt, shift].every((flag) => flag == undefined || typeof flag === "boolean");
+  const flags = [mod, alt, shift].every(
+    (flag) => typeof flag === "undefined" || typeof flag === "boolean",
+  );
   return (
     flags &&
-    ((typeof key === "string" && key.length > 0 && code == undefined) ||
-      (typeof code === "string" && code.length > 0 && key == undefined))
+    ((typeof key === "string" &&
+      key.length > 0 &&
+      !MODIFIER_KEYS.has(key) &&
+      !["Dead", "Process", "Unidentified"].includes(key) &&
+      typeof code === "undefined") ||
+      (typeof code === "string" && code.trim().length > 0 && typeof key === "undefined"))
   );
 }
 

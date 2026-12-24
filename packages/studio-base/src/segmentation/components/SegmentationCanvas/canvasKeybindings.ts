@@ -12,31 +12,17 @@ import {
   useKeybindingContext,
   useKeybindingRegion,
 } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { isEditable } from "@foxglove/studio-base/keybindings/contextKeys";
 
 import { canvasCommandHandlers } from "./canvasKeyboard";
 import type { CanvasContext } from "./canvasUi";
 import { SegmentationContextKey as K } from "../../keybindings";
 import { isSegmentationCanvasTarget } from "../../segmentationInput";
 
-/**
- * The viewport of the canvas being edited: the focused camera's, else the first. Keys pressed
- * outside every canvas (the tree, the page body) act on it.
- */
-export function activeCanvasViewport(): HTMLElement | undefined {
-  return (
-    globalThis.document.querySelector<HTMLElement>(
-      '[data-canvas-focused="true"] [data-testid="segmentation-viewport"]',
-    ) ??
-    globalThis.document.querySelector<HTMLElement>('[data-testid="segmentation-viewport"]') ??
-    undefined
-  );
-}
-
 /** Marks the annotation tree, whose focus is the `segmentation.tree` context. */
 export const SEGMENTATION_TREE_ATTRIBUTE = "data-segmentation-tree";
 
-const TREE_CONTROLS =
-  'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"]';
+const POPUPS = 'dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
 
 function targetOf(event: KeyboardEvent): Element | undefined {
   return event.target instanceof Element ? event.target : undefined;
@@ -55,12 +41,14 @@ export function canvasContextKey(
         target != undefined &&
         c.ui.root.current?.contains(target) === true &&
         isSegmentationCanvasTarget(target) &&
-        target.closest("[role=dialog],[role=menu]") == undefined
+        target.closest(POPUPS) == undefined
       );
     case K.tree:
       return (
+        !event.defaultPrevented &&
         target?.closest(`[${SEGMENTATION_TREE_ATTRIBUTE}]`) != undefined &&
-        target.closest(TREE_CONTROLS) == undefined
+        !isEditable(target) &&
+        target.closest(POPUPS) == undefined
       );
     case K.editing:
       return c.state.editing;
@@ -87,13 +75,13 @@ export function canvasContextKey(
  * (the tree, the page body) while it is the one being edited.
  */
 export function useCanvasKeybindings(c: CanvasContext): void {
-  const { root, viewport } = c.ui;
+  const { root } = c.ui;
   const latest = useRef(c);
   latest.current = c;
   const handlers = useMemo(() => canvasCommandHandlers(() => latest.current), []);
   const options = {
     scope: () => root.current ?? undefined,
-    fallback: () => viewport.current != undefined && activeCanvasViewport() === viewport.current,
+    fallback: () => c.props.active !== false && root.current != undefined,
   };
   useKeybindingContext("segmentation.", (key, event) => canvasContextKey(c, key, event), options);
   useCommandHandlers(handlers, options);

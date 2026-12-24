@@ -15,6 +15,11 @@ import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/Keybindin
 import { createKeybindingRegistry } from "@foxglove/studio-base/keybindings/registry";
 import { KeybindingPriority } from "@foxglove/studio-base/keybindings/types";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
+import {
+  SEGMENTATION_KEYBINDINGS,
+  SEGMENTATION_HELP,
+} from "@foxglove/studio-base/segmentation/keybindings";
+import { registerSegmentationTranslations } from "@foxglove/studio-base/segmentation/translations";
 import { makeMockAppConfiguration } from "@foxglove/studio-base/util/makeMockAppConfiguration";
 
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
@@ -70,6 +75,24 @@ describe("KeyboardShortcutsDialog", () => {
     expect(screen.getByText("Play / pause")).toBeTruthy();
     expect(screen.getByText("Space")).toBeTruthy();
     expect(screen.getAllByText("Home")).toHaveLength(1);
+  });
+
+  it("tracks rebound gestures and the last remaining zoom key", () => {
+    initiallyOpen = true;
+    registerSegmentationTranslations();
+    registry.contribute("annotation", SEGMENTATION_KEYBINDINGS);
+    registry.contribute("annotation.help", SEGMENTATION_HELP);
+    render(<KeyboardShortcutsDialog />, { wrapper: Providers });
+    expect(screen.getByText("Space + drag")).toBeTruthy();
+    act(() => {
+      registry.setUserOverrides([
+        { command: "segmentation.view.temporaryPan", chords: [{ key: "g" }] },
+        { command: "segmentation.view.zoomIn", chords: [{ key: "=" }] },
+      ]);
+    });
+    expect(screen.queryByText("Space + drag")).toBeNull();
+    expect(screen.getByText("G + drag")).toBeTruthy();
+    expect(screen.getByText("=")).toBeTruthy();
   });
 
   it("adds a feature's help column and drops it when the feature goes", () => {

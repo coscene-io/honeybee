@@ -119,6 +119,7 @@ const SPECS: readonly CommandSpec[] = [
   },
   {
     id: "segmentation.brush.toggle",
+    repeat: false,
     title: "shortcutBrushToggle",
     when: BRUSH_KEYS_WHEN,
     userEditable: true,
@@ -175,6 +176,7 @@ const SPECS: readonly CommandSpec[] = [
   },
   {
     id: "segmentation.view.panTool",
+    repeat: false,
     title: "shortcutPanTool",
     when: CANVAS,
     userEditable: true,
@@ -189,6 +191,7 @@ const SPECS: readonly CommandSpec[] = [
   },
   {
     id: "segmentation.view.toggleOriginal",
+    repeat: false,
     title: "toggleOriginal",
     when: CANVAS_OR_TREE,
     userEditable: true,
@@ -196,6 +199,7 @@ const SPECS: readonly CommandSpec[] = [
   },
   {
     id: "segmentation.showShortcuts",
+    repeat: false,
     title: "keyboardShortcuts",
     when: CANVAS_OR_TREE,
     userEditable: true,
@@ -231,6 +235,7 @@ const SPECS: readonly CommandSpec[] = [
   },
   {
     id: "segmentation.edit.toggle",
+    repeat: false,
     title: "shortcutToggleEditing",
     when: CANVAS,
     userEditable: true,
@@ -269,12 +274,12 @@ const HELP: HelpSection[] = [
       {
         title: title("shortcutZoom"),
         commands: ["segmentation.view.zoomIn", "segmentation.view.zoomOut"],
-        chords: (chord) => chord.key !== "=",
       },
       { title: title("shortcutPanTool"), commands: ["segmentation.view.panTool"] },
       {
         title: title("shortcutTemporaryPan"),
-        gestures: (t) => [`Space + ${t("shortcutDrag", { ns: "segmentation" })}`],
+        commands: ["segmentation.view.temporaryPan"],
+        gestureSuffix: title("shortcutDrag"),
       },
       { title: title("toggleOriginal"), commands: ["segmentation.view.toggleOriginal"] },
       { title: title("shortcutViewOriginal"), commands: ["segmentation.view.peekOriginal"] },
@@ -286,6 +291,8 @@ const HELP: HelpSection[] = [
     title: title("shortcutSectionEdit"),
     order: 1,
     rows: [
+      { title: title("shortcutPolygonTool"), commands: ["segmentation.drawing.polygon"] },
+      { title: title("shortcutQuickTool"), commands: ["segmentation.drawing.quick"] },
       { title: title("shortcutToggleEditing"), commands: ["segmentation.edit.toggle"] },
       { title: title("shortcutCancel"), commands: ["segmentation.edit.cancel"] },
       { title: title("shortcutDeleteVertices"), commands: ["segmentation.edit.delete"] },

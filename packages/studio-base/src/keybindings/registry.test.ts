@@ -169,4 +169,35 @@ describe("keybinding registry", () => {
     // The desktop menu owns Mod+, (settings); the page never binds it.
     expect(bindings.some((b) => b.chord.mod === true && b.chord.key === ",")).toBe(false);
   });
+
+  it("preserves a retained chord's narrower when after changing a sibling key", () => {
+    const registry = createKeybindingRegistry();
+    registry.contribute("feature", FEATURE);
+    registry.registerContext("tool", () => true);
+    registry.registerContext("vertex", () => true);
+    registry.setUserOverrides([
+      { command: "tool.paint", chords: [{ key: "ArrowUp" }, { key: "x" }] },
+    ]);
+    expect(registry.candidates(keydown({ key: "ArrowUp" }))).toEqual([]);
+    expect(registry.candidates(keydown({ key: "x" }))).toHaveLength(1);
+  });
+
+  it.each([{ metaKey: true }, { ctrlKey: true }])(
+    "keeps file, panel and timeline shortcuts with %j",
+    (mod) => {
+      const registry = createKeybindingRegistry();
+      registry.contribute("app", APP_KEYBINDINGS);
+      const timeline = document.createElement("div");
+      timeline.setAttribute("data-timeline-scrubber", "");
+      const winner = (init: KeyboardEventInit) =>
+        registry.candidates(keydown({ ...mod, ...init }, timeline))[0]?.command.id;
+      expect(winner({ key: "o", code: "KeyO" })).toBe("file.open");
+      expect(winner({ key: "O", code: "KeyO", shiftKey: true })).toBe("file.openConnection");
+      expect(winner({ key: "ø", code: "KeyO", altKey: true })).toBe("file.openRemote");
+      expect(winner({ key: "a", code: "KeyA" })).toBe("panels.selectAll");
+      expect(winner({ key: "+", code: "Equal", shiftKey: true })).toBe("timeline.zoomIn");
+      expect(winner({ key: "-", code: "Minus" })).toBe("timeline.zoomOut");
+      expect(winner({ key: "ArrowRight" })).toBeUndefined();
+    },
+  );
 });

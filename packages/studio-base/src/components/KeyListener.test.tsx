@@ -8,6 +8,13 @@
 
 import { fireEvent, render, screen } from "@testing-library/react";
 
+import {
+  KeybindingsProvider,
+  useCommandHandlers,
+  useHeldCommand,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { createKeybindingRegistry } from "@foxglove/studio-base/keybindings/registry";
+
 import KeyListener from "./KeyListener";
 import { inputOwnerProps } from "./inputOwnership";
 
@@ -170,5 +177,143 @@ describe("<KeyListener />", () => {
     fireEvent.keyDown(screen.getByTestId("viewport"), { key: "ArrowRight" });
 
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Workspace keyboard routing", () => {
+  it("does not update panel hold state on frame steps or unrelated holds", () => {
+    const registry = createKeybindingRegistry();
+    const step = jest.fn();
+    const notify = jest.fn();
+    const rendered = jest.fn();
+    registry.held.subscribe(notify);
+    function Panel(): React.JSX.Element {
+      useCommandHandlers({
+        "playback.stepForward": { run: step },
+        "panels.quickActions": { run: () => {}, up: () => {} },
+        "plot.zoomY": { run: () => {}, up: () => {} },
+      });
+      const quickActions = useHeldCommand("panels.quickActions");
+      rendered(quickActions);
+      return <div />;
+    }
+    render(
+      <KeybindingsProvider registry={registry}>
+        <Panel />
+      </KeybindingsProvider>,
+    );
+    const initial = rendered.mock.calls.length;
+    for (let i = 0; i < 20; i++) {
+      fireEvent.keyDown(document.body, { key: "ArrowRight", code: "ArrowRight", repeat: i > 0 });
+    }
+    fireEvent.keyUp(document.body, { key: "ArrowRight", code: "ArrowRight" });
+    expect(step).toHaveBeenCalledTimes(20);
+    expect(notify).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "v", code: "KeyV" });
+    fireEvent.keyUp(document.body, { key: "v", code: "KeyV" });
+    expect(rendered).toHaveBeenCalledTimes(initial);
+    fireEvent.keyDown(document.body, { key: "`", code: "Backquote" });
+    expect(rendered).toHaveBeenLastCalledWith(true);
+    fireEvent.keyUp(document.body, { key: "~", code: "Backquote", shiftKey: true });
+    expect(rendered).toHaveBeenLastCalledWith(false);
+  });
+
+  it("lets the frame listener take an arrow once and passes declined arrows to the timeline", () => {
+    const registry = createKeybindingRegistry();
+    const moment = jest.fn();
+    const frame = jest.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    registry.registerHandler("moments.selectNext", { run: moment });
+    render(
+      <KeybindingsProvider registry={registry}>
+        <KeyListener global keyDownHandlers={{ ArrowDown: frame }} />
+        <div data-timeline-scrubber="" data-testid="scrubber" />
+      </KeybindingsProvider>,
+    );
+    const target = screen.getByTestId("scrubber");
+    fireEvent.keyDown(target, { key: "ArrowDown", isComposing: true });
+    expect(frame).not.toHaveBeenCalled();
+    fireEvent.keyDown(target, { key: "ArrowDown" });
+    expect(moment).not.toHaveBeenCalled();
+    fireEvent.keyDown(target, { key: "ArrowDown" });
+    expect(frame).toHaveBeenCalledTimes(2);
+    expect(moment).toHaveBeenCalledTimes(1);
+  });
+
+  it("toggles perspective once per press in the focused 3D panel only", () => {
+    const registry = createKeybindingRegistry();
+    render(
+      <KeybindingsProvider registry={registry}>
+        <div data-testid="panel">
+          <canvas data-testid="scene" />
+          <input />
+        </div>
+        <canvas data-testid="other" />
+      </KeybindingsProvider>,
+    );
+    const toggle = jest.fn();
+    const remove = registry.registerHandler(
+      "threeDee.togglePerspective",
+      { run: toggle },
+      {
+        scope: () => screen.getByTestId("panel"),
+      },
+    );
+    const scene = screen.getByTestId("scene");
+    const key = { key: "3", code: "Digit3" };
+    fireEvent.keyDown(screen.getByTestId("other"), key);
+    fireEvent.keyDown(screen.getByRole("textbox"), key);
+    fireEvent.keyDown(scene, { ...key, ctrlKey: true });
+    expect(toggle).not.toHaveBeenCalled();
+    fireEvent.keyDown(scene, key);
+    fireEvent.keyDown(scene, { ...key, repeat: true });
+    expect(toggle).toHaveBeenCalledTimes(1);
+    remove();
+    fireEvent.keyDown(scene, key);
+    expect(toggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps menu, dialog, range, editor and stopped extension keys local", () => {
+    const registry = createKeybindingRegistry();
+    const action = jest.fn();
+    for (const id of [
+      "playback.stepForward",
+      "playback.togglePlay",
+      "moments.create",
+      "file.open",
+    ]) {
+      registry.registerHandler(id, { run: action });
+    }
+    const { container } = render(
+      <KeybindingsProvider registry={registry}>
+        <div role="menu">
+          <div role="menuitem" data-local />
+        </div>
+        <div role="dialog">
+          <button data-local />
+        </div>
+        <div className="monaco-editor">
+          <div data-local />
+        </div>
+        <div role="slider" aria-valuenow={5} data-local />
+        <div contentEditable suppressContentEditableWarning>
+          <span data-local />
+        </div>
+        <div
+          onKeyDown={(event) => {
+            event.stopPropagation();
+          }}
+          data-local
+        />
+      </KeybindingsProvider>,
+    );
+    for (const target of container.querySelectorAll("[data-local]")) {
+      fireEvent.keyDown(target, { key: "ArrowRight", code: "ArrowRight" });
+      fireEvent.keyDown(target, { key: " ", code: "Space" });
+      fireEvent.keyDown(target, { key: "¡", code: "Digit1", altKey: true });
+      fireEvent.keyDown(target, { key: "o", code: "KeyO", ctrlKey: true });
+    }
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "ArrowRight" });
+    expect(action).toHaveBeenCalledTimes(1);
   });
 });
