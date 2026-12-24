@@ -32,7 +32,7 @@ const TREE_FORWARDED_KEYS = new Set([
   "Q",
 ]);
 
-function activeCanvasViewport(): HTMLElement | undefined {
+export function activeCanvasViewport(): HTMLElement | undefined {
   return (
     globalThis.document.querySelector<HTMLElement>(
       '[data-canvas-focused="true"] [data-testid="segmentation-viewport"]',

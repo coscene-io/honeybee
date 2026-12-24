@@ -197,6 +197,9 @@ function noticeActions(c: CanvasContext): NoticeActions {
     setBrushRadius: (radius) => {
       setBrushRadiusByUser(c, radius);
     },
+    refocusViewport: () => {
+      focusViewport(c);
+    },
     convertToPolygons: () => {
       if (c.d.focusedInstanceId != undefined) {
         openPolygonConversion(c, c.d.focusedInstanceId);

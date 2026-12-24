@@ -10,6 +10,7 @@ import { act, cleanup, fireEvent, screen, within } from "@testing-library/react"
 
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 
+import { forwardBodyBrushKey } from "../bodyBrushKeys";
 import { SegmentationCanvas } from "../components/SegmentationCanvas/SegmentationCanvas";
 import type { DecodedSegmentationFrame } from "../runtime";
 import { render } from "../testing/host";
@@ -166,7 +167,8 @@ describe("brush keyboard shortcuts", () => {
       slider.focus();
     });
     expect(fireEvent.keyDown(slider, { key: "ArrowUp" })).toBe(true);
-    expect(fireEvent.keyDown(slider, { key: "End", code: "Numpad1" })).toBe(true);
+    // Numpad 1 (End with NumLock off) is not a slider key here.
+    expect(fireEvent.keyDown(slider, { key: "End", code: "Numpad1" })).toBe(false);
     expect(radius()).toBe(11);
     expect(mode()).toBe("paint");
     expect(document.activeElement).toBe(slider);
@@ -264,6 +266,62 @@ describe("brush keyboard shortcuts", () => {
     expect(fireEvent.keyDown(input, { key: "ArrowUp" })).toBe(true);
     expect(fireEvent.keyDown(input, { key: "1", code: "Numpad1" })).toBe(true);
     expect(radius()).toBe(11);
+    expect(mode()).toBe("paint");
+  });
+});
+
+describe("brush keys and focus", () => {
+  const mode = () =>
+    screen
+      .getByTestId("edit-tools")
+      .querySelector("[data-brush-mode][aria-pressed=true]")
+      ?.getAttribute("data-brush-mode");
+
+  it("returns focus to the viewport after the size slider is released", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    const slider = within(screen.getByTestId("edit-tools")).getByRole("slider");
+    act(() => {
+      slider.focus();
+      fireEvent.pointerUp(slider);
+    });
+    expect(document.activeElement).toBe(screen.getByTestId("segmentation-viewport"));
+  });
+
+  it("does not let numpad 1 with NumLock off (End) drag the slider to its maximum", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    const slider = within(screen.getByTestId("edit-tools")).getByRole("slider");
+    const notPrevented = fireEvent.keyDown(slider, { key: "End", code: "Numpad1" });
+    expect(notPrevented).toBe(false);
+    expect(fireEvent.keyDown(slider, { key: "End", code: "End" })).toBe(true);
+  });
+
+  it("sends brush keys pressed on the empty page to the edited canvas, and nothing else", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    const press = (init: KeyboardEventInit, target: HTMLElement = document.body) => {
+      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => {
+        target.dispatchEvent(event);
+        forwardBodyBrushKey(event);
+      });
+    };
+    expect(mode()).toBe("paint");
+    press({ key: "e", code: "KeyE" });
+    expect(mode()).toBe("erase");
+    press({ key: "1", code: "Numpad1" });
+    expect(mode()).toBe("paint");
+    const before = radius();
+    press({ key: "ArrowUp", code: "ArrowUp" });
+    expect(radius()).toBeGreaterThan(before);
+    // Keys from controls are not forwarded.
+    const slider = within(screen.getByTestId("edit-tools")).getByRole("slider");
+    press({ key: "e", code: "KeyE" }, slider);
+    expect(mode()).toBe("paint");
+    // Modified keys and unrelated keys are not brush keys.
+    press({ key: "e", code: "KeyE", metaKey: true });
+    press({ key: "x", code: "KeyX" });
     expect(mode()).toBe("paint");
   });
 });

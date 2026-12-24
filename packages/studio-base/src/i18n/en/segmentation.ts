@@ -554,7 +554,8 @@ export const segmentation = {
   shortcutSectionFrames: "Annotation frames",
   shortcutSectionHistory: "History",
   shortcutSectionView: "View",
-  shortcutStepFrame: "Previous / next frame of the edited camera",
+  shortcutStepFrame:
+    "Previous / next frame of the edited camera (not while a text field or slider has focus)",
   shortcutStepFrameLarge: "Skip 10 frames of the edited camera",
   shortcutTemporaryPan: "Pan temporarily",
   shortcutToggleEditing: "Start / finish editing",

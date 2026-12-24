@@ -504,7 +504,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   shortcutSectionFrames: "标注帧",
   shortcutSectionHistory: "历史",
   shortcutSectionView: "视图",
-  shortcutStepFrame: "当前编辑相机的上一帧 / 下一帧",
+  shortcutStepFrame: "当前编辑相机的上一帧 / 下一帧（焦点在输入框或滑块时 ←→ 不翻帧）",
   shortcutStepFrameLarge: "当前编辑相机跳 10 帧",
   shortcutTemporaryPan: "临时平移",
   shortcutToggleEditing: "开始 / 完成编辑",

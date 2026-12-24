@@ -20,6 +20,7 @@ import {
 } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { getBrowserSession } from "@foxglove/studio-base/util/browserSession";
 
+import { useBodyBrushKeys } from "../bodyBrushKeys";
 import { segmentationPlaybackStep, useSegmentationStepLabel } from "../cameraFrames";
 import { useSegmentationEnabled } from "../featureFlag";
 import { cancelPropagationReplay } from "../propagationAutoplay";
@@ -73,6 +74,7 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
   const { t } = useTranslation("segmentation");
   const host = useSegmentationHost();
   const annotating = useSegmentationSession((state) => state.open);
+  useBodyBrushKeys({ active: annotating });
   const referenceRuntime = useSegmentationSession(selectMomentReferenceRuntime);
   // Annotations are read and saved only through the AnnotationService: a cloud record is needed.
   const annotatable = useSegmentationEnabled();
