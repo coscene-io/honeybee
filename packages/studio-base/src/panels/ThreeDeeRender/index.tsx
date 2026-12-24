@@ -12,10 +12,12 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -41,6 +43,7 @@ import { INJECTED_FEATURE_KEYS, useAppContext } from "@foxglove/studio-base/cont
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopicPublishFrequences";
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
+import { createStagedSegmentationBridge } from "@foxglove/studio-base/panels/ThreeDeeRender/stagedSegmentationBridge";
 import { reportError } from "@foxglove/studio-base/reportError";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
 import type {
@@ -320,20 +323,16 @@ function ImagePanelContent(
     (onStoreChange: () => void) => segmentation?.maskOverlay.subscribe(onStoreChange) ?? (() => {}),
     [segmentation],
   );
-  const getHasActiveMaskOverlay = useCallback(
-    () =>
-      hasActiveMaskOverlayForTopic(
-        segmentation?.maskOverlay.get(),
-        imageTopic,
-        lastKnownMaskLogTimeNsRef,
-      ),
-    [imageTopic, segmentation],
-  );
-  const hasActiveMaskOverlay = useSyncExternalStore(
-    subscribeMaskOverlay,
-    getHasActiveMaskOverlay,
-    () => false,
-  );
+  // Masks on screen, or expected on this camera (its timeline shows annotations): the renderer
+  // that draws them starts while they load instead of after the first one arrives.
+  const getMasksWanted = useCallback(() => {
+    const source = segmentation?.maskOverlay.get();
+    return (
+      hasActiveMaskOverlayForTopic(source, imageTopic, lastKnownMaskLogTimeNsRef) ||
+      (imageTopic != undefined && source?.expects?.(imageTopic) === true)
+    );
+  }, [imageTopic, segmentation]);
+  const masksWanted = useSyncExternalStore(subscribeMaskOverlay, getMasksWanted, () => false);
 
   const [forceThreeDeeOverlay, setForceThreeDeeOverlay] = useState(false);
   const requestThreeDeeEscalation = useCallback(() => {
@@ -348,10 +347,11 @@ function ImagePanelContent(
       ? syncPipelineSetting
       : SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT;
 
+  // Masks aside, does this panel need the 3D renderer?
   const escalateToThreeDee = shouldUseThreeDeeRenderer({
     config: props.config,
     customSceneExtensions,
-    hasActiveSegmentationMaskOverlay: hasActiveMaskOverlay,
+    hasActiveSegmentationMaskOverlay: false,
     forceThreeDeeOverlay,
     debugPicking: props.debugPicking,
   });
@@ -360,7 +360,7 @@ function ImagePanelContent(
     return <TierThreeImageAdapterContent {...props} />;
   }
 
-  return (
+  const fastPanel = (
     <FastImagePanel
       config={props.config}
       saveConfig={props.saveConfig}
@@ -369,6 +369,165 @@ function ImagePanelContent(
       segmentation={segmentation}
       onRequestThreeDeeEscalation={requestThreeDeeEscalation}
     />
+  );
+  if (segmentation == undefined) {
+    return fastPanel;
+  }
+  return (
+    <StagedImagePanel
+      panelProps={props}
+      segmentation={segmentation}
+      masksWanted={masksWanted}
+      fastPanel={fastPanel}
+    />
+  );
+}
+
+const STAGE_STYLE: CSSProperties = {
+  position: "relative",
+  display: "flex",
+  flexDirection: "column",
+  width: "100%",
+  height: "100%",
+  overflow: "hidden",
+};
+
+type PanelContentProps = Props & {
+  additionalToolbarIcons?: ReactNode;
+  segmentation?: SegmentationPanelBridge;
+};
+
+/**
+ * The Image panel of a camera whose masks are wanted: the 3D renderer, which draws them. It
+ * replaces the fast renderer as soon as masks are expected, before any has loaded, so its start
+ * overlaps their loading. Until it has drawn its first picture, the last picture the fast renderer
+ * showed stays in place instead of an empty panel.
+ *
+ * The two renderers are not mounted together: both subscribe to the player under the panel's id.
+ */
+function StagedImagePanel({
+  panelProps,
+  segmentation,
+  masksWanted,
+  fastPanel,
+}: {
+  panelProps: PanelContentProps;
+  segmentation: SegmentationPanelBridge;
+  masksWanted: boolean;
+  fastPanel: React.JSX.Element;
+}): React.JSX.Element {
+  if (!masksWanted) {
+    return fastPanel;
+  }
+  return <MaskImagePanel panelProps={panelProps} segmentation={segmentation} />;
+}
+
+/** The picture on screen and where it is, read from the renderer that is still mounted. */
+type ShownPicture = {
+  bounds: DOMRectReadOnly;
+  canvas?: HTMLCanvasElement;
+  url?: string;
+};
+function captureShownPicture(segmentation: SegmentationPanelBridge): ShownPicture | undefined {
+  const sources = segmentation.sources();
+  if (sources == undefined) {
+    return undefined;
+  }
+  try {
+    const bounds = sources.bounds();
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      return undefined;
+    }
+    // What is on the canvas, whether or not the renderer still holds the frame it came from.
+    const canvas = sources.snapshot?.();
+    if (canvas) {
+      return { bounds, canvas };
+    }
+    if (sources.imageMetadata() == undefined) {
+      return undefined;
+    }
+    const url = sources.image()?.encodeImageUrl() ?? "";
+    return url !== "" ? { bounds, url } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function ShownPictureCover({
+  picture,
+  placement,
+}: {
+  picture: ShownPicture;
+  placement: CSSProperties;
+}): React.JSX.Element {
+  const hostRef = useRef<HTMLDivElement>(ReactNull);
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    const canvas = picture.canvas;
+    if (!host || !canvas) {
+      return;
+    }
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.display = "block";
+    host.appendChild(canvas);
+    return () => {
+      canvas.remove();
+    };
+  }, [picture]);
+  const style: CSSProperties = { position: "absolute", ...placement, pointerEvents: "none" };
+  if (picture.canvas) {
+    return <div ref={hostRef} style={style} data-testid="staged-image-picture" />;
+  }
+  return (
+    <img
+      src={picture.url}
+      alt=""
+      data-testid="staged-image-picture"
+      style={{ ...style, objectFit: "contain" }}
+    />
+  );
+}
+
+function MaskImagePanel({
+  panelProps,
+  segmentation,
+}: {
+  panelProps: PanelContentProps;
+  segmentation: SegmentationPanelBridge;
+}): React.JSX.Element {
+  // Read while rendering the switch, before the fast renderer unmounts and withdraws it.
+  const [shownPicture] = useState(() => captureShownPicture(segmentation));
+  const [ready, setReady] = useState(false);
+  const staged = useMemo(
+    () =>
+      createStagedSegmentationBridge(segmentation, () => {
+        setReady(true);
+      }),
+    [segmentation],
+  );
+  const stageRef = useRef<HTMLDivElement>(ReactNull);
+  const [placement, setPlacement] = useState<CSSProperties | undefined>(undefined);
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (shownPicture == undefined || stage == undefined) {
+      return;
+    }
+    const rect = stage.getBoundingClientRect();
+    setPlacement({
+      left: shownPicture.bounds.left - rect.left,
+      top: shownPicture.bounds.top - rect.top,
+      width: shownPicture.bounds.width,
+      height: shownPicture.bounds.height,
+    });
+  }, [shownPicture]);
+  return (
+    <div ref={stageRef} style={STAGE_STYLE} data-testid="staged-image-panel">
+      <TierThreeImageAdapterContent {...panelProps} segmentation={staged} />
+      {!ready && shownPicture != undefined && placement != undefined && (
+        <ShownPictureCover picture={shownPicture} placement={placement} />
+      )}
+    </div>
   );
 }
 

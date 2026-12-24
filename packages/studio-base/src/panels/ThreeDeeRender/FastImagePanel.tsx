@@ -3171,6 +3171,22 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       image: captureImage,
       bounds: () =>
         viewportRef.current?.getCanvasElement()?.getBoundingClientRect() ?? new DOMRect(),
+      snapshot: () => {
+        const canvas = viewportRef.current?.getCanvasElement();
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+          return undefined;
+        }
+        // The pixels on screen, letterbox and view included; playback may have released the frame.
+        const copy = document.createElement("canvas");
+        copy.width = canvas.width;
+        copy.height = canvas.height;
+        const context = copy.getContext("2d");
+        if (!context) {
+          return undefined;
+        }
+        context.drawImage(canvas, 0, 0);
+        return copy;
+      },
       viewControls: {
         reset: () => {
           viewportRef.current?.resetView();

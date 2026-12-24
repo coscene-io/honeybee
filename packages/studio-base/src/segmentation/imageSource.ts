@@ -64,6 +64,11 @@ export type SegmentationRendererSources = {
   viewControls: SegmentationViewControls;
   /** Where the renderer draws, in client coordinates. */
   bounds: () => DOMRectReadOnly;
+  /**
+   * A copy of the canvas as it is on screen now (covering `bounds`), or undefined. Laid over the
+   * renderer that replaces this one until that one has drawn its first picture.
+   */
+  snapshot?: () => HTMLCanvasElement | undefined;
   /** Frames the panel's decoder cache still holds. */
   cachedFrames: () => MessageEvent[];
 };
@@ -128,6 +133,11 @@ export type SegmentationMaskStyle = Readonly<{
 }>;
 
 export type SegmentationMaskOverlaySource = {
+  /**
+   * Whether masks are expected on this topic before any is loaded (the timeline shows annotations
+   * there), so a renderer that draws them can get ready while they load.
+   */
+  expects?: (topic: string) => boolean;
   /** Masks of exactly this topic + MCAP log time (decimal ns); undefined when there are none. */
   frame: (
     topic: string,

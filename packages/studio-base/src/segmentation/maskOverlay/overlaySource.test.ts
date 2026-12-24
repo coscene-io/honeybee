@@ -435,6 +435,44 @@ describe("installed mask overlay source", () => {
     second.dispose();
   });
 
+  it("expects masks on a camera once the timeline shows annotations there, and says so", () => {
+    const session = createSegmentationSession();
+    const overlay = createSegmentationMaskOverlay();
+    const uninstall = installMaskOverlaySource({ session, overlay });
+    const annotated = new Set<string>();
+    const timelineListeners = new Set<() => void>();
+    const runtime = createMockSegmentationRuntime(createSeedDocument(), undefined, (service) => {
+      Object.assign(service, {
+        timelineHasTopic: (topic: string) => annotated.has(topic),
+        subscribeTimeline: (listener: () => void) => {
+          timelineListeners.add(listener);
+          return () => {
+            timelineListeners.delete(listener);
+          };
+        },
+      });
+    });
+    // The runtime itself follows the timeline too.
+    const runtimeListeners = timelineListeners.size;
+    session.setState({ previewRuntime: runtime, open: false });
+    expect(timelineListeners.size).toBe(runtimeListeners + 1);
+    const source = overlay.get()!;
+    expect(source.expects?.("/cam/front")).toBe(false);
+    const changed = jest.fn();
+    overlay.subscribe(changed);
+    annotated.add("/cam/front");
+    for (const listener of timelineListeners) {
+      listener();
+    }
+    // Panels re-read the overlay and see the camera now expects masks.
+    expect(changed).toHaveBeenCalled();
+    expect(source.expects?.("/cam/front")).toBe(true);
+    expect(source.expects?.("/cam/side")).toBe(false);
+    uninstall();
+    expect(timelineListeners.size).toBe(runtimeListeners);
+    runtime.dispose();
+  });
+
   it("stops watching the session once uninstalled", () => {
     const session = createSegmentationSession();
     const overlay = createSegmentationMaskOverlay();

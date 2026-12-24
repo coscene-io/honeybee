@@ -290,6 +290,109 @@ it("prefetches the next 10s preview window before playback crosses its boundary"
   });
 });
 
+function emptyPreviewService() {
+  return createMockSegmentationService({
+    document: {
+      record: { id: "source", name: "test" },
+      videos: [],
+      frames: [],
+      classes: [],
+      instances: [],
+      annotations: {},
+      annotationSummaries: {},
+    },
+    controls: { delayMs: 0, streamDelayMs: 0 },
+  });
+}
+
+/** A source whose frame-time reads wait until released, one sample per window. */
+function heldFrameTimeReads() {
+  const reads: { startSec: number; release: () => void }[] = [];
+  const subscribe: SubscribeMessageRange = ({ timeRange, onNewRangeIterator }) => {
+    const startNs = timeRange?.start ? toNanoSec(timeRange.start) : 0n;
+    const sampleNs = startNs + 500_000_000n;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    reads.push({ startSec: Number(startNs) / 1e9, release });
+    void onNewRangeIterator(
+      (async function* () {
+        await released;
+        yield [
+          {
+            topic: "/camera",
+            schemaName: "sensor_msgs/CompressedImage",
+            receiveTime: fromNanoSec(sampleNs),
+            message: { timestamp: fromNanoSec(sampleNs) },
+            sizeInBytes: 1,
+          },
+        ];
+      })(),
+    );
+    return () => {};
+  };
+  return { reads, subscribe };
+}
+
+it("lists a window's observations while its frame times are still being read", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = emptyPreviewService();
+  const early = jest.fn();
+  service.prefetchWindowWires = early;
+  const geometry = jest.spyOn(service, "loadFrameWindow");
+  const { reads, subscribe } = heldFrameTimeReads();
+  pipeline.subscribeMessageRange = subscribe;
+  pipeline.playerState.activeData.endTime = fromNanoSec(30_000_000_000n);
+  pipeline.playerState.activeData.currentTime = fromNanoSec(2_000_000_000n);
+  fixture("recorded", service);
+  await waitFor(() => {
+    expect(reads.map((read) => read.startSec)).toEqual([0]);
+  });
+  // ListFrames starts now, not after the frame times are read.
+  await waitFor(() => {
+    expect(early).toHaveBeenCalledWith(expect.any(String), 0, 10, expect.any(AbortSignal));
+  });
+  expect(geometry).not.toHaveBeenCalled();
+  reads[0]!.release();
+  // The window's own read then claims that listing.
+  await waitFor(() => {
+    expect(geometry).toHaveBeenCalledWith(expect.any(String), 0, 10, expect.anything());
+  });
+});
+
+it("reads the window on screen before the next one at the start of playback", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = emptyPreviewService();
+  const geometry = jest.spyOn(service, "loadFrameWindow");
+  const { reads, subscribe } = heldFrameTimeReads();
+  pipeline.subscribeMessageRange = subscribe;
+  pipeline.playerState.activeData.endTime = fromNanoSec(30_000_000_000n);
+  // Playing from 6 s: inside the last 5 s of [0, 10), so the next window is due at once.
+  pipeline.playerState.activeData.currentTime = fromNanoSec(6_000_000_000n);
+  pipeline.playerState.activeData.isPlaying = true;
+  fixture("recorded", service);
+  await waitFor(() => {
+    expect(reads.map((read) => read.startSec)).toEqual([0]);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // The next window waits for the one on screen.
+  expect(reads.map((read) => read.startSec)).toEqual([0]);
+  reads[0]!.release();
+  await waitFor(() => {
+    expect(geometry).toHaveBeenCalledWith(expect.any(String), 0, 10, expect.anything());
+  });
+  await waitFor(() => {
+    expect(reads.map((read) => read.startSec)).toEqual([0, 10]);
+  });
+  reads[1]!.release();
+  await waitFor(() => {
+    expect(geometry).toHaveBeenCalledWith(expect.any(String), 10, 20, expect.anything());
+  });
+  const order = geometry.mock.calls.map((call) => call[1]);
+  expect(order.indexOf(0)).toBeLessThan(order.indexOf(10));
+});
+
 it("binds a preview frame lister, so the tree's strips know the listed window's frames", async () => {
   mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
   const service = createMockSegmentationService({

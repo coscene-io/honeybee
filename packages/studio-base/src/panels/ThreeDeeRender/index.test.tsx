@@ -12,6 +12,10 @@ import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import { CoreDataContext } from "@foxglove/studio-base/context/CoreDataContext";
 import { SEGMENTATION_FEATURE_FLAG } from "@foxglove/studio-base/segmentation/featureFlag";
+import type {
+  SegmentationPanelBridge,
+  SegmentationRendererSources,
+} from "@foxglove/studio-base/segmentation/imageSource";
 import { createSegmentationHost } from "@foxglove/studio-base/segmentation/segmentationHost";
 import { SegmentationHostContext } from "@foxglove/studio-base/segmentation/segmentationHostContext";
 import { createCoreDataSourceStore } from "@foxglove/studio-base/segmentation/testing/coreDataSource";
@@ -19,6 +23,24 @@ import { createCoreDataSourceStore } from "@foxglove/studio-base/segmentation/te
 import { ImagePanel, shouldUseThreeDeeRenderer } from "./index";
 
 jest.mock("./ThreeDeeRender", () => ({ ThreeDeeRender: () => ReactNull }));
+// The bridges handed to staged 3D renderers, to play the renderer's side in tests.
+const mockStagedBridges: Array<
+  ReturnType<typeof import("./stagedSegmentationBridge").createStagedSegmentationBridge>
+> = [];
+jest.mock("./stagedSegmentationBridge", () => {
+  const actual = jest.requireActual<typeof import("./stagedSegmentationBridge")>(
+    "./stagedSegmentationBridge",
+  );
+  return {
+    createStagedSegmentationBridge: (
+      ...args: Parameters<typeof actual.createStagedSegmentationBridge>
+    ) => {
+      const bridge = actual.createStagedSegmentationBridge(...args);
+      mockStagedBridges.push(bridge);
+      return bridge;
+    },
+  };
+});
 jest.mock("./SceneExtensionConfig", () => ({}));
 jest.mock("@foxglove/studio-base/components/PanelExtensionAdapter/mountPanel", () => ({
   mountPanel: jest.fn(),
@@ -195,6 +217,95 @@ describe("Image panel rollout gate", () => {
       host!.maskOverlay.set(undefined);
     });
     expect(screen.getByTestId("image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+  });
+
+  it("switches as soon as the timeline expects masks, keeping the last picture until the 3D renderer draws", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const { host } = renderOnSource();
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+    // The fast renderer shows a picture.
+    const fastBridge = (
+      mockFastImagePanelProps.mock.calls.at(-1)![0] as { segmentation: SegmentationPanelBridge }
+    ).segmentation;
+    const shown = {
+      imageMetadata: () => ({}),
+      image: () => ({ encodeImageUrl: () => "data:image/png;base64,c2hvd24=" }),
+      bounds: () => new DOMRect(0, 30, 320, 240),
+    } as unknown as SegmentationRendererSources;
+    const withdraw = fastBridge.publish(shown);
+
+    // Another camera's timeline does not switch this one.
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/other",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+
+    // No mask is loaded yet: the timeline alone switches the renderer.
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    withdraw();
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("image-renderer")).toBeNull();
+    // Not an empty panel while the 3D renderer waits for its first image.
+    const picture = screen.getByTestId("staged-image-picture");
+    expect(picture.getAttribute("src")).toBe("data:image/png;base64,c2hvd24=");
+
+    const staged = mockStagedBridges.at(-1)!;
+    let drawn = false;
+    act(() => {
+      staged.publish({
+        imageMetadata: () => (drawn ? {} : undefined),
+      } as unknown as SegmentationRendererSources);
+      // A frame without a picture yet.
+      staged.notifyFrame();
+    });
+    expect(screen.getByTestId("staged-image-picture")).toBeTruthy();
+    drawn = true;
+    act(() => {
+      staged.notifyFrame();
+    });
+    expect(screen.queryByTestId("staged-image-picture")).toBeNull();
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+  });
+
+  it("covers the switch with a copy of the canvas when the frame itself is gone", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const { host } = renderOnSource();
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    const fastBridge = (
+      mockFastImagePanelProps.mock.calls.at(-1)![0] as { segmentation: SegmentationPanelBridge }
+    ).segmentation;
+    const copy = document.createElement("canvas");
+    // Playback released the frame: no metadata and no PNG, but the canvas still shows it.
+    fastBridge.publish({
+      imageMetadata: () => undefined,
+      image: () => undefined,
+      bounds: () => new DOMRect(0, 30, 320, 240),
+      snapshot: () => copy,
+    } as unknown as SegmentationRendererSources);
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(screen.getByTestId("staged-image-picture").contains(copy)).toBe(true);
   });
 
   it("evaluates shouldUseThreeDeeRenderer escalation rules accurately", () => {

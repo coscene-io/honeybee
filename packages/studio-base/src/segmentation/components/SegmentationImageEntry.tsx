@@ -6,7 +6,15 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { alpha } from "@mui/material";
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -149,6 +157,44 @@ function sourceDocument(source: {
   };
 }
 
+/**
+ * Starts a window's ListFrames alongside its frame-time read (`prefetchWindowWires`), unless the
+ * window is already listed and every frame in it holds its masks, so nothing would claim it.
+ */
+function startEarlyWires(
+  runtime: SegmentationRuntime,
+  videoId: string,
+  loader: SourceFrameLoader | undefined,
+  fromNs: bigint,
+  windowStart: number,
+  durationSec: number,
+  listing: AbortController,
+): void {
+  const service = runtime.service;
+  if (service.prefetchWindowWires == undefined) {
+    return;
+  }
+  const state = runtime.store.getState();
+  const frames = state.document?.frames.filter((frame) => frame.videoId === videoId) ?? [];
+  if (
+    loader?.isLoaded(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n) === true &&
+    !previewWindowNeedsLoad(
+      frames,
+      (frame) => state.isFrameReady(frame.id),
+      windowStart,
+      durationSec,
+    )
+  ) {
+    return;
+  }
+  const { startSec, endSec } = segmentationWindow(windowStart, durationSec);
+  try {
+    service.prefetchWindowWires(videoId, startSec, endSec, listing.signal);
+  } catch {
+    // Best effort: the window's own read lists it again.
+  }
+}
+
 function propagationLocksContext(status: string): boolean {
   return status === "running" || status === "stopping";
 }
@@ -283,6 +329,13 @@ export function SegmentationImageEntry({
     [disposePreviewLoader, getPipeline, host],
   );
   const previewPrefetchControllers = useRef(new Map<string, AbortController>());
+  /** Settles when the preview's load of the window on screen has finished or was dropped. */
+  const currentWindowLoad = useRef<Promise<void> | undefined>(undefined);
+  // Playback can start before the preview runtime exists; the next window is prefetched once it does.
+  const hasPreviewRuntime = useSyncExternalStore(
+    host.session.subscribe,
+    () => host.session.getState().previewRuntime != undefined,
+  );
   const cachedBlocks = useMessagePipeline(
     (state) => state.playerState.progress.messageCache?.blocks.length ?? 0,
   );
@@ -486,6 +539,10 @@ export function SegmentationImageEntry({
         previewPrefetchControllers.current.delete(listedKey);
       }
     }
+    let finishWindow!: () => void;
+    currentWindowLoad.current = new Promise<void>((resolve) => {
+      finishWindow = resolve;
+    });
     void (async () => {
       try {
         const stableRecordId = segmentationSourceKey({
@@ -564,8 +621,11 @@ export function SegmentationImageEntry({
         // window was never opened in a session has no frame identity, and so no masks. The loader
         // registers the listed frames and tells the tree's strips which windows are read.
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, toNanoSec(data.endTime));
+        const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
+        // List the window's observations while its frame times are read; they are matched to
+        // frames only once those are registered, so neither has to wait for the other.
+        startEarlyWires(runtime, videoId, loader, fromNs, previewWindowStart, durationSec, listing);
         if (loader) {
-          const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
           try {
             await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
               signal: listing.signal,
@@ -601,11 +661,14 @@ export function SegmentationImageEntry({
         }
       } catch {
         // Read-only preview is best effort. Playback and explicit editing stay available.
+      } finally {
+        finishWindow();
       }
     })();
     return () => {
       gate.stop = true;
       listing.abort();
+      finishWindow();
     };
   }, [
     previewLoaderFor,
@@ -676,6 +739,17 @@ export function SegmentationImageEntry({
     previewPrefetchControllers.current.set(listedKey, listing);
     void (async () => {
       try {
+        // The window on screen goes first: at the start of playback its frame times and masks
+        // would otherwise share the source and the frame lister with the next window's.
+        let shown = currentWindowLoad.current;
+        while (shown != undefined) {
+          await shown;
+          if (isAborted()) {
+            return;
+          }
+          const latest: Promise<void> | undefined = currentWindowLoad.current;
+          shown = latest === shown ? undefined : latest;
+        }
         const startNs = toNanoSec(data.startTime);
         const endNs = toNanoSec(data.endTime);
         const durationSec = Number(endNs - startNs) / 1e9;
@@ -689,8 +763,17 @@ export function SegmentationImageEntry({
           return;
         }
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
+        const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
+        startEarlyWires(
+          runtime,
+          videoId,
+          loader,
+          fromNs,
+          previewPrefetchWindowStart,
+          durationSec,
+          listing,
+        );
         if (loader) {
-          const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
           await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
             signal: listing.signal,
           });
@@ -728,6 +811,7 @@ export function SegmentationImageEntry({
     previewPrefetchWindowStart,
     sessionOpen,
     topic,
+    hasPreviewRuntime,
   ]);
 
   const close = useCallback(() => {
