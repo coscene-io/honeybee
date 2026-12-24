@@ -8,6 +8,8 @@
 
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 
+import KeyListener from "@foxglove/studio-base/components/KeyListener";
+
 import { SegmentationCanvas } from "../components/SegmentationCanvas/SegmentationCanvas";
 import type { DecodedSegmentationFrame } from "../runtime";
 import { render } from "../testing/host";
@@ -151,8 +153,73 @@ describe("brush keyboard shortcuts", () => {
     expect(mode()).toBe("erase");
     // A held key toggles once; Alt+numpad 1 belongs to the app.
     fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", repeat: true });
+    expect(mode()).toBe("erase");
     fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", altKey: true });
     expect(mode()).toBe("erase");
+  });
+
+  it("returns focus after picking an eraser and keeps the slider's native keys", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    const slider = within(screen.getByTestId("edit-tools")).getByRole("slider");
+    act(() => {
+      slider.focus();
+    });
+    expect(fireEvent.keyDown(slider, { key: "ArrowUp" })).toBe(true);
+    expect(fireEvent.keyDown(slider, { key: "End", code: "Numpad1" })).toBe(true);
+    expect(radius()).toBe(11);
+    expect(mode()).toBe("paint");
+    expect(document.activeElement).toBe(slider);
+    fireEvent.click(screen.getByRole("button", { name: /Eraser/ }));
+    expect(mode()).toBe("erase");
+    expect(document.activeElement).toBe(screen.getByTestId("segmentation-viewport"));
+    fireEvent.keyDown(document.activeElement!, { key: "End", code: "Numpad1" });
+    expect(mode()).toBe("paint");
+  });
+
+  it("passes only Alt+Digit1 to the global marker shortcut, including on Option layouts", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    const mark = jest.fn();
+    render(<KeyListener global keyDownHandlers={{ Digit1: mark, Numpad1: mark }} />);
+    const digit = { key: "1", code: "Digit1" };
+    fireEvent.keyDown(canvas(), digit);
+    fireEvent.keyDown(canvas(), { ...digit, altKey: true, shiftKey: true });
+    fireEvent.keyDown(canvas(), { ...digit, altKey: true, code: "Numpad1" });
+    fireEvent.keyDown(screen.getByRole("slider"), { ...digit, altKey: true });
+    expect(mark).not.toHaveBeenCalled();
+    fireEvent.keyDown(canvas(), { ...digit, altKey: true });
+    fireEvent.keyDown(canvas(), { key: "¡", code: "Digit1", altKey: true });
+    expect(mark).toHaveBeenCalledTimes(2);
+    expect(mode()).toBe("paint");
+  });
+
+  it("reserves arrows for panning and original preview and suspends brush changes", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    for (const key of [" ", "o", "h"]) {
+      fireEvent.keyDown(canvas(), { key });
+      fireEvent.keyDown(canvas(), { key: "ArrowUp" });
+      fireEvent.keyDown(canvas(), { key: "End", code: "Numpad1" });
+      expect(radius()).toBe(11);
+      expect(mode()).toBe("paint");
+      if (key === "h") {
+        fireEvent.keyDown(canvas(), { key });
+      } else {
+        expect(fireEvent.keyDown(canvas(), { key: "ArrowRight" })).toBe(false);
+        fireEvent.keyUp(canvas(), { key });
+      }
+    }
+    for (const modifier of ["shiftKey", "altKey", "ctrlKey", "metaKey"]) {
+      expect(fireEvent.keyDown(canvas(), { key: "ArrowUp", [modifier]: true })).toBe(true);
+      expect(fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", [modifier]: true })).toBe(
+        true,
+      );
+    }
+    expect(mode()).toBe("paint");
+    expect(radius()).toBe(11);
+    fireEvent.keyDown(canvas(), { key: "ArrowUp", repeat: true });
+    expect(radius()).toBe(14);
   });
 
   it("grows with ↑ and shrinks with ↓, within 1-200 px", async () => {
@@ -176,10 +243,12 @@ describe("brush keyboard shortcuts", () => {
   it("leaves ←/→ to the playback shortcuts, which step the edited camera's frames", async () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
+    const step = jest.fn();
+    render(<KeyListener global keyDownHandlers={{ ArrowLeft: step, ArrowRight: step }} />);
     for (const key of ["ArrowLeft", "ArrowRight"]) {
-      const notPrevented = fireEvent.keyDown(canvas(), { key });
-      expect(notPrevented).toBe(true);
+      fireEvent.keyDown(canvas(), { key });
     }
+    expect(step).toHaveBeenCalledTimes(2);
     expect(radius()).toBe(11);
   });
 

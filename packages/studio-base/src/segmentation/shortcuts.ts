@@ -27,7 +27,7 @@ type SegmentationShortcutSection = {
  */
 export function getSegmentationShortcuts(
   currentUserAgent: string,
-  words: { drag: string; click: string } = { drag: "drag", click: "click" },
+  words: { drag: string; click: string; numpadOne?: string } = { drag: "drag", click: "click" },
 ): {
   sections: readonly SegmentationShortcutSection[];
   byAction: Record<
@@ -80,7 +80,7 @@ export function getSegmentationShortcuts(
         titleKey: "shortcutSectionBrush",
         rows: [
           { labelKey: "shortcutBrushEraser", keys: ["B", "E"] },
-          { labelKey: "shortcutBrushToggle", keys: ["Numpad 1"] },
+          { labelKey: "shortcutBrushToggle", keys: [words.numpadOne ?? "Numpad 1"] },
           { labelKey: "shortcutBrushSize", keys: ["↓", "↑", "[", "]"] },
         ],
       },
