@@ -33,6 +33,9 @@ export enum AppSetting {
   // to source pixels at its zoom when it first shows the brush.
   SEGMENTATION_BRUSH_SCREEN_RADIUS = "segmentation.brushScreenRadius",
 
+  // The user's keyboard shortcut changes (keybindings/userKeybindings.ts), a JSON string.
+  KEYBINDINGS_USER = "keybindings.user",
+
   // Miscellaneous
   HIDE_SIGN_IN_PROMPT = "hideSignInPrompt",
   LAUNCH_PREFERENCE = "launchPreference",

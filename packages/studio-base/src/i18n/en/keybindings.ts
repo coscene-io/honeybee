@@ -8,6 +8,38 @@
 export const keybindings = {
   numpadKey: "Numpad {{digit}}",
 
+  // Shortcut settings
+  settingsDescription:
+    "Change the keys of spatial annotation shortcuts. Changes apply in this browser only and are not part of the layout.",
+  searchShortcuts: "Search by name or key",
+  resetAll: "Restore all defaults",
+  readOnlyCategory: "Shown for reference; these shortcuts cannot be changed yet.",
+  noShortcuts: "No shortcut",
+  noMatches: "No shortcut matches the search.",
+  modified: "Changed",
+  addKey: "Add key",
+  pressKeys: "Press the new key… (Esc cancels)",
+  removeKey: "Remove {{key}}",
+  clearKeys: "Remove all keys",
+  resetCommand: "Restore default",
+  ignoredEntries_one: "{{count}} saved shortcut change could not be read and is ignored.",
+  ignoredEntries_other: "{{count}} saved shortcut changes could not be read and are ignored.",
+  reservedKey: "{{key}} belongs to the app menu and cannot be used here.",
+  conflictBlocking:
+    "{{key}} is already used by “{{other}}” in the same place. Remove it there first, or choose another key.",
+  conflictWins: "{{key}} is also bound to “{{other}}”; here, “{{command}}” takes it first.",
+  conflictLoses: "{{key}} is also bound to “{{other}}”, which takes it first where both apply.",
+  conflictMarker: "Conflicts with “{{other}}”",
+  customize: "Customize…",
+  noEditableShortcuts:
+    "Spatial annotation shortcuts appear here once annotation is available for this record.",
+  categorySegmentation: "Spatial annotation",
+  categoryPlayback: "Playback",
+  categoryMoments: "Moments",
+  categoryTimeline: "Timeline",
+  categoryLayout: "Layout and files",
+  categoryPanels: "Panels",
+
   // Command titles
   playPause: "Play / pause",
   stepBackward: "Step backward",

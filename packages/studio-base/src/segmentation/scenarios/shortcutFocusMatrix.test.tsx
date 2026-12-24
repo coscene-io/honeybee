@@ -329,3 +329,22 @@ describe("[ and ] outside brush editing", () => {
     await contract.settle();
   });
 });
+
+describe("the user's keys", () => {
+  it("run the command, and a removed default key no longer does", async () => {
+    const contract = await shortcutContract({
+      userKeybindings: JSON.stringify([
+        { command: "segmentation.brush.toggle", chords: [{ key: "t" }] },
+      ]),
+    });
+    for (const position of ["canvas", "body"] as const) {
+      contract.focus(position);
+      expect(contract.press({ key: "t", code: "KeyT" })).toEqual(["segmentation.brush.toggle"]);
+      expect(contract.press(KEYS.numpad1)).toEqual([]);
+    }
+    // Where the command applies does not change with its keys: not from a tree row.
+    contract.focus("treeRow");
+    expect(contract.press({ key: "t", code: "KeyT" })).toEqual([]);
+    await contract.settle();
+  });
+});

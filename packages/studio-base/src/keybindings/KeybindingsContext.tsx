@@ -38,6 +38,7 @@ import type {
   KeybindingContribution,
   TitleRef,
 } from "./types";
+import { parseUserKeybindings } from "./userKeybindings";
 
 const KeybindingRegistryContext = createContext<KeybindingRegistry | undefined>(undefined);
 
@@ -62,15 +63,22 @@ export function KeybindingsProvider({
     if (!appConfiguration) {
       return undefined;
     }
-    const update = (value: unknown) => {
+    const updateShadowLog = (value: unknown) => {
       shadowLogRef.current = value === true;
     };
-    update(appConfiguration.get(AppSetting.KEYBINDINGS_SHADOW_LOG));
-    appConfiguration.addChangeListener(AppSetting.KEYBINDINGS_SHADOW_LOG, update);
-    return () => {
-      appConfiguration.removeChangeListener(AppSetting.KEYBINDINGS_SHADOW_LOG, update);
+    // The user's layer applies as soon as the settings page changes it.
+    const updateUser = (value: unknown) => {
+      registry.setUserOverrides(parseUserKeybindings(value).overrides);
     };
-  }, [appConfiguration]);
+    updateShadowLog(appConfiguration.get(AppSetting.KEYBINDINGS_SHADOW_LOG));
+    updateUser(appConfiguration.get(AppSetting.KEYBINDINGS_USER));
+    appConfiguration.addChangeListener(AppSetting.KEYBINDINGS_SHADOW_LOG, updateShadowLog);
+    appConfiguration.addChangeListener(AppSetting.KEYBINDINGS_USER, updateUser);
+    return () => {
+      appConfiguration.removeChangeListener(AppSetting.KEYBINDINGS_SHADOW_LOG, updateShadowLog);
+      appConfiguration.removeChangeListener(AppSetting.KEYBINDINGS_USER, updateUser);
+    };
+  }, [appConfiguration, registry]);
 
   useEffect(() => registry.contribute("app", APP_KEYBINDINGS), [registry]);
   useEffect(

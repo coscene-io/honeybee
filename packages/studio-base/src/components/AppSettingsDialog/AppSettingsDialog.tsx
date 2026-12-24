@@ -24,6 +24,7 @@ import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import OsContextSingleton from "@foxglove/studio-base/OsContextSingleton";
+import { KeyboardShortcutSettings } from "@foxglove/studio-base/components/AppSettingsDialog/KeyboardShortcutSettings";
 import { CoSceneTextLogo } from "@foxglove/studio-base/components/CoSceneLogo";
 import CopyButton from "@foxglove/studio-base/components/CopyButton";
 import { ExperimentalFeatureSettings } from "@foxglove/studio-base/components/ExperimentalFeatureSettings";
@@ -124,7 +125,7 @@ const showLanguageOptions =
 type SectionKey = "contact" | "legal";
 
 export type AppSettingsTab =
-  "general" | "privacy" | "extensions" | "experimental-features" | "about";
+  "general" | "keyboard-shortcuts" | "privacy" | "extensions" | "experimental-features" | "about";
 
 const selectWorkspaceInitialActiveTab = (store: WorkspaceContextStore) =>
   store.dialogs.preferences.initialTab;
@@ -230,6 +231,7 @@ export function AppSettingsDialog(
           onChange={handleTabChange}
         >
           <Tab className={classes.tab} label={t("general")} value="general" />
+          <Tab className={classes.tab} label={t("keyboardShortcuts")} value="keyboard-shortcuts" />
           {/* CoScene */}
           {/* <Tab className={classes.tab} label={t("privacy")} value="privacy" /> */}
           {extensionSettings && (
@@ -286,6 +288,14 @@ export function AppSettingsDialog(
                 />
               </Stack> */}
             </Stack>
+          </section>
+
+          <section
+            className={cx(classes.tabPanel, {
+              [classes.tabPanelActive]: activeTab === "keyboard-shortcuts",
+            })}
+          >
+            {activeTab === "keyboard-shortcuts" && <KeyboardShortcutSettings />}
           </section>
 
           {extensionSettings && (

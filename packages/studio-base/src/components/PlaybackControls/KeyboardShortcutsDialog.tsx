@@ -5,7 +5,14 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Dialog, DialogContent, DialogTitle, Typography } from "@mui/material";
+import {
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Typography,
+} from "@mui/material";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -157,6 +164,16 @@ export function KeyboardShortcutsDialog(): React.JSX.Element {
           ))}
         </div>
       </DialogContent>
+      <DialogActions>
+        <Button
+          onClick={() => {
+            closeKeyboardShortcuts();
+            dialogActions.preferences.open("keyboard-shortcuts");
+          }}
+        >
+          {t("customize", { ns: "keybindings" })}
+        </Button>
+      </DialogActions>
     </Dialog>
   );
 }

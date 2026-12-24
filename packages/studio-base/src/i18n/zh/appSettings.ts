@@ -21,6 +21,7 @@ export const appSettings: Partial<TypeOptions["resources"]["appSettings"]> = {
   extensions: "扩展",
   followSystem: "跟随系统",
   general: "通用",
+  keyboardShortcuts: "快捷键",
   language: "语言",
   layoutDebugging: "布局调试",
   layoutDebuggingDescription: "显示用于开发和调试布局存储的额外控件。",

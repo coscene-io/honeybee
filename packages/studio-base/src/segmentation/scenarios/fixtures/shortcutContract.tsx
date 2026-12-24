@@ -142,9 +142,16 @@ export type ShortcutContract = {
 export async function shortcutContract({
   shadowLog = false,
   brush = true,
-}: { shadowLog?: boolean; brush?: boolean } = {}): Promise<ShortcutContract> {
+  userKeybindings,
+}: {
+  shadowLog?: boolean;
+  brush?: boolean;
+  /** The user's stored shortcut changes (AppSetting `keybindings.user`). */
+  userKeybindings?: string;
+} = {}): Promise<ShortcutContract> {
   const { store } = await setup();
   await testAppConfiguration().set(AppSetting.KEYBINDINGS_SHADOW_LOG, shadowLog);
+  await testAppConfiguration().set(AppSetting.KEYBINDINGS_USER, userKeybindings);
   Object.defineProperty(SVGElement.prototype, "getScreenCTM", {
     configurable: true,
     value: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
@@ -261,11 +268,11 @@ export async function shortcutContract({
     const ran = recorded.slice(before.recorded);
     if (before.mode != undefined && after.mode != undefined && before.mode !== after.mode) {
       ran.push(
-        key.code === "Numpad1"
-          ? "segmentation.brush.toggle"
-          : after.mode === "erase"
+        key.code === "KeyB"
+          ? "segmentation.brush.paint"
+          : key.code === "KeyE"
             ? "segmentation.brush.erase"
-            : "segmentation.brush.paint",
+            : "segmentation.brush.toggle",
       );
     }
     if (after.radius > before.radius) {
