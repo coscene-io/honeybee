@@ -11,8 +11,6 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import KeyListener from "./KeyListener";
 import { inputOwnerProps } from "./inputOwnership";
 
-const ownerWithArrows = inputOwnerProps(["ArrowLeft", "ArrowRight"]);
-
 describe("<KeyListener />", () => {
   it("matches handlers by keyboard code", () => {
     const handler = jest.fn();
@@ -107,7 +105,7 @@ describe("<KeyListener />", () => {
             keyPressHandlers={{ " ": handler, ArrowRight: handler }}
             keyUpHandlers={{ " ": handler, ArrowRight: handler }}
           />
-          <div {...ownerWithArrows} data-testid="viewport">
+          <div {...inputOwnerProps()} data-testid="viewport">
             <svg>
               <circle role="button" data-testid="vertex" />
             </svg>
@@ -118,32 +116,13 @@ describe("<KeyListener />", () => {
       );
 
       for (const target of ["viewport", "vertex", "retry"]) {
-        const event = new KeyboardEvent(type, { key: " ", bubbles: true, cancelable: true });
-        fireEvent(screen.getByTestId(target), event);
-        expect(event.defaultPrevented).toBe(false);
+        for (const key of [" ", "ArrowRight"]) {
+          const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true });
+          fireEvent(screen.getByTestId(target), event);
+          expect(event.defaultPrevented).toBe(false);
+        }
       }
-      // A native control inside the owner keeps its arrows.
-      fireEvent(
-        screen.getByTestId("retry"),
-        new KeyboardEvent(type, { key: "ArrowRight", bubbles: true, cancelable: true }),
-      );
       expect(handler).not.toHaveBeenCalled();
-      // A passed-through key the owner consumed stays with the owner.
-      const consumed = new KeyboardEvent(type, {
-        key: "ArrowRight",
-        bubbles: true,
-        cancelable: true,
-      });
-      consumed.preventDefault();
-      fireEvent(screen.getByTestId("viewport"), consumed);
-      expect(handler).not.toHaveBeenCalled();
-      // A passed-through key the owner did not consume reaches global shortcuts.
-      fireEvent(
-        screen.getByTestId("viewport"),
-        new KeyboardEvent(type, { key: "ArrowRight", bubbles: true, cancelable: true }),
-      );
-      expect(handler).toHaveBeenCalledTimes(1);
-      handler.mockClear();
 
       fireEvent(
         screen.getByTestId("timeline"),
@@ -173,36 +152,11 @@ describe("<KeyListener />", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it("passes Space through when the owner lists it", () => {
+  it("ignores the keys of an IME composition", () => {
     const handler = jest.fn();
-    render(
-      <>
-        <KeyListener global keyDownHandlers={{ " ": handler }} />
-        <div {...inputOwnerProps([" "])} data-testid="owner" />
-      </>,
-    );
-
-    fireEvent.keyDown(screen.getByTestId("owner"), { key: " " });
-
-    expect(handler).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps a passed-through key that a local listener inside the owner consumed", () => {
-    const global = jest.fn();
-    const local = jest.fn();
-    render(
-      <>
-        <KeyListener global keyDownHandlers={{ ArrowRight: global }} />
-        <div {...ownerWithArrows} data-testid="owner">
-          <KeyListener keyDownHandlers={{ ArrowRight: local }} />
-        </div>
-      </>,
-    );
-
-    fireEvent.keyDown(screen.getByTestId("owner"), { key: "ArrowRight", cancelable: true });
-
-    expect(local).toHaveBeenCalledTimes(1);
-    expect(global).not.toHaveBeenCalled();
+    render(<KeyListener global keyDownHandlers={{ b: handler }} />);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "b", isComposing: true }));
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it("keeps local KeyListener handlers inside an input owner available", () => {

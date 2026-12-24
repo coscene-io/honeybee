@@ -17,6 +17,20 @@ const log = Logger.getLogger(__filename);
  */
 const reports = new WeakMap<Event, string[]>();
 
+const handledByLegacy = new WeakSet<Event>();
+
+/**
+ * A pre-registry KeyListener handled this key press (it ran a handler that took the key). The
+ * dispatcher leaves such a press alone, so a key is never handled twice while both exist.
+ */
+export function markHandledByLegacy(event: Event): void {
+  handledByLegacy.add(event);
+}
+
+export function isHandledByLegacy(event: Event): boolean {
+  return handledByLegacy.has(event);
+}
+
 /** A pre-registry listener ran `command` for this key press. */
 export function reportLegacyCommand(event: Event, command: string): void {
   reports.set(event, [...(reports.get(event) ?? []), command]);

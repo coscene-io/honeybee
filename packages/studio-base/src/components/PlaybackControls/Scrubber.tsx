@@ -30,7 +30,6 @@ import { v4 as uuidv4 } from "uuid";
 import { add as addTimes, toSec, fromSec, Time } from "@foxglove/rostime";
 import { useVisibleEvents } from "@foxglove/studio-base/components/Events/useVisibleEvents";
 import HoverableIconButton from "@foxglove/studio-base/components/HoverableIconButton";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   selectPresentedTime,
@@ -60,6 +59,10 @@ import {
   useWorkspaceStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
+import {
+  useCommandExecutor,
+  useCommandHandlers,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { modLabel } from "@foxglove/studio-base/keybindings/chord";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { getDomainConfig } from "@foxglove/studio-base/util/appConfig";
@@ -91,7 +94,6 @@ import {
   type MomentTrackLayout,
   type MomentTrackView,
 } from "./momentTracks";
-import { isTimelineKeyboardEvent } from "./timelineKeyboardFocus";
 import {
   focusTimelineViewport,
   clampTimelineViewport,
@@ -119,13 +121,6 @@ const ZOOM_KEY_WHEEL_DELTA: number = 300;
 const ZOOM_PERCENT_EPSILON = 1e-6;
 const TIMELINE_TOOLTIP_OFFSET_PX: number = 8;
 const TIMELINE_TOOLTIP_VIEWPORT_PADDING_PX: number = 8;
-
-/** The keybinding commands of the timeline zoom keys, for the registry's shadow mode. */
-const TIMELINE_ZOOM_COMMANDS = {
-  Equal: "timeline.zoomIn",
-  Minus: "timeline.zoomOut",
-  KeyZ: "timeline.zoomFit",
-};
 
 function isTimelineZoomEnabled(): boolean {
   return true;
@@ -368,19 +363,6 @@ const TimelineHoverTooltip = forwardRef<TimelineHoverTooltipHandle>(
   },
 );
 
-function dispatchCreateMomentShortcut(): void {
-  const event = new KeyboardEvent("keydown", {
-    key: "1",
-    code: "Digit1",
-    keyCode: 49, // '1' keyCode
-    which: 49,
-    altKey: true, // mock Option (Alt)
-    bubbles: true,
-    cancelable: true,
-  });
-  document.dispatchEvent(event);
-}
-
 function EventIcon(): React.JSX.Element {
   return (
     <span aria-hidden="true" data-testid="event-create-icon" style={{ display: "inline-flex" }}>
@@ -398,6 +380,7 @@ function EventButton({
 }): React.JSX.Element {
   const { t } = useTranslation("event");
   const label = t("createMomentTips");
+  const execute = useCommandExecutor();
 
   return (
     <HoverableIconButton
@@ -406,7 +389,9 @@ function EventButton({
       size="small"
       title={<CommandShortcutHint label={label} commands={["moments.create"]} />}
       icon={<EventIcon />}
-      onClick={dispatchCreateMomentShortcut}
+      onClick={() => {
+        execute("moments.create");
+      }}
     >
       {showLabel === true && <span style={{ fontSize: 12 }}>{t("createMoment")}</span>}
     </HoverableIconButton>
@@ -1086,33 +1071,24 @@ export default function Scrubber(props: Props): React.JSX.Element {
     [latestViewport, setViewport],
   );
 
-  // Zoom shortcuts only respond when focus is on the timeline scrubber, so they don't fire
-  // globally (Ctrl/Cmd +/- otherwise also fights the browser's own zoom elsewhere).
-  const zoomKeyDownHandlers = useMemo(
-    () => ({
-      Equal: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || !(e.ctrlKey || e.metaKey)) {
-          return false;
+  // Ctrl/⌘ + = / − zoom and Shift+Z fits, only with focus on the timeline scrubber (the
+  // keybinding table says so), where Ctrl/⌘ +/- would otherwise zoom the browser.
+  useCommandHandlers(
+    isTimelineZoomEnabled()
+      ? {
+          "timeline.zoomIn": {
+            run: () => {
+              zoomTimelineByKey("in");
+            },
+          },
+          "timeline.zoomOut": {
+            run: () => {
+              zoomTimelineByKey("out");
+            },
+          },
+          "timeline.zoomFit": { run: resetZoom },
         }
-        zoomTimelineByKey("in");
-        return true;
-      },
-      Minus: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || !(e.ctrlKey || e.metaKey)) {
-          return false;
-        }
-        zoomTimelineByKey("out");
-        return true;
-      },
-      KeyZ: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || !e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
-          return false;
-        }
-        resetZoom();
-        return true;
-      },
-    }),
-    [resetZoom, zoomTimelineByKey],
+      : {},
   );
 
   const canCreateEvents = useMemo(
@@ -1243,13 +1219,6 @@ export default function Scrubber(props: Props): React.JSX.Element {
       // otherwise cancel the focus; capture phase so a child stopPropagation can't block it.
       onPointerDownCapture={onScrubberPointerDownCapture}
     >
-      {isTimelineZoomEnabled() && (
-        <KeyListener
-          global
-          keyDownHandlers={zoomKeyDownHandlers}
-          commands={TIMELINE_ZOOM_COMMANDS}
-        />
-      )}
       <TimelineHoverTooltip ref={hoverTooltipRef} />
       <TimelineToolbar
         onHeightChange={props.onToolbarHeightChange}

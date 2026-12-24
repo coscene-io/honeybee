@@ -7,7 +7,7 @@
 
 import { isImeComposition } from "./chord";
 import type { KeybindingRegistry } from "./registry";
-import { compareWithLegacy, type ShadowOutcome } from "./shadow";
+import { compareWithLegacy, isHandledByLegacy, type ShadowOutcome } from "./shadow";
 import type { CommandHandler } from "./types";
 
 /**
@@ -41,31 +41,63 @@ export function dispatchKeyDown(
   return {};
 }
 
+const dispatched = new WeakSet<Event>();
+
 /**
- * The one keyboard listener of the app: `keydown` / `keyup` on the document, capture phase. It
- * runs after window-level modal locks (the propagation lock) and before every element's own
- * handler; bindings leave controls their native keys through their `when` conditions
- * (`editableFocus`, `nativeControl`, `dialog`…), not through event order.
+ * Dispatches a key press where it happens, inside a region that owns its keys (the annotation
+ * canvas), so a command that takes it stops it there, before document-level listeners, as the
+ * region's own handler used to. The window listener then leaves the press alone.
+ */
+export function dispatchInRegion(registry: KeybindingRegistry, event: KeyboardEvent): void {
+  if (dispatched.has(event) || isImeComposition(event) || registry.capture.current) {
+    return;
+  }
+  dispatched.add(event);
+  dispatchKeyDown(registry, event);
+}
+
+/** The command the registry would run for a key press, without running it (shadow mode). */
+function predictCommand(registry: KeybindingRegistry, event: KeyboardEvent): string | undefined {
+  for (const binding of registry.candidates(event)) {
+    const handler = registry.handlerFor(binding.command.id, event);
+    if (handler !== "out-of-scope" && (handler != undefined || binding.command.legacy === true)) {
+      return binding.command.id;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The one keyboard listener of the app: `keydown` / `keyup` on the window, bubble phase. Elements
+ * handle their own keys first (a slider's arrows, a dialog's Escape, a tree row's Enter); one that
+ * stops propagation keeps the key, as with the KeyListeners before. Bindings also leave controls
+ * their keys through `when` (`editableFocus`, `rangeWidget`…). A key press a remaining
+ * pre-registry KeyListener handled is left alone.
+ *
+ * While the shortcut editor records, a capture listener takes every key press first.
  */
 export function attachKeybindingDispatcher(
   registry: KeybindingRegistry,
   options: { shadowLog: () => boolean },
 ): () => void {
-  const document = globalThis.document;
+  const target = globalThis.window;
   // Hold-to-use commands, by the physical key that started them.
   const held = new Map<string, CommandHandler>();
 
-  const keydown = (event: KeyboardEvent) => {
+  const record = (event: KeyboardEvent) => {
     if (registry.capture.current) {
       event.preventDefault();
-      event.stopPropagation();
+      event.stopImmediatePropagation();
       registry.capture.current(event);
+    }
+  };
+  const keydown = (event: KeyboardEvent) => {
+    if (isImeComposition(event) || dispatched.has(event)) {
       return;
     }
-    if (isImeComposition(event) || event.defaultPrevented) {
-      return;
-    }
-    const outcome = dispatchKeyDown(registry, event);
+    const outcome = isHandledByLegacy(event)
+      ? { predicted: predictCommand(registry, event) }
+      : dispatchKeyDown(registry, event);
     if (outcome.handler?.up) {
       held.set(event.code, outcome.handler);
     }
@@ -80,10 +112,12 @@ export function attachKeybindingDispatcher(
       handler.up?.(event);
     }
   };
-  document.addEventListener("keydown", keydown, true);
-  document.addEventListener("keyup", keyup, true);
+  target.addEventListener("keydown", record, true);
+  target.addEventListener("keydown", keydown);
+  target.addEventListener("keyup", keyup);
   return () => {
-    document.removeEventListener("keydown", keydown, true);
-    document.removeEventListener("keyup", keyup, true);
+    target.removeEventListener("keydown", record, true);
+    target.removeEventListener("keydown", keydown);
+    target.removeEventListener("keyup", keyup);
   };
 }

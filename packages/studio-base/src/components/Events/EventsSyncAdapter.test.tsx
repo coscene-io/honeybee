@@ -44,6 +44,7 @@ import {
   type TimelineInteractionStateStore,
 } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
+import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import CoScenePlaylistProvider from "@foxglove/studio-base/providers/CoScenePlaylistProvider";
 import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
@@ -255,23 +256,25 @@ function Wrapper({
             },
           }}
         >
-          <CoScenePlaylistProvider>
-            <MockMessagePipelineProvider
-              {...pipelineProps}
-              startTime={startTime}
-              endTime={endTime}
-              currentTime={currentTime}
-            >
-              <TimelineInteractionStateContext.Provider value={timelineInteractionStore}>
-                <EventsContext.Provider value={eventsStore}>
-                  <DialogsProvider>
-                    <SeedEventFeature enabled={eventEnabled} />
-                    {children}
-                  </DialogsProvider>
-                </EventsContext.Provider>
-              </TimelineInteractionStateContext.Provider>
-            </MockMessagePipelineProvider>
-          </CoScenePlaylistProvider>
+          <KeybindingsProvider>
+            <CoScenePlaylistProvider>
+              <MockMessagePipelineProvider
+                {...pipelineProps}
+                startTime={startTime}
+                endTime={endTime}
+                currentTime={currentTime}
+              >
+                <TimelineInteractionStateContext.Provider value={timelineInteractionStore}>
+                  <EventsContext.Provider value={eventsStore}>
+                    <DialogsProvider>
+                      <SeedEventFeature enabled={eventEnabled} />
+                      {children}
+                    </DialogsProvider>
+                  </EventsContext.Provider>
+                </TimelineInteractionStateContext.Provider>
+              </MockMessagePipelineProvider>
+            </CoScenePlaylistProvider>
+          </KeybindingsProvider>
         </WorkspaceContextProvider>
       </CoreDataProvider>
     </CoSceneConsoleApiContext.Provider>

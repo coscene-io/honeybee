@@ -153,16 +153,16 @@ const MATRIX: Record<FocusPosition, Row> = {
   // Nothing focused: brush keys go to the edited canvas (#1662).
   body: {
     ...APP_WIDE,
-    // Changed by the registry (phase 2): on #1662 a Plot panel's global B ran first and its
-    // preventDefault stopped the forwarding to the canvas, so B only switched the Plot zoom mode.
-    b: ["segmentation.brush.paint"],
+    // #1662 quirk, kept until the Plot panel's keys move to the registry (phase 4): its global B
+    // takes the key first, so B only switches the Plot zoom mode.
+    b: ["plot.zoomXY"],
     e: ["segmentation.brush.erase"],
     numpad1: ["segmentation.brush.toggle"],
     numpad1NumLockOff: ["segmentation.brush.toggle"],
-    // Changed by the registry (phase 2): on #1662 the Workspace's [ / ] on document ran before
-    // the page-body forwarding and toggled a sidebar. While the brush paints, [ / ] size it.
-    bracketLeft: ["segmentation.brush.smaller"],
-    bracketRight: ["segmentation.brush.larger"],
+    // #1662 quirk, kept until the Workspace's keys move to the registry (phase 4): its [ / ]
+    // take the key first and toggle a sidebar.
+    bracketLeft: ["layout.toggleLeftSidebar"],
+    bracketRight: ["layout.toggleRightSidebar"],
     up: ["segmentation.brush.larger"],
     down: ["segmentation.brush.smaller"],
     space: ["playback.togglePlay"],
@@ -241,11 +241,14 @@ const CELLS = Object.entries(MATRIX).flatMap(([position, row]) =>
 );
 
 /**
- * Cells where the registry's choice and what the app does still differ. Phase 1 listed the three
- * page-body quirks of #1662 here (B behind a Plot panel, [ and ]); the registry owns those keys
- * since phase 2.
+ * Cells where the registry's choice and what the app does still differ: the three page-body quirks
+ * of #1662, which the registry fixes once it owns the Workspace and Plot keys (phase 4).
  */
-const SHADOW_DISAGREEMENTS = new Set<string>();
+const SHADOW_DISAGREEMENTS = new Set<string>([
+  "body + b",
+  "body + bracketLeft",
+  "body + bracketRight",
+]);
 
 describe("keyboard focus contract", () => {
   it.each(CELLS)("$position + $key runs $commands", async ({ position, key, commands }) => {

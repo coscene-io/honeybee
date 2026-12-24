@@ -15,15 +15,16 @@ import {
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
-import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 
 import { APP_KEYBINDINGS } from "./appKeybindings";
 import { currentPlatform, formatChord, type Chord, type ChordWords } from "./chord";
-import { attachKeybindingDispatcher } from "./dispatcher";
+import { attachKeybindingDispatcher, dispatchInRegion } from "./dispatcher";
 import {
   createKeybindingRegistry,
   resolveKeybindings,
@@ -54,9 +55,22 @@ export function KeybindingsProvider({
 }): React.JSX.Element {
   const [owned] = useState(createKeybindingRegistry);
   const registry = provided ?? owned;
-  const [shadowLog] = useAppConfigurationValue<boolean>(AppSetting.KEYBINDINGS_SHADOW_LOG);
+  // Optional: components rendered on their own (tests, stories) have no app configuration.
+  const appConfiguration = useContext(AppConfigurationContext);
   const shadowLogRef = useRef(false);
-  shadowLogRef.current = shadowLog === true;
+  useEffect(() => {
+    if (!appConfiguration) {
+      return undefined;
+    }
+    const update = (value: unknown) => {
+      shadowLogRef.current = value === true;
+    };
+    update(appConfiguration.get(AppSetting.KEYBINDINGS_SHADOW_LOG));
+    appConfiguration.addChangeListener(AppSetting.KEYBINDINGS_SHADOW_LOG, update);
+    return () => {
+      appConfiguration.removeChangeListener(AppSetting.KEYBINDINGS_SHADOW_LOG, update);
+    };
+  }, [appConfiguration]);
 
   useEffect(() => registry.contribute("app", APP_KEYBINDINGS), [registry]);
   useEffect(
@@ -136,6 +150,39 @@ export function useCommandHandlers(
       }
     };
   }, [registry, ids, scoped, hasFallback]);
+}
+
+/** Runs a command from a button or menu, as its key would; does nothing outside a provider. */
+export function useCommandExecutor(): (command: string) => void {
+  const registry = useKeybindingRegistry();
+  return useCallback(
+    (command: string) => {
+      registry?.execute(command);
+    },
+    [registry],
+  );
+}
+
+/**
+ * Dispatches key presses inside this element at the element itself, so the commands that take
+ * them stop them before document-level listeners see them. For regions that own their keys
+ * (`inputOwnerProps`), as their own key handlers did before the registry.
+ */
+export function useKeybindingRegion(element: RefObject<HTMLElement | ReactNull>): void {
+  const registry = useKeybindingRegistry();
+  useEffect(() => {
+    const root = element.current;
+    if (!registry || !root) {
+      return undefined;
+    }
+    const keydown = (event: KeyboardEvent) => {
+      dispatchInRegion(registry, event);
+    };
+    root.addEventListener("keydown", keydown);
+    return () => {
+      root.removeEventListener("keydown", keydown);
+    };
+  }, [registry, element]);
 }
 
 /** Answers context keys under `prefix` while mounted; the latest provider answers. */

@@ -8,11 +8,9 @@
 
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
-
 import { SegmentationCanvas } from "../components/SegmentationCanvas/SegmentationCanvas";
 import type { DecodedSegmentationFrame } from "../runtime";
-import { render } from "../testing/host";
+import { render, testKeybindings } from "../testing/host";
 import { TEST_DECODED_FRAME, scaledFrame } from "../testing/nativeFrame";
 import { allowSlowRunner } from "../testing/slowRunner";
 import { setup } from "./fixtures/canvas";
@@ -182,7 +180,7 @@ describe("brush keyboard shortcuts", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const mark = jest.fn();
-    render(<KeyListener global keyDownHandlers={{ Digit1: mark, Numpad1: mark }} />);
+    testKeybindings().registerHandler("moments.create", { run: mark });
     const digit = { key: "1", code: "Digit1" };
     fireEvent.keyDown(canvas(), digit);
     fireEvent.keyDown(canvas(), { ...digit, altKey: true, shiftKey: true });
@@ -245,9 +243,10 @@ describe("brush keyboard shortcuts", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const step = jest.fn();
-    render(<KeyListener global keyDownHandlers={{ ArrowLeft: step, ArrowRight: step }} />);
+    testKeybindings().registerHandler("playback.stepBackward", { run: step });
+    testKeybindings().registerHandler("playback.stepForward", { run: step });
     for (const key of ["ArrowLeft", "ArrowRight"]) {
-      fireEvent.keyDown(canvas(), { key });
+      fireEvent.keyDown(canvas(), { key, code: key });
     }
     expect(step).toHaveBeenCalledTimes(2);
     expect(radius()).toBe(11);

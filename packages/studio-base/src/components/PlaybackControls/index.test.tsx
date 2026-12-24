@@ -21,6 +21,7 @@ import {
   registerWorkspaceSlot,
   type PlaybackStepOverride,
 } from "@foxglove/studio-base/context/WorkspaceSlots";
+import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import type { RealtimeHistoryState } from "@foxglove/studio-base/players/types";
 import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
 import PlaybackInteractionStateProvider from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
@@ -140,13 +141,15 @@ function Wrapper({
               initialState={{ playbackControls: { repeat: false, speed: 1, timelineHeight } }}
             >
               <WorkspaceSlotsProvider store={slots}>
-                <PlaybackInteractionStateProvider>
-                  <MockMessagePipelineProvider realtimeHistory={realtimeHistory}>
-                    {children}
-                    <SpeedObserver />
-                    <TimelineHeightObserver />
-                  </MockMessagePipelineProvider>
-                </PlaybackInteractionStateProvider>
+                <KeybindingsProvider>
+                  <PlaybackInteractionStateProvider>
+                    <MockMessagePipelineProvider realtimeHistory={realtimeHistory}>
+                      {children}
+                      <SpeedObserver />
+                      <TimelineHeightObserver />
+                    </MockMessagePipelineProvider>
+                  </PlaybackInteractionStateProvider>
+                </KeybindingsProvider>
               </WorkspaceSlotsProvider>
             </WorkspaceContextProvider>
           </CoreDataProvider>

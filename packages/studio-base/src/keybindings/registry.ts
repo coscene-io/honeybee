@@ -189,6 +189,11 @@ export type KeybindingRegistry = {
     command: string,
     event: KeyboardEvent,
   ) => CommandHandler | "out-of-scope" | undefined;
+  /**
+   * Runs a command as a button would, without a key press: its unscoped handler, or the scoped
+   * one that serves presses outside every scope. False when nothing on the page runs it.
+   */
+  execute: (command: string) => boolean;
   /** While set, every key press goes here instead of to commands (shortcut recording). */
   capture: { current?: (event: KeyboardEvent) => void };
 };
@@ -299,5 +304,13 @@ export function createKeybindingRegistry(): KeybindingRegistry {
         .sort(compareBindings);
     },
     handlerFor: (command, event) => pickScoped(handlers.get(command) ?? [], event),
+    execute: (command) => {
+      const event = new KeyboardEvent("keydown");
+      const handler = pickScoped(handlers.get(command) ?? [], event);
+      if (handler == undefined || handler === "out-of-scope") {
+        return false;
+      }
+      return handler.run(event) !== false;
+    },
   };
 }

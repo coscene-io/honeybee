@@ -22,8 +22,15 @@ export const DomContextKey = {
   nativeControl: "nativeControl",
   dialog: "dialog",
   menu: "menu",
+  /**
+   * A slider, scroll bar, resize handle or spin button: it moves its own value with the arrows,
+   * Home, End and Page keys, so app shortcuts on those keys leave it alone.
+   */
+  rangeWidget: "rangeWidget",
   /** A menu, list, tab list, grid or dialog: widgets that move their own focus with Home/End. */
   compositeWidget: "compositeWidget",
+  /** An element's own handler already took the key's default action (preventDefault). */
+  defaultPrevented: "defaultPrevented",
   /** Nothing is focused; keys go to the page. */
   bodyFocus: "focus.body",
   /** Inside a region that owns its keys (`data-owns-input`), e.g. the annotation canvas. */
@@ -72,6 +79,12 @@ export function domContextKey(key: string, event: KeyboardEvent): boolean | unde
       return target != undefined && isEditable(target);
     case DomContextKey.nativeControl:
       return target?.closest(NATIVE_CONTROL_SELECTOR) != undefined;
+    case DomContextKey.rangeWidget:
+      return (
+        target?.closest(
+          '[role="slider"], [role="scrollbar"], [role="separator"][tabindex], [role="spinbutton"]',
+        ) != undefined
+      );
     case DomContextKey.dialog:
       return target?.closest('[role="dialog"], [role="alertdialog"]') != undefined;
     case DomContextKey.menu:
@@ -82,6 +95,8 @@ export function domContextKey(key: string, event: KeyboardEvent): boolean | unde
           '[role="menu"], [role="listbox"], [role="tablist"], [role="grid"], [role="dialog"]',
         ) != undefined
       );
+    case DomContextKey.defaultPrevented:
+      return event.defaultPrevented;
     case DomContextKey.bodyFocus:
       return (
         event.target === globalThis.document.body ||

@@ -10,8 +10,9 @@ import { useMemo } from "react";
 
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
-import { isTimelineKeyboardEvent } from "@foxglove/studio-base/components/PlaybackControls/timelineKeyboardFocus";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
+import { useCommandHandlers } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import type { CommandHandler } from "@foxglove/studio-base/keybindings/types";
 
 import { setup } from "./canvas";
 import { SegmentationCanvas } from "../../components/SegmentationCanvas/SegmentationCanvas";
@@ -25,8 +26,9 @@ import { TEST_DECODED_FRAME } from "../../testing/nativeFrame";
  * canvas as the app mounts them, plus the app-wide shortcuts that compete for the same keys.
  *
  * The app-wide owners (Workspace, playback, moments, timeline zoom, Plot) need a player and a
- * layout. They are stood in for here by listeners that keep each owner's keys and guards and
- * record the command id they would run. Canvas commands are observed by their effect.
+ * layout. They are stood in for here: registry commands by handlers that record the command id,
+ * pre-registry listeners by listeners that keep the owner's keys and guards and record the command
+ * id they would run. Canvas commands are observed by their effect.
  */
 
 /** Focus positions of the contract, as the annotator reaches them. */
@@ -43,8 +45,6 @@ export type KeyPress = {
   isComposing?: boolean;
 };
 
-const hasModifier = (event: KeyboardEvent) => event.ctrlKey || event.metaKey || event.altKey;
-
 // The command ids each listener reports to the registry's shadow mode, as the real ones do.
 const WORKSPACE_COMMANDS = {
   "[": "layout.toggleLeftSidebar",
@@ -52,32 +52,45 @@ const WORKSPACE_COMMANDS = {
   KeyO: (event: KeyboardEvent) =>
     event.shiftKey ? "file.openConnection" : event.altKey ? "file.openRemote" : "file.open",
 };
-const PLAYBACK_COMMANDS = {
-  " ": "playback.togglePlay",
-  ArrowLeft: "playback.stepBackward",
-  ArrowRight: "playback.stepForward",
-  Home: "playback.seekToStart",
-  Minus: "playback.speedDown",
-  Equal: "playback.speedUp",
-};
-const MOMENT_COMMANDS = {
-  Digit1: (event: KeyboardEvent) => (event.altKey ? "moments.create" : undefined),
-  ArrowUp: "moments.selectPrevious",
-  ArrowDown: "moments.selectNext",
-  Enter: "moments.seekToSelected",
-  i: "moments.setStart",
-  o: "moments.setEnd",
-  Delete: "moments.delete",
-  Backspace: "moments.delete",
-};
-const TIMELINE_ZOOM_COMMANDS = {
-  Equal: "timeline.zoomIn",
-  Minus: "timeline.zoomOut",
-  KeyZ: "timeline.zoomFit",
-};
 const PLOT_COMMANDS = { v: "plot.zoomY", b: "plot.zoomXY" };
 
-/** Workspace, playback, moments, timeline zoom and Plot, as their global KeyListeners are today. */
+/** App commands the registry runs; the harness records them instead of running them. */
+const RECORDED_COMMANDS = [
+  "playback.togglePlay",
+  "playback.stepBackward",
+  "playback.stepForward",
+  "playback.seekToStart",
+  "playback.speedDown",
+  "playback.speedUp",
+  "moments.create",
+  "moments.selectPrevious",
+  "moments.selectNext",
+  "moments.seekToSelected",
+  "moments.setStart",
+  "moments.setEnd",
+  "moments.delete",
+  "timeline.zoomIn",
+  "timeline.zoomOut",
+  "timeline.zoomFit",
+];
+
+function recordingHandlers(record: (id: string) => void): Record<string, CommandHandler> {
+  return Object.fromEntries(
+    RECORDED_COMMANDS.map((id) => [
+      id,
+      {
+        run: () => {
+          record(id);
+        },
+      },
+    ]),
+  );
+}
+
+/**
+ * The app-wide owners as they are mounted today: Workspace and Plot through global KeyListeners,
+ * playback, moments and timeline zoom through the registry.
+ */
 function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): React.JSX.Element {
   const workspace = useMemo(
     () => ({
@@ -99,111 +112,9 @@ function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): Re
     }),
     [record],
   );
-  const playback = useMemo(
-    () => ({
-      " ": (event: KeyboardEvent) => {
-        if (
-          event.target instanceof HTMLElement &&
-          event.target.closest("button") &&
-          event.target.closest(
-            "[data-timeline-toolbar], [data-moment-track-controls], [role=dialog]",
-          )
-        ) {
-          return false;
-        }
-        record("playback.togglePlay");
-        return true;
-      },
-      ArrowLeft: () => {
-        record("playback.stepBackward");
-      },
-      ArrowRight: () => {
-        record("playback.stepForward");
-      },
-      Home: (event: KeyboardEvent) => {
-        if (
-          event.defaultPrevented ||
-          hasModifier(event) ||
-          event.shiftKey ||
-          (event.target instanceof HTMLElement &&
-            event.target.closest(
-              "[role=menu], [role=listbox], [role=tablist], [role=grid], [role=dialog]",
-            ))
-        ) {
-          return false;
-        }
-        record("playback.seekToStart");
-        return true;
-      },
-      Minus: (event: KeyboardEvent) => {
-        if (hasModifier(event)) {
-          return false;
-        }
-        record("playback.speedDown");
-        return true;
-      },
-      Equal: (event: KeyboardEvent) => {
-        if (hasModifier(event)) {
-          return false;
-        }
-        record("playback.speedUp");
-        return true;
-      },
-    }),
-    [record],
-  );
-  const moments = useMemo(() => {
-    const plain = (event: KeyboardEvent) =>
-      isTimelineKeyboardEvent(event) && !hasModifier(event) && !event.shiftKey;
-    const timeline =
-      (id: string, guard: (event: KeyboardEvent) => boolean) => (event: KeyboardEvent) => {
-        if (!guard(event)) {
-          return false;
-        }
-        record(id);
-        return true;
-      };
-    return {
-      Digit1: (event: KeyboardEvent) => {
-        if (event.altKey) {
-          record("moments.create");
-        }
-      },
-      ArrowUp: timeline("moments.selectPrevious", plain),
-      ArrowDown: timeline("moments.selectNext", plain),
-      Enter: timeline("moments.seekToSelected", plain),
-      i: timeline("moments.setStart", plain),
-      o: timeline("moments.setEnd", plain),
-      Delete: timeline("moments.delete", isTimelineKeyboardEvent),
-      Backspace: timeline("moments.delete", isTimelineKeyboardEvent),
-    };
-  }, [record]);
-  const timelineZoom = useMemo(
-    () => ({
-      Equal: (event: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(event) || !(event.ctrlKey || event.metaKey)) {
-          return false;
-        }
-        record("timeline.zoomIn");
-        return true;
-      },
-      Minus: (event: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(event) || !(event.ctrlKey || event.metaKey)) {
-          return false;
-        }
-        record("timeline.zoomOut");
-        return true;
-      },
-      KeyZ: (event: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(event) || !event.shiftKey || hasModifier(event)) {
-          return false;
-        }
-        record("timeline.zoomFit");
-        return true;
-      },
-    }),
-    [record],
-  );
+  // Playback, moments and timeline zoom run from the registry (phase 3): their commands are
+  // recorded instead of run. Where each applies is the real keybinding table.
+  useCommandHandlers(recordingHandlers(record));
   const plot = useMemo(
     () => ({
       v: () => {
@@ -218,9 +129,6 @@ function LegacyGlobalShortcuts({ record }: { record: (id: string) => void }): Re
   return (
     <>
       <KeyListener global keyDownHandlers={workspace} commands={WORKSPACE_COMMANDS} />
-      <KeyListener global keyDownHandlers={playback} commands={PLAYBACK_COMMANDS} />
-      <KeyListener global keyDownHandlers={moments} commands={MOMENT_COMMANDS} />
-      <KeyListener global keyDownHandlers={timelineZoom} commands={TIMELINE_ZOOM_COMMANDS} />
       <KeyListener global keyDownHandlers={plot} commands={PLOT_COMMANDS} />
     </>
   );

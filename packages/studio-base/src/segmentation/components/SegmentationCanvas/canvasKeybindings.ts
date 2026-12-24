@@ -10,6 +10,7 @@ import { useMemo, useRef } from "react";
 import {
   useCommandHandlers,
   useKeybindingContext,
+  useKeybindingRegion,
 } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 
 import { canvasCommandHandlers } from "./canvasKeyboard";
@@ -96,4 +97,6 @@ export function useCanvasKeybindings(c: CanvasContext): void {
   };
   useKeybindingContext("segmentation.", (key, event) => canvasContextKey(c, key, event), options);
   useCommandHandlers(handlers, options);
+  // The canvas owns its keys: they are dispatched (and stopped) at its root.
+  useKeybindingRegion(root);
 }

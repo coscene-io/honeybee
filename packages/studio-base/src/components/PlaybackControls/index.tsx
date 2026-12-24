@@ -30,7 +30,7 @@ import {
   ImageShadow20Filled,
 } from "@fluentui/react-icons";
 import { IconButton, Tooltip, Typography, Link } from "@mui/material";
-import { useCallback, useMemo, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { useLatest, useWindowSize } from "react-use";
 import { makeStyles } from "tss-react/mui";
@@ -39,7 +39,6 @@ import { Time, areEqual, clampTime, compare, fromNanoSec, toNanoSec } from "@fox
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { DataSourceInfoView } from "@foxglove/studio-base/components/DataSourceInfoView";
 import HoverableIconButton from "@foxglove/studio-base/components/HoverableIconButton";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   useMessagePipeline,
@@ -61,6 +60,7 @@ import {
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { useWorkspaceSlotValues } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+import { useCommandHandlers } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { isPlainChord } from "@foxglove/studio-base/keybindings/chord";
 import { Player, PlayerPresence } from "@foxglove/studio-base/players/types";
 
@@ -156,16 +156,6 @@ const useStyles = makeStyles<{ minTimelineHeight: number }>()((theme, { minTimel
     marginLeft: "4px",
   },
 }));
-
-/** The keybinding commands of the playback keys, for the registry's shadow mode. */
-const PLAYBACK_COMMANDS = {
-  " ": "playback.togglePlay",
-  ArrowLeft: "playback.stepBackward",
-  ArrowRight: "playback.stepForward",
-  Home: "playback.seekToStart",
-  Minus: "playback.speedDown",
-  Equal: "playback.speedUp",
-};
 
 const selectPresence = (ctx: MessagePipelineContext) => ctx.playerState.presence;
 const selectPlaybackRepeat = (store: WorkspaceContextStore) => store.playbackControls.repeat;
@@ -490,72 +480,35 @@ export default function PlaybackControls(props: {
     [isKeyframeSearchActive, playbackSpeed, setSpeed],
   );
 
-  const hasPlaybackSpeedModifier = useCallback(
-    (event: KeyboardEvent) => event.ctrlKey || event.metaKey || event.altKey,
-    [],
-  );
-
-  const keyDownHandlers = useMemo(
-    () => ({
-      " ": (event: KeyboardEvent) => {
-        if (
-          event.target instanceof HTMLElement &&
-          event.target.closest("button") &&
-          event.target.closest(
-            "[data-timeline-toolbar], [data-moment-track-controls], [role=dialog]",
-          )
-        ) {
-          return false;
-        }
-        togglePlayPause();
-        return true;
-      },
-      ArrowLeft: (ev: KeyboardEvent) => {
-        seekBackwardAction(ev);
-      },
-      ArrowRight: (ev: KeyboardEvent) => {
-        seekForwardAction(ev);
-      },
-      Home: (ev: KeyboardEvent) => {
-        // Home also belongs to menus, lists, tabs and dialogs, which move their own focus with it.
-        // Not role=tree: the annotation tree (where focus often rests) does not handle Home.
-        if (
-          ev.defaultPrevented ||
-          hasPlaybackSpeedModifier(ev) ||
-          ev.shiftKey ||
-          (ev.target instanceof HTMLElement &&
-            ev.target.closest(
-              "[role=menu], [role=listbox], [role=tablist], [role=grid], [role=dialog]",
-            ))
-        ) {
-          return false;
-        }
-        seekToStartAction();
-        return true;
-      },
-      Minus: (ev: KeyboardEvent) => {
-        if (hasPlaybackSpeedModifier(ev)) {
-          return false;
-        }
-        adjustPlaybackSpeed("decrease");
-        return true;
-      },
-      Equal: (ev: KeyboardEvent) => {
-        if (hasPlaybackSpeedModifier(ev)) {
-          return false;
-        }
-        adjustPlaybackSpeed("increase");
-        return true;
-      },
-    }),
-    [
-      adjustPlaybackSpeed,
-      hasPlaybackSpeedModifier,
-      seekBackwardAction,
-      seekForwardAction,
-      seekToStartAction,
-      togglePlayPause,
-    ],
+  // The playback keys (Space, ←/→ and their Shift/Alt steps, Home, −/+); where they apply is in
+  // the keybinding table (keybindings/appKeybindings.ts). Not while the seek step is edited.
+  useCommandHandlers(
+    seekStepEditing
+      ? {}
+      : {
+          "playback.togglePlay": { run: togglePlayPause },
+          "playback.stepBackward": {
+            run: (event) => {
+              seekBackwardAction(event);
+            },
+          },
+          "playback.stepForward": {
+            run: (event) => {
+              seekForwardAction(event);
+            },
+          },
+          "playback.seekToStart": { run: seekToStartAction },
+          "playback.speedDown": {
+            run: () => {
+              adjustPlaybackSpeed("decrease");
+            },
+          },
+          "playback.speedUp": {
+            run: () => {
+              adjustPlaybackSpeed("increase");
+            },
+          },
+        },
   );
 
   const disableControls = presence === PlayerPresence.ERROR || isKeyframeSearchActive;
@@ -564,9 +517,6 @@ export default function PlaybackControls(props: {
 
   return (
     <>
-      {!seekStepEditing && (
-        <KeyListener global keyDownHandlers={keyDownHandlers} commands={PLAYBACK_COMMANDS} />
-      )}
       <div
         className={classes.root}
         data-testid="playback-controls"

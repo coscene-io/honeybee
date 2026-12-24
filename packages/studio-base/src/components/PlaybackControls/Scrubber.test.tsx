@@ -22,6 +22,7 @@ import { useEvents } from "@foxglove/studio-base/context/EventsContext";
 import { usePlaybackInteractionState } from "@foxglove/studio-base/context/PlaybackInteractionStateContext";
 import { useTimelineInteractionState } from "@foxglove/studio-base/context/TimelineInteractionStateContext";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
+import { KeybindingsProvider } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import CoScenePlaylistProvider from "@foxglove/studio-base/providers/CoScenePlaylistProvider";
 import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
 import EventsProvider from "@foxglove/studio-base/providers/EventsProvider";
@@ -241,17 +242,19 @@ function Wrapper({
                 endTime={{ sec: 10, nsec: 0 }}
                 currentTime={{ sec: 1, nsec: 0 }}
               >
-                <PlaybackInteractionStateProvider>
-                  <TimelineInteractionStateProvider>
-                    <CoScenePlaylistProvider>
-                      <EventsProvider>
-                        <SeedEventFeature enabled={eventEnabled} />
-                        {children}
-                        <MomentSubtitleStateProbe />
-                      </EventsProvider>
-                    </CoScenePlaylistProvider>
-                  </TimelineInteractionStateProvider>
-                </PlaybackInteractionStateProvider>
+                <KeybindingsProvider>
+                  <PlaybackInteractionStateProvider>
+                    <TimelineInteractionStateProvider>
+                      <CoScenePlaylistProvider>
+                        <EventsProvider>
+                          <SeedEventFeature enabled={eventEnabled} />
+                          {children}
+                          <MomentSubtitleStateProbe />
+                        </EventsProvider>
+                      </CoScenePlaylistProvider>
+                    </TimelineInteractionStateProvider>
+                  </PlaybackInteractionStateProvider>
+                </KeybindingsProvider>
               </MockMessagePipelineProvider>
             </WorkspaceContextProvider>
           </CoreDataProvider>

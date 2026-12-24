@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import type { Chord } from "./chord";
+import { isPlainChord, type Chord } from "./chord";
 import {
   KeybindingPriority,
   type CommandDefinition,
@@ -14,13 +14,17 @@ import {
   type KeybindingContribution,
 } from "./types";
 
-/** Not typing, and not inside a region that owns its keys (the annotation canvas). */
-export const APP_WHEN = "!editableFocus && !inputOwner";
 /**
- * Not typing; a region's own surface still passes the key on when no command of the region
- * claimed it (←/→ step frames and Alt+1 marks a moment from the annotation canvas).
+ * Not typing, not on a slider or scroll bar (which keep their keys), and not inside a region that
+ * owns its keys (the annotation canvas).
  */
-export const APP_SURFACE_WHEN = "!editableFocus && (!inputOwner || inputOwner.surface)";
+export const APP_WHEN = "!editableFocus && !rangeWidget && !inputOwner";
+/**
+ * As `APP_WHEN`, but a region's own surface still passes the key on when no command of the
+ * region claimed it: ←/→ step frames and Alt+1 marks a moment from the annotation canvas.
+ */
+export const APP_SURFACE_WHEN =
+  "!editableFocus && !rangeWidget && (!inputOwner || inputOwner.surface)";
 
 const title = (key: string) => ({ ns: "keybindings", key });
 
@@ -70,7 +74,7 @@ const GROUPS = [
     },
     seekToStart: {
       id: "playback.seekToStart",
-      when: `${APP_WHEN} && !compositeWidget`,
+      when: `${APP_WHEN} && !compositeWidget && !defaultPrevented`,
       priority: global,
       chords: [{ key: "Home" }],
     },
@@ -231,7 +235,6 @@ const GROUPS = [
 
 const general = (key: string) => ({ ns: "general", key });
 const APP_COLUMN = { id: "app", order: 0 };
-const plain = (chord: Chord): boolean => chord.shift !== true && chord.alt !== true;
 
 const APP_HELP: HelpSection[] = [
   {
@@ -244,7 +247,7 @@ const APP_HELP: HelpSection[] = [
       {
         title: general("shortcutSeekStep"),
         commands: ["playback.stepBackward", "playback.stepForward"],
-        chords: plain,
+        chords: isPlainChord,
       },
       { title: general("shortcutSeekToStart"), commands: ["playback.seekToStart"] },
       {
@@ -288,14 +291,17 @@ const APP_HELP: HelpSection[] = [
   },
 ];
 
+/** Categories whose keys are still run by their pre-registry KeyListener. */
+const LEGACY_CATEGORIES = new Set(["layout", "panels"]);
+
 /**
- * The app's own commands. Keys stay with their pre-registry listeners (`legacy`) until each
- * owner moves its handlers here; the Workspace contributes this table.
+ * The app's own commands; the Workspace contributes this table. Keys of `LEGACY_CATEGORIES` stay
+ * with their pre-registry listeners (`legacy`) until their owners move their handlers here.
  */
 export const APP_KEYBINDINGS: KeybindingContribution = {
   commands: GROUPS.flatMap((entry) => entry.commands).map((command) => ({
     ...command,
-    legacy: true,
+    ...(LEGACY_CATEGORIES.has(command.category) && { legacy: true }),
   })),
   bindings: GROUPS.flatMap((entry) => entry.bindings),
   help: APP_HELP,

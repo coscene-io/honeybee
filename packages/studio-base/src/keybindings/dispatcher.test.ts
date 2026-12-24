@@ -8,7 +8,7 @@
 
 import { attachKeybindingDispatcher } from "./dispatcher";
 import { createKeybindingRegistry } from "./registry";
-import { reportLegacyCommand } from "./shadow";
+import { markHandledByLegacy, reportLegacyCommand } from "./shadow";
 import { KeybindingPriority, type KeybindingContribution } from "./types";
 
 const title = { ns: "test", key: "title" };
@@ -69,26 +69,44 @@ describe("keybinding dispatcher", () => {
     detach();
   });
 
-  it("runs the best candidate once, prevents the default and stops the event", () => {
+  it("runs the best candidate once and prevents the default", () => {
     const brush = jest.fn();
     const sidebar = jest.fn();
     const removeBrush = registry.registerHandler("canvas.brush", { run: brush });
     const removeSidebar = registry.registerHandler("canvas.brush", { run: () => false });
-    registry.registerHandler("app.sidebar", { run: sidebar });
-    const bubbled = jest.fn();
-    document.addEventListener("keydown", bubbled);
-    const event = press({ key: "[", code: "BracketLeft" });
+    const removeApp = registry.registerHandler("app.sidebar", { run: sidebar });
+    press({ key: "[", code: "BracketLeft" });
     expect(brush).not.toHaveBeenCalled();
     // The most recent unscoped handler of canvas.brush passed the key on, so the sidebar ran.
     expect(sidebar).toHaveBeenCalledTimes(1);
     removeSidebar();
-    press({ key: "[", code: "BracketLeft" });
+    const event = press({ key: "[", code: "BracketLeft" });
     expect(brush).toHaveBeenCalledTimes(1);
     expect(sidebar).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
-    expect(bubbled).not.toHaveBeenCalled();
-    document.removeEventListener("keydown", bubbled);
     removeBrush();
+    removeApp();
+  });
+
+  it("leaves a key to an element that handled it and stopped it, or to a legacy KeyListener", () => {
+    const brush = jest.fn();
+    const remove = registry.registerHandler("canvas.brush", { run: brush });
+    const control = document.createElement("div");
+    document.body.appendChild(control);
+    control.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+    });
+    press({ key: "[", code: "BracketLeft" }, control);
+    expect(brush).not.toHaveBeenCalled();
+    control.remove();
+    const legacy = (event: KeyboardEvent) => {
+      markHandledByLegacy(event);
+    };
+    document.addEventListener("keydown", legacy);
+    press({ key: "[", code: "BracketLeft" });
+    document.removeEventListener("keydown", legacy);
+    expect(brush).not.toHaveBeenCalled();
+    remove();
   });
 
   it("never runs a shortcut during an IME composition", () => {
