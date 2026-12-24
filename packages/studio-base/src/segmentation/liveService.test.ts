@@ -68,8 +68,7 @@ async function loadWithTimeline(service: {
   subscribeTimeline: (listener: () => void) => () => void;
   timelineStateFor: (videoIds: readonly string[]) => { pending: boolean };
 }): Promise<SegmentationDocument> {
-  // Published at least once per read: early, when a page first shows a camera has annotations,
-  // and when the read has landed.
+  // Published when the read has landed (and when a listing first shows a camera has masks).
   const published = nextTimeline(service);
   const document = await service.loadDocument();
   await published;
@@ -2891,36 +2890,39 @@ describe("first masks of a window", () => {
     await waitUntil(() => !service.timelineStateFor(["video"]).pending);
   });
 
-  it("knows a camera has annotations from the timeline's first page", async () => {
-    const { server, service } = setup();
+  it("expects masks on a camera once an early listing returns one, before its frames load", async () => {
+    const { server, service } = setup(sourceDocument([]));
     seedServer(server);
-    server.paginateTimeline = true;
-    let release: (() => void) | undefined;
-    // Hold the second page once the first has been published.
-    const unsubscribe = service.subscribeTimeline(() => {
-      release ??= (() => {
-        let resolveHold!: () => void;
-        server.holdNextTimeline = new Promise((resolve) => {
-          resolveHold = resolve;
-        });
-        return resolveHold;
-      })();
-    });
-    expect(service.timelineHasTopic(TOPIC)).toBe(false);
-    await service.loadDocument();
-    await waitUntil(() => release != undefined);
-    expect(service.timelineHasTopic(TOPIC)).toBe(true);
-    expect(service.timelineStateFor(["video"])).toEqual({ pending: true });
-    release!();
-    await waitUntil(() => !service.timelineStateFor(["video"]).pending);
-    expect(service.timelineHasTopic(TOPIC)).toBe(true);
-    unsubscribe();
+    server.frames.push(
+      wireFrame({
+        instance: `${R}/instances/${OTHER_ID}`,
+        frameTime: frameTimeOf(LOG_TIMES[2]!),
+        geometry: { case: "mask", value: { counts: "0" } },
+      }),
+    );
+    await loadWithTimeline(service);
+    const published = jest.fn();
+    service.subscribeTimeline(published);
+    expect(service.expectsMasks(TOPIC)).toBe(false);
+    service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => service.expectsMasks(TOPIC));
+    expect(published).toHaveBeenCalled();
+    expect(service.expectsMasks("/other/topic")).toBe(false);
   });
 
-  it("knows a camera without ranges has no annotations once its timeline is read", async () => {
-    const { service } = setup();
+  it("does not expect masks on a camera whose listing has polygons only", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    seedServer(server);
     await loadWithTimeline(service);
-    expect(service.timelineHasTopic(TOPIC)).toBe(false);
+    service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => server.listFrames.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(service.expectsMasks(TOPIC)).toBe(false);
+    // Nor once the window is read.
+    const registered = sourceDocument();
+    service.updateSourceMetadata!({ videos: registered.videos, frames: registered.frames });
+    await service.loadFrameWindow("video", 0, 5);
+    expect(service.expectsMasks(TOPIC)).toBe(false);
   });
 
   it("matches a listing that returned before the window's frames were registered", async () => {

@@ -134,7 +134,7 @@ export type SegmentationMaskStyle = Readonly<{
 
 export type SegmentationMaskOverlaySource = {
   /**
-   * Whether masks are expected on this topic before any is loaded (the timeline shows annotations
+   * Whether masks are expected on this topic before any is loaded (a listing returned masks
    * there), so a renderer that draws them can get ready while they load.
    */
   expects?: (topic: string) => boolean;

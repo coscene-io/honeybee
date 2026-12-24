@@ -165,10 +165,11 @@ export type LiveSegmentationService = SegmentationService & {
    */
   timelineStateFor: (videoIds: readonly string[]) => { pending: boolean; warning?: string };
   /**
-   * Whether the timeline shows annotations on this topic. True from the first page that has one,
-   * before the whole timeline is read; `subscribeTimeline` fires when it changes.
+   * Whether a listing of this topic has returned a mask observation, before any of its frames is
+   * loaded (the preview lists a window while its frame times are read); `subscribeTimeline` fires
+   * when it becomes true. Polygons alone do not count: only masks need the 3D renderer.
    */
-  timelineHasTopic: (topic: string) => boolean;
+  expectsMasks: (topic: string) => boolean;
 };
 
 export { AnnotationRpcError } from "./errors";
@@ -450,8 +451,14 @@ export function createSegmentationServiceForClient(options: {
   const settledReads = new WeakSet<Promise<void>>();
   /** False until the first timeline refresh has finished: nothing is known before that. */
   let timelineReady = false;
-  /** Topics whose timeline has shown a range, from the first page that has one. */
-  const annotatedTopics = new Set<string>();
+  /** Topics a listing has shown a mask on; see expectsMasks. */
+  const maskTopics = new Set<string>();
+  function noteMaskTopic(topic: string, wires: readonly WireFrame[]): void {
+    if (!maskTopics.has(topic) && wires.some((wire) => wire.geometry.case === "mask")) {
+      maskTopics.add(topic);
+      notifyTimeline();
+    }
+  }
   let recordTimeline: RecordTimeline | undefined;
   /** `ranges` by instance. Rebuilt on demand after they change. */
   function buildRecordTimeline(): RecordTimeline {
@@ -678,24 +685,11 @@ export function createSegmentationServiceForClient(options: {
         { parent: recordName, topic, pageSize: PAGE_SIZE, pageToken },
         { signal },
       );
-      // The first range is enough to know this camera has annotations: an Image panel that
-      // draws masks gets ready while the remaining pages are read.
-      if (
-        response.timelineRanges.length > 0 &&
-        !annotatedTopics.has(topic) &&
-        timelineReads.get(videoId) === read
-      ) {
-        annotatedTopics.add(topic);
-        notifyTimeline();
-      }
       return { items: response.timelineRanges, next: response.nextPageToken };
     }).then(
       (items) => {
         settledReads.add(read);
         if (timelineReads.get(videoId) === read) {
-          if (items.length === 0) {
-            annotatedTopics.delete(topic);
-          }
           ranges.set(videoId, items);
           recordTimeline = undefined;
           delete diagnostics.timelineErrors[topic];
@@ -934,6 +928,7 @@ export function createSegmentationServiceForClient(options: {
     }
     wireFrames ??= await listWindowWires(videoId, fromMicros, toMicros, signal);
     throwIfAborted(signal);
+    noteMaskTopic(videoOf(videoId).topic, wireFrames);
     const covered = new Set<string>();
     const saved = new Set<string>();
     for (const frame of doc.frames) {
@@ -1533,7 +1528,7 @@ export function createSegmentationServiceForClient(options: {
     },
     recordTimeline: () => (recordTimeline ??= buildRecordTimeline()),
     timelineWarning: () => timelineWarning,
-    timelineHasTopic: (topic) => annotatedTopics.has(topic),
+    expectsMasks: (topic) => maskTopics.has(topic),
     timelineStateFor: (videoIds) => {
       const warnings: string[] = [];
       let pending = !timelineReady;
@@ -1682,7 +1677,8 @@ export function createSegmentationServiceForClient(options: {
     },
     prefetchWindowWires(videoId, startSec, endSec, signal) {
       validateFrameWindow(startSec, endSec);
-      if (signal?.aborted === true || !doc.videos.some((video) => video.id === videoId)) {
+      const topic = doc.videos.find((video) => video.id === videoId)?.topic;
+      if (signal?.aborted === true || topic == undefined || topic === "") {
         return;
       }
       // The same wire range loadFrameWindow reads for this window.
@@ -1699,12 +1695,17 @@ export function createSegmentationServiceForClient(options: {
         controller,
       };
       // Settled either way here; a consumer awaits it again and handles the failure.
-      entry.wires.catch(() => {
-        if (wirePrefetches.get(key) === entry) {
-          wirePrefetches.delete(key);
-          clearTimeout(entry.expiry);
-        }
-      });
+      entry.wires.then(
+        (wires) => {
+          noteMaskTopic(topic, wires);
+        },
+        () => {
+          if (wirePrefetches.get(key) === entry) {
+            wirePrefetches.delete(key);
+            clearTimeout(entry.expiry);
+          }
+        },
+      );
       // Unclaimed listings (frames already loaded, a window left behind) do not pile up.
       entry.expiry = setTimeout(() => {
         if (wirePrefetches.get(key) === entry) {

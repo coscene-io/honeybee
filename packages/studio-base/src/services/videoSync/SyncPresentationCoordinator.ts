@@ -186,6 +186,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private epoch = 0;
   private nextCommitId = 0;
   private isPlaying = false;
+  /** performance.now() when playback last started; undefined while paused. */
+  private playbackStartedAtMs: number | undefined;
   private lastKnownTimeNs: bigint | undefined;
   private lastSeekDiscontinuityAtMs: number | undefined;
   private pausedSeek: PausedSeekState | undefined;
@@ -701,10 +703,23 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return { needsRewind };
   }
 
+  /**
+   * When playback last started (`performance.now()`), or undefined while paused. Set as the player
+   * starts, before its next state reaches the panels (`activeData.isPlaying`).
+   */
+  public getPlaybackStartedAtMs(): number | undefined {
+    return this.playbackStartedAtMs;
+  }
+
   public onPlaybackStateChange(state: PlaybackSyncState): void {
     const { isPlaying, speed } = state;
     const wasPlaying = this.isPlaying;
     this.isPlaying = isPlaying;
+    if (!isPlaying) {
+      this.playbackStartedAtMs = undefined;
+    } else if (!wasPlaying) {
+      this.playbackStartedAtMs = performance.now();
+    }
     if (speed !== this.scheduler.getTargetSpeed()) {
       this.scheduler.setTargetSpeed(speed);
     }

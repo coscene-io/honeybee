@@ -435,7 +435,7 @@ describe("installed mask overlay source", () => {
     second.dispose();
   });
 
-  it("expects masks on a camera once the timeline shows annotations there, and says so", () => {
+  it("expects masks on a camera once the service has seen masks there, and says so", () => {
     const session = createSegmentationSession();
     const overlay = createSegmentationMaskOverlay();
     const uninstall = installMaskOverlaySource({ session, overlay });
@@ -443,7 +443,7 @@ describe("installed mask overlay source", () => {
     const timelineListeners = new Set<() => void>();
     const runtime = createMockSegmentationRuntime(createSeedDocument(), undefined, (service) => {
       Object.assign(service, {
-        timelineHasTopic: (topic: string) => annotated.has(topic),
+        expectsMasks: (topic: string) => annotated.has(topic),
         subscribeTimeline: (listener: () => void) => {
           timelineListeners.add(listener);
           return () => {
@@ -452,7 +452,7 @@ describe("installed mask overlay source", () => {
         },
       });
     });
-    // The runtime itself follows the timeline too.
+    // The runtime itself follows the service's timeline notifications too.
     const runtimeListeners = timelineListeners.size;
     session.setState({ previewRuntime: runtime, open: false });
     expect(timelineListeners.size).toBe(runtimeListeners + 1);

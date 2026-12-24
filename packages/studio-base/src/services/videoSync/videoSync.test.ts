@@ -1864,3 +1864,20 @@ describe("videoSync pipeline", () => {
     });
   });
 });
+
+describe("SyncPresentationCoordinator playback start time", () => {
+  it("records when playback starts and forgets it on pause", () => {
+    const coordinator = new SyncPresentationCoordinator();
+    expect(coordinator.getPlaybackStartedAtMs()).toBeUndefined();
+    const before = performance.now();
+    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+    const startedAt = coordinator.getPlaybackStartedAtMs();
+    expect(startedAt).toBeGreaterThanOrEqual(before);
+    // A speed change while playing is not a new start.
+    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 2 });
+    expect(coordinator.getPlaybackStartedAtMs()).toBe(startedAt);
+    coordinator.onPlaybackStateChange({ isPlaying: false, speed: 2, pausedAtTimeNs: 0n });
+    expect(coordinator.getPlaybackStartedAtMs()).toBeUndefined();
+    coordinator.dispose();
+  });
+});

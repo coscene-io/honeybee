@@ -19,10 +19,18 @@ import type {
 import { createSegmentationHost } from "@foxglove/studio-base/segmentation/segmentationHost";
 import { SegmentationHostContext } from "@foxglove/studio-base/segmentation/segmentationHostContext";
 import { createCoreDataSourceStore } from "@foxglove/studio-base/segmentation/testing/coreDataSource";
+import {
+  SyncPresentationContext,
+  type SyncPresentationCoordinator,
+} from "@foxglove/studio-base/services/videoSync";
 
 import { ImagePanel, shouldUseThreeDeeRenderer } from "./index";
 
 jest.mock("./ThreeDeeRender", () => ({ ThreeDeeRender: () => ReactNull }));
+const mockSetSubscriptions = jest.fn();
+jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
+  useMessagePipelineGetter: () => () => ({ setSubscriptions: mockSetSubscriptions }),
+}));
 // The bridges handed to staged 3D renderers, to play the renderer's side in tests.
 const mockStagedBridges: Array<
   ReturnType<typeof import("./stagedSegmentationBridge").createStagedSegmentationBridge>
@@ -105,6 +113,7 @@ function renderOnSource(
   source?: Parameters<typeof createCoreDataSourceStore>[0],
   hostStatus: "available" | "loading" = "available",
   config: Record<string, unknown> = { imageMode: { imageTopic: "/camera" } },
+  syncCoordinator?: SyncPresentationCoordinator,
 ): { host: ReturnType<typeof createSegmentationHost> | undefined } {
   // The workspace extension supplies the host once the flag is on; here the test does.
   const host =
@@ -114,7 +123,9 @@ function renderOnSource(
     <AppConfigurationContext.Provider value={appConfig}>
       <CoreDataContext.Provider value={core}>
         <SegmentationHostContext.Provider value={host}>
-          <Image config={config} saveConfig={jest.fn()} />
+          <SyncPresentationContext.Provider value={syncCoordinator}>
+            <Image config={config} saveConfig={jest.fn()} />
+          </SyncPresentationContext.Provider>
         </SegmentationHostContext.Provider>
       </CoreDataContext.Provider>
     </AppConfigurationContext.Provider>,
@@ -128,6 +139,7 @@ describe("Image panel rollout gate", () => {
     window.cosConfig = undefined;
     mockAdapterProps.mockClear();
     mockFastImagePanelProps.mockClear();
+    mockSetSubscriptions.mockClear();
   });
 
   it("restores the previous Image renderer when synchronized playback is disabled", () => {
@@ -259,6 +271,12 @@ describe("Image panel rollout gate", () => {
     withdraw();
     expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
     expect(screen.queryByTestId("image-renderer")).toBeNull();
+    // The camera's topic stays subscribed while the 3D renderer starts, so the player does not
+    // see it go and come back.
+    expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
+      expect.stringContaining("renderer-handoff"),
+      [{ topic: "/camera", preloadType: "partial" }],
+    );
     // Not an empty panel while the 3D renderer waits for its first image.
     const picture = screen.getByTestId("staged-image-picture");
     expect(picture.getAttribute("src")).toBe("data:image/png;base64,c2hvd24=");
@@ -279,6 +297,124 @@ describe("Image panel rollout gate", () => {
     });
     expect(screen.queryByTestId("staged-image-picture")).toBeNull();
     expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    // Released once the 3D renderer draws.
+    expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
+      expect.stringContaining("renderer-handoff"),
+      [],
+    );
+  });
+
+  it("holds the camera's synchronized video track while the 3D renderer takes over", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const registered = new Set<string>();
+    const coordinator = {
+      getManagedVideoTopics: () => new Set(["/camera"]),
+      getPlaybackStartedAtMs: () => undefined,
+      registerParticipant: jest.fn((panelId: string) => {
+        registered.add(panelId);
+      }),
+      unregisterParticipant: jest.fn((panelId: string) => {
+        registered.delete(panelId);
+      }),
+    } as unknown as SyncPresentationCoordinator;
+    const { host } = renderOnSource(undefined, "available", undefined, coordinator);
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    // A stand-in keeps the track from being disposed between the two renderers.
+    expect([...registered].some((id) => id.includes("renderer-handoff"))).toBe(true);
+    const staged = mockStagedBridges.at(-1)!;
+    act(() => {
+      staged.publish({
+        imageMetadata: () => ({}),
+      } as unknown as SegmentationRendererSources);
+      staged.notifyFrame();
+    });
+    expect([...registered].some((id) => id.includes("renderer-handoff"))).toBe(false);
+  });
+
+  describe("switching around the start of playback", () => {
+    let startedAt: number | undefined;
+    const coordinator = {
+      getManagedVideoTopics: () => new Set<string>(),
+      getPlaybackStartedAtMs: () => startedAt,
+      registerParticipant: jest.fn(),
+      unregisterParticipant: jest.fn(),
+    } as unknown as SyncPresentationCoordinator;
+    const expectMasks = (host: ReturnType<typeof createSegmentationHost>) => {
+      act(() => {
+        host.maskOverlay.set({
+          expects: (topic) => topic === "/camera",
+          frame: () => undefined,
+          upcoming: () => [],
+        });
+      });
+    };
+    const renderWithMasksFlag = async () => {
+      window.cosConfig = {
+        FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+      } as typeof window.cosConfig;
+      const { host } = renderOnSource(undefined, "available", undefined, coordinator);
+      expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+      return host!;
+    };
+
+    it("switches at once while paused", async () => {
+      startedAt = undefined;
+      const host = await renderWithMasksFlag();
+      expectMasks(host);
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    });
+
+    it("holds a switch due in the first second of playback until that second is over", async () => {
+      startedAt = performance.now() - 300;
+      const host = await renderWithMasksFlag();
+      expectMasks(host);
+      // Still the fast renderer while playback is starting.
+      expect(screen.getByTestId("image-renderer")).toBeTruthy();
+      expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+      });
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+      expect(screen.queryByTestId("image-renderer")).toBeNull();
+    });
+
+    it("switches at once later in playback", async () => {
+      startedAt = performance.now() - 5000;
+      const host = await renderWithMasksFlag();
+      expectMasks(host);
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    });
+
+    it("keeps a switch made before playback started", async () => {
+      startedAt = undefined;
+      const host = await renderWithMasksFlag();
+      expectMasks(host);
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+      // Playback starts; the overlay changes as masks load.
+      startedAt = performance.now();
+      expectMasks(host);
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+      expect(screen.queryByTestId("image-renderer")).toBeNull();
+    });
+
+    it("does not switch a camera whose masks are not expected (polygons only)", async () => {
+      startedAt = undefined;
+      const host = await renderWithMasksFlag();
+      act(() => {
+        host.maskOverlay.set({ expects: () => false, frame: () => undefined, upcoming: () => [] });
+      });
+      expect(screen.getByTestId("image-renderer")).toBeTruthy();
+      expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+    });
   });
 
   it("covers the switch with a copy of the canvas when the frame itself is gone", async () => {

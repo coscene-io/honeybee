@@ -31,6 +31,7 @@ import {
   ForwardedAnalytics,
   useForwardAnalytics,
 } from "@foxglove/studio-base/components/ForwardAnalyticsContextProvider";
+import { useMessagePipelineGetter } from "@foxglove/studio-base/components/MessagePipeline";
 import Panel from "@foxglove/studio-base/components/Panel";
 import { usePanelContext } from "@foxglove/studio-base/components/PanelContext";
 import {
@@ -416,10 +417,52 @@ function StagedImagePanel({
   masksWanted: boolean;
   fastPanel: React.JSX.Element;
 }): React.JSX.Element {
-  if (!masksWanted) {
+  const switchNow = useSwitchOutsidePlaybackStart({ masksWanted });
+  if (!switchNow) {
     return fastPanel;
   }
   return <MaskImagePanel panelProps={panelProps} segmentation={segmentation} />;
+}
+
+/** No renderer switch starts this soon after playback starts. */
+const PLAYBACK_START_SWITCH_HOLD_MS = 1000;
+
+/**
+ * Whether the panel may switch to the renderer that draws masks now. The 3D renderer takes part
+ * in every synchronized commit, which waits for it to be ready; joining just as playback starts
+ * holds those first commits while the player is still filling its buffers, and the start can stall
+ * for seconds (or, rarely, not recover). A switch due in the first second after playback starts
+ * therefore waits until that second is over. Paused, before playback starts, later in playback, or
+ * once switched, the answer is immediate.
+ */
+function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }): boolean {
+  const syncCoordinator = useContext(SyncPresentationContext);
+  const [switched, setSwitched] = useState(false);
+  const [, recheck] = useState(0);
+  const startedAt = syncCoordinator?.getPlaybackStartedAtMs();
+  const holdMs =
+    startedAt == undefined ? 0 : startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
+  const switchNow = masksWanted && (switched || holdMs <= 0);
+  useEffect(() => {
+    if (!masksWanted) {
+      setSwitched(false);
+      return;
+    }
+    if (switchNow) {
+      setSwitched(true);
+      return;
+    }
+    const timer = setTimeout(
+      () => {
+        recheck((count) => count + 1);
+      },
+      Math.max(1, Math.ceil(holdMs)),
+    );
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [holdMs, masksWanted, switchNow]);
+  return switchNow;
 }
 
 /** The picture on screen and where it is, read from the renderer that is still mounted. */
@@ -489,6 +532,76 @@ function ShownPictureCover({
   );
 }
 
+/** Longest the camera's video track is held for a renderer that has not drawn yet. */
+const RENDERER_HANDOFF_TIMEOUT_MS = 15_000;
+
+/**
+ * Keeps the camera's data flowing while the 3D renderer takes over from the fast one. The fast
+ * renderer drops its player subscription and leaves the video-sync coordinator as it unmounts;
+ * the 3D renderer subscribes and joins only once it has started. In between, the player would see
+ * the camera's topics go and come back, and the coordinator would dispose the camera's video track
+ * and build it again: playback of every camera then stalls until data is read and a keyframe
+ * decoded again, and every camera's picture is dropped and recovered. A stand-in holds both, from
+ * before the fast renderer leaves (a layout effect, ahead of its passive cleanup) until the 3D
+ * renderer has drawn its first picture.
+ */
+function useRendererHandoff(panelProps: PanelContentProps, { ready }: { ready: boolean }): void {
+  const syncCoordinator = useContext(SyncPresentationContext);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const { id: panelId } = usePanelContext();
+  const imageMode = panelProps.config.imageMode as
+    { imageTopic?: string; calibrationTopic?: string } | undefined;
+  const imageTopic = imageMode?.imageTopic;
+  const calibrationTopic = imageMode?.calibrationTopic;
+  const releaseRef = useRef<(() => void) | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (imageTopic == undefined) {
+      return;
+    }
+    const holderId = `${panelId}\u0000renderer-handoff`;
+    const topics = [imageTopic, ...(calibrationTopic != undefined ? [calibrationTopic] : [])];
+    getMessagePipeline().setSubscriptions(
+      holderId,
+      topics.map((topic) => ({ topic, preloadType: "partial" as const })),
+    );
+    const holdsTrack = syncCoordinator?.getManagedVideoTopics().has(imageTopic) === true;
+    if (holdsTrack) {
+      syncCoordinator.registerParticipant(holderId, imageTopic, {
+        mode: "imperative",
+        diagnosticsPanelId: panelId,
+        onImperativeCommit: () => {
+          // Holds the track only; the 3D renderer presents the frames.
+        },
+      });
+    }
+    let held = true;
+    const release = () => {
+      if (!held) {
+        return;
+      }
+      held = false;
+      getMessagePipeline().setSubscriptions(holderId, []);
+      if (holdsTrack) {
+        syncCoordinator.unregisterParticipant(holderId, imageTopic);
+      }
+    };
+    releaseRef.current = release;
+    const timeout = setTimeout(release, RENDERER_HANDOFF_TIMEOUT_MS);
+    return () => {
+      clearTimeout(timeout);
+      release();
+      if (releaseRef.current === release) {
+        releaseRef.current = undefined;
+      }
+    };
+  }, [calibrationTopic, getMessagePipeline, imageTopic, panelId, syncCoordinator]);
+  useEffect(() => {
+    if (ready) {
+      releaseRef.current?.();
+    }
+  }, [ready]);
+}
+
 function MaskImagePanel({
   panelProps,
   segmentation,
@@ -506,6 +619,7 @@ function MaskImagePanel({
       }),
     [segmentation],
   );
+  useRendererHandoff(panelProps, { ready });
   const stageRef = useRef<HTMLDivElement>(ReactNull);
   const [placement, setPlacement] = useState<CSSProperties | undefined>(undefined);
   useLayoutEffect(() => {

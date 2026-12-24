@@ -372,7 +372,7 @@ export function createMaskOverlaySource({
       const current = sessionStore.getState();
       const runtime = current.open ? current.runtime : current.previewRuntime;
       const service = runtime?.service as Partial<LiveSegmentationService> | undefined;
-      return service?.timelineHasTopic?.(topic) === true;
+      return service?.expectsMasks?.(topic) === true;
     },
     frame(topic, logTimeNs, controls = DEFAULT_CONTROLS) {
       const store = state();
@@ -462,8 +462,8 @@ export function installMaskOverlaySource({
           invalidate();
         }
       });
-      // `expects` follows the timeline, which can learn a camera has annotations before any of
-      // its frames are loaded.
+      // `expects` follows the service, which can learn a camera has masks before any of its
+      // frames are loaded.
       const unsubscribeTimeline = (
         runtime?.service as Partial<LiveSegmentationService> | undefined
       )?.subscribeTimeline?.(invalidate);
