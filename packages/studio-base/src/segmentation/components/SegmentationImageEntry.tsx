@@ -19,7 +19,7 @@ import type { RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
-import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
+import { type Time, areEqual, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import {
   useMessagePipeline,
@@ -458,6 +458,35 @@ export function SegmentationImageEntry({
   }, [bridge]);
 
   const previewCanStart = cachedBlocks > 0 || captureMetadata() != undefined;
+  // A speculative 10 s stamp read fetches the video bytes too. On a slow link it can
+  // starve the first playback frame. Let that frame go first if Play interrupts the
+  // initial preview. The effects below drop both listings and retry on the first clock
+  // change (or pause/seek), without subscribing React to every playback tick.
+  const firstPreviewDone = useRef<string | undefined>(undefined);
+  const pausedAt = useRef<{ playerId: string; lastSeekTime: number; time: Time } | undefined>(
+    undefined,
+  );
+  useLayoutEffect(() => {
+    const { activeData } = getPipeline().playerState;
+    if (activeData && !activeData.isPlaying) {
+      pausedAt.current = {
+        playerId,
+        lastSeekTime: activeData.lastSeekTime,
+        time: activeData.currentTime,
+      };
+    }
+  }, [getPipeline, isPlaying, lastSeekTime, playerId, previewCanStart]);
+  const waitForPlayback = useMessagePipeline(({ playerState }) => {
+    const paused = pausedAt.current;
+    const data = playerState.activeData;
+    return (
+      data?.isPlaying === true &&
+      firstPreviewDone.current !== bindingKey &&
+      paused?.playerId === playerState.playerId &&
+      paused.lastSeekTime === data.lastSeekTime &&
+      areEqual(paused.time, data.currentTime)
+    );
+  });
   useEffect(() => {
     // Lets the tree's mini timelines move the shared clock. Any mounted panel can provide it.
     const seek = (logTimeNs: bigint) => {
@@ -494,7 +523,13 @@ export function SegmentationImageEntry({
     };
   }, [getPipeline, host, subscribePipeline]);
   useEffect(() => {
-    if (!annotatable || topic == undefined || sessionOpen || previewWindowStart == undefined) {
+    if (
+      !annotatable ||
+      topic == undefined ||
+      sessionOpen ||
+      waitForPlayback ||
+      previewWindowStart == undefined
+    ) {
       return;
     }
     const pipeline = getPipeline();
@@ -703,6 +738,9 @@ export function SegmentationImageEntry({
       } catch {
         // Read-only preview is best effort. Playback and explicit editing stay available.
       } finally {
+        if (!superseded()) {
+          firstPreviewDone.current = bindingKey;
+        }
         finishWindow();
       }
     })();
@@ -717,6 +755,8 @@ export function SegmentationImageEntry({
     t,
     annotatable,
     previewCanStart,
+    waitForPlayback,
+    bindingKey,
     captureMetadata,
     bridge,
     dataAssetName,
@@ -754,6 +794,7 @@ export function SegmentationImageEntry({
       !annotatable ||
       topic == undefined ||
       sessionOpen ||
+      waitForPlayback ||
       previewPrefetchWindowStart == undefined
     ) {
       return;
@@ -866,6 +907,7 @@ export function SegmentationImageEntry({
     host,
     mediaIdentity,
     previewPrefetchWindowStart,
+    waitForPlayback,
     sessionOpen,
     topic,
     hasPreviewRuntime,

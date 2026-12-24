@@ -335,6 +335,71 @@ function heldFrameTimeReads() {
   return { reads, subscribe };
 }
 
+it.each(["advance", "pause", "seek"])(
+  "yields unfinished preview reads to playback until %s",
+  async (resume) => {
+    mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+    const service = emptyPreviewService();
+    const signals: (AbortSignal | undefined)[] = [];
+    service.prefetchWindowWires = (_videoId, _start, _end, signal) => {
+      signals.push(signal);
+    };
+    const { reads, subscribe } = heldFrameTimeReads();
+    pipeline.subscribeMessageRange = subscribe;
+    const data = pipeline.playerState.activeData;
+    data.endTime = fromNanoSec(30_000_000_000n);
+    data.currentTime = fromNanoSec(6_000_000_000n);
+    const f = fixture("recorded", service);
+    await waitFor(() => {
+      expect(reads.map((read) => read.startSec)).toEqual([0]);
+    });
+
+    const started = signals.length;
+    expect(signals.at(-1)?.aborted).toBe(false);
+    data.isPlaying = true;
+    f.rerender(f.view());
+    await act(async () => {
+      reads[0]!.release();
+    });
+    expect(signals.at(-1)?.aborted).toBe(true);
+    // Neither the shown window nor its lookahead may compete for the first frame.
+    expect(reads).toHaveLength(1);
+    expect(signals).toHaveLength(started);
+    if (resume === "advance") {
+      data.currentTime = fromNanoSec(6_033_333_333n);
+    } else if (resume === "pause") {
+      data.isPlaying = false;
+    } else {
+      data.lastSeekTime++;
+    }
+    f.rerender(f.view());
+    await waitFor(() => {
+      expect(reads.map((read) => read.startSec)).toEqual([0, 0]);
+    });
+    expect(signals.at(-1)?.aborted).toBe(false);
+    f.unmount();
+  },
+);
+
+it("does not restart a completed empty preview on play", async () => {
+  mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
+  const service = emptyPreviewService();
+  const check = jest.fn(async () => false);
+  service.previewWindowMayHaveAnnotations = check;
+  const f = fixture("recorded", service);
+  await waitFor(() => {
+    expect(check).toHaveBeenCalled();
+  });
+  const initial = check.mock.calls.length;
+  const data = pipeline.playerState.activeData;
+  data.isPlaying = true;
+  f.rerender(f.view());
+  data.currentTime = fromNanoSec(150_000_000n);
+  f.rerender(f.view());
+  await act(async () => {});
+  expect(check).toHaveBeenCalledTimes(initial);
+});
+
 it("lists a window's observations while its frame times are still being read", async () => {
   mockFile = { dataAssetName: "source", name: "fixture", filename: "fixture", sizeBytes: 0n };
   const service = emptyPreviewService();
