@@ -1889,6 +1889,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
   // Register topic subscriptions with MessagePipeline (structural changes only).
   const prevSubsKeyRef = useRef<string>("");
+  /** What the subscriptions effect last asked the player for; offered to a replacing renderer. */
+  const lastSubscriptionsRef = useRef<SubscribePayload[]>([]);
   useEffect(() => {
     if (configTooNew) {
       return;
@@ -1923,6 +1925,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
     subs.sort((a, b) => a.topic.localeCompare(b.topic));
     const key = subs.map((s) => s.topic).join("\0");
+    lastSubscriptionsRef.current = subs;
     if (key !== prevSubsKeyRef.current) {
       prevSubsKeyRef.current = key;
       getMessagePipeline().setSubscriptions(panelId, subs);
@@ -3171,6 +3174,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       image: captureImage,
       bounds: () =>
         viewportRef.current?.getCanvasElement()?.getBoundingClientRect() ?? new DOMRect(),
+      subscriptions: () => [...lastSubscriptionsRef.current],
       snapshot: () => {
         const canvas = viewportRef.current?.getCanvasElement();
         if (!canvas || canvas.width <= 0 || canvas.height <= 0) {

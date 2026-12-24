@@ -1105,6 +1105,11 @@ describe("FastImagePanel", () => {
     const viewport = harness.getViewport();
     expect(publishedSources).toBeDefined();
 
+    // Offers what it asked the player for, so a replacing renderer can hold exactly that.
+    expect(publishedSources!.subscriptions?.()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ topic: "/cam0", preloadType: "partial" })]),
+    );
+
     // Cached frames delegates synchronously to syncCoordinator.cachedFrames.
     const cachedEv = makeCompressedVideoEvent("/cam0", 5);
     harness.syncCoordinator.cached.push(cachedEv);

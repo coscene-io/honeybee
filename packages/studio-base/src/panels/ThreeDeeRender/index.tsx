@@ -31,7 +31,10 @@ import {
   ForwardedAnalytics,
   useForwardAnalytics,
 } from "@foxglove/studio-base/components/ForwardAnalyticsContextProvider";
-import { useMessagePipelineGetter } from "@foxglove/studio-base/components/MessagePipeline";
+import {
+  useMessagePipeline,
+  useMessagePipelineGetter,
+} from "@foxglove/studio-base/components/MessagePipeline";
 import Panel from "@foxglove/studio-base/components/Panel";
 import { usePanelContext } from "@foxglove/studio-base/components/PanelContext";
 import {
@@ -45,6 +48,7 @@ import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConf
 import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopicPublishFrequences";
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
 import { createStagedSegmentationBridge } from "@foxglove/studio-base/panels/ThreeDeeRender/stagedSegmentationBridge";
+import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
 import type {
@@ -437,12 +441,16 @@ const PLAYBACK_START_SWITCH_HOLD_MS = 1000;
  */
 function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }): boolean {
   const syncCoordinator = useContext(SyncPresentationContext);
+  // Buffering also holds a switch: the new renderer would join while the player refills.
+  const buffering = useMessagePipeline(
+    (state) => state.playerState.presence === PlayerPresence.BUFFERING,
+  );
   const [switched, setSwitched] = useState(false);
   const [, recheck] = useState(0);
   const startedAt = syncCoordinator?.getPlaybackStartedAtMs();
   const holdMs =
     startedAt == undefined ? 0 : startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
-  const switchNow = masksWanted && (switched || holdMs <= 0);
+  const switchNow = masksWanted && (switched || (holdMs <= 0 && !buffering));
   useEffect(() => {
     if (!masksWanted) {
       setSwitched(false);
@@ -450,6 +458,10 @@ function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }
     }
     if (switchNow) {
       setSwitched(true);
+      return;
+    }
+    if (holdMs <= 0) {
+      // Buffering: the presence change renders this again.
       return;
     }
     const timer = setTimeout(
@@ -461,7 +473,7 @@ function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }
     return () => {
       clearTimeout(timer);
     };
-  }, [holdMs, masksWanted, switchNow]);
+  }, [buffering, holdMs, masksWanted, switchNow]);
   return switchNow;
 }
 
@@ -545,12 +557,20 @@ const RENDERER_HANDOFF_TIMEOUT_MS = 15_000;
  * before the fast renderer leaves (a layout effect, ahead of its passive cleanup) until the 3D
  * renderer has drawn its first picture.
  */
-function useRendererHandoff(panelProps: PanelContentProps, { ready }: { ready: boolean }): void {
+function useRendererHandoff(
+  panelProps: PanelContentProps,
+  segmentation: SegmentationPanelBridge,
+  { ready }: { ready: boolean },
+): void {
   const syncCoordinator = useContext(SyncPresentationContext);
   const getMessagePipeline = useMessagePipelineGetter();
   const { id: panelId } = usePanelContext();
   const imageMode = panelProps.config.imageMode as
-    { imageTopic?: string; calibrationTopic?: string } | undefined;
+    | {
+        imageTopic?: string;
+        calibrationTopic?: string;
+      }
+    | undefined;
   const imageTopic = imageMode?.imageTopic;
   const calibrationTopic = imageMode?.calibrationTopic;
   const releaseRef = useRef<(() => void) | undefined>(undefined);
@@ -559,11 +579,16 @@ function useRendererHandoff(panelProps: PanelContentProps, { ready }: { ready: b
       return;
     }
     const holderId = `${panelId}\u0000renderer-handoff`;
-    const topics = [imageTopic, ...(calibrationTopic != undefined ? [calibrationTopic] : [])];
-    getMessagePipeline().setSubscriptions(
-      holderId,
-      topics.map((topic) => ({ topic, preloadType: "partial" as const })),
-    );
+    // Exactly the fast renderer's set, which it offers while still mounted: a topic it did not
+    // have, or one missing, changes the player's topics and makes it read everything again.
+    const offered = segmentation.sources()?.subscriptions?.();
+    const topics =
+      offered ??
+      [imageTopic, ...(calibrationTopic != undefined ? [calibrationTopic] : [])].map((topic) => ({
+        topic,
+        preloadType: "partial" as const,
+      }));
+    getMessagePipeline().setSubscriptions(holderId, topics);
     const holdsTrack = syncCoordinator?.getManagedVideoTopics().has(imageTopic) === true;
     if (holdsTrack) {
       syncCoordinator.registerParticipant(holderId, imageTopic, {
@@ -594,7 +619,7 @@ function useRendererHandoff(panelProps: PanelContentProps, { ready }: { ready: b
         releaseRef.current = undefined;
       }
     };
-  }, [calibrationTopic, getMessagePipeline, imageTopic, panelId, syncCoordinator]);
+  }, [calibrationTopic, getMessagePipeline, imageTopic, panelId, segmentation, syncCoordinator]);
   useEffect(() => {
     if (ready) {
       releaseRef.current?.();
@@ -619,7 +644,7 @@ function MaskImagePanel({
       }),
     [segmentation],
   );
-  useRendererHandoff(panelProps, { ready });
+  useRendererHandoff(panelProps, segmentation, { ready });
   const stageRef = useRef<HTMLDivElement>(ReactNull);
   const [placement, setPlacement] = useState<CSSProperties | undefined>(undefined);
   useLayoutEffect(() => {

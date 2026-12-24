@@ -10,7 +10,7 @@ import type { StoreApi } from "zustand/vanilla";
 import { toNanoSec, type Time } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
 import type { ImageRenderable } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
-import type { PlayerURLState } from "@foxglove/studio-base/players/types";
+import type { PlayerURLState, SubscribePayload } from "@foxglove/studio-base/players/types";
 
 import type { SharedMaskPlanes } from "./maskOverlay/sharedMaskPlanes";
 import type { NativeImageView, cachedNativeImageView } from "./nativeImageTransform";
@@ -69,6 +69,11 @@ export type SegmentationRendererSources = {
    * renderer that replaces this one until that one has drawn its first picture.
    */
   snapshot?: () => HTMLCanvasElement | undefined;
+  /**
+   * The player subscriptions this renderer holds now. The renderer that replaces it holds the
+   * same ones in its place until it subscribes, so the player's topics do not change.
+   */
+  subscriptions?: () => SubscribePayload[];
   /** Frames the panel's decoder cache still holds. */
   cachedFrames: () => MessageEvent[];
 };

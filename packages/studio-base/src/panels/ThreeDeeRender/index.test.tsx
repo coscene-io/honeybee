@@ -28,8 +28,11 @@ import { ImagePanel, shouldUseThreeDeeRenderer } from "./index";
 
 jest.mock("./ThreeDeeRender", () => ({ ThreeDeeRender: () => ReactNull }));
 const mockSetSubscriptions = jest.fn();
+let mockPresence = "PRESENT";
 jest.mock("@foxglove/studio-base/components/MessagePipeline", () => ({
   useMessagePipelineGetter: () => () => ({ setSubscriptions: mockSetSubscriptions }),
+  useMessagePipeline: (selector: (state: unknown) => unknown) =>
+    selector({ playerState: { presence: mockPresence } }),
 }));
 // The bridges handed to staged 3D renderers, to play the renderer's side in tests.
 const mockStagedBridges: Array<
@@ -140,6 +143,7 @@ describe("Image panel rollout gate", () => {
     mockAdapterProps.mockClear();
     mockFastImagePanelProps.mockClear();
     mockSetSubscriptions.mockClear();
+    mockPresence = "PRESENT";
   });
 
   it("restores the previous Image renderer when synchronized playback is disabled", () => {
@@ -243,10 +247,15 @@ describe("Image panel rollout gate", () => {
     const fastBridge = (
       mockFastImagePanelProps.mock.calls.at(-1)![0] as { segmentation: SegmentationPanelBridge }
     ).segmentation;
+    const fastSubscriptions = [
+      { topic: "/camera", preloadType: "partial" as const },
+      { topic: "/camera/annotations", preloadType: "partial" as const },
+    ];
     const shown = {
       imageMetadata: () => ({}),
       image: () => ({ encodeImageUrl: () => "data:image/png;base64,c2hvd24=" }),
       bounds: () => new DOMRect(0, 30, 320, 240),
+      subscriptions: () => fastSubscriptions,
     } as unknown as SegmentationRendererSources;
     const withdraw = fastBridge.publish(shown);
 
@@ -271,11 +280,11 @@ describe("Image panel rollout gate", () => {
     withdraw();
     expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
     expect(screen.queryByTestId("image-renderer")).toBeNull();
-    // The camera's topic stays subscribed while the 3D renderer starts, so the player does not
-    // see it go and come back.
+    // The fast renderer's exact subscriptions stay held while the 3D renderer starts, so the
+    // player's topics do not change (no seek-backfill of every camera).
     expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
       expect.stringContaining("renderer-handoff"),
-      [{ topic: "/camera", preloadType: "partial" }],
+      fastSubscriptions,
     );
     // Not an empty panel while the 3D renderer waits for its first image.
     const picture = screen.getByTestId("staged-image-picture");
@@ -404,6 +413,23 @@ describe("Image panel rollout gate", () => {
       expectMasks(host);
       expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
       expect(screen.queryByTestId("image-renderer")).toBeNull();
+    });
+
+    it("holds a switch while the player is buffering", async () => {
+      startedAt = undefined;
+      mockPresence = "BUFFERING";
+      const host = await renderWithMasksFlag();
+      expectMasks(host);
+      expect(screen.getByTestId("image-renderer")).toBeTruthy();
+      expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+      // Buffering is over. (The mocked pipeline does not re-render on its own; the player's
+      // presence change would.) Render again through the overlay.
+      mockPresence = "PRESENT";
+      act(() => {
+        host.maskOverlay.set(undefined);
+      });
+      expectMasks(host);
+      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
     });
 
     it("does not switch a camera whose masks are not expected (polygons only)", async () => {
