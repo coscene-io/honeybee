@@ -30,7 +30,7 @@ import {
   ImageShadow20Filled,
 } from "@fluentui/react-icons";
 import { IconButton, Tooltip, Typography, Link } from "@mui/material";
-import { useCallback, useMemo, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { useLatest, useWindowSize } from "react-use";
 import { makeStyles } from "tss-react/mui";
@@ -39,7 +39,6 @@ import { Time, areEqual, clampTime, compare, fromNanoSec, toNanoSec } from "@fox
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { DataSourceInfoView } from "@foxglove/studio-base/components/DataSourceInfoView";
 import HoverableIconButton from "@foxglove/studio-base/components/HoverableIconButton";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   useMessagePipeline,
@@ -61,6 +60,8 @@ import {
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { useWorkspaceSlotValues } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+import { useCommandHandlers } from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { isPlainChord } from "@foxglove/studio-base/keybindings/chord";
 import { Player, PlayerPresence } from "@foxglove/studio-base/players/types";
 
 import PlaybackTimeDisplay from "./PlaybackTimeDisplay";
@@ -68,7 +69,7 @@ import Scrubber from "./Scrubber";
 import SeekStepControls, { MIN_SEEK_STEP_MS, MAX_SEEK_STEP_MS } from "./SeekStepControls";
 import { TIMELINE_TOOLBAR_HEIGHT_PX } from "./TimelineToolbar";
 import { TIMELINE_MIN_HEIGHT_PX } from "./constants";
-import { SHORTCUTS, ShortcutHint } from "./keyboardShortcuts";
+import { CommandShortcutHint } from "./keyboardShortcuts";
 import { DIRECTION, jumpSeek } from "./sharedHelpers";
 
 const TIMELINE_MAX_HEIGHT_RATIO = 0.8;
@@ -479,72 +480,35 @@ export default function PlaybackControls(props: {
     [isKeyframeSearchActive, playbackSpeed, setSpeed],
   );
 
-  const hasPlaybackSpeedModifier = useCallback(
-    (event: KeyboardEvent) => event.ctrlKey || event.metaKey || event.altKey,
-    [],
-  );
-
-  const keyDownHandlers = useMemo(
-    () => ({
-      " ": (event: KeyboardEvent) => {
-        if (
-          event.target instanceof HTMLElement &&
-          event.target.closest("button") &&
-          event.target.closest(
-            "[data-timeline-toolbar], [data-moment-track-controls], [role=dialog]",
-          )
-        ) {
-          return false;
-        }
-        togglePlayPause();
-        return true;
-      },
-      ArrowLeft: (ev: KeyboardEvent) => {
-        seekBackwardAction(ev);
-      },
-      ArrowRight: (ev: KeyboardEvent) => {
-        seekForwardAction(ev);
-      },
-      Home: (ev: KeyboardEvent) => {
-        // Home also belongs to menus, lists, tabs and dialogs, which move their own focus with it.
-        // Not role=tree: the annotation tree (where focus often rests) does not handle Home.
-        if (
-          ev.defaultPrevented ||
-          hasPlaybackSpeedModifier(ev) ||
-          ev.shiftKey ||
-          (ev.target instanceof HTMLElement &&
-            ev.target.closest(
-              "[role=menu], [role=listbox], [role=tablist], [role=grid], [role=dialog]",
-            ))
-        ) {
-          return false;
-        }
-        seekToStartAction();
-        return true;
-      },
-      Minus: (ev: KeyboardEvent) => {
-        if (hasPlaybackSpeedModifier(ev)) {
-          return false;
-        }
-        adjustPlaybackSpeed("decrease");
-        return true;
-      },
-      Equal: (ev: KeyboardEvent) => {
-        if (hasPlaybackSpeedModifier(ev)) {
-          return false;
-        }
-        adjustPlaybackSpeed("increase");
-        return true;
-      },
-    }),
-    [
-      adjustPlaybackSpeed,
-      hasPlaybackSpeedModifier,
-      seekBackwardAction,
-      seekForwardAction,
-      seekToStartAction,
-      togglePlayPause,
-    ],
+  // The playback keys (Space, ←/→ and their Shift/Alt steps, Home, −/+); where they apply is in
+  // the keybinding table (keybindings/appKeybindings.ts). Not while the seek step is edited.
+  useCommandHandlers(
+    seekStepEditing
+      ? {}
+      : {
+          "playback.togglePlay": { run: togglePlayPause },
+          "playback.stepBackward": {
+            run: (event) => {
+              seekBackwardAction(event);
+            },
+          },
+          "playback.stepForward": {
+            run: (event) => {
+              seekForwardAction(event);
+            },
+          },
+          "playback.seekToStart": { run: seekToStartAction },
+          "playback.speedDown": {
+            run: () => {
+              adjustPlaybackSpeed("decrease");
+            },
+          },
+          "playback.speedUp": {
+            run: () => {
+              adjustPlaybackSpeed("increase");
+            },
+          },
+        },
   );
 
   const disableControls = presence === PlayerPresence.ERROR || isKeyframeSearchActive;
@@ -553,7 +517,6 @@ export default function PlaybackControls(props: {
 
   return (
     <>
-      {!seekStepEditing && <KeyListener global keyDownHandlers={keyDownHandlers} />}
       <div
         className={classes.root}
         data-testid="playback-controls"
@@ -594,9 +557,9 @@ export default function PlaybackControls(props: {
                 size="small"
                 aria-label={t("seekToStart", { ns: "general" })}
                 title={
-                  <ShortcutHint
+                  <CommandShortcutHint
                     label={t("seekToStart", { ns: "general" })}
-                    keys={SHORTCUTS.seekToStart}
+                    commands={["playback.seekToStart"]}
                   />
                 }
                 icon={<ArrowPrevious20Regular />}
@@ -607,7 +570,13 @@ export default function PlaybackControls(props: {
                 disabled={disableControls}
                 size="small"
                 aria-label={seekBackwardLabel}
-                title={<ShortcutHint label={seekBackwardLabel} keys={SHORTCUTS.seekBackward} />}
+                title={
+                  <CommandShortcutHint
+                    label={seekBackwardLabel}
+                    commands={["playback.stepBackward"]}
+                    chords={isPlainChord}
+                  />
+                }
                 icon={<Previous20Regular />}
                 activeIcon={<Previous20Filled />}
                 onClick={() => {
@@ -622,9 +591,9 @@ export default function PlaybackControls(props: {
                   isPlaying ? t("pause", { ns: "general" }) : t("play", { ns: "general" })
                 }
                 title={
-                  <ShortcutHint
+                  <CommandShortcutHint
                     label={isPlaying ? t("pause", { ns: "general" }) : t("play", { ns: "general" })}
-                    keys={SHORTCUTS.playPause}
+                    commands={["playback.togglePlay"]}
                   />
                 }
                 onClick={togglePlayPause}
@@ -635,7 +604,13 @@ export default function PlaybackControls(props: {
                 disabled={disableControls}
                 size="small"
                 aria-label={seekForwardLabel}
-                title={<ShortcutHint label={seekForwardLabel} keys={SHORTCUTS.seekForward} />}
+                title={
+                  <CommandShortcutHint
+                    label={seekForwardLabel}
+                    commands={["playback.stepForward"]}
+                    chords={isPlainChord}
+                  />
+                }
                 icon={<Next20Regular />}
                 activeIcon={<Next20Filled />}
                 onClick={() => {

@@ -11,6 +11,11 @@ import { memo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import {
+  useCommandShortcut,
+  useCommandShortcuts,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+
 import { BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN } from "./canvasMath";
 import type { Brush } from "./canvasTypes";
 import type { CreationTool } from "../../types";
@@ -60,6 +65,18 @@ export type ToolRowActions = {
   convertToMask: () => void;
 };
 
+/** The first key bound to a command, as a tool button shows it; nothing when it has none. */
+function ToolKey({
+  command,
+  className,
+}: {
+  command: string;
+  className: string;
+}): React.JSX.Element {
+  const key = useCommandShortcut(command)[0];
+  return <span className={className}>{key}</span>;
+}
+
 /** Quick (SAM) / polygon selector while drawing a new shape; quick comes first. */
 export const CreationToolRow = memo(function CreationToolRow({
   tool,
@@ -81,10 +98,10 @@ export const CreationToolRow = memo(function CreationToolRow({
     >
       {(
         [
-          ["quick", t("quickSam"), "Q"],
-          ["polygon", t("polygon"), "P"],
+          ["quick", t("quickSam"), "segmentation.drawing.quick"],
+          ["polygon", t("polygon"), "segmentation.drawing.polygon"],
         ] as const
-      ).map(([value, label, key]) => (
+      ).map(([value, label, command]) => (
         <Button
           key={value}
           size="small"
@@ -96,7 +113,7 @@ export const CreationToolRow = memo(function CreationToolRow({
             actions.switchTool(value);
           }}
         >
-          {label} <span className={classes.toolKey}>{key}</span>
+          {label} <ToolKey className={classes.toolKey} command={command} />
         </Button>
       ))}
     </Stack>
@@ -112,15 +129,24 @@ function BrushControls({
 }): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const toggle = useCommandShortcut("segmentation.brush.toggle").join(" / ");
+  const sizes = useCommandShortcuts([
+    "segmentation.brush.smaller",
+    "segmentation.brush.larger",
+  ]).join(" / ");
   return (
     <>
       {(
         [
-          ["paint", t("brush"), "B"],
-          ["erase", t("eraser"), "E"],
+          ["paint", t("brush"), "segmentation.brush.paint"],
+          ["erase", t("eraser"), "segmentation.brush.erase"],
         ] as const
-      ).map(([mode, label, key]) => (
-        <Tooltip key={mode} describeChild title={t("brushModeHint", { mode: label })}>
+      ).map(([mode, label, command]) => (
+        <Tooltip
+          key={mode}
+          describeChild
+          title={toggle ? t("brushModeHint", { mode: label, keys: toggle }) : label}
+        >
           <Button
             size="small"
             aria-pressed={brush.mode === mode}
@@ -130,11 +156,11 @@ function BrushControls({
               actions.setBrushMode(mode);
             }}
           >
-            {label} <span className={classes.toolKey}>{key}</span>
+            {label} <ToolKey className={classes.toolKey} command={command} />
           </Button>
         </Tooltip>
       ))}
-      <Tooltip describeChild title={t("brushSizeHint")}>
+      <Tooltip describeChild title={sizes ? t("brushSizeHint", { keys: sizes }) : t("brushSize")}>
         <label className={classes.toolLabel}>
           {t("size")}
           <input

@@ -30,6 +30,7 @@ export * from "./dataCollection";
 export * from "./task";
 export * from "./rawMessages";
 export * from "./table";
+export * from "./keybindings";
 export * from "./userScriptEditor";
 export * from "./extensions";
 export * from "./variable";

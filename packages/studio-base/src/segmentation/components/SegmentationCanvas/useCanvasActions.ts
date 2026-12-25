@@ -7,7 +7,6 @@
 
 import type {
   FocusEvent as ReactFocusEvent,
-  KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from "react";
@@ -28,7 +27,6 @@ import {
   setBrushRadiusByUser,
   switchTool,
 } from "./canvasActions";
-import { handleKeyDown, handleKeyUp } from "./canvasKeyboard";
 import {
   handleLostPointerCapture,
   handlePointerDown,
@@ -47,8 +45,6 @@ type SvgPointer = ReactPointerEvent<SVGSVGElement>;
 
 /** Handlers for the viewport and the SVG scene. */
 type InputActions = {
-  keyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
-  keyUp: (event: ReactKeyboardEvent<HTMLElement>) => void;
   viewportPointerDownCapture: (event: ReactPointerEvent<HTMLElement>) => void;
   viewportMouseDownCapture: (event: ReactMouseEvent<HTMLElement>) => void;
   viewportBlur: (event: ReactFocusEvent<HTMLElement>) => void;
@@ -80,12 +76,6 @@ const focusViewport = (c: CanvasContext): void => {
 
 function inputActions(c: CanvasContext): InputActions {
   return {
-    keyDown: (event) => {
-      handleKeyDown(c, event);
-    },
-    keyUp: (event) => {
-      handleKeyUp(c, event);
-    },
     viewportPointerDownCapture: (event) => {
       handleViewportPointerDownCapture(c, event);
     },

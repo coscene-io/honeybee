@@ -51,11 +51,6 @@ export type PlaybackStepOverride = {
   ) => { handled: true } | { handled: false; modifiers: PlaybackStepModifiers | undefined };
 };
 
-export type ShortcutRow = { label: string; keys: readonly string[] };
-export type ShortcutSection = { title: string; rows: readonly ShortcutRow[] };
-/** An extra column in the keyboard shortcuts dialog. */
-export type ShortcutColumn = { title: string; sections: readonly ShortcutSection[] };
-
 /** Renders a moment metadata value, or returns undefined to keep the default rendering. */
 export type MomentValueRenderer = (props: {
   value: string;
@@ -90,7 +85,6 @@ export type Slots = {
   /** Request a pause before scrubbing. Each owner cancels its pending playback first. */
   pauseOnScrub: Readonly<Record<string, () => void>>;
   playbackStep: Readonly<Record<string, PlaybackStepOverride>>;
-  shortcutColumns: Readonly<Record<string, ShortcutColumn>>;
   momentValueRenderers: Readonly<Record<string, MomentValueRenderer>>;
   /** Adds the display label of a feature-owned metadata value to Moment search. */
   momentValueSearchLabels: Readonly<Record<string, (value: string) => string | undefined>>;
@@ -106,7 +100,6 @@ export function createWorkspaceSlotsStore(): StoreApi<Slots> {
     leftSidebarItems: {},
     pauseOnScrub: {},
     playbackStep: {},
-    shortcutColumns: {},
     momentValueRenderers: {},
     momentValueSearchLabels: {},
     momentValueAdornments: {},

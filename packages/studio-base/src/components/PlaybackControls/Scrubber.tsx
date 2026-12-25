@@ -30,7 +30,6 @@ import { v4 as uuidv4 } from "uuid";
 import { add as addTimes, toSec, fromSec, Time } from "@foxglove/rostime";
 import { useVisibleEvents } from "@foxglove/studio-base/components/Events/useVisibleEvents";
 import HoverableIconButton from "@foxglove/studio-base/components/HoverableIconButton";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   selectPresentedTime,
@@ -60,6 +59,11 @@ import {
   useWorkspaceStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
+import {
+  useCommandExecutor,
+  useCommandHandlers,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+import { modLabel } from "@foxglove/studio-base/keybindings/chord";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { getDomainConfig } from "@foxglove/studio-base/util/appConfig";
 
@@ -81,7 +85,7 @@ import {
   TIMELINE_BAG_OVERLAY_TOP_PX,
 } from "./constants";
 import { timelineDurationSeconds } from "./eventTimeContainment";
-import { MOD, SHORTCUTS, ShortcutHint } from "./keyboardShortcuts";
+import { CommandShortcutHint, ShortcutHint } from "./keyboardShortcuts";
 import {
   DEFAULT_MOMENT_TIMELINE_SETTINGS,
   EMPTY_TRACK_VIEW,
@@ -90,7 +94,6 @@ import {
   type MomentTrackLayout,
   type MomentTrackView,
 } from "./momentTracks";
-import { isTimelineKeyboardEvent } from "./timelineKeyboardFocus";
 import {
   focusTimelineViewport,
   clampTimelineViewport,
@@ -360,19 +363,6 @@ const TimelineHoverTooltip = forwardRef<TimelineHoverTooltipHandle>(
   },
 );
 
-function dispatchCreateMomentShortcut(): void {
-  const event = new KeyboardEvent("keydown", {
-    key: "1",
-    code: "Digit1",
-    keyCode: 49, // '1' keyCode
-    which: 49,
-    altKey: true, // mock Option (Alt)
-    bubbles: true,
-    cancelable: true,
-  });
-  document.dispatchEvent(event);
-}
-
 function EventIcon(): React.JSX.Element {
   return (
     <span aria-hidden="true" data-testid="event-create-icon" style={{ display: "inline-flex" }}>
@@ -390,15 +380,18 @@ function EventButton({
 }): React.JSX.Element {
   const { t } = useTranslation("event");
   const label = t("createMomentTips");
+  const execute = useCommandExecutor();
 
   return (
     <HoverableIconButton
       aria-label={label}
       disabled={disableControls}
       size="small"
-      title={<ShortcutHint label={label} keys={SHORTCUTS.createMoment} />}
+      title={<CommandShortcutHint label={label} commands={["moments.create"]} />}
       icon={<EventIcon />}
-      onClick={dispatchCreateMomentShortcut}
+      onClick={() => {
+        execute("moments.create");
+      }}
     >
       {showLabel === true && <span style={{ fontSize: 12 }}>{t("createMoment")}</span>}
     </HoverableIconButton>
@@ -1078,33 +1071,24 @@ export default function Scrubber(props: Props): React.JSX.Element {
     [latestViewport, setViewport],
   );
 
-  // Zoom shortcuts only respond when focus is on the timeline scrubber, so they don't fire
-  // globally (Ctrl/Cmd +/- otherwise also fights the browser's own zoom elsewhere).
-  const zoomKeyDownHandlers = useMemo(
-    () => ({
-      Equal: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || !(e.ctrlKey || e.metaKey)) {
-          return false;
+  // Ctrl/⌘ + = / − zoom and Shift+Z fits, only with focus on the timeline scrubber (the
+  // keybinding table says so), where Ctrl/⌘ +/- would otherwise zoom the browser.
+  useCommandHandlers(
+    isTimelineZoomEnabled()
+      ? {
+          "timeline.zoomIn": {
+            run: () => {
+              zoomTimelineByKey("in");
+            },
+          },
+          "timeline.zoomOut": {
+            run: () => {
+              zoomTimelineByKey("out");
+            },
+          },
+          "timeline.zoomFit": { run: resetZoom },
         }
-        zoomTimelineByKey("in");
-        return true;
-      },
-      Minus: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || !(e.ctrlKey || e.metaKey)) {
-          return false;
-        }
-        zoomTimelineByKey("out");
-        return true;
-      },
-      KeyZ: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || !e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
-          return false;
-        }
-        resetZoom();
-        return true;
-      },
-    }),
-    [resetZoom, zoomTimelineByKey],
+      : {},
   );
 
   const canCreateEvents = useMemo(
@@ -1235,7 +1219,6 @@ export default function Scrubber(props: Props): React.JSX.Element {
       // otherwise cancel the focus; capture phase so a child stopPropagation can't block it.
       onPointerDownCapture={onScrubberPointerDownCapture}
     >
-      {isTimelineZoomEnabled() && <KeyListener global keyDownHandlers={zoomKeyDownHandlers} />}
       <TimelineHoverTooltip ref={hoverTooltipRef} />
       <TimelineToolbar
         onHeightChange={props.onToolbarHeightChange}
@@ -1300,7 +1283,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
             <HoverableIconButton
               size="small"
               aria-label={t("zoomOut")}
-              title={<ShortcutHint label={t("zoomOut")} keys={SHORTCUTS.zoomOut} />}
+              title={<CommandShortcutHint label={t("zoomOut")} commands={["timeline.zoomOut"]} />}
               disabled={disableZoomControls || zoomPercent <= ZOOM_PERCENT_EPSILON}
               icon={<ZoomOutIcon className={classes.zoomIcon} />}
               onClick={(event) => {
@@ -1318,7 +1301,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
               title={
                 <ShortcutHint
                   label={t("shortcutZoomCursor")}
-                  keys={[`${MOD} + ${t("mouseWheel")}`]}
+                  keys={[`${modLabel()} + ${t("mouseWheel")}`]}
                 />
               }
             >
@@ -1343,7 +1326,7 @@ export default function Scrubber(props: Props): React.JSX.Element {
             <HoverableIconButton
               size="small"
               aria-label={t("zoomIn")}
-              title={<ShortcutHint label={t("zoomIn")} keys={SHORTCUTS.zoomIn} />}
+              title={<CommandShortcutHint label={t("zoomIn")} commands={["timeline.zoomIn"]} />}
               disabled={disableZoomControls || zoomPercent >= 100 - ZOOM_PERCENT_EPSILON}
               icon={<ZoomInIcon className={classes.zoomIcon} />}
               onClick={(event) => {
@@ -1358,7 +1341,9 @@ export default function Scrubber(props: Props): React.JSX.Element {
         fit={({ showLabel }) => (
           <HoverableIconButton
             size="small"
-            title={<ShortcutHint label={t("shortcutZoomFit")} keys={SHORTCUTS.zoomFit} />}
+            title={
+              <CommandShortcutHint label={t("shortcutZoomFit")} commands={["timeline.zoomFit"]} />
+            }
             aria-label={t("shortcutZoomFit")}
             icon={<FitScreenIcon fontSize="small" />}
             onClick={resetZoom}

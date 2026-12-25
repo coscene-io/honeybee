@@ -8,12 +8,9 @@
 
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
-
-import { forwardBodyBrushKey } from "../bodyBrushKeys";
 import { SegmentationCanvas } from "../components/SegmentationCanvas/SegmentationCanvas";
 import type { DecodedSegmentationFrame } from "../runtime";
-import { render } from "../testing/host";
+import { render, testKeybindings } from "../testing/host";
 import { TEST_DECODED_FRAME, scaledFrame } from "../testing/nativeFrame";
 import { allowSlowRunner } from "../testing/slowRunner";
 import { setup } from "./fixtures/canvas";
@@ -183,7 +180,7 @@ describe("brush keyboard shortcuts", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const mark = jest.fn();
-    render(<KeyListener global keyDownHandlers={{ Digit1: mark, Numpad1: mark }} />);
+    testKeybindings().registerHandler("moments.create", { run: mark });
     const digit = { key: "1", code: "Digit1" };
     fireEvent.keyDown(canvas(), digit);
     fireEvent.keyDown(canvas(), { ...digit, altKey: true, shiftKey: true });
@@ -191,6 +188,7 @@ describe("brush keyboard shortcuts", () => {
     fireEvent.keyDown(screen.getByRole("slider"), { ...digit, altKey: true });
     expect(mark).not.toHaveBeenCalled();
     fireEvent.keyDown(canvas(), { ...digit, altKey: true });
+    fireEvent.keyDown(canvas(), { ...digit, altKey: true, repeat: true });
     fireEvent.keyDown(canvas(), { key: "¡", code: "Digit1", altKey: true });
     expect(mark).toHaveBeenCalledTimes(2);
     expect(mode()).toBe("paint");
@@ -246,9 +244,10 @@ describe("brush keyboard shortcuts", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const step = jest.fn();
-    render(<KeyListener global keyDownHandlers={{ ArrowLeft: step, ArrowRight: step }} />);
+    testKeybindings().registerHandler("playback.stepBackward", { run: step });
+    testKeybindings().registerHandler("playback.stepForward", { run: step });
     for (const key of ["ArrowLeft", "ArrowRight"]) {
-      fireEvent.keyDown(canvas(), { key });
+      fireEvent.keyDown(canvas(), { key, code: key });
     }
     expect(step).toHaveBeenCalledTimes(2);
     expect(radius()).toBe(11);
@@ -301,10 +300,8 @@ describe("brush keys and focus", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const press = (init: KeyboardEventInit, target: HTMLElement = document.body) => {
-      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
       act(() => {
-        target.dispatchEvent(event);
-        forwardBodyBrushKey(event);
+        fireEvent.keyDown(target, init);
       });
     };
     expect(mode()).toBe("paint");
@@ -323,5 +320,22 @@ describe("brush keys and focus", () => {
     press({ key: "e", code: "KeyE", metaKey: true });
     press({ key: "x", code: "KeyX" });
     expect(mode()).toBe("paint");
+  });
+
+  it("releases remapped pan on its own key, not the old Space key", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    act(() => {
+      testKeybindings().setUserOverrides([
+        { command: "segmentation.view.temporaryPan", chords: [{ key: "g" }] },
+      ]);
+    });
+    fireEvent.keyDown(canvas(), { key: "g", code: "KeyG" });
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    fireEvent.keyDown(canvas(), { key: "ArrowUp", code: "ArrowUp" });
+    expect(radius()).toBe(11);
+    fireEvent.keyUp(window, { key: "g", code: "KeyG" });
+    fireEvent.keyDown(canvas(), { key: "ArrowUp", code: "ArrowUp" });
+    expect(radius()).toBe(14);
   });
 });

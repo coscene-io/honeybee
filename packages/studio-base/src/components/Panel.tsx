@@ -48,7 +48,6 @@ import { makeStyles } from "tss-react/mui";
 
 import { useShallowMemo } from "@foxglove/hooks";
 import { useConfigById } from "@foxglove/studio-base/PanelAPI";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import { MosaicPathContext } from "@foxglove/studio-base/components/MosaicPathContext";
 import PanelContext from "@foxglove/studio-base/components/PanelContext";
 import PanelErrorBoundary from "@foxglove/studio-base/components/PanelErrorBoundary";
@@ -64,10 +63,17 @@ import {
   WorkspaceStoreSelectors,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import usePanelDrag from "@foxglove/studio-base/hooks/usePanelDrag";
+import {
+  useCommandHandlers,
+  useHeldCommand,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { useMessagePathDrop } from "@foxglove/studio-base/services/messagePathDragging";
 import { OpenSiblingPanel, PanelConfig, SaveConfig } from "@foxglove/studio-base/types/panels";
 import { TAB_PANEL_TYPE } from "@foxglove/studio-base/util/globalConstants";
 import { getPanelTypeFromId } from "@foxglove/studio-base/util/layout";
+
+/** A hold-to-use command: what it does is read with `useHeldCommand`. */
+const HOLD = { run: () => {}, up: () => {} };
 
 const useStyles = makeStyles()((theme) => ({
   perfInfo: {
@@ -163,7 +169,6 @@ export default function Panel<
       getCurrentLayoutState,
     } = useCurrentLayoutActions();
 
-    const [quickActionsKeyPressed, setQuickActionsKeyPressed] = useState(false);
     const [fullscreen, setFullscreen] = useState(false);
     const [fullscreenSourceRect, setFullscreenSourceRect] = useState<DOMRect | undefined>(
       undefined,
@@ -418,49 +423,24 @@ export default function Panel<
       setMessagePathDropConfig,
     } = useMessagePathDrop();
 
-    // We use two separate sets of key handlers because the panel context and exitFullScreen
-    // change often and invalidate our key handlers during user interactions.
-    const { keyUpHandlers, keyDownHandlers } = useMemo(
-      () => ({
-        keyUpHandlers: {
-          Backquote: () => {
-            setQuickActionsKeyPressed(false);
-          },
-          "~": () => {
-            setQuickActionsKeyPressed(false);
-          },
+    // Panel keys (keybindings/appKeybindings.ts). Every panel registers them; the selection they
+    // act on is shared, so whichever panel's handler runs does the same. Holding ` shows every
+    // panel's quick actions.
+    useCommandHandlers({
+      "panels.selectAll": { run: selectAllPanels },
+      "panels.clearSelection": {
+        run: () => {
+          if (getSelectedPanelIds().length <= 1) {
+            return false;
+          }
+          setSelectedPanelIds([]);
+          return true;
         },
-        keyDownHandlers: {
-          a: (e: KeyboardEvent) => {
-            e.preventDefault();
-            if (e.metaKey) {
-              selectAllPanels();
-            }
-          },
-          Backquote: () => {
-            setQuickActionsKeyPressed(true);
-          },
-          "~": () => {
-            setQuickActionsKeyPressed(true);
-          },
-          Escape: () => {
-            if (numSelectedPanelsIfSelected > 1) {
-              setSelectedPanelIds([]);
-            }
-          },
-        },
-      }),
-      [selectAllPanels, numSelectedPanelsIfSelected, setSelectedPanelIds],
-    );
-
-    const fullScreenKeyHandlers = useMemo(
-      () => ({
-        Escape: () => {
-          exitFullscreen();
-        },
-      }),
-      [exitFullscreen],
-    );
+      },
+      "panels.quickActions": HOLD,
+      "panels.exitFullscreen": fullscreen ? { run: exitFullscreen } : undefined,
+    });
+    const quickActionsKeyPressed = useHeldCommand("panels.quickActions");
 
     const otherPanelProps = useShallowMemo(otherProps);
     const childProps = useMemo(
@@ -628,8 +608,6 @@ export default function Panel<
             setMessagePathDropConfig,
           }}
         >
-          <KeyListener global keyUpHandlers={keyUpHandlers} keyDownHandlers={keyDownHandlers} />
-          {fullscreen && <KeyListener global keyDownHandlers={fullScreenKeyHandlers} />}
           <Transition
             in={fullscreen}
             onExited={() => {

@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { CommandHandler } from "@foxglove/studio-base/keybindings/types";
 
 import {
   cancelGesture,
@@ -24,30 +24,20 @@ import { removeVertices, nudge } from "./vertexEditing";
 import { fit, fitSelection, panelView, zoomAt } from "./viewControls";
 import { deleteSelectedInCurrentFrame } from "../../deleteSelection";
 import { redoSegmentationEdit, undoSegmentationEdit } from "../../editHistory";
-import { isSegmentationCanvasTarget } from "../../segmentationInput";
-import { undoShortcutLabel } from "../../shortcuts";
 
-type KeyEvent = ReactKeyboardEvent<HTMLElement>;
-
-/** A key handler returns true once the key is its own, whether or not it acted on it. */
-type KeyHandler = (c: CanvasContext, event: KeyEvent) => boolean;
-
-function consume(event: KeyEvent): void {
-  event.preventDefault();
-  event.stopPropagation();
-}
-
-const isModified = (event: KeyEvent): boolean => event.ctrlKey || event.metaKey;
+/**
+ * The canvas' annotation commands (`segmentation/keybindings.ts` binds keys to them and says where
+ * they apply). A command runs on the canvas the key was pressed in, or on the one being edited for
+ * keys from the tree or the page body. It owns its key even when it has nothing to do (a locked
+ * view, a held Space), so the key does not fall through to the app.
+ */
+type CanvasCommand = (c: CanvasContext, event: KeyboardEvent) => void;
 
 /** The context-menu key opens the menu at the active vertex, else the viewport center. */
-const contextMenuKey: KeyHandler = (c, event) => {
-  if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) {
-    return false;
-  }
-  consume(event);
+const contextMenu: CanvasCommand = (c) => {
   const bounds = c.ui.viewport.current?.getBoundingClientRect();
   if (c.d.navigationLocked || !bounds) {
-    return true;
+    return;
   }
   const target =
     c.d.activePoint && !c.ui.peekOriginal && !c.ui.panTool && !c.ui.space.current
@@ -59,21 +49,24 @@ const contextMenuKey: KeyHandler = (c, event) => {
       ? toScreen(matrix, target.point, c.ui.size.width, c.ui.size.height)
       : { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
   c.ui.setContextMenu({ x: at.x, y: at.y, keyboard: true, target });
-  return true;
 };
 
-const spaceKey: KeyHandler = (c, event) => {
-  if (event.key !== " ") {
-    return false;
-  }
-  consume(event);
+/** Holding Space pans with the pointer; releasing it ends the pan. */
+const temporaryPan: CanvasCommand = (c, event) => {
   if (!c.d.navigationLocked && !event.repeat) {
     cancelGesture(c.ui);
     c.ui.space.current = true;
     c.ui.setSpaceHeld(true);
   }
-  return true;
 };
+
+function endTemporaryPan(c: CanvasContext): void {
+  c.ui.space.current = false;
+  c.ui.setSpaceHeld(false);
+  if (c.ui.drag.current?.type === "pan" && c.ui.drag.current.temporarySpace) {
+    cancelGesture(c.ui);
+  }
+}
 
 /**
  * Removes the newest point of the draft this canvas holds: a quick-annotation point (the mask is
@@ -110,20 +103,19 @@ function hasActiveEditGesture(drag: Drag | undefined): boolean {
  * draft (wherever its canvas is), never on the staged edits of other cameras. An in-progress brush
  * stroke or polygon drag on this canvas is cancelled first, without touching staged history.
  */
-function historyKey(c: CanvasContext, event: KeyEvent, step: "undo" | "redo"): boolean {
-  consume(event);
+function history(c: CanvasContext, step: "undo" | "redo"): void {
   if (["running", "stopping"].includes(c.state.propagationStatus)) {
-    return true;
+    return;
   }
   // A canvas locked only because another camera holds the draft still forwards to that draft.
   if (c.d.locked && !c.d.draftElsewhere) {
-    return true;
+    return;
   }
   if (hasActiveEditGesture(c.ui.drag.current)) {
     if (step === "undo") {
       cancelGesture(c.ui);
     }
-    return true;
+    return;
   }
   run(c, () => {
     if (step === "redo") {
@@ -132,35 +124,7 @@ function historyKey(c: CanvasContext, event: KeyEvent, step: "undo" | "redo"): b
       undoSegmentationEdit(c.store, c.host.session);
     }
   });
-  return true;
 }
-
-const undoKey: KeyHandler = (c, event) => {
-  if (!isModified(event) || event.key.toLowerCase() !== "z") {
-    return false;
-  }
-  return historyKey(c, event, event.shiftKey ? "redo" : "undo");
-};
-
-const redoKey: KeyHandler = (c, event) => {
-  if (!isModified(event) || event.key.toLowerCase() !== "y") {
-    return false;
-  }
-  return historyKey(c, event, "redo");
-};
-
-/** Other modified keys belong to the app. */
-const modifiedKey: KeyHandler = (_c, event) => isModified(event) || event.altKey;
-
-/** P / Q switch the creation tool; the draft of the other tool is discarded. */
-const creationToolKey: KeyHandler = (c, event) => {
-  if (!c.d.drawing || c.d.locked || !["p", "P", "q", "Q"].includes(event.key)) {
-    return false;
-  }
-  consume(event);
-  switchTool(c, event.key.toLowerCase() === "q" ? "quick" : "polygon");
-  return true;
-};
 
 /** Keep the mode and radius fixed through a stroke: pointer-up applies them to every point. */
 function canUseBrush(c: CanvasContext): boolean {
@@ -175,72 +139,35 @@ function canUseBrush(c: CanvasContext): boolean {
   );
 }
 
-const brushKey: KeyHandler = (c, event) => {
-  // NumLock off reports End. The physical code distinguishes both cases from the top row.
-  const toggle = event.code === "Numpad1" && !event.shiftKey;
-  if (!toggle && !["b", "B", "e", "E", "[", "]"].includes(event.key)) {
-    return false;
-  }
-  if (!c.d.brushActive || c.props.active === false) {
-    return false;
-  }
-  consume(event);
-  if (!canUseBrush(c)) {
-    return true;
-  }
-  if (toggle) {
-    if (!event.repeat) {
-      c.ui.setBrush(brushToggled);
+/** B / E pick the brush or the eraser; [ ] and ↓ ↑ resize it. Not in the middle of a stroke. */
+const brush =
+  (key: "b" | "e" | "[" | "]"): CanvasCommand =>
+  (c) => {
+    if (!canUseBrush(c)) {
+      return;
     }
-  } else if (event.key === "[" || event.key === "]") {
-    setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, event.key).radius);
-  } else {
-    c.ui.setBrush((current) => brushAfterKey(current, event.key));
+    if (key === "b" || key === "e") {
+      c.ui.setBrush((current) => brushAfterKey(current, key));
+    } else {
+      setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, key).radius);
+    }
+  };
+
+/** Numpad 1 swaps the brush and the eraser; holding it swaps once. */
+const toggleBrush: CanvasCommand = (c) => {
+  if (canUseBrush(c)) {
+    c.ui.setBrush(brushToggled);
   }
-  return true;
 };
 
-const VIEW_KEYS = ["+", "=", "-", "f", "F", "0", "h", "H", "?", "o", "O"];
-
-/** Zoom, fit, pan tool, shortcuts help and hold-to-peek the original image. */
-const viewKey: KeyHandler = (c, event) => {
-  if (!VIEW_KEYS.includes(event.key)) {
-    return false;
-  }
-  consume(event);
-  if (c.d.navigationLocked) {
-    return true;
-  }
-  const { zoom, screenScale } = c.ui;
-  const key = event.key.toLowerCase();
-  if (event.key === "?") {
-    c.openShortcuts();
-  } else if (event.key === "+" || event.key === "=") {
-    zoomAt(c, zoom * 1.25);
-  } else if (event.key === "-") {
-    zoomAt(c, zoom / 1.25);
-  } else if (event.key === "0") {
-    zoomAt(c, zoom / screenScale);
-  } else if (key === "f") {
-    if (event.shiftKey) {
-      fitSelection(c);
-    } else {
-      fit(c);
+/** View commands do nothing while the view is locked (propagation). */
+const view =
+  (action: (c: CanvasContext, event: KeyboardEvent) => void): CanvasCommand =>
+  (c, event) => {
+    if (!c.d.navigationLocked) {
+      action(c, event);
     }
-  } else if (key === "h") {
-    c.ui.setPanTool((v) => !v);
-  } else {
-    cancelGesture(c.ui);
-    if (event.shiftKey) {
-      if (!event.repeat) {
-        c.store.getState().toggleOriginal();
-      }
-    } else {
-      c.ui.setPeekOriginal(true);
-    }
-  }
-  return true;
-};
+  };
 
 /** Pans the image (the panel's camera, or this canvas' own view) while Space is held. */
 function panWithArrow(c: CanvasContext, key: string): void {
@@ -258,52 +185,14 @@ function panWithArrow(c: CanvasContext, key: string): void {
   c.ui.setPan(next);
 }
 
-/**
- * Space panning and vertex nudging take priority over brush sizing. Unclaimed ←/→
- * step the editing camera's frames: let them reach the playback shortcuts.
- */
-const arrowKey: KeyHandler = (c, event) => {
-  if (!event.key.startsWith("Arrow")) {
-    return false;
-  }
-  const { peekOriginal, space } = c.ui;
-  if (!peekOriginal && !space.current && c.d.selectedEditable.length === 0) {
-    if (
-      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
-      !event.shiftKey &&
-      canUseBrush(c)
-    ) {
-      consume(event);
-      setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, event.key).radius);
-    }
-    return true;
-  }
-  consume(event);
-  if (peekOriginal) {
-    return true;
-  }
-  if (space.current && !c.d.navigationLocked) {
-    panWithArrow(c, event.key);
-  } else if (c.d.selectedEditable.length > 0) {
-    // Selected points move directly; no separate "point editing" step is needed.
-    nudge(c, event.key, event.shiftKey ? 10 : 1);
-  }
-  return true;
-};
-
-const enterKey: KeyHandler = (c, event) => {
-  if (event.key !== "Enter") {
-    return false;
-  }
+/** Enter finishes the drawing, else leaves edit mode (every change is staged), else enters it. */
+const toggleEditing: CanvasCommand = (c) => {
   if (c.ui.peekOriginal) {
-    consume(event);
-    return true;
+    return;
   }
-  consume(event);
   if (c.d.drawing) {
     finishDrawing(c);
   } else if (c.state.editing) {
-    // Enter confirms the edit. Every change is already staged, so this leaves edit mode.
     if (!c.d.locked) {
       run(c, () => {
         c.state.setEditing(false);
@@ -313,7 +202,6 @@ const enterKey: KeyHandler = (c, event) => {
   } else {
     enterEditMode(c);
   }
-  return true;
 };
 
 /**
@@ -330,16 +218,11 @@ function dismissOnNextEdit(c: CanvasContext): void {
   });
 }
 
-const deleteKey: KeyHandler = (c, event) => {
-  if (
-    (event.key !== "Delete" && event.key !== "Backspace") ||
-    isModified(event) ||
-    event.altKey ||
-    c.d.locked
-  ) {
-    return false;
-  }
-  consume(event);
+/**
+ * Delete / Backspace remove the newest draft point while drawing, else the selected vertices,
+ * else the selected annotation on this frame (with a notice that says how to undo it).
+ */
+const deleteSelection: CanvasCommand = (c, event) => {
   const { drawing, selectedEditable } = c.d;
   if (drawing != undefined) {
     removeLastDraftPoint(c);
@@ -347,31 +230,23 @@ const deleteKey: KeyHandler = (c, event) => {
     if (c.state.editing && selectedEditable.length > 0) {
       removeVertices(c, selectedEditable, c.ui.preview);
     } else if (!event.repeat) {
-      // Nothing finer is selected: the selected annotation goes from this frame, and the notice
-      // says so with the way back.
       run(c, () => {
         const removed = deleteSelectedInCurrentFrame(c.store.getState());
         if (removed > 0) {
-          c.ui.setNotice(
-            c.t("deletedFrameAnnotations", { count: removed, undo: undoShortcutLabel() }),
-          );
+          c.ui.setNotice(c.t("deletedFrameAnnotations", { count: removed, undo: c.undoLabel }));
           dismissOnNextEdit(c);
         }
       });
     }
   }
-  return true;
 };
 
-const escapeKey: KeyHandler = (c, event) => {
-  if (event.key !== "Escape" || c.d.locked) {
-    return false;
-  }
-  consume(event);
+/** Esc deselects vertices, else cancels the drawing and any quick-annotation request. */
+const cancel: CanvasCommand = (c) => {
   const { ui } = c;
   if (ui.selectedVertices.length > 0 && !c.d.drawing) {
     ui.setSelectedVertices([]);
-    return true;
+    return;
   }
   ui.setDraft([]);
   ui.quickRequest.current?.abort();
@@ -387,54 +262,105 @@ const escapeKey: KeyHandler = (c, event) => {
   releaseDraftSession(c);
   c.state.cancelDrawing();
   ui.setError(undefined);
-  return true;
 };
 
-/** In order: the first handler that claims a key stops the rest. */
-const KEY_HANDLERS: readonly KeyHandler[] = [
-  contextMenuKey,
-  spaceKey,
-  undoKey,
-  redoKey,
-  modifiedKey,
-  creationToolKey,
-  brushKey,
-  viewKey,
-  arrowKey,
-  enterKey,
-  deleteKey,
-  escapeKey,
-];
+const doNothing: CanvasCommand = () => {};
 
-/** Keyboard shortcuts of the canvas, for keys pressed on it (not inside dialogs or menus). */
-export function handleKeyDown(c: CanvasContext, event: KeyEvent): void {
-  if (
-    !isSegmentationCanvasTarget(event.target) ||
-    (event.target instanceof Element && event.target.closest("[role=dialog],[role=menu]"))
-  ) {
-    return;
-  }
-  for (const handler of KEY_HANDLERS) {
-    if (handler(c, event)) {
-      return;
-    }
-  }
-}
-
-/** Releasing Space ends the temporary pan; releasing O ends the original-image peek. */
-export function handleKeyUp(c: CanvasContext, event: KeyEvent): void {
-  if (!isSegmentationCanvasTarget(event.target)) {
-    return;
-  }
-  if (event.key === " ") {
-    consume(event);
-    c.ui.space.current = false;
-    c.ui.setSpaceHeld(false);
-    if (c.ui.drag.current?.type === "pan" && c.ui.drag.current.temporarySpace) {
-      cancelGesture(c.ui);
-    }
-  }
-  if (event.key.toLowerCase() === "o") {
-    c.ui.setPeekOriginal(false);
-  }
+/** Every annotation command, by id. Hold commands also end on release. */
+export function canvasCommandHandlers(
+  canvas: () => CanvasContext,
+): Readonly<Record<string, CommandHandler>> {
+  const command = (action: CanvasCommand): CommandHandler => ({
+    run: (event) => {
+      action(canvas(), event);
+    },
+  });
+  return {
+    "segmentation.canvas.contextMenu": command(contextMenu),
+    "segmentation.view.temporaryPan": {
+      run: (event) => {
+        temporaryPan(canvas(), event);
+      },
+      up: () => {
+        endTemporaryPan(canvas());
+      },
+    },
+    "segmentation.edit.undo": command((c) => {
+      history(c, "undo");
+    }),
+    "segmentation.edit.redo": command((c) => {
+      history(c, "redo");
+    }),
+    "segmentation.drawing.polygon": command((c) => {
+      switchTool(c, "polygon");
+    }),
+    "segmentation.drawing.quick": command((c) => {
+      switchTool(c, "quick");
+    }),
+    "segmentation.brush.paint": command(brush("b")),
+    "segmentation.brush.erase": command(brush("e")),
+    "segmentation.brush.toggle": command(toggleBrush),
+    "segmentation.brush.smaller": command(brush("[")),
+    "segmentation.brush.larger": command(brush("]")),
+    "segmentation.view.fit": command(view(fit)),
+    "segmentation.view.fitSelection": command(view(fitSelection)),
+    "segmentation.view.actualSize": command(
+      view((c) => {
+        zoomAt(c, c.ui.zoom / c.ui.screenScale);
+      }),
+    ),
+    "segmentation.view.zoomIn": command(
+      view((c) => {
+        zoomAt(c, c.ui.zoom * 1.25);
+      }),
+    ),
+    "segmentation.view.zoomOut": command(
+      view((c) => {
+        zoomAt(c, c.ui.zoom / 1.25);
+      }),
+    ),
+    "segmentation.view.panTool": command(
+      view((c) => {
+        c.ui.setPanTool((value) => !value);
+      }),
+    ),
+    "segmentation.showShortcuts": command(
+      view((c) => {
+        c.openShortcuts();
+      }),
+    ),
+    "segmentation.view.peekOriginal": {
+      run: (event) => {
+        view((c) => {
+          cancelGesture(c.ui);
+          c.ui.setPeekOriginal(true);
+        })(canvas(), event);
+      },
+      up: () => {
+        canvas().ui.setPeekOriginal(false);
+      },
+    },
+    "segmentation.view.toggleOriginal": command(
+      view((c) => {
+        cancelGesture(c.ui);
+        c.store.getState().toggleOriginal();
+      }),
+    ),
+    // Selected points move directly; no separate "point editing" step is needed.
+    "segmentation.vertex.nudge": command((c, event) => {
+      nudge(c, event.key, 1);
+    }),
+    "segmentation.vertex.nudgeLarge": command((c, event) => {
+      nudge(c, event.key, 10);
+    }),
+    "segmentation.view.arrowPan": command(
+      view((c, event) => {
+        panWithArrow(c, event.key);
+      }),
+    ),
+    "segmentation.view.peekHoldsArrows": command(doNothing),
+    "segmentation.edit.toggle": command(toggleEditing),
+    "segmentation.edit.delete": command(deleteSelection),
+    "segmentation.edit.cancel": command(cancel),
+  };
 }

@@ -26,6 +26,8 @@ import { memo, useId } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import { isImeComposition } from "@foxglove/studio-base/keybindings/chord";
+
 import { DeleteFramesForm, type DeleteFramesDialogProps } from "./DeleteFramesDialog";
 import {
   affectedInstancesOf,
@@ -207,7 +209,7 @@ function DialogFields(
           }}
           onKeyDown={(event) => {
             // Enter confirms, as in the new-class row; not while an IME is composing.
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            if (event.key === "Enter" && !isImeComposition(event.nativeEvent)) {
               event.preventDefault();
               onSubmit();
             }

@@ -26,7 +26,6 @@ import {
 } from "@foxglove/rostime";
 import { deleteEventWithFile } from "@foxglove/studio-base/components/Events/deleteEventWithFile";
 import { useVisibleEvents } from "@foxglove/studio-base/components/Events/useVisibleEvents";
-import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import {
   MessagePipelineContext,
   useMessagePipeline,
@@ -44,7 +43,6 @@ import {
   EMPTY_TRACK_VIEW,
   type MomentTrack,
 } from "@foxglove/studio-base/components/PlaybackControls/momentTracks";
-import { isTimelineKeyboardEvent } from "@foxglove/studio-base/components/PlaybackControls/timelineKeyboardFocus";
 import { useConsoleApi } from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
 import {
   CoScenePlaylistStore,
@@ -67,6 +65,7 @@ import {
   type WorkspaceContextStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useConfirm } from "@foxglove/studio-base/hooks/useConfirm";
+import { useCommandHandlers } from "@foxglove/studio-base/keybindings/KeybindingsContext";
 import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import CoSceneConsoleApi, {
   SingleFileGetEventsRequest,
@@ -484,45 +483,43 @@ export function EventsSyncAdapter(): React.JSX.Element {
   const eventsRef = useLatest(navigationEvents);
   const seekRef = useLatest(seek);
 
-  const handleDigit1 = useCallback(
-    (e: KeyboardEvent) => {
-      const current = getMessagePipeline().playerState.activeData?.currentTime;
-      const start = startTimeRef.current;
-      const end = endTimeRef.current;
-      const marks = eventMarksRef.current;
+  // Alt+1 (the timeline's moment button too): the first mark, then the second, which pauses.
+  const markMoment = useCallback(() => {
+    const current = getMessagePipeline().playerState.activeData?.currentTime;
+    const start = startTimeRef.current;
+    const end = endTimeRef.current;
+    const marks = eventMarksRef.current;
 
-      if (!e.altKey || !current || !start || !end || marks.length >= 2) {
-        return;
-      }
+    if (!current || !start || !end || marks.length >= 2) {
+      return;
+    }
 
-      // Pause playback when the second marker is added
-      if (marks.length === 1) {
-        pauseRef.current?.();
-      }
+    // Pause playback when the second marker is added
+    if (marks.length === 1) {
+      pauseRef.current?.();
+    }
 
-      const mark = positionEventMark({ currentTime: current, startTime: start, endTime: end });
-      const nextMark = rollingEditEnabled
-        ? getSnappedEventMark({
-            mark,
-            events: eventsRef.current,
-            direction: marks.length === 0 ? "earlier" : "later",
-          })
-        : mark;
-      const nextMarks = [...marks, nextMark].sort((a, b) => compare(a.time, b.time));
+    const mark = positionEventMark({ currentTime: current, startTime: start, endTime: end });
+    const nextMark = rollingEditEnabled
+      ? getSnappedEventMark({
+          mark,
+          events: eventsRef.current,
+          direction: marks.length === 0 ? "earlier" : "later",
+        })
+      : mark;
+    const nextMarks = [...marks, nextMark].sort((a, b) => compare(a.time, b.time));
 
-      setEventMarks(nextMarks);
-    },
-    [
-      endTimeRef,
-      eventMarksRef,
-      eventsRef,
-      getMessagePipeline,
-      pauseRef,
-      rollingEditEnabled,
-      setEventMarks,
-      startTimeRef,
-    ],
-  );
+    setEventMarks(nextMarks);
+  }, [
+    endTimeRef,
+    eventMarksRef,
+    eventsRef,
+    getMessagePipeline,
+    pauseRef,
+    rollingEditEnabled,
+    setEventMarks,
+    startTimeRef,
+  ]);
 
   const getSelectedEvent = useCallback((): TimelinePositionedEvent | undefined => {
     const id = selectedEventIdRef.current;
@@ -636,37 +633,23 @@ export function EventsSyncAdapter(): React.JSX.Element {
     })();
   }, [canDeleteEvents, confirm, consoleApi, getSelectedEvent, refreshEvents, selectEvent, t]);
 
-  // The moment-editing shortcuts only respond when focus is on the timeline scrubber, so they
-  // don't fire globally and clash with other panels (e.g. the Table / Raw Message panels' own
-  // arrow-key navigation). Returning false lets the event fall through to those panels.
-  // Letters are keyed by `event.key` ("i"/"o") rather than `event.code` so modifier combos like
-  // Shift+I don't trigger them (matches the Plot panel's v/b convention).
-  const hasPlainModifier = useCallback(
-    (e: KeyboardEvent) => e.ctrlKey || e.metaKey || e.altKey || e.shiftKey,
-    [],
-  );
-
-  const keyDownHandlers = useMemo(
-    () => ({
-      Digit1: handleDigit1,
-      ArrowUp: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || hasPlainModifier(e)) {
-          return false;
-        }
+  // Alt+1 marks a moment; the moment-editing keys (↑/↓, Enter, I/O, Delete) apply only with focus
+  // on the timeline scrubber, so they do not clash with other panels' arrow keys (the Table and
+  // Raw Messages panels). Where each applies is in the keybinding table.
+  useCommandHandlers({
+    "moments.create": { run: markMoment },
+    "moments.selectPrevious": {
+      run: () => {
         selectAdjacentEvent(-1);
-        return true;
       },
-      ArrowDown: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || hasPlainModifier(e)) {
-          return false;
-        }
+    },
+    "moments.selectNext": {
+      run: () => {
         selectAdjacentEvent(1);
-        return true;
       },
-      Enter: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || hasPlainModifier(e)) {
-          return false;
-        }
+    },
+    "moments.seekToSelected": {
+      run: () => {
         const event = getSelectedEvent();
         if (event == undefined) {
           return false;
@@ -674,50 +657,23 @@ export function EventsSyncAdapter(): React.JSX.Element {
         seekRef.current?.(event.startTime);
         return true;
       },
-      i: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || hasPlainModifier(e)) {
-          return false;
-        }
+    },
+    "moments.setStart": {
+      run: () => {
         setSelectedEventEdgeToPlayhead("start");
-        return true;
       },
-      o: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e) || hasPlainModifier(e)) {
-          return false;
-        }
+    },
+    "moments.setEnd": {
+      run: () => {
         setSelectedEventEdgeToPlayhead("end");
-        return true;
       },
-      Delete: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e)) {
-          return false;
-        }
-        deleteSelectedEvent();
-        return true;
-      },
-      Backspace: (e: KeyboardEvent) => {
-        if (!isTimelineKeyboardEvent(e)) {
-          return false;
-        }
-        deleteSelectedEvent();
-        return true;
-      },
-    }),
-    [
-      deleteSelectedEvent,
-      getSelectedEvent,
-      handleDigit1,
-      hasPlainModifier,
-      seekRef,
-      selectAdjacentEvent,
-      setSelectedEventEdgeToPlayhead,
-    ],
-  );
+    },
+    "moments.delete": { run: deleteSelectedEvent },
+  });
 
   return (
     <>
       <LoopedEventPlaybackSync />
-      <KeyListener global keyDownHandlers={keyDownHandlers} />
     </>
   );
 }

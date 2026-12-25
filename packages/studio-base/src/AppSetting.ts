@@ -33,6 +33,9 @@ export enum AppSetting {
   // to source pixels at its zoom when it first shows the brush.
   SEGMENTATION_BRUSH_SCREEN_RADIUS = "segmentation.brushScreenRadius",
 
+  // The user's keyboard shortcut changes (keybindings/userKeybindings.ts), a JSON string.
+  KEYBINDINGS_USER = "keybindings.user",
+
   // Miscellaneous
   HIDE_SIGN_IN_PROMPT = "hideSignInPrompt",
   LAUNCH_PREFERENCE = "launchPreference",
@@ -42,6 +45,8 @@ export enum AppSetting {
   // Dev only
   ENABLE_LAYOUT_DEBUGGING = "enableLayoutDebugging",
   ENABLE_MEMORY_USE_INDICATOR = "dev.memory-use-indicator",
+  // Logs where the keybinding registry and a pre-registry key listener disagree (shadow mode).
+  KEYBINDINGS_SHADOW_LOG = "dev.keybindings.shadowLog",
 
   // TF Compatibility Mode
   TF_COMPATIBILITY_MODE = "tfCompatibilityMode",

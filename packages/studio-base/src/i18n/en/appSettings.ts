@@ -19,6 +19,7 @@ export const appSettings = {
   extensions: "Extensions",
   followSystem: "Follow system",
   general: "General",
+  keyboardShortcuts: "Keyboard shortcuts",
   language: "Language",
   layoutDebugging: "Layout debugging",
   layoutDebuggingDescription: "Show extra controls for developing and debugging layout storage.",

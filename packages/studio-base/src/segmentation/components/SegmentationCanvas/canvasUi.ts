@@ -231,6 +231,8 @@ export type CanvasContext = {
   host: SegmentationHost;
   /** Opens the keyboard shortcuts dialog. */
   openShortcuts: () => void;
+  /** How the undo shortcut reads now, for notices such as "press ⌘ + Z to undo". */
+  undoLabel: string;
   props: SegmentationCanvasProps;
   state: CanvasState;
   ui: CanvasUi;

@@ -10,6 +10,11 @@ import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
+import {
+  useCommandShortcut,
+  useCommandShortcuts,
+} from "@foxglove/studio-base/keybindings/KeybindingsContext";
+
 import { CreationToolRow, EditToolRow } from "./CanvasToolRows";
 import type { ToolRowActions } from "./CanvasToolRows";
 import type { Brush } from "./canvasTypes";
@@ -90,6 +95,20 @@ function DrawingHelp({
 }: Pick<NoticesProps, "quickMode" | "showHelp" | "actions">): React.JSX.Element {
   const { classes } = useStyles();
   const { t } = useTranslation("segmentation");
+  const undo = useCommandShortcuts(["segmentation.edit.delete", "segmentation.edit.undo"]);
+  const finish = useCommandShortcut("segmentation.edit.toggle");
+  const cancel = useCommandShortcut("segmentation.edit.cancel");
+  const switchTool = useCommandShortcut(
+    quickMode ? "segmentation.drawing.polygon" : "segmentation.drawing.quick",
+  );
+  const hint = (action: string, keys: readonly string[]) =>
+    keys.length > 0 ? `${action} (${keys.join(" / ")})` : undefined;
+  const hints = [
+    hint(t("undo"), undo),
+    hint(t(quickMode ? "finishMask" : "finishPolygon"), finish),
+    hint(t("shortcutCancel"), cancel),
+    hint(t(quickMode ? "polygon" : "quickSam"), switchTool),
+  ].filter(Boolean);
   return showHelp ? (
     <Alert
       severity="info"
@@ -99,7 +118,7 @@ function DrawingHelp({
         actions.setHelp("hidden");
       }}
     >
-      {quickMode ? t("quickHelp") : t("polygonHelp")}
+      {quickMode ? t("quickHelp") : t("polygonHelp")} {hints.join(" · ")}
     </Alert>
   ) : (
     <Button

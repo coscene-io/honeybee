@@ -16,7 +16,11 @@
 
 import { ReactElement, useCallback, useEffect, useRef } from "react";
 
-import { inputOwnerPassesKey, isInputOwnedTarget } from "./inputOwnership";
+import { isImeComposition } from "@foxglove/studio-base/keybindings/chord";
+import { isEditable } from "@foxglove/studio-base/keybindings/contextKeys";
+import { markHandledByLegacy } from "@foxglove/studio-base/keybindings/shadow";
+
+import { isInputOwnedTarget } from "./inputOwnership";
 
 // Invoke handler for matching key.
 // By default, preventDefault() is invoked on the event. Return false to allow the default.
@@ -29,16 +33,7 @@ type Props = {
   keyUpHandlers?: KeyHandlers;
 };
 
-// Several global listeners intentionally share a shortcut. Their default prevention must not hide
-// it from peers; inside an input-owning region, prevention by the region (including a local
-// KeyListener inside it) still owns the event, so only global listeners mark it.
-const preventedByKeyListener = new WeakSet<KeyboardEvent>();
-
-function callHandlers(
-  handlers: KeyHandlers | undefined,
-  event: KeyboardEvent,
-  { global }: { global: boolean },
-): void {
+function callHandlers(handlers: KeyHandlers | undefined, event: KeyboardEvent): void {
   if (!handlers) {
     return;
   }
@@ -51,10 +46,8 @@ function callHandlers(
       preventDefault = handler(event) ?? true;
     } finally {
       if (preventDefault) {
-        if (global) {
-          preventedByKeyListener.add(event);
-        }
         event.preventDefault();
+        markHandledByLegacy(event);
       }
     }
   }
@@ -69,37 +62,28 @@ export default function KeyListener(props: Props): ReactElement {
         return;
       }
       const { target, type } = event;
-      if (props.global === true && isInputOwnedTarget(target)) {
-        // A region marked with data-owns-input (see inputOwnership.ts) owns its keys. Native
-        // listeners can run before React's handlers in the region, so ownership is checked even
-        // when the event has not been consumed yet. Keys the region passes through still reach
-        // global shortcuts unless the region consumed them; when it stops propagation this
-        // document listener never runs, and its own preventDefault is honoured here.
-        if (
-          !inputOwnerPassesKey(event) ||
-          (event.defaultPrevented && !preventedByKeyListener.has(event))
-        ) {
-          return;
-        }
+      if (isImeComposition(event)) {
+        // Keys of an IME composition (Chinese input) build text; they are never shortcuts.
+        return;
       }
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLElement && target.isContentEditable)
-      ) {
+      if (props.global === true && isInputOwnedTarget(target)) {
+        // A region marked with data-owns-input (see inputOwnership.ts) owns its keys.
+        return;
+      }
+      if (target instanceof Element && isEditable(target)) {
         // The user is typing in an editable field; ignore the event.
         return;
       }
 
       switch (type) {
         case "keydown":
-          callHandlers(props.keyDownHandlers, event, { global: props.global === true });
+          callHandlers(props.keyDownHandlers, event);
           break;
         case "keypress":
-          callHandlers(props.keyPressHandlers, event, { global: props.global === true });
+          callHandlers(props.keyPressHandlers, event);
           break;
         case "keyup":
-          callHandlers(props.keyUpHandlers, event, { global: props.global === true });
+          callHandlers(props.keyUpHandlers, event);
           break;
         default:
           break;
