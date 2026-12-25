@@ -234,6 +234,8 @@ export const segmentation = {
     "{{count}} propagated masks do not match the {{width}}×{{height}} source size of {{topic}}; those frames were left unchanged",
   errorPropagationMultipleSourceFiles:
     "This recording is made of several files, and this propagation range crosses from one file into another. Propagation cannot yet run across files. Shorten the range, propagate in the other direction, or start from a seed frame further from the file boundary, then try again.",
+  errorPropagationPreparationTimeout:
+    "the service did not start returning results within {{seconds}} seconds (it may be queued or still preparing the video and model), so this run was stopped",
   errorPropagationRequestFailed:
     "Propagation request {{requestId}} failed: {{error}}. Partial results received so far stay staged locally and are not submitted; the controls are unlocked so you can review and submit or clear the staged changes.",
   errorQuickAnnotationFailed: "Quick annotation failed: {{error}}",
@@ -315,7 +317,9 @@ export const segmentation = {
   loadingCapabilities: "Loading the model's propagation capabilities…",
   lockHoldsStart:
     "The view stays on the start frame; once done it plays the propagated range once and stops on its last frame. Everything else is locked until you stop.",
-  lockPreparing: "Preparing the video and model. The first frame usually takes 10–20 seconds…",
+  lockPreparing: "Preparing the video and model. The first frame usually takes 15–40 seconds…",
+  lockSegment: "Run {{index}} of {{total}}: {{direction}}",
+  lockWaited: "Waited {{seconds}} s",
   lockRunning_one: "Propagating live · {{count}} frame received",
   lockRunning_other: "Propagating live · {{count}} frames received",
   lockStopping_one: "Stopping propagation, waiting for the service · {{count}} frame received",
@@ -403,6 +407,7 @@ export const segmentation = {
   propagationCompleted: "Completed",
   propagationDirection: "Propagation direction",
   propagationDirectionFailed: "[{{direction}}, request {{requestId}}] {{reason}}",
+  propagationDirectionRefused: "[{{direction}}, not sent] {{reason}}",
   propagationDirectionsFailed:
     "Propagation failed in part. {{failures}} Frames received so far stay as local drafts and are not submitted; the controls are unlocked, so you can check them, then submit or discard them.",
   propagationFailed: "Failed",

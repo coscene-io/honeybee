@@ -1352,6 +1352,7 @@ describe("live annotation service", () => {
       yield { event: { case: "done", value: { processedFrames: 2n, totalFrames: 2n } } };
     };
     const results: PropagationResult[] = [];
+    const events: string[] = [];
     for await (const result of service.propagate(
       {
         instanceId: OTHER_ID,
@@ -1359,9 +1360,17 @@ describe("live annotation service", () => {
         endTimeNs: LOG_TIMES[3]!.toString(),
       },
       new AbortController().signal,
+      {
+        onReady: () => {
+          events.push("ready");
+        },
+      },
     )) {
+      events.push("frame");
       results.push(result);
     }
+    // The server's ready reaches the runner before any frame (it ends the preparation timeout).
+    expect(events).toEqual(["ready", "frame", "frame"]);
     expect(requests[0]!.propagation!.seeds[0]!.frameTime).toEqual(
       expect.objectContaining(frameTimeOf(LOG_TIMES[1]!)),
     );

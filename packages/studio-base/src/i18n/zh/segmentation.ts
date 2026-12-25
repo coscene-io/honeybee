@@ -206,6 +206,8 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
     "传播结果中有 {{count}} 个 mask 与 {{topic}} 的源图尺寸 {{width}}×{{height}} 不符，这些帧保持原样未更新",
   errorPropagationMultipleSourceFiles:
     "这条记录由多个文件组成，本次传播范围跨越了文件边界，目前还不支持跨文件传播。请缩短传播范围、换一个方向，或换一个离文件边界远一些的种子帧后再试。",
+  errorPropagationPreparationTimeout:
+    "服务端 {{seconds}} 秒内没有开始返回结果（可能在排队或还在准备视频和模型），已中止这一段",
   errorPropagationRequestFailed:
     "传播请求 {{requestId}} 失败：{{error}}。已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   errorQuickAnnotationFailed: "快速标注失败：{{error}}",
@@ -284,7 +286,9 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   loadingCapabilities: "正在读取模型传播能力…",
   lockHoldsStart:
     "画面停在开始传播的帧，完成后把传播范围播放一遍并停在最后一帧；其他操作已锁定，停止后可继续编辑。",
-  lockPreparing: "正在准备视频和模型，第一帧通常要等 10–20 秒…",
+  lockPreparing: "正在准备视频和模型，第一帧通常要等 15–40 秒…",
+  lockSegment: "第 {{index}}/{{total}} 段：{{direction}}",
+  lockWaited: "已等待 {{seconds}} 秒",
   lockRunning_other: "在线传播中 · 已接收 {{count}} 帧",
   lockStopping_other: "正在停止传播，等待服务确认 · 已接收 {{count}} 帧",
   maskStillComputing: "正在计算 mask，请稍候再按 Enter。",
@@ -368,6 +372,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   propagationCompleted: "已完成",
   propagationDirection: "传播方向",
   propagationDirectionFailed: "【{{direction}}，请求 {{requestId}}】{{reason}}",
+  propagationDirectionRefused: "【{{direction}}，未发出请求】{{reason}}",
   propagationDirectionsFailed:
     "部分方向传播失败：{{failures}} 已接收的部分结果保留在本地暂存，尚未提交；控件已解锁，可检查后提交或清除暂存。",
   propagationFailed: "失败",
