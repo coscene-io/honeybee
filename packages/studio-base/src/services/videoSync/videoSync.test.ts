@@ -1866,6 +1866,88 @@ describe("videoSync pipeline", () => {
 });
 
 describe("SyncPresentationCoordinator playback start time & renderer handoff", () => {
+  it("hands off the paused picture when a second seek read finishes after the first painted", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "setImmediate"] });
+    const coordinator = new SyncPresentationCoordinator({
+      decoderFactory: () => new MockStreamDecoder(),
+      scheduleRaf: (callback) => window.setTimeout(callback, 16),
+      cancelRaf: clearTimeout,
+    });
+    try {
+      coordinator.setAttachedToPlayer("attached");
+      const topic = "/camera";
+      const reads = jest.fn(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 100));
+        return [makeH264Event(topic, 80, "key"), makeH264Event(topic, 100)];
+      });
+      coordinator.setMultiTopicRangeReader(reads);
+      // The segmentation adapter mounts between the initial seek and its backfill. Both
+      // start a read in the same epoch. The later read finds the track already streaming.
+      const epoch = coordinator.onDiscontinuity("seek", 100n * MS);
+      coordinator.registerParticipant("fast", topic, { mode: "imperative" });
+      await jest.advanceTimersByTimeAsync(30);
+      coordinator.onSeekBackfill(epoch, 100n * MS, []);
+      await jest.advanceTimersByTimeAsync(120);
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(1);
+
+      coordinator.registerParticipant("holder", topic, { mode: "imperative", handoff: "hold" });
+      coordinator.unregisterParticipant("fast", topic);
+      const collect = (panelId: string, slots: TopicPresentationSlot[]) => {
+        return ({ commitId }: { commitId: number }) => {
+          const slot = coordinator.claimCommitSlot(commitId, panelId, topic);
+          if (slot != undefined) {
+            slots.push(slot);
+            closeSlotIfNeeded(slot);
+          }
+          void coordinator.awaitCommitRender(commitId, panelId, () => {});
+        };
+      };
+      // A normal panel on the same topic must keep the original decoder status.
+      const ordinary: TopicPresentationSlot[] = [];
+      coordinator.registerParticipant("ordinary", topic, {
+        onDirectCommit: collect("ordinary", ordinary),
+      });
+      await jest.advanceTimersByTimeAsync(20);
+
+      const received: TopicPresentationSlot[] = [];
+      let ready = false;
+      coordinator.registerParticipant("replacement", topic, {
+        handoff: { ready: () => ready },
+        onDirectCommit: collect("replacement", received),
+      });
+      await jest.advanceTimersByTimeAsync(20);
+      // Even if the renderer missed its first draw, the paused retry must work too.
+      await jest.advanceTimersByTimeAsync(2480);
+      coordinator.retryPausedTopic(topic);
+      await jest.advanceTimersByTimeAsync(20);
+      expect(ordinary.map((slot) => slot.status)).toEqual([
+        "waiting_keyframe",
+        "waiting_keyframe",
+        "waiting_keyframe",
+      ]);
+      expect(received).toHaveLength(2);
+      for (const slot of received) {
+        expect(slot).toMatchObject({
+          status: "ready",
+          receiveTimeNs: 100n * MS,
+          frame: { closeCount: 1 },
+        });
+      }
+      ready = true;
+      coordinator.unregisterParticipant("holder", topic);
+      coordinator.retryPausedTopic(topic);
+      await jest.advanceTimersByTimeAsync(15_000);
+      expect(received).toHaveLength(2);
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(1);
+    } finally {
+      coordinator.dispose();
+      jest.useRealTimers();
+    }
+    expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+  });
+
   it("does not replace a real seek waiting for a sibling panel with a paused retry", async () => {
     const rafs: Array<() => void> = [];
     const coordinator = new SyncPresentationCoordinator({

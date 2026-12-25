@@ -10,7 +10,7 @@
 import { createContext } from "react";
 
 import Logger from "@foxglove/log";
-import { compare, type Time } from "@foxglove/rostime";
+import { compare, toNanoSec, type Time } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
 import type { PlaybackSpeed } from "@foxglove/studio-base/players/types";
@@ -1858,6 +1858,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
 
     for (const panelId of [...commit.retainedExpectedParticipants]) {
+      if (seek.source === "late-join") {
+        this.restorePausedHandoff(commit, panelId);
+      }
       const cb = this.participants.get(panelId)?.onDirectCommit;
       if (cb != undefined) {
         try {
@@ -1869,6 +1872,59 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       } else {
         this.abortParticipantCommit(panelId, commitId);
       }
+    }
+  }
+
+  // Mounting the segmentation adapter between a seek and its backfill can start two
+  // lookbacks in the same epoch. The later one can leave the decoder waiting for a keyframe
+  // even though the fast renderer already painted and retained the correct paused picture.
+  private restorePausedHandoff(commit: PendingCommit, panelId: string): void {
+    const handoff = this.participants.get(panelId)?.handoff;
+    if (handoff == undefined || handoff === "hold" || handoff.ready()) {
+      return;
+    }
+    const slots = commit.slotsByPanel.get(panelId);
+    if (slots == undefined) {
+      return;
+    }
+    for (const [topic, slot] of slots) {
+      if (slot.status !== "waiting_keyframe") {
+        continue;
+      }
+      const track = this.tracks.get(topic);
+      const frameSeq = track?.getLastCommittedFrameSeq();
+      const receiveTimeNs = track?.getLastCommittedReceiveTimeNs();
+      if (
+        track == undefined ||
+        frameSeq == undefined ||
+        receiveTimeNs == undefined ||
+        this.panelLastFrameSeq.get(panelTopicKey(panelId, topic)) === frameSeq
+      ) {
+        continue;
+      }
+      const skewMs = Number(commit.targetTimeNs - receiveTimeNs) / 1e6;
+      if (skewMs < 0 || skewMs > track.getEffectiveMaxSkewMs()) {
+        continue;
+      }
+      const paused = track.clonePausedFrame();
+      if (paused == undefined) {
+        continue;
+      }
+      // A seek or refinement can change the committed frame. Never relabel an older clone.
+      if (paused.event !== track.getLastCommittedEvent()) {
+        closeVideoFrameSafe(paused.frame);
+        paused.onFrameClosed();
+        continue;
+      }
+      slots.set(topic, {
+        ...paused,
+        status: "ready",
+        unchanged: false,
+        frameSeq,
+        receiveTimeNs,
+        mediaTimeNs: toNanoSec(paused.event.message.timestamp),
+        skewMs,
+      });
     }
   }
 
