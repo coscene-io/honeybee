@@ -12,16 +12,19 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from "react";
 import { DeepPartial } from "ts-essentials";
 
 import { useCrash } from "@foxglove/hooks";
+import type { Subscription } from "@foxglove/studio";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import { CaptureErrorBoundary } from "@foxglove/studio-base/components/CaptureErrorBoundary";
 import {
@@ -29,6 +32,10 @@ import {
   ForwardedAnalytics,
   useForwardAnalytics,
 } from "@foxglove/studio-base/components/ForwardAnalyticsContextProvider";
+import {
+  useMessagePipeline,
+  useMessagePipelineGetter,
+} from "@foxglove/studio-base/components/MessagePipeline";
 import Panel from "@foxglove/studio-base/components/Panel";
 import { usePanelContext } from "@foxglove/studio-base/components/PanelContext";
 import {
@@ -41,6 +48,8 @@ import { INJECTED_FEATURE_KEYS, useAppContext } from "@foxglove/studio-base/cont
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
 import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopicPublishFrequences";
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
+import { createStagedSegmentationBridge } from "@foxglove/studio-base/panels/ThreeDeeRender/stagedSegmentationBridge";
+import { PlayerPresence } from "@foxglove/studio-base/players/types";
 import { reportError } from "@foxglove/studio-base/reportError";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
 import type {
@@ -320,20 +329,16 @@ function ImagePanelContent(
     (onStoreChange: () => void) => segmentation?.maskOverlay.subscribe(onStoreChange) ?? (() => {}),
     [segmentation],
   );
-  const getHasActiveMaskOverlay = useCallback(
-    () =>
-      hasActiveMaskOverlayForTopic(
-        segmentation?.maskOverlay.get(),
-        imageTopic,
-        lastKnownMaskLogTimeNsRef,
-      ),
-    [imageTopic, segmentation],
-  );
-  const hasActiveMaskOverlay = useSyncExternalStore(
-    subscribeMaskOverlay,
-    getHasActiveMaskOverlay,
-    () => false,
-  );
+  // Masks on screen, or expected on this camera (its timeline shows annotations): the renderer
+  // that draws them starts while they load instead of after the first one arrives.
+  const getMasksWanted = useCallback(() => {
+    const source = segmentation?.maskOverlay.get();
+    return (
+      hasActiveMaskOverlayForTopic(source, imageTopic, lastKnownMaskLogTimeNsRef) ||
+      (imageTopic != undefined && source?.expects?.(imageTopic) === true)
+    );
+  }, [imageTopic, segmentation]);
+  const masksWanted = useSyncExternalStore(subscribeMaskOverlay, getMasksWanted, () => false);
 
   const [forceThreeDeeOverlay, setForceThreeDeeOverlay] = useState(false);
   const requestThreeDeeEscalation = useCallback(() => {
@@ -348,10 +353,11 @@ function ImagePanelContent(
       ? syncPipelineSetting
       : SYNC_PLAYBACK_PIPELINE_ENABLED_DEFAULT;
 
+  // Masks aside, does this panel need the 3D renderer?
   const escalateToThreeDee = shouldUseThreeDeeRenderer({
     config: props.config,
     customSceneExtensions,
-    hasActiveSegmentationMaskOverlay: hasActiveMaskOverlay,
+    hasActiveSegmentationMaskOverlay: false,
     forceThreeDeeOverlay,
     debugPicking: props.debugPicking,
   });
@@ -360,7 +366,7 @@ function ImagePanelContent(
     return <TierThreeImageAdapterContent {...props} />;
   }
 
-  return (
+  const fastPanel = (
     <FastImagePanel
       config={props.config}
       saveConfig={props.saveConfig}
@@ -369,6 +375,414 @@ function ImagePanelContent(
       segmentation={segmentation}
       onRequestThreeDeeEscalation={requestThreeDeeEscalation}
     />
+  );
+  if (segmentation == undefined) {
+    return fastPanel;
+  }
+  return (
+    <StagedImagePanel
+      panelProps={props}
+      segmentation={segmentation}
+      masksWanted={masksWanted}
+      fastPanel={fastPanel}
+    />
+  );
+}
+
+const STAGE_STYLE: CSSProperties = {
+  position: "relative",
+  display: "flex",
+  flexDirection: "column",
+  width: "100%",
+  height: "100%",
+  overflow: "hidden",
+};
+
+type PanelContentProps = Props & {
+  additionalToolbarIcons?: ReactNode;
+  segmentation?: SegmentationPanelBridge;
+};
+
+/**
+ * The Image panel of a camera whose masks are wanted: the 3D renderer, which draws them. It
+ * replaces the fast renderer as soon as masks are expected, before any has loaded, so its start
+ * overlaps their loading. Until it has drawn its first picture, the last picture the fast renderer
+ * showed stays in place instead of an empty panel.
+ *
+ * The two renderers are not mounted together: both subscribe to the player under the panel's id.
+ */
+function StagedImagePanel({
+  panelProps,
+  segmentation,
+  masksWanted,
+  fastPanel,
+}: {
+  panelProps: PanelContentProps;
+  segmentation: SegmentationPanelBridge;
+  masksWanted: boolean;
+  fastPanel: React.JSX.Element;
+}): React.JSX.Element {
+  const hadFastRendererRef = useRef(false);
+  const switchNow = useSwitchOutsidePlaybackStart({ masksWanted });
+  if (!switchNow) {
+    hadFastRendererRef.current = true;
+    return fastPanel;
+  }
+  return (
+    <MaskImagePanel
+      panelProps={panelProps}
+      segmentation={segmentation}
+      handoff={hadFastRendererRef.current}
+    />
+  );
+}
+
+/** No renderer switch starts this soon after playback starts. */
+const PLAYBACK_START_SWITCH_HOLD_MS = 1000;
+
+/**
+ * Whether the panel may switch to the renderer that draws masks now. The 3D renderer takes part
+ * in every synchronized commit, which waits for it to be ready; joining just as playback starts
+ * holds those first commits while the player is still filling its buffers, and the start can stall
+ * for seconds (or, rarely, not recover). A switch due in the first second after playback starts
+ * therefore waits until that second is over. Paused, before playback starts, later in playback, or
+ * once switched, the answer is immediate.
+ */
+function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }): boolean {
+  const syncCoordinator = useContext(SyncPresentationContext);
+  // Buffering or an in-flight seek backfill also holds a switch: the new renderer would join
+  // while the player refills or while cached frames still belong to the pre-seek position.
+  const holdForPlayer = useMessagePipeline(
+    (state) =>
+      state.playerState.presence === PlayerPresence.BUFFERING ||
+      state.playerState.activeData?.acceptedSeek?.backfillPending === true,
+  );
+  const [switched, setSwitched] = useState(false);
+  const [recheckCount, recheck] = useState(0);
+  const startedAt = syncCoordinator?.getPlaybackStartedAtMs();
+  const holdMs =
+    startedAt == undefined ? 0 : startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
+  const switchNow = masksWanted && (switched || (holdMs <= 0 && !holdForPlayer));
+  useEffect(() => {
+    if (!masksWanted) {
+      setSwitched(false);
+      return;
+    }
+    if (switchNow) {
+      setSwitched(true);
+      return;
+    }
+    if (startedAt == undefined || holdForPlayer) {
+      // Waiting on player buffering/seek-backfill: the presence/seek change renders this again.
+      return;
+    }
+    // If the deadline passed between render and this effect we still need one recheck.
+    const remainingMs = startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
+    const timer = setTimeout(
+      () => {
+        recheck((count) => count + 1);
+      },
+      Math.max(1, Math.ceil(remainingMs)),
+    );
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [holdForPlayer, masksWanted, recheckCount, startedAt, switchNow]);
+  return switchNow;
+}
+
+/** The picture on screen and where it is, read from the renderer that is still mounted. */
+type ShownPicture = {
+  bounds: DOMRectReadOnly;
+  canvas?: HTMLCanvasElement;
+  url?: string;
+};
+function disposeShownPicture(picture: ShownPicture | undefined): void {
+  if (picture?.canvas != undefined) {
+    picture.canvas.width = 0;
+    picture.canvas.height = 0;
+  }
+}
+function captureShownPicture(segmentation: SegmentationPanelBridge): ShownPicture | undefined {
+  const sources = segmentation.sources();
+  if (sources == undefined) {
+    return undefined;
+  }
+  try {
+    const bounds = sources.bounds();
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      return undefined;
+    }
+    // What is on the canvas, whether or not the renderer still holds the frame it came from.
+    if (sources.snapshot != undefined) {
+      // A renderer can decline a snapshot when its pixels belong to an old seek.
+      const canvas = sources.snapshot();
+      return canvas == undefined ? undefined : { bounds, canvas };
+    }
+    if (sources.imageMetadata() == undefined) {
+      return undefined;
+    }
+    const url = sources.image()?.encodeImageUrl() ?? "";
+    return url !== "" ? { bounds, url } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function ShownPictureCover({
+  picture,
+  placement,
+}: {
+  picture: ShownPicture;
+  placement: CSSProperties;
+}): React.JSX.Element {
+  const hostRef = useRef<HTMLDivElement>(ReactNull);
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    const canvas = picture.canvas;
+    if (!host || !canvas) {
+      return;
+    }
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.display = "block";
+    host.appendChild(canvas);
+    return () => {
+      canvas.remove();
+    };
+  }, [picture]);
+  const style: CSSProperties = { position: "absolute", ...placement, pointerEvents: "none" };
+  if (picture.canvas) {
+    return <div ref={hostRef} style={style} data-testid="staged-image-picture" />;
+  }
+  return (
+    <img
+      src={picture.url}
+      alt=""
+      data-testid="staged-image-picture"
+      style={{ ...style, objectFit: "contain" }}
+    />
+  );
+}
+
+/** How long a paused switch waits for the 3D renderer's first frame before asking for it again. */
+const RENDERER_FIRST_FRAME_RETRY_MS = 2500;
+
+/** Longest the camera's video track is held for a renderer that has not drawn yet. */
+const RENDERER_HANDOFF_TIMEOUT_MS = 15_000;
+
+/**
+ * Keeps the camera's data flowing while the 3D renderer takes over from the fast one. The fast
+ * renderer drops its player subscription and leaves the video-sync coordinator as it unmounts;
+ * the 3D renderer subscribes and joins only once it has started. In between, the player would see
+ * the camera's topics go and come back, and the coordinator would dispose the camera's video track
+ * and build it again: playback of every camera then stalls until data is read and a keyframe
+ * decoded again, and every camera's picture is dropped and recovered. A stand-in holds both, from
+ * before the fast renderer leaves (a layout effect, ahead of its passive cleanup) until the 3D
+ * renderer has both drawn its first picture and subscribed to the camera.
+ */
+function useRendererHandoff(
+  panelProps: PanelContentProps,
+  segmentation: SegmentationPanelBridge,
+  {
+    handoff,
+    ready,
+    subscriptions,
+  }: {
+    handoff: boolean;
+    ready: boolean;
+    subscriptions: readonly Subscription[];
+  },
+): void {
+  const syncCoordinator = useContext(SyncPresentationContext);
+  const getMessagePipeline = useMessagePipelineGetter();
+  const { id: panelId } = usePanelContext();
+  const imageMode = panelProps.config.imageMode as
+    | {
+        imageTopic?: string;
+        calibrationTopic?: string;
+      }
+    | undefined;
+  const imageTopic = imageMode?.imageTopic;
+  const calibrationTopic = imageMode?.calibrationTopic;
+  const releaseRef = useRef<(() => void) | undefined>(undefined);
+  // Once the 3D renderer is ready (or if it mounted directly without replacing a fast renderer),
+  // later topic/calibration edits must not re-acquire a stand-in.
+  const handoffDoneRef = useRef(!handoff);
+  useLayoutEffect(() => {
+    if (!handoff || handoffDoneRef.current || imageTopic == undefined) {
+      return;
+    }
+    const holderId = `${panelId}\u0000renderer-handoff`;
+    // Exactly the fast renderer's set, which it offers while still mounted: a topic it did not
+    // have, or one missing, changes the player's topics and makes it read everything again.
+    const offered = segmentation.sources()?.subscriptions?.();
+    const topics =
+      offered ??
+      [imageTopic, ...(calibrationTopic != undefined ? [calibrationTopic] : [])].map((topic) => ({
+        topic,
+        preloadType: "partial" as const,
+      }));
+    getMessagePipeline().setSubscriptions(holderId, topics);
+    const holdsTrack = syncCoordinator?.getManagedVideoTopics().has(imageTopic) === true;
+    if (holdsTrack) {
+      syncCoordinator.registerParticipant(holderId, imageTopic, {
+        mode: "imperative",
+        handoff: "hold",
+        diagnosticsPanelId: panelId,
+        onImperativeCommit: () => {
+          // Holds the track only; the 3D renderer presents the frames.
+        },
+      });
+    }
+    let held = true;
+    const release = () => {
+      if (!held) {
+        return;
+      }
+      held = false;
+      getMessagePipeline().setSubscriptions(holderId, []);
+      if (holdsTrack) {
+        syncCoordinator.unregisterParticipant(holderId, imageTopic);
+      }
+    };
+    releaseRef.current = release;
+    const timeout = setTimeout(release, RENDERER_HANDOFF_TIMEOUT_MS);
+    return () => {
+      clearTimeout(timeout);
+      release();
+      if (releaseRef.current === release) {
+        releaseRef.current = undefined;
+      }
+    };
+  }, [
+    calibrationTopic,
+    getMessagePipeline,
+    handoff,
+    imageTopic,
+    panelId,
+    segmentation,
+    syncCoordinator,
+  ]);
+  const subscribed = subscriptions.some((sub) => sub.topic === imageTopic);
+  useEffect(() => {
+    if (ready) {
+      handoffDoneRef.current = true;
+      // The held track can draw a cached frame before context.subscribe runs. An early
+      // release would drop the topic, seek every camera and lock playback during backfill.
+      if (subscribed) {
+        releaseRef.current?.();
+      }
+    }
+  }, [ready, subscribed]);
+  useEffect(() => {
+    if (ready || !handoff || imageTopic == undefined) {
+      return;
+    }
+    // Paused, the 3D renderer takes its first frame from the held track. If that track has no
+    // frame to hand over, nothing else will read one, as the player's topics did not change: ask
+    // the coordinator to re-deliver or recover this camera alone (IterablePlayer ignores same-time
+    // seeks), falling back to seekPlayback only for unmanaged topics.
+    const { playerId, activeData } = getMessagePipeline().playerState;
+    const lastSeekTime = activeData?.lastSeekTime;
+    const epoch = syncCoordinator?.getEpoch();
+    const timer = setTimeout(() => {
+      const pipeline = getMessagePipeline();
+      const data = pipeline.playerState.activeData;
+      if (
+        data == undefined ||
+        data.isPlaying ||
+        pipeline.playerState.playerId !== playerId ||
+        pipeline.playerState.presence === PlayerPresence.BUFFERING ||
+        data.acceptedSeek?.backfillPending === true ||
+        data.lastSeekTime !== lastSeekTime ||
+        syncCoordinator?.getEpoch() !== epoch
+      ) {
+        return;
+      }
+      if (syncCoordinator?.retryPausedTopic(imageTopic) === true) {
+        return;
+      }
+      pipeline.seekPlayback?.(data.currentTime);
+    }, RENDERER_FIRST_FRAME_RETRY_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [getMessagePipeline, handoff, imageTopic, ready, syncCoordinator]);
+}
+
+function MaskImagePanel({
+  panelProps,
+  segmentation,
+  handoff,
+}: {
+  panelProps: PanelContentProps;
+  segmentation: SegmentationPanelBridge;
+  handoff: boolean;
+}): React.JSX.Element {
+  // Read while rendering the switch, before the fast renderer unmounts and withdraws it.
+  const [shownPicture, setShownPicture] = useState<ShownPicture | undefined>(() =>
+    handoff ? captureShownPicture(segmentation) : undefined,
+  );
+  const shownPictureRef = useRef(shownPicture);
+  shownPictureRef.current = shownPicture;
+  const [ready, setReady] = useState(false);
+  const [subscriptions, setSubscriptions] = useState<readonly Subscription[]>([]);
+  const lastSeekTime = useMessagePipeline((state) => state.playerState.activeData?.lastSeekTime);
+  const initialSeekTimeRef = useRef(lastSeekTime);
+  const staged = useMemo(
+    () =>
+      createStagedSegmentationBridge(
+        handoff ? { ...segmentation, onSubscriptions: setSubscriptions } : segmentation,
+        () => {
+          setReady(true);
+        },
+      ),
+    [handoff, segmentation],
+  );
+  useRendererHandoff(panelProps, segmentation, { handoff, ready, subscriptions });
+  // Release the snapshot canvas as soon as the 3D renderer draws, or if a seek moves away from
+  // the picture's timestamp before it does (never show a pre-seek frame after seeking).
+  useEffect(() => {
+    if (shownPicture == undefined) {
+      return;
+    }
+    if (ready || lastSeekTime !== initialSeekTimeRef.current) {
+      disposeShownPicture(shownPicture);
+      setShownPicture(undefined);
+    }
+  }, [lastSeekTime, ready, shownPicture]);
+  useEffect(
+    () => () => {
+      disposeShownPicture(shownPictureRef.current);
+    },
+    [],
+  );
+  const stageRef = useRef<HTMLDivElement>(ReactNull);
+  const [placement, setPlacement] = useState<CSSProperties | undefined>(undefined);
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (shownPicture == undefined || stage == undefined) {
+      return;
+    }
+    const rect = stage.getBoundingClientRect();
+    setPlacement({
+      left: shownPicture.bounds.left - rect.left,
+      top: shownPicture.bounds.top - rect.top,
+      width: shownPicture.bounds.width,
+      height: shownPicture.bounds.height,
+    });
+  }, [shownPicture]);
+  return (
+    <div ref={stageRef} style={STAGE_STYLE} data-testid="staged-image-panel">
+      <TierThreeImageAdapterContent {...panelProps} segmentation={staged} />
+      {!ready &&
+        lastSeekTime === initialSeekTimeRef.current &&
+        shownPicture != undefined &&
+        placement != undefined && (
+          <ShownPictureCover picture={shownPicture} placement={placement} />
+        )}
+    </div>
   );
 }
 

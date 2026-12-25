@@ -602,6 +602,10 @@ export class ImageMode
       this.renderer.syncCoordinator!.registerParticipant(this.renderer.syncPanelId!, desired, {
         diagnosticsPanelId: this.renderer.diagnostics?.panelId,
         onDirectCommit: this.#handleDirectSyncCommit,
+        handoff:
+          this.#segmentationBridge?.ready?.() === false
+            ? { ready: this.#segmentationBridge.ready }
+            : undefined,
       });
     }
   }

@@ -7,6 +7,7 @@
 
 import { create, type MessageInitShape, toBinary } from "@bufbuild/protobuf";
 import { Code, ConnectError, type Client } from "@connectrpc/connect";
+import race from "race-as-promised";
 
 import type ConsoleApi from "@foxglove/studio-base/services/api/CoSceneConsoleApi";
 import {
@@ -95,6 +96,8 @@ const MAX_WINDOW_MICROS = BigInt(SEGMENTATION_WINDOW_SEC) * 1_000_000n;
 const PAGE_SIZE = 1000;
 /** 1000 pages of 1000: far beyond any record; only a misbehaving server reaches it. */
 const MAX_PAGES = 1000;
+/** How long an early window listing waits to be claimed by its loadFrameWindow. */
+const WIRE_PREFETCH_TTL_MS = 30_000;
 /**
  * Limits of one SaveAnnotation, well below the server's own (1000 frames, 16 MiB), because a proxy
  * in front of it may accept less. Bytes, not observations, decide: mask sizes vary too much. The
@@ -161,6 +164,12 @@ export type LiveSegmentationService = SegmentationService & {
    * fires.
    */
   timelineStateFor: (videoIds: readonly string[]) => { pending: boolean; warning?: string };
+  /**
+   * Whether a listing of this topic has returned a mask observation, before any of its frames is
+   * loaded (the preview lists a window while its frame times are read); `subscribeTimeline` fires
+   * when it becomes true. Polygons alone do not count: only masks need the 3D renderer.
+   */
+  expectsMasks: (topic: string) => boolean;
 };
 
 export { AnnotationRpcError } from "./errors";
@@ -332,6 +341,28 @@ function* saveRequests(
   yield* alone;
 }
 
+/** `pending`, or the abort of `signal` if that comes first. */
+async function raceAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal == undefined) {
+    return await pending;
+  }
+  throwIfAborted(signal);
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      reject(
+        signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await race([pending, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted === true) {
     throw signal.reason instanceof Error
@@ -420,6 +451,14 @@ export function createSegmentationServiceForClient(options: {
   const settledReads = new WeakSet<Promise<void>>();
   /** False until the first timeline refresh has finished: nothing is known before that. */
   let timelineReady = false;
+  /** Topics a listing has shown a mask on; see expectsMasks. */
+  const maskTopics = new Set<string>();
+  function noteMaskTopic(topic: string, wires: readonly WireFrame[]): void {
+    if (!maskTopics.has(topic) && wires.some((wire) => wire.geometry.case === "mask")) {
+      maskTopics.add(topic);
+      notifyTimeline();
+    }
+  }
   let recordTimeline: RecordTimeline | undefined;
   /** `ranges` by instance. Rebuilt on demand after they change. */
   function buildRecordTimeline(): RecordTimeline {
@@ -702,12 +741,9 @@ export function createSegmentationServiceForClient(options: {
       errors.length === 0
         ? undefined
         : errors.map(([topic, error]) => `${topic}: ${error}`).join("; ");
-    const becameReady = !timelineReady;
     timelineReady = true;
-    if (warning !== timelineWarning || becameReady) {
-      timelineWarning = warning;
-      notifyTimeline();
-    }
+    timelineWarning = warning;
+    // Every caller publishes the read once it has landed (`.then(notifyTimeline)`).
   }
 
   /** The frame size a mask of another size was drawn at; undefined when its counts are malformed. */
@@ -789,24 +825,14 @@ export function createSegmentationServiceForClient(options: {
     return { unreadable: segmentationText("unreadableNoGeometry"), noGeometry: true };
   }
 
-  /** Reads `[fromMicros, toMicros)` of one topic and makes it the complete state of those frames. */
-  async function readRange(
+  /** ListFrames over `[fromMicros, toMicros)` of one camera, in windows the service accepts. */
+  async function listWindowWires(
     videoId: string,
     fromMicros: bigint,
     toMicros: bigint,
     signal?: AbortSignal,
-    onlyFrames?: ReadonlySet<string>,
-  ): Promise<{
-    annotations: Record<string, FrameInstance>;
-    unreadable: Record<string, UnreadableObservation>;
-    /** Frames this read made loaded. */
-    covered: ReadonlySet<string>;
-  }> {
+  ): Promise<WireFrame[]> {
     const { topic } = videoOf(videoId);
-    const startedAt = saveEpoch;
-    const changedSince = (frameId: string, instanceId?: string) =>
-      (frameSavedAt.get(frameId) ?? 0) > startedAt ||
-      (instanceId != undefined && (instanceDeletedAt.get(instanceId) ?? 0) > startedAt);
     const rangesToRead: { start: bigint; end: bigint }[] = [];
     for (let start = fromMicros; start < toMicros; start += MAX_WINDOW_MICROS) {
       const end = start + MAX_WINDOW_MICROS < toMicros ? start + MAX_WINDOW_MICROS : toMicros;
@@ -831,8 +857,86 @@ export function createSegmentationServiceForClient(options: {
           }),
       ),
     );
-    const wireFrames = wireChunks.flat();
+    return wireChunks.flat();
+  }
+
+  type WirePrefetch = {
+    /** saveEpoch when the listing started: saves after it win over what it returns. */
+    epoch: number;
+    wires: Promise<WireFrame[]>;
+    controller: AbortController;
+    expiry?: ReturnType<typeof setTimeout>;
+    cleanupSignal?: () => void;
+  };
+  /** Early window listings not consumed yet, by camera and wire range. */
+  const wirePrefetches = new Map<string, WirePrefetch>();
+  const wirePrefetchKey = (videoId: string, fromMicros: bigint, toMicros: bigint) =>
+    `${videoId}\u0000${fromMicros}\u0000${toMicros}`;
+  function dropWirePrefetch(key: string): void {
+    const entry = wirePrefetches.get(key);
+    if (!entry) {
+      return;
+    }
+    wirePrefetches.delete(key);
+    clearTimeout(entry.expiry);
+    entry.cleanupSignal?.();
+    entry.cleanupSignal = undefined;
+    entry.controller.abort();
+  }
+  function takeWirePrefetch(
+    videoId: string,
+    fromMicros: bigint,
+    toMicros: bigint,
+  ): WirePrefetch | undefined {
+    const key = wirePrefetchKey(videoId, fromMicros, toMicros);
+    const entry = wirePrefetches.get(key);
+    if (!entry || entry.controller.signal.aborted) {
+      return undefined;
+    }
+    wirePrefetches.delete(key);
+    clearTimeout(entry.expiry);
+    entry.cleanupSignal?.();
+    entry.cleanupSignal = undefined;
+    return entry;
+  }
+
+  /** Reads `[fromMicros, toMicros)` of one topic and makes it the complete state of those frames. */
+  async function readRange(
+    videoId: string,
+    fromMicros: bigint,
+    toMicros: bigint,
+    signal?: AbortSignal,
+    onlyFrames?: ReadonlySet<string>,
+  ): Promise<{
+    annotations: Record<string, FrameInstance>;
+    unreadable: Record<string, UnreadableObservation>;
+    /** Frames this read made loaded. */
+    covered: ReadonlySet<string>;
+  }> {
+    // A listing started before this camera's frames were registered (see prefetchWindowWires)
+    // answers for its window. Its observations are matched here, against the frames registered
+    // now, and saves since it started win over it exactly as over a read started then.
+    const early =
+      onlyFrames == undefined ? takeWirePrefetch(videoId, fromMicros, toMicros) : undefined;
+    const startedAt = early?.epoch ?? saveEpoch;
+    const changedSince = (frameId: string, instanceId?: string) =>
+      (frameSavedAt.get(frameId) ?? 0) > startedAt ||
+      (instanceId != undefined && (instanceDeletedAt.get(instanceId) ?? 0) > startedAt);
+    let wireFrames: WireFrame[] | undefined;
+    if (early) {
+      try {
+        wireFrames = await raceAbort(early.wires, signal);
+      } catch {
+        if (signal?.aborted === true) {
+          early.controller.abort();
+        }
+        throwIfAborted(signal);
+        // The early listing failed or was dropped by its caller: list again below.
+      }
+    }
+    wireFrames ??= await listWindowWires(videoId, fromMicros, toMicros, signal);
     throwIfAborted(signal);
+    noteMaskTopic(videoOf(videoId).topic, wireFrames);
     const covered = new Set<string>();
     const saved = new Set<string>();
     for (const frame of doc.frames) {
@@ -1432,6 +1536,7 @@ export function createSegmentationServiceForClient(options: {
     },
     recordTimeline: () => (recordTimeline ??= buildRecordTimeline()),
     timelineWarning: () => timelineWarning,
+    expectsMasks: (topic) => maskTopics.has(topic),
     timelineStateFor: (videoIds) => {
       const warnings: string[] = [];
       let pending = !timelineReady;
@@ -1440,13 +1545,18 @@ export function createSegmentationServiceForClient(options: {
         if (topic == undefined || topic === "") {
           continue;
         }
+        const read = timelineReads.get(id);
+        // A read in flight speaks for the camera, even over the failure of the read before it.
+        if (read != undefined && !settledReads.has(read)) {
+          pending = true;
+          continue;
+        }
         const failure = diagnostics.timelineErrors[topic];
         if (failure != undefined) {
           warnings.push(`${topic}: ${failure}`);
           continue;
         }
-        const read = timelineReads.get(id);
-        if (read == undefined || !settledReads.has(read)) {
+        if (read == undefined) {
           pending = true;
         }
       }
@@ -1484,6 +1594,9 @@ export function createSegmentationServiceForClient(options: {
     releaseFrames,
     dispose() {
       background.abort();
+      for (const key of [...wirePrefetches.keys()]) {
+        dropWirePrefetch(key);
+      }
       timelineListeners.clear();
     },
     subscribeTimeline: (listener) => {
@@ -1556,23 +1669,97 @@ export function createSegmentationServiceForClient(options: {
       diagnostics.loadedFrames = 0;
       occluded.clear();
       opaqueWires.clear();
-      await refreshTimeline(signal);
+      for (const key of [...wirePrefetches.keys()]) {
+        dropWirePrefetch(key);
+      }
+      // The timeline only feeds the tree's strips and the preview's window check; neither needs it
+      // before the first masks. Read it in the background and publish it when it lands, so a long
+      // timeline (one range per frame and instance pages in series) does not hold the first window.
+      void refreshTimeline(background.signal)
+        .then(notifyTimeline)
+        .catch(() => {
+          // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
+        });
       return {
         ...cloneSegmentation(doc),
         annotations: {},
         annotationSummaries: { ...summaries },
       };
     },
+    prefetchWindowWires(videoId, startSec, endSec, signal): Promise<boolean> | undefined {
+      validateFrameWindow(startSec, endSec);
+      const topic = doc.videos.find((video) => video.id === videoId)?.topic;
+      if (signal?.aborted === true || topic == undefined || topic === "") {
+        return undefined;
+      }
+      // The same wire range loadFrameWindow reads for this window.
+      const from = windowBoundaryMicros(startNs, startSec);
+      const to = windowBoundaryMicros(startNs, endSec) + 1n;
+      const key = wirePrefetchKey(videoId, from, to);
+      const existing = wirePrefetches.get(key);
+      if (existing) {
+        return existing.wires.then(
+          (wires) => wires.length > 0,
+          () => true,
+        );
+      }
+      const controller = new AbortController();
+      const entry: WirePrefetch = {
+        epoch: saveEpoch,
+        wires: listWindowWires(videoId, from, to, controller.signal),
+        controller,
+      };
+      // Settled either way here; a consumer awaits it again and handles the failure.
+      const hasObservations = entry.wires.then(
+        (wires) => {
+          noteMaskTopic(topic, wires);
+          return wires.length > 0;
+        },
+        () => {
+          if (wirePrefetches.get(key) === entry) {
+            wirePrefetches.delete(key);
+            clearTimeout(entry.expiry);
+            entry.cleanupSignal?.();
+            entry.cleanupSignal = undefined;
+          }
+          return true;
+        },
+      );
+      // Unclaimed listings (frames already loaded, a window left behind) do not pile up.
+      entry.expiry = setTimeout(() => {
+        if (wirePrefetches.get(key) === entry) {
+          dropWirePrefetch(key);
+        }
+      }, WIRE_PREFETCH_TTL_MS);
+      if (signal != undefined) {
+        const onAbort = () => {
+          if (wirePrefetches.get(key) === entry) {
+            dropWirePrefetch(key);
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanupSignal = () => {
+          signal.removeEventListener("abort", onAbort);
+        };
+      }
+      wirePrefetches.set(key, entry);
+      return hasObservations;
+    },
     async previewWindowMayHaveAnnotations(videoId, startSec, endSec) {
       // Saving invalidates the old timeline. Refresh it on the next preview of this camera.
       if (!timelineReads.has(videoId) && ranges.has(videoId)) {
-        await refreshTimeline(background.signal, [videoOf(videoId)]);
-        notifyTimeline();
+        void refreshTimeline(background.signal, [videoOf(videoId)])
+          .then(notifyTimeline)
+          .catch(() => {
+            // Aborted by dispose(); per-topic failures are in diagnostics.timelineErrors.
+          });
+        return true;
       }
+      // Until this camera's timeline is read, a window may hold masks: reading it costs one
+      // ListFrames, while waiting for the timeline would hold the first masks for every page.
       const read = timelineReads.get(videoId);
-      await read;
       const items = ranges.get(videoId);
-      if (!read || timelineReads.get(videoId) !== read || !items) {
+      if (!read || !settledReads.has(read) || !items) {
         return true;
       }
       const start = windowBoundaryMicros(startNs, startSec);

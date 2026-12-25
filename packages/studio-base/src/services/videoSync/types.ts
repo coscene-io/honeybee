@@ -68,6 +68,8 @@ export type ImperativeCommitPayload = Readonly<{
 }>;
 
 export type ParticipantRegistrationOptions = {
+  /** A stand-in holds an existing track. Its replacement joins after the initial didSeek. */
+  handoff?: "hold" | { ready: () => boolean };
   /** Default "three-dee" (100% backward-compatible for Tier-3 / 3D panels & existing tests). */
   mode?: "imperative" | "three-dee";
   /** The panel to report diagnostics under. Default: the participant id. */
