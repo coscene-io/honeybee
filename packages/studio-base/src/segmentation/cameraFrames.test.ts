@@ -170,6 +170,7 @@ describe("segmentationPlaybackStep", () => {
   function openSession(panelId: string, shown: Record<string, string>) {
     const store = createStore(() => ({
       document: { frames: [...shuffled(head), ...stereo] },
+      editing: true,
       drawing: undefined as { instanceId: string; frameId: string } | undefined,
       propagation: { status: "idle" },
     }));

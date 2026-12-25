@@ -45,7 +45,12 @@ export const dialogOperationLabels: Record<TreeDialog["type"], OperationLabelKey
   "delete-class": "opLabelDeleteClass",
 };
 
-export type TreeMenu = { node: SegmentationNodeRef; x: number; y: number };
+export type TreeMenu = {
+  recordId: string | undefined;
+  node: SegmentationNodeRef;
+  x: number;
+  y: number;
+};
 
 /** Remembers the view a drag or dialog started in, so a stale one can be rejected. */
 export type TreeContext = { key: string; document: unknown };

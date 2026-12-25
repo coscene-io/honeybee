@@ -35,6 +35,9 @@ export function useTreeDialog(
   env: Pick<TreeEnv, "document" | "contextKey" | "setError">,
 ): TreeDialogState {
   const [menu, setMenu] = useState<TreeMenu>();
+  if (menu && menu.recordId !== env.document?.record.id) {
+    setMenu(undefined);
+  }
   const [dialog, setDialog] = useState<TreeDialog>();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");

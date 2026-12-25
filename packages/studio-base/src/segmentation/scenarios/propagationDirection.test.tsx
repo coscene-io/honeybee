@@ -11,8 +11,10 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 
 import { createMuiTheme } from "@foxglove/theme";
 
+import { GlobalPropagationLock } from "../components/GlobalPropagationLock";
 import { SegmentationPropagateButton } from "../components/SegmentationPropagateButton";
 import { SegmentationError } from "../errors";
+import { PROPAGATION_PREPARATION_TIMEOUT_MS } from "../propagationRunner";
 import { frameInstanceKey, propagationTargets } from "../service";
 import { render, testHost, installSegmentationTestHost } from "../testing/host";
 import { createMockSegmentationRuntime } from "../testing/mockRuntime";
@@ -634,5 +636,191 @@ describe("propagation direction", () => {
     );
     expect(forward).toBeGreaterThan(0n);
     expect(backward).toBeLessThan(0n);
+  });
+  /** Lets the closing popover and the form's last updates settle inside act. */
+  async function settle(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    });
+  }
+
+  async function startBothWays(runtime: Awaited<ReturnType<typeof setup>>["runtime"]) {
+    fireEvent.click(screen.getByRole("radio", { name: "Both ways" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    // Await inside waitFor (act): the form's launch updates state right after the click.
+    await waitFor(() => {
+      expect(runtime.store.getState().propagation.status).not.toBe("idle");
+    });
+  }
+
+  it("names the run and the time waited in the lock while a side is being prepared", async () => {
+    const { runtime, propagate, original } = await setup();
+    render(<GlobalPropagationLock />);
+    let releaseBackward = () => {};
+    const backwardHeld = new Promise<void>((resolve) => {
+      releaseBackward = resolve;
+    });
+    propagate.mockImplementation(async function* (request, signal) {
+      if (BigInt(request.endTimeNs) < seedNs(runtime)) {
+        await backwardHeld;
+      }
+      yield* original(request, signal);
+    });
+    await startBothWays(runtime);
+    // The lock closes between the runs: read the one showing now.
+    const lockText = () =>
+      screen.getByRole("dialog", { name: "Live propagation lock" }).textContent;
+    await waitFor(() => {
+      expect(lockText()).toContain("Run 2 of 2: Backward");
+    });
+    expect(lockText()).toContain("15–40 seconds");
+    expect(lockText()).toMatch(/Waited \d+ s/);
+    act(() => {
+      releaseBackward();
+    });
+    await waitFor(() => {
+      expect(runtime.store.getState().propagation.status).toBe("completed");
+    });
+    await settle();
+  });
+
+  it("counts the seconds waited from the run's start", () => {
+    const runtime = createMockSegmentationRuntime(createSeedDocument());
+    testHost().session.setState({ runtime, open: true });
+    jest.useFakeTimers({ now: 1_000_000 });
+    try {
+      runtime.store.setState({
+        propagation: {
+          status: "running",
+          processedFrames: 0,
+          startedAt: 1_000_000 - 42_000,
+          segment: { index: 1, count: 2, direction: "forward" },
+        },
+      });
+      act(() => {
+        render(<GlobalPropagationLock />);
+      });
+      const lock = screen.getByRole("dialog", { name: "Live propagation lock" });
+      expect(lock.textContent).toContain("Waited 42 s");
+      expect(lock.textContent).toContain("Run 1 of 2: Forward");
+      act(() => {
+        jest.advanceTimersByTime(3000);
+      });
+      expect(lock.textContent).toContain("Waited 45 s");
+      // A single-direction request names no run.
+      act(() => {
+        runtime.store.setState({
+          propagation: { status: "running", processedFrames: 0, startedAt: Date.now() },
+        });
+      });
+      expect(lock.textContent).not.toContain("Run ");
+      expect(lock.textContent).toContain("Waited 0 s");
+      // Unlock inside act, so the stop button's focus ripple settles on the fake clock.
+      act(() => {
+        runtime.store.setState({ propagation: { status: "completed", processedFrames: 0 } });
+        jest.advanceTimersByTime(1000);
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("reports a backward side refused at start once the popover has closed", async () => {
+    const { runtime } = await setup();
+    const store = runtime.store;
+    const realStart = store.getState().startPropagation;
+    let calls = 0;
+    act(() => {
+      store.setState({
+        startPropagation: async (request, options) => {
+          calls++;
+          if (calls === 2) {
+            throw new SegmentationError("errorSeedMismatch");
+          }
+          await realStart(request, options);
+        },
+      });
+    });
+    await startBothWays(runtime);
+    await waitFor(() => {
+      expect(store.getState().error).toMatch(
+        /^Propagation failed in part\. \[Backward, not sent\] /,
+      );
+    });
+    // The popover closed when forward started; the reason is in the store, not a gone form.
+    expect(screen.queryByRole("button", { name: "Start propagation" })).toBeNull();
+    expect(calls).toBe(2);
+    await settle();
+  });
+
+  it("reports a single run refused at start, after the popover closed", async () => {
+    const { runtime, propagate } = await setup();
+    act(() => {
+      runtime.store.setState({
+        startPropagation: async () => {
+          throw new SegmentationError("errorSeedMismatch");
+        },
+      });
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Forward" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start propagation" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start propagation" }));
+    await waitFor(() => {
+      expect(runtime.store.getState().error).toBeDefined();
+    });
+    expect(runtime.store.getState().error).toBe(
+      "Selected seed does not belong to the source frame and instance",
+    );
+    expect(propagate).not.toHaveBeenCalled();
+    await settle();
+  });
+
+  it("runs backward after forward timed out in preparation and reports the timeout", async () => {
+    const { runtime, propagate, original } = await setup();
+    propagate.mockImplementation(async function* (request, signal) {
+      if (BigInt(request.endTimeNs) > seedNs(runtime)) {
+        // Forward: the server never answers.
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      yield* original(request, signal);
+    });
+    // Fake from before the start, so the run's timeout is on the fake clock.
+    jest.useFakeTimers();
+    try {
+      await startBothWays(runtime);
+      await waitFor(() => {
+        expect(propagate).toHaveBeenCalledTimes(1);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(PROPAGATION_PREPARATION_TIMEOUT_MS + 1000);
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+    await waitFor(() => {
+      expect(propagate).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(runtime.store.getState().error).toMatch(
+        /^Propagation failed in part\. \[Forward, request [\w-]+\] the service did not start returning results within 120 seconds/,
+      );
+    });
+    expect(runtime.store.getState().propagation.status).toBe("completed");
+    await settle();
   });
 });

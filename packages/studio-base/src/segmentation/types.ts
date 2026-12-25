@@ -188,9 +188,25 @@ export type PropagationRequest = {
   /** Explicit seeds, including unsubmitted edits. Omitted: the source observation itself. */
   seeds?: PropagationSeed[];
 };
+/** Events of a propagation stream other than its results. */
+export type PropagationHooks = {
+  /** The server prepared the media and the model; results follow. */
+  onReady?: () => void;
+};
+/** One run of a request that runs several (both directions): which one, and which way. */
+export type PropagationSegment = {
+  /** 1-based. */
+  index: number;
+  count: number;
+  direction: "forward" | "backward";
+};
 export type PropagationState = {
   status: "idle" | "running" | "stopping" | "completed" | "cancelled" | "failed";
   processedFrames: number;
+  /** `Date.now()` when the current run started; the lock shows how long it has waited. */
+  startedAt?: number;
+  /** Set when the run is one of several of the same request. */
+  segment?: PropagationSegment;
   error?: string;
   /** A failed run's request and why it failed, without the notice around it (that is `error`). */
   failure?: { requestId: string; reason: string };
@@ -344,7 +360,10 @@ export type SegmentationStore = {
    * ahead of newer edits.
    */
   discardSubmission: (id: string) => void;
-  startPropagation: (request: PropagationRequest) => Promise<void>;
+  startPropagation: (
+    request: PropagationRequest,
+    options?: { segment?: PropagationSegment },
+  ) => Promise<void>;
   /** A mounted native workspace can serialize streamed display; pure stores need no presenter. */
   stopPropagation: () => void;
   /** Quick annotation on the displayed frame; the result is a draft mask. */

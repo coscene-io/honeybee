@@ -25,6 +25,7 @@ import {
   PropagationCapabilities,
   PropagationCancellation,
   PropagationContext,
+  PropagationHooks,
   PropagationRequest,
   PropagationResult,
   PropagationSeed,
@@ -110,7 +111,16 @@ export interface SegmentationService {
   supportsInstanceMerge?: boolean;
   getPropagationCapabilities?(): Promise<PropagationCapabilities>;
   cancelPropagation?(context: PropagationContext): Promise<PropagationCancellation>;
-  propagate(request: PropagationRequest, signal: AbortSignal): AsyncIterable<PropagationResult>;
+  /**
+   * Streams the inferred frames. `hooks.onReady` reports the server's `ready` event (media and
+   * model prepared), so the runner can tell a run that is still being prepared from one that is
+   * inferring; adapters without such an event may leave it unused.
+   */
+  propagate(
+    request: PropagationRequest,
+    signal: AbortSignal,
+    hooks?: PropagationHooks,
+  ): AsyncIterable<PropagationResult>;
   /** Stops background reads and drops listeners; the runtime calls it when the session ends. */
   dispose?(): void;
   /** Quick annotation: one object's mask from clicks on the displayed frame. Unsaved draft. */

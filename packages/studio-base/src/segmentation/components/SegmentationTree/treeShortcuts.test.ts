@@ -70,6 +70,11 @@ describe("forwarding canvas shortcuts from the tree", () => {
     for (const init of [
       { key: "Enter" },
       { key: "ArrowLeft" },
+      // Brush shortcuts leave navigation keys with the tree.
+      { key: "ArrowUp" },
+      { key: "ArrowDown" },
+      { key: "1", code: "Numpad1" },
+      { key: "End", code: "Numpad1" },
       { key: "f", ctrlKey: true },
       { key: "p", metaKey: true },
       { key: "z", ctrlKey: true, altKey: true },

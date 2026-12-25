@@ -21,6 +21,7 @@ import { TreeToolbar } from "./TreeToolbar";
 import { flatTreeRows } from "./flatTreeRows";
 import { confirmDialog } from "./treeCommands";
 import { contextMenuAvailability, toolbarActionAvailability } from "./treeLogic";
+import { isPinned } from "./treePins";
 import { forwardCanvasShortcut } from "./treeShortcuts";
 import { useMenuActions, useRowActions, useToolbarActions } from "./useTreeActions";
 import { useClassCreation, useTreeDialog, useTreeDrag } from "./useTreeDialog";
@@ -72,7 +73,17 @@ export function SegmentationTree({
 }: SegmentationTreeProps): React.JSX.Element {
   const { classes } = useStyles();
   const shell = useTreeShell({ store, disabled, editLocked });
-  const { env, hintId, collapsed, setCollapsed, setSelecting, error, setError } = shell;
+  const {
+    env,
+    hintId,
+    collapsed,
+    setCollapsed,
+    pins,
+    togglePinned,
+    setSelecting,
+    error,
+    setError,
+  } = shell;
   const { state, document, selection, selecting, hardLocked, locked, t } = env;
   const dlg = useTreeDialog(env);
   const [deleteFramesOpen, setDeleteFramesOpen] = useState(false);
@@ -88,7 +99,16 @@ export function SegmentationTree({
   });
   useStripPreload({ document, overview: shell.overview, treeFrameIds: shell.treeFrameIds });
 
-  const deps = { env, dlg, drag, creation, setCollapsed, setSelecting, onPointerActivate };
+  const deps = {
+    env,
+    dlg,
+    drag,
+    creation,
+    setCollapsed,
+    togglePinned,
+    setSelecting,
+    onPointerActivate,
+  };
   const rowActions = useRowActions(deps);
   const toolbarActions = useToolbarActions(deps);
   const menuActions = useMenuActions(deps);
@@ -108,6 +128,7 @@ export function SegmentationTree({
     cameraOrder: shell.cameraOrder,
     overview: shell.overview,
     collapsed,
+    pins,
     currentFrameId: state.currentFrameId,
     drawing: state.drawing != undefined,
     disabled,
@@ -208,7 +229,12 @@ export function SegmentationTree({
           />
         )}
       </Box>
-      <TreeContextMenu menu={dlg.menu} availability={menuAvailability} actions={menuActions} />
+      <TreeContextMenu
+        menu={dlg.menu}
+        availability={menuAvailability}
+        pinned={dlg.menu != undefined && isPinned(pins, dlg.menu.node)}
+        actions={menuActions}
+      />
       <TreeDialogView
         store={store}
         sourceFrames={env.host.sourceFrames}

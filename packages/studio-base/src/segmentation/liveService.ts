@@ -1782,7 +1782,7 @@ export function createSegmentationServiceForClient(options: {
       // containers this adapter edits in place (reads and releases) are copied.
       return { document: snapshotOfDocument(doc) };
     },
-    async *propagate(request, signal): AsyncIterable<PropagationResult> {
+    async *propagate(request, signal, hooks): AsyncIterable<PropagationResult> {
       const source = doc.frames.find((frame) => frame.id === request.fromFrameId);
       if (!source) {
         throw new SegmentationError("errorUnknownSourceFrame");
@@ -1826,7 +1826,9 @@ export function createSegmentationServiceForClient(options: {
       let undecodable = 0;
       for await (const response of stream) {
         const event = response.event;
-        if (event.case === "frame") {
+        if (event.case === "ready") {
+          hooks?.onReady?.();
+        } else if (event.case === "frame") {
           const micros = wireFrameTimeMicros(event.value.frameTime);
           if (micros == undefined) {
             diagnostics.misalignedTimes++;
@@ -1919,9 +1921,9 @@ export function createSegmentationServiceForClient(options: {
           throw error;
         }),
       ),
-    async *propagate(request, signal) {
+    async *propagate(request, signal, hooks) {
       try {
-        yield* inner.propagate(request, signal);
+        yield* inner.propagate(request, signal, hooks);
       } catch (error) {
         // The refusal can also come as the call's own status rather than an error event; any
         // other status keeps the usual "CODE: detail" form.

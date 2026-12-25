@@ -16,7 +16,7 @@ import {
   setBrushRadiusByUser,
   switchTool,
 } from "./canvasActions";
-import { brushAfterKey, panKeyDelta, toScreen } from "./canvasMath";
+import { brushAfterKey, brushToggled, panKeyDelta, toScreen } from "./canvasMath";
 import type { Drag } from "./canvasTypes";
 import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
@@ -162,12 +162,37 @@ const creationToolKey: KeyHandler = (c, event) => {
   return true;
 };
 
+/** Keep the mode and radius fixed through a stroke: pointer-up applies them to every point. */
+function canUseBrush(c: CanvasContext): boolean {
+  const { peekOriginal, space, panTool, drag } = c.ui;
+  return (
+    c.d.brushActive &&
+    c.props.active !== false &&
+    !peekOriginal &&
+    !space.current &&
+    !panTool &&
+    !drag.current
+  );
+}
+
 const brushKey: KeyHandler = (c, event) => {
-  if (!c.d.brushActive || !["b", "B", "e", "E", "[", "]"].includes(event.key)) {
+  // NumLock off reports End. The physical code distinguishes both cases from the top row.
+  const toggle = event.code === "Numpad1" && !event.shiftKey;
+  if (!toggle && !["b", "B", "e", "E", "[", "]"].includes(event.key)) {
+    return false;
+  }
+  if (!c.d.brushActive || c.props.active === false) {
     return false;
   }
   consume(event);
-  if (event.key === "[" || event.key === "]") {
+  if (!canUseBrush(c)) {
+    return true;
+  }
+  if (toggle) {
+    if (!event.repeat) {
+      c.ui.setBrush(brushToggled);
+    }
+  } else if (event.key === "[" || event.key === "]") {
     setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, event.key).radius);
   } else {
     c.ui.setBrush((current) => brushAfterKey(current, event.key));
@@ -234,7 +259,7 @@ function panWithArrow(c: CanvasContext, key: string): void {
 }
 
 /**
- * Arrows belong to the canvas only to pan (with Space) or to nudge selected points. Otherwise ←/→
+ * Space panning and vertex nudging take priority over brush sizing. Unclaimed ←/→
  * step the editing camera's frames: let them reach the playback shortcuts.
  */
 const arrowKey: KeyHandler = (c, event) => {
@@ -243,6 +268,14 @@ const arrowKey: KeyHandler = (c, event) => {
   }
   const { peekOriginal, space } = c.ui;
   if (!peekOriginal && !space.current && c.d.selectedEditable.length === 0) {
+    if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      !event.shiftKey &&
+      canUseBrush(c)
+    ) {
+      consume(event);
+      setBrushRadiusByUser(c, brushAfterKey(c.ui.brush, event.key).radius);
+    }
     return true;
   }
   consume(event);
