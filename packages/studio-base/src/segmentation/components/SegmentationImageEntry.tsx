@@ -6,12 +6,20 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { alpha } from "@mui/material";
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
-import { fromNanoSec, toNanoSec } from "@foxglove/rostime";
+import { type Time, areEqual, fromNanoSec, toNanoSec } from "@foxglove/rostime";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import {
   useMessagePipeline,
@@ -149,6 +157,45 @@ function sourceDocument(source: {
   };
 }
 
+/**
+ * Starts a window's ListFrames alongside its frame-time read (`prefetchWindowWires`), unless the
+ * window is already listed and every frame in it holds its masks, so nothing would claim it.
+ */
+function startEarlyWires(
+  runtime: SegmentationRuntime,
+  videoId: string,
+  loader: SourceFrameLoader | undefined,
+  fromNs: bigint,
+  windowStart: number,
+  durationSec: number,
+  listing: AbortController,
+): Promise<boolean> | undefined {
+  const service = runtime.service;
+  if (service.prefetchWindowWires == undefined) {
+    return undefined;
+  }
+  const state = runtime.store.getState();
+  const frames = state.document?.frames.filter((frame) => frame.videoId === videoId) ?? [];
+  if (
+    loader?.isLoaded(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n) === true &&
+    !previewWindowNeedsLoad(
+      frames,
+      (frame) => state.isFrameReady(frame.id),
+      windowStart,
+      durationSec,
+    )
+  ) {
+    return undefined;
+  }
+  const { startSec, endSec } = segmentationWindow(windowStart, durationSec);
+  try {
+    return service.prefetchWindowWires(videoId, startSec, endSec, listing.signal) ?? undefined;
+  } catch {
+    // Best effort: the window's own read lists it again.
+    return undefined;
+  }
+}
+
 function propagationLocksContext(status: string): boolean {
   return status === "running" || status === "stopping";
 }
@@ -283,6 +330,13 @@ export function SegmentationImageEntry({
     [disposePreviewLoader, getPipeline, host],
   );
   const previewPrefetchControllers = useRef(new Map<string, AbortController>());
+  /** Settles when the preview's load of the window on screen has finished or was dropped. */
+  const currentWindowLoad = useRef<Promise<void> | undefined>(undefined);
+  // Playback can start before the preview runtime exists; the next window is prefetched once it does.
+  const hasPreviewRuntime = useSyncExternalStore(
+    host.session.subscribe,
+    () => host.session.getState().previewRuntime != undefined,
+  );
   const cachedBlocks = useMessagePipeline(
     (state) => state.playerState.progress.messageCache?.blocks.length ?? 0,
   );
@@ -404,6 +458,35 @@ export function SegmentationImageEntry({
   }, [bridge]);
 
   const previewCanStart = cachedBlocks > 0 || captureMetadata() != undefined;
+  // A speculative 10 s stamp read fetches the video bytes too. On a slow link it can
+  // starve the first playback frame. Let that frame go first if Play interrupts the
+  // initial preview. The effects below drop both listings and retry on the first clock
+  // change (or pause/seek), without subscribing React to every playback tick.
+  const firstPreviewDone = useRef<string | undefined>(undefined);
+  const pausedAt = useRef<{ playerId: string; lastSeekTime: number; time: Time } | undefined>(
+    undefined,
+  );
+  useLayoutEffect(() => {
+    const { activeData } = getPipeline().playerState;
+    if (activeData && !activeData.isPlaying) {
+      pausedAt.current = {
+        playerId,
+        lastSeekTime: activeData.lastSeekTime,
+        time: activeData.currentTime,
+      };
+    }
+  }, [getPipeline, isPlaying, lastSeekTime, playerId, previewCanStart]);
+  const waitForPlayback = useMessagePipeline(({ playerState }) => {
+    const paused = pausedAt.current;
+    const data = playerState.activeData;
+    return (
+      data?.isPlaying === true &&
+      firstPreviewDone.current !== bindingKey &&
+      paused?.playerId === playerState.playerId &&
+      paused.lastSeekTime === data.lastSeekTime &&
+      areEqual(paused.time, data.currentTime)
+    );
+  });
   useEffect(() => {
     // Lets the tree's mini timelines move the shared clock. Any mounted panel can provide it.
     const seek = (logTimeNs: bigint) => {
@@ -440,7 +523,13 @@ export function SegmentationImageEntry({
     };
   }, [getPipeline, host, subscribePipeline]);
   useEffect(() => {
-    if (!annotatable || topic == undefined || sessionOpen || previewWindowStart == undefined) {
+    if (
+      !annotatable ||
+      topic == undefined ||
+      sessionOpen ||
+      waitForPlayback ||
+      previewWindowStart == undefined
+    ) {
       return;
     }
     const pipeline = getPipeline();
@@ -486,6 +575,10 @@ export function SegmentationImageEntry({
         previewPrefetchControllers.current.delete(listedKey);
       }
     }
+    let finishWindow!: () => void;
+    currentWindowLoad.current = new Promise<void>((resolve) => {
+      finishWindow = resolve;
+    });
     void (async () => {
       try {
         const stableRecordId = segmentationSourceKey({
@@ -564,18 +657,61 @@ export function SegmentationImageEntry({
         // window was never opened in a session has no frame identity, and so no masks. The loader
         // registers the listed frames and tells the tree's strips which windows are read.
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, toNanoSec(data.endTime));
-        if (loader) {
-          const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
-          try {
-            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
-              signal: listing.signal,
-            });
-          } catch {
-            // Cancelled, unsupported or failed: the cached and displayed frames still register.
+        const fromNs = startNs + BigInt(previewWindowStart) * 1_000_000_000n;
+        // List the window's observations while its frame times are read; they are matched to
+        // frames only once those are registered, so neither has to wait for the other. If the
+        // listing proves this window has no observations, stop reading its frame times right away
+        // so empty cameras do not download 10 s of video streams while the timeline is pending.
+        const stampsAbort = new AbortController();
+        const abortStamps = () => {
+          stampsAbort.abort();
+        };
+        listing.signal.addEventListener("abort", abortStamps, { once: true });
+        const earlyState = { empty: false };
+        const earlyWires = startEarlyWires(
+          runtime,
+          videoId,
+          loader,
+          fromNs,
+          previewWindowStart,
+          durationSec,
+          listing,
+        );
+        void earlyWires?.then((hasObservations) => {
+          if (!hasObservations) {
+            earlyState.empty = true;
+            stampsAbort.abort();
           }
-          if (superseded()) {
-            return;
+        });
+        try {
+          if (loader) {
+            try {
+              await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+                signal: stampsAbort.signal,
+              });
+            } catch {
+              // Cancelled (e.g. empty window or superseded), unsupported or failed: the cached and
+              // displayed frames still register.
+            }
+            if (superseded()) {
+              return;
+            }
           }
+        } finally {
+          listing.signal.removeEventListener("abort", abortStamps);
+        }
+        if (earlyState.empty) {
+          setHasPreviewFrames(
+            runtime.store
+              .getState()
+              .document?.frames.some(
+                (frame) =>
+                  frame.videoId === videoId &&
+                  frame.timestampSec >= startSec &&
+                  frame.timestampSec <= endSec,
+              ) ?? false,
+          );
+          return;
         }
         runtime.registerSource({
           videos: document.videos,
@@ -601,11 +737,17 @@ export function SegmentationImageEntry({
         }
       } catch {
         // Read-only preview is best effort. Playback and explicit editing stay available.
+      } finally {
+        if (!superseded()) {
+          firstPreviewDone.current = bindingKey;
+        }
+        finishWindow();
       }
     })();
     return () => {
       gate.stop = true;
       listing.abort();
+      finishWindow();
     };
   }, [
     previewLoaderFor,
@@ -613,6 +755,8 @@ export function SegmentationImageEntry({
     t,
     annotatable,
     previewCanStart,
+    waitForPlayback,
+    bindingKey,
     captureMetadata,
     bridge,
     dataAssetName,
@@ -650,6 +794,7 @@ export function SegmentationImageEntry({
       !annotatable ||
       topic == undefined ||
       sessionOpen ||
+      waitForPlayback ||
       previewPrefetchWindowStart == undefined
     ) {
       return;
@@ -676,6 +821,17 @@ export function SegmentationImageEntry({
     previewPrefetchControllers.current.set(listedKey, listing);
     void (async () => {
       try {
+        // The window on screen goes first: at the start of playback its frame times and masks
+        // would otherwise share the source and the frame lister with the next window's.
+        let shown = currentWindowLoad.current;
+        while (shown != undefined) {
+          await shown;
+          if (isAborted()) {
+            return;
+          }
+          const latest: Promise<void> | undefined = currentWindowLoad.current;
+          shown = latest === shown ? undefined : latest;
+        }
         const startNs = toNanoSec(data.startTime);
         const endNs = toNanoSec(data.endTime);
         const durationSec = Number(endNs - startNs) / 1e9;
@@ -689,13 +845,38 @@ export function SegmentationImageEntry({
           return;
         }
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
-        if (loader) {
-          const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
-          await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
-            signal: listing.signal,
-          });
+        const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
+        const stampsAbort = new AbortController();
+        const abortStamps = () => {
+          stampsAbort.abort();
+        };
+        listing.signal.addEventListener("abort", abortStamps, { once: true });
+        const earlyState = { empty: false };
+        const earlyWires = startEarlyWires(
+          runtime,
+          videoId,
+          loader,
+          fromNs,
+          previewPrefetchWindowStart,
+          durationSec,
+          listing,
+        );
+        void earlyWires?.then((hasObservations) => {
+          if (!hasObservations) {
+            earlyState.empty = true;
+            stampsAbort.abort();
+          }
+        });
+        try {
+          if (loader) {
+            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+              signal: stampsAbort.signal,
+            });
+          }
+        } finally {
+          listing.signal.removeEventListener("abort", abortStamps);
         }
-        if (isAborted()) {
+        if (isAborted() || earlyState.empty) {
           return;
         }
         const state = runtime.store.getState();
@@ -726,8 +907,10 @@ export function SegmentationImageEntry({
     host,
     mediaIdentity,
     previewPrefetchWindowStart,
+    waitForPlayback,
     sessionOpen,
     topic,
+    hasPreviewRuntime,
   ]);
 
   const close = useCallback(() => {

@@ -1889,6 +1889,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
   // Register topic subscriptions with MessagePipeline (structural changes only).
   const prevSubsKeyRef = useRef<string>("");
+  /** What the subscriptions effect last asked the player for; offered to a replacing renderer. */
+  const lastSubscriptionsRef = useRef<SubscribePayload[]>([]);
   useEffect(() => {
     if (configTooNew) {
       return;
@@ -1923,6 +1925,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
     subs.sort((a, b) => a.topic.localeCompare(b.topic));
     const key = subs.map((s) => s.topic).join("\0");
+    lastSubscriptionsRef.current = subs;
     if (key !== prevSubsKeyRef.current) {
       prevSubsKeyRef.current = key;
       getMessagePipeline().setSubscriptions(panelId, subs);
@@ -3171,6 +3174,31 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       image: captureImage,
       bounds: () =>
         viewportRef.current?.getCanvasElement()?.getBoundingClientRect() ?? new DOMRect(),
+      subscriptions: () => [...lastSubscriptionsRef.current],
+      snapshot: () => {
+        // The old pixels can outlive a seek until the next blit. They must never become a
+        // new renderer's cover, even when the switch starts after lastSeekTime changed.
+        if (
+          isTopicManagedNow(latestSettingsRef.current.imageTopic) &&
+          lastCommittedEpochRef.current !== latestSyncCoordinatorRef.current?.getEpoch()
+        ) {
+          return undefined;
+        }
+        const canvas = viewportRef.current?.getCanvasElement();
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+          return undefined;
+        }
+        // The pixels on screen, letterbox and view included; playback may have released the frame.
+        const copy = document.createElement("canvas");
+        copy.width = canvas.width;
+        copy.height = canvas.height;
+        const context = copy.getContext("2d");
+        if (!context) {
+          return undefined;
+        }
+        context.drawImage(canvas, 0, 0);
+        return copy;
+      },
       viewControls: {
         reset: () => {
           viewportRef.current?.resetView();

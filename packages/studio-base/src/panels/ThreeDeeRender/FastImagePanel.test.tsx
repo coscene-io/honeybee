@@ -1105,6 +1105,11 @@ describe("FastImagePanel", () => {
     const viewport = harness.getViewport();
     expect(publishedSources).toBeDefined();
 
+    // Offers what it asked the player for, so a replacing renderer can hold exactly that.
+    expect(publishedSources!.subscriptions?.()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ topic: "/cam0", preloadType: "partial" })]),
+    );
+
     // Cached frames delegates synchronously to syncCoordinator.cachedFrames.
     const cachedEv = makeCompressedVideoEvent("/cam0", 5);
     harness.syncCoordinator.cached.push(cachedEv);
@@ -1155,6 +1160,10 @@ describe("FastImagePanel", () => {
     expect(publishedSources!.imageMetadata()).toBeUndefined();
     viewport.canvas.width = 640;
     expect(publishedSources!.imageMetadata()).toBeDefined();
+
+    // The old canvas still has pixels while didSeek is making its way through React.
+    harness.syncCoordinator.setEpoch(2);
+    expect(publishedSources!.snapshot?.()).toBeUndefined();
 
     // Seek invalidates capture until next frame paints.
     act(() => {

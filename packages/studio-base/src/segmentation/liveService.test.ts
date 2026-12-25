@@ -47,6 +47,38 @@ const LOG_TIMES = [0, 1, 2, 3].map(
 const CLASS_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_ID = "22222222-2222-4222-8222-222222222222";
 
+/**
+ * loadDocument returns before the timeline is read: it is read in the background and published
+ * once through subscribeTimeline. Tests of the timeline wait for that publication.
+ */
+/** Resolves when the service next publishes its timeline. */
+async function nextTimeline(service: {
+  subscribeTimeline: (listener: () => void) => () => void;
+}): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const unsubscribe = service.subscribeTimeline(() => {
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+async function loadWithTimeline(service: {
+  loadDocument: () => Promise<SegmentationDocument>;
+  subscribeTimeline: (listener: () => void) => () => void;
+  timelineStateFor: (videoIds: readonly string[]) => { pending: boolean };
+}): Promise<SegmentationDocument> {
+  // Published when the read has landed (and when a listing first shows a camera has masks).
+  const published = nextTimeline(service);
+  const document = await service.loadDocument();
+  await published;
+  const videoIds = document.videos.map((video) => video.id);
+  while (service.timelineStateFor(videoIds).pending) {
+    await nextTimeline(service);
+  }
+  return document;
+}
+
 function sourceDocument(logTimes = LOG_TIMES): SegmentationDocument {
   return {
     record: { id: "source-key", name: "CJ" },
@@ -358,7 +390,7 @@ describe("live annotation service", () => {
       "Source media metadata is not configured",
       Code.FailedPrecondition,
     );
-    const document = await service.loadDocument();
+    const document = await loadWithTimeline(service);
     expect(document.classes).toEqual([{ id: CLASS_ID, name: "cup", color: "#ff0000" }]);
     expect(document.instances).toEqual([{ id: OTHER_ID, classId: CLASS_ID, name: "cup 1" }]);
     expect(service.diagnostics().timelineErrors[TOPIC]).toMatch(/^FAILED_PRECONDITION: /);
@@ -369,9 +401,10 @@ describe("live annotation service", () => {
     const listener = jest.fn();
     service.subscribeTimeline(listener);
     server.timelineError = undefined;
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(service.timelineWarning()).toBeUndefined();
-    expect(listener).toHaveBeenCalledTimes(1);
+    // Published when the read landed (and when its first page showed annotations).
+    expect(listener).toHaveBeenCalled();
   });
 
   it("reports whether the timelines of given cameras are known, per camera", async () => {
@@ -379,13 +412,13 @@ describe("live annotation service", () => {
     seedServer(server);
     // Nothing is read yet.
     expect(service.timelineStateFor(["video"])).toEqual({ pending: true });
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(service.timelineStateFor(["video"])).toEqual({ pending: false });
     // A camera this delete does not touch cannot hold it back.
     expect(service.timelineStateFor([])).toEqual({ pending: false });
     expect(service.timelineStateFor(["unknown-camera"])).toEqual({ pending: false });
     server.timelineError = new ConnectError("no metadata", Code.FailedPrecondition);
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(service.timelineStateFor(["video"])).toEqual({
       pending: false,
       warning: `${TOPIC}: FAILED_PRECONDITION: no metadata`,
@@ -404,7 +437,7 @@ describe("live annotation service", () => {
       startTime: frameTimeOf(START_NS + 10_000_000_000n),
       endTime: frameTimeOf(START_NS + 20_000_000_000n),
     });
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(await check("video", 0, 10)).toBe(true);
     expect(await check("video", 20, 30)).toBe(true);
     expect(await check("video", 30, 40)).toBe(false);
@@ -412,16 +445,16 @@ describe("live annotation service", () => {
     expect(server.listFrames).toHaveLength(0);
 
     server.rawRanges[0]!.endTime = undefined;
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(await check("video", 30, 40)).toBe(true);
     server.timelineError = new ConnectError("no timeline", Code.Unavailable);
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(await check("video", 30, 40)).toBe(true);
   });
 
   it("shares pending reads and keeps empty and annotated cameras independent", async () => {
     const { server, service, document } = setup();
-    await service.loadDocument();
+    await loadWithTimeline(service);
     const cameras = [1, 2, 3, 4].map((n) => ({
       ...document.videos[0]!,
       id: `cam-${n}`,
@@ -437,13 +470,26 @@ describe("live annotation service", () => {
     server.holdNextTimeline = new Promise((resolve) => {
       release = resolve;
     });
+    const read = nextTimeline(service);
     service.updateSourceMetadata!({ videos: cameras, frames: [] });
+    // While the new cameras' timelines are read, each of their windows may hold masks.
     const windows = cameras.map(
       async (camera) => await service.previewWindowMayHaveAnnotations!(camera.id, 0, 10),
     );
     expect(await service.previewWindowMayHaveAnnotations!("video", 0, 10)).toBe(false);
+    expect(await Promise.all(windows)).toEqual([true, true, true, true]);
     release();
-    expect(await Promise.all(windows)).toEqual([false, true, false, false]);
+    await read;
+    while (service.timelineStateFor(cameras.map((camera) => camera.id)).pending) {
+      await nextTimeline(service);
+    }
+    expect(
+      await Promise.all(
+        cameras.map(
+          async (camera) => await service.previewWindowMayHaveAnnotations!(camera.id, 0, 10),
+        ),
+      ),
+    ).toEqual([false, true, false, false]);
     expect(server.timelineReads).toBe(5);
     expect(server.listFrames).toHaveLength(0);
   });
@@ -451,7 +497,7 @@ describe("live annotation service", () => {
   it("marks unloaded frames from timeline ranges", async () => {
     const { server, service, document } = setup();
     seedServer(server);
-    await service.loadDocument();
+    await loadWithTimeline(service);
     const key = frameInstanceKey(document.frames[1]!.id, OTHER_ID);
     expect(service.timelineSummaries()[key]).toEqual({
       polygonCount: 0,
@@ -471,7 +517,7 @@ describe("live annotation service", () => {
       endTime: frameTimeOf(LOG_TIMES[2]!),
     });
 
-    await service.loadDocument();
+    await loadWithTimeline(service);
 
     expect(server.timelineReads).toBe(2);
     expect(service.timelineSummaries()).toEqual({
@@ -548,7 +594,7 @@ describe("live annotation service", () => {
       startTime: misalignedTime,
       endTime: misalignedTime,
     });
-    await service.loadDocument();
+    await loadWithTimeline(service);
     expect(service.diagnostics().misalignedRanges).toBe(1);
     // The good range still marks its frame.
     expect(
@@ -573,7 +619,7 @@ describe("live annotation service", () => {
     async (released) => {
       const { server, service, document } = setup();
       seedServer(server);
-      await service.loadDocument();
+      await loadWithTimeline(service);
       const frameId = document.frames[1]!.id;
       let release!: () => void;
       server.holdNextListFrames = new Promise((resolve) => {
@@ -640,7 +686,7 @@ describe("live annotation service", () => {
   it("reads a save's unloaded frames in one window and does not re-read the timeline", async () => {
     const { server, service, document } = setup();
     seedServer(server);
-    await service.loadDocument();
+    await loadWithTimeline(service);
     const reads = server.timelineReads;
     const firstSec = document.frames[0]!.timestampSec;
     expect(await service.previewWindowMayHaveAnnotations!("video", firstSec, firstSec)).toBe(false);
@@ -686,6 +732,11 @@ describe("live annotation service", () => {
         fromTimeline: true,
       },
     });
+    // The save dropped the camera's timeline. Until it is read again every window may hold masks,
+    // and the first preview of the camera starts that read in the background.
+    const reread = nextTimeline(service);
+    expect(await service.previewWindowMayHaveAnnotations!("video", 20, 30)).toBe(true);
+    await reread;
     // A first observation in a formerly empty window is visible on returning to preview.
     expect(await service.previewWindowMayHaveAnnotations!("video", firstSec, firstSec)).toBe(true);
     expect(await service.previewWindowMayHaveAnnotations!("video", 20, 30)).toBe(false);
@@ -1889,7 +1940,7 @@ describe("saving frames in several requests", () => {
     seedServer(context.server);
     // The seeded observation sits on a time no frame here has.
     context.server.frames = [];
-    await context.service.loadDocument();
+    await loadWithTimeline(context.service);
     const sentFrames = () =>
       context.server.saves.map((save) =>
         save.frames.map((frame) =>
@@ -2808,5 +2859,145 @@ describe("registering windows into a long recording", () => {
     expect(sorted).toBeLessThan(10_000);
     expect(compare.mock.calls.length).toBeLessThan(20_000);
     runtime.dispose();
+  });
+});
+
+describe("first masks of a window", () => {
+  async function waitUntil(condition: () => boolean): Promise<void> {
+    for (let turn = 0; turn < 500 && !condition(); turn++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(condition()).toBe(true);
+  }
+  const annotated = (frameWindow: { annotations: Record<string, unknown> }) =>
+    Object.keys(frameWindow.annotations).sort();
+
+  it("shows a window's masks while the timeline is still being read", async () => {
+    const { server, service, document } = setup();
+    seedServer(server);
+    let release!: () => void;
+    server.holdNextTimeline = new Promise((resolve) => {
+      release = resolve;
+    });
+    // The catalog does not wait for the timeline.
+    await service.loadDocument();
+    expect(service.timelineStateFor(["video"])).toEqual({ pending: true });
+    // Not known to be empty, so the window is read.
+    expect(await service.previewWindowMayHaveAnnotations!("video", 0, 5)).toBe(true);
+    const frameWindow = await service.loadFrameWindow("video", 0, 5);
+    expect(annotated(frameWindow)).toEqual([frameInstanceKey(document.frames[1]!.id, OTHER_ID)]);
+    release();
+    await waitUntil(() => !service.timelineStateFor(["video"]).pending);
+  });
+
+  it("expects masks on a camera once an early listing returns one, before its frames load", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    seedServer(server);
+    server.frames.push(
+      wireFrame({
+        instance: `${R}/instances/${OTHER_ID}`,
+        frameTime: frameTimeOf(LOG_TIMES[2]!),
+        geometry: { case: "mask", value: { counts: "0" } },
+      }),
+    );
+    await loadWithTimeline(service);
+    const published = jest.fn();
+    service.subscribeTimeline(published);
+    expect(service.expectsMasks(TOPIC)).toBe(false);
+    void service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => service.expectsMasks(TOPIC));
+    expect(published).toHaveBeenCalled();
+    expect(service.expectsMasks("/other/topic")).toBe(false);
+  });
+
+  it("does not expect masks on a camera whose listing has polygons only", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    seedServer(server);
+    await loadWithTimeline(service);
+    void service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => server.listFrames.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(service.expectsMasks(TOPIC)).toBe(false);
+    // Nor once the window is read.
+    const registered = sourceDocument();
+    service.updateSourceMetadata!({ videos: registered.videos, frames: registered.frames });
+    await service.loadFrameWindow("video", 0, 5);
+    expect(service.expectsMasks(TOPIC)).toBe(false);
+  });
+
+  it("matches a listing that returned before the window's frames were registered", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    seedServer(server);
+    await loadWithTimeline(service);
+    void service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => server.listFrames.length === 1);
+    // Let the listing's answer land before any frame of the window is known.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const registered = sourceDocument();
+    service.updateSourceMetadata!({ videos: registered.videos, frames: registered.frames });
+    const frameWindow = await service.loadFrameWindow("video", 0, 5);
+    // Matched now, by exact frame time: one observation, on its own frame.
+    expect(annotated(frameWindow)).toEqual([frameInstanceKey(registered.frames[1]!.id, OTHER_ID)]);
+    expect(server.listFrames).toHaveLength(1);
+  });
+
+  it("matches a listing that returns after the window's frames were registered", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    seedServer(server);
+    await loadWithTimeline(service);
+    let release!: () => void;
+    server.holdNextListFrames = new Promise((resolve) => {
+      release = resolve;
+    });
+    void service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => server.listFrames.length === 1);
+    const registered = sourceDocument();
+    service.updateSourceMetadata!({ videos: registered.videos, frames: registered.frames });
+    const pending = service.loadFrameWindow("video", 0, 5);
+    release();
+    const frameWindow = await pending;
+    expect(annotated(frameWindow)).toEqual([frameInstanceKey(registered.frames[1]!.id, OTHER_ID)]);
+    expect(server.listFrames).toHaveLength(1);
+  });
+
+  it("never moves an early-listed observation to a neighbouring frame", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    seedServer(server);
+    await loadWithTimeline(service);
+    void service.prefetchWindowWires!("video", 0, 5);
+    await waitUntil(() => server.listFrames.length === 1);
+    // Every frame but the observation's own is registered.
+    const registered = sourceDocument();
+    const others = registered.frames.filter((_, index) => index !== 1);
+    service.updateSourceMetadata!({ videos: registered.videos, frames: others });
+    const before = service.diagnostics().unregisteredObservations;
+    const frameWindow = await service.loadFrameWindow("video", 0, 5);
+    expect(annotated(frameWindow)).toEqual([]);
+    expect(service.diagnostics().unregisteredObservations).toBe(before + 1);
+  });
+
+  it("lists again when the early listing was dropped by its caller", async () => {
+    const { server, service, document } = setup();
+    seedServer(server);
+    await loadWithTimeline(service);
+    const controller = new AbortController();
+    void service.prefetchWindowWires!("video", 0, 5, controller.signal);
+    controller.abort();
+    const frameWindow = await service.loadFrameWindow("video", 0, 5);
+    expect(annotated(frameWindow)).toEqual([frameInstanceKey(document.frames[1]!.id, OTHER_ID)]);
+    expect(server.listFrames).toHaveLength(2);
+  });
+
+  it("reports whether an early window listing found observations, and drops stale prefetches on reload", async () => {
+    const { server, service } = setup(sourceDocument([]));
+    await loadWithTimeline(service);
+    // Empty window resolves false so preview frame-time reads can stop early.
+    await expect(service.prefetchWindowWires!("video", 0, 5)).resolves.toBe(false);
+    // Reload drops stale unclaimed wire prefetches.
+    seedServer(server);
+    await loadWithTimeline(service);
+    await expect(service.prefetchWindowWires!("video", 0, 5)).resolves.toBe(true);
+    expect(server.listFrames).toHaveLength(2);
+    service.dispose!();
   });
 });

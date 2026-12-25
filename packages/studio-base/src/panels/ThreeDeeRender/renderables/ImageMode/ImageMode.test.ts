@@ -30,6 +30,7 @@ import { createPlaybackInteractionStateStore } from "@foxglove/studio-base/provi
 import { createSegmentationMaskOverlay } from "@foxglove/studio-base/segmentation/imageSource";
 import { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlaneCache";
 import { createSegmentationPanelBridge } from "@foxglove/studio-base/segmentation/panelBridge";
+import type { ParticipantRegistrationOptions } from "@foxglove/studio-base/services/videoSync/SyncPresentationCoordinator";
 
 import { ImageMode } from "./ImageMode";
 import {
@@ -1639,4 +1640,108 @@ describe("ImageMode compressed video seek replay", () => {
       (globalThis as unknown as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
     }
   });
+
+  it.each([false, true])(
+    "clears on first seek and only defers a staged renderer (staged=%s)",
+    async (staged) => {
+      class LocalMockVideoFrame {
+        public readonly displayWidth = 640;
+        public readonly displayHeight = 360;
+        public readonly close = jest.fn();
+      }
+      const originalVideoFrame = globalThis.VideoFrame;
+      (globalThis as unknown as { VideoFrame: typeof LocalMockVideoFrame }).VideoFrame =
+        LocalMockVideoFrame;
+      try {
+        const renderer = makeRenderer({ topics: [] });
+        renderer.getPlaybackIsPlaying = () => false;
+        renderer.animationFrame = () => {
+          renderer.emit("startFrame", renderer.currentTime, renderer);
+        };
+        const frame = new LocalMockVideoFrame();
+        const onFrameClosed = jest.fn();
+        let epoch = 1;
+        let pendingRender: (() => void) | undefined;
+        let commitActive = true;
+        renderer.syncPanelId = "panel-initial-sync-mount";
+        renderer.syncCoordinator = {
+          getEpoch: () => epoch,
+          isTopicManaged: (topic: string) => topic === "/camera",
+          registerParticipant: (
+            _panelId: string,
+            _topic: string,
+            opts: ParticipantRegistrationOptions,
+          ) => {
+            const deliver = () => {
+              opts.onDirectCommit?.({
+                commitId: 1,
+                targetTimeNs: 1_000_000_000n,
+                requiresDidSeek: false,
+              });
+            };
+            if (opts.handoff != undefined) {
+              queueMicrotask(deliver);
+            } else {
+              deliver();
+            }
+          },
+          unregisterParticipant: jest.fn(),
+          claimCommitSlot: () => ({
+            status: "ready",
+            frame,
+            onFrameClosed,
+            event: makeVideoMessage(1_000_000_000n, "key"),
+          }),
+          awaitCommitRender: async (_commitId: number, _panelId: string, renderFn: () => void) => {
+            pendingRender = renderFn;
+          },
+          isCommitActive: () => commitActive,
+          isCommitCancelled: () => false,
+          cachedFrames: () => [],
+        } as unknown as IRenderer["syncCoordinator"];
+
+        const imageMode = new TestImageMode(renderer);
+        if (staged) {
+          imageMode.setSegmentationBridge({
+            ...createSegmentationPanelBridge({
+              maskOverlay: createSegmentationMaskOverlay(),
+              maskPlanes: { get: () => new MaskPlaneCache(undefined), dispose: () => {} },
+            }),
+            ready: () => false,
+          });
+        }
+        const videoTopic = {
+          name: "/camera",
+          schemaName: "foxglove.CompressedVideo",
+          messageCount: 1,
+          messageFrequency: 30,
+        };
+        renderer.topics = [videoTopic];
+        renderer.topicsByName = new Map([[videoTopic.name, videoTopic]]);
+        renderer.emit("topicsChanged", renderer);
+        expect(imageMode.currentImageRenderable() == undefined).toBe(staged);
+        renderer.currentTime = 1_000_000_000n;
+        imageMode.removeAllRenderables({ reason: "seek" });
+        imageMode.handleSeek();
+        await flushAsyncWork();
+        commitActive = false;
+        pendingRender?.();
+        expect(frame.close).toHaveBeenCalledTimes(staged ? 0 : 1);
+        expect(imageMode.currentImageRenderable()?.getDecodedImage()).toBe(
+          staged ? frame : undefined,
+        );
+
+        epoch++;
+        renderer.currentTime = 0n;
+        imageMode.removeAllRenderables({ reason: "seek" });
+        imageMode.handleSeek();
+        expect(imageMode.captureSegmentationImageMetadata()).toBeUndefined();
+        imageMode.dispose();
+        expect(frame.close).toHaveBeenCalledTimes(1);
+        expect(onFrameClosed).toHaveBeenCalledTimes(1);
+      } finally {
+        globalThis.VideoFrame = originalVideoFrame;
+      }
+    },
+  );
 });

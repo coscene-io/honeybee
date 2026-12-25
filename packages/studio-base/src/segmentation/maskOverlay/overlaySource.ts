@@ -17,6 +17,7 @@ import {
   type SegmentationMaskOverlaySource,
   type SegmentationMaskStyle,
 } from "../imageSource";
+import type { LiveSegmentationService } from "../liveService";
 import { clearMaskGeometryCaches, maskOf } from "../maskGeometry";
 import { OVERLAY_COLORS, instanceStyles } from "../overlayColors";
 import type { SegmentationRuntime, SegmentationSession } from "../runtime";
@@ -367,6 +368,12 @@ export function createMaskOverlaySource({
 
   return {
     stats,
+    expects(topic) {
+      const current = sessionStore.getState();
+      const runtime = current.open ? current.runtime : current.previewRuntime;
+      const service = runtime?.service as Partial<LiveSegmentationService> | undefined;
+      return service?.expectsMasks?.(topic) === true;
+    },
     frame(topic, logTimeNs, controls = DEFAULT_CONTROLS) {
       const store = state();
       const doc = store?.document;
@@ -445,7 +452,7 @@ export function installMaskOverlaySource({
       }
       unsubscribeRuntime?.();
       watched = runtime;
-      unsubscribeRuntime = runtime?.store.subscribe((next, previous) => {
+      const unsubscribeStore = runtime?.store.subscribe((next, previous) => {
         if (
           next.document !== previous.document ||
           next.viewMode !== previous.viewMode ||
@@ -455,6 +462,18 @@ export function installMaskOverlaySource({
           invalidate();
         }
       });
+      // `expects` follows the service, which can learn a camera has masks before any of its
+      // frames are loaded.
+      const unsubscribeTimeline = (
+        runtime?.service as Partial<LiveSegmentationService> | undefined
+      )?.subscribeTimeline?.(invalidate);
+      unsubscribeRuntime =
+        runtime == undefined
+          ? undefined
+          : () => {
+              unsubscribeStore?.();
+              unsubscribeTimeline?.();
+            };
     }
     invalidate();
   };

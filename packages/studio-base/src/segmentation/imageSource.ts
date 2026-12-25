@@ -8,9 +8,9 @@
 import type { StoreApi } from "zustand/vanilla";
 
 import { toNanoSec, type Time } from "@foxglove/rostime";
-import type { MessageEvent } from "@foxglove/studio";
+import type { MessageEvent, Subscription } from "@foxglove/studio";
 import type { ImageRenderable } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
-import type { PlayerURLState } from "@foxglove/studio-base/players/types";
+import type { PlayerURLState, SubscribePayload } from "@foxglove/studio-base/players/types";
 
 import type { SharedMaskPlanes } from "./maskOverlay/sharedMaskPlanes";
 import type { NativeImageView, cachedNativeImageView } from "./nativeImageTransform";
@@ -64,6 +64,16 @@ export type SegmentationRendererSources = {
   viewControls: SegmentationViewControls;
   /** Where the renderer draws, in client coordinates. */
   bounds: () => DOMRectReadOnly;
+  /**
+   * A copy of the canvas as it is on screen now (covering `bounds`), or undefined. Laid over the
+   * renderer that replaces this one until that one has drawn its first picture.
+   */
+  snapshot?: () => HTMLCanvasElement | undefined;
+  /**
+   * The player subscriptions this renderer holds now. The renderer that replaces it holds the
+   * same ones in its place until it subscribes, so the player's topics do not change.
+   */
+  subscriptions?: () => SubscribePayload[];
   /** Frames the panel's decoder cache still holds. */
   cachedFrames: () => MessageEvent[];
 };
@@ -128,6 +138,11 @@ export type SegmentationMaskStyle = Readonly<{
 }>;
 
 export type SegmentationMaskOverlaySource = {
+  /**
+   * Whether masks are expected on this topic before any is loaded (a listing returned masks
+   * there), so a renderer that draws them can get ready while they load.
+   */
+  expects?: (topic: string) => boolean;
   /** Masks of exactly this topic + MCAP log time (decimal ns); undefined when there are none. */
   frame: (
     topic: string,
@@ -212,6 +227,10 @@ export type SegmentationMaskLayerOptions = {
  * 3D and Image panels.
  */
 export type SegmentationPanelBridge = {
+  /** Only a staged renderer reports whether it has drawn its first picture. */
+  ready?: () => boolean;
+  /** A replacing renderer reports the topics it has actually subscribed to, even before it draws. */
+  onSubscriptions?: (subscriptions: readonly Subscription[]) => void;
   /** Masks to draw, from the host. */
   maskOverlay: SegmentationMaskOverlay;
   /** Local canvas settings mirrored to this panel's GPU layer. */
