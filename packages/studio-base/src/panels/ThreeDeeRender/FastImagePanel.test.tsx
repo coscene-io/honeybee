@@ -221,6 +221,7 @@ class FakeViewport implements IFastImageViewport {
   public readonly zoomAt = jest.fn();
   public readonly panBy = jest.fn();
   public readonly dispose = jest.fn();
+  public readonly setMaskSource = jest.fn();
   public readonly exportPngBlob = jest.fn(async () => new Blob(["png"], { type: "image/png" }));
   public readonly encodeDataUrlSync = jest.fn(() => "data:image/png;base64,TEST");
 

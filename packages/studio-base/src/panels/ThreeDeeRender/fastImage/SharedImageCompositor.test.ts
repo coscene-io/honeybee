@@ -14,6 +14,7 @@ import {
   getSharedImageCompositor,
   type CompositeRenderRequest,
 } from "./SharedImageCompositor";
+import type { CompositeMaskDraw } from "./compositeMask";
 
 type MockEventListener = (event: { preventDefault?: () => void }) => void;
 
@@ -64,10 +65,26 @@ type MockGl2Context = {
   useProgram: jest.Mock;
   uniform1i: jest.Mock;
   uniform1f: jest.Mock;
+  uniform1ui: jest.Mock;
   uniform2f: jest.Mock;
+  uniform3fv: jest.Mock;
   uniform4f: jest.Mock;
   drawArrays: jest.Mock;
   isContextLost: jest.Mock;
+  getParameter: jest.Mock;
+  getShaderInfoLog: jest.Mock;
+  getProgramInfoLog: jest.Mock;
+  R8UI: number;
+  R16UI: number;
+  R32UI: number;
+  RED_INTEGER: number;
+  UNSIGNED_SHORT: number;
+  UNSIGNED_INT: number;
+  NEAREST: number;
+  TEXTURE1: number;
+  TEXTURE2: number;
+  UNPACK_ALIGNMENT: number;
+  MAX_TEXTURE_SIZE: number;
 };
 
 function createMockGl2(): MockGl2Context {
@@ -119,10 +136,26 @@ function createMockGl2(): MockGl2Context {
     useProgram: jest.fn(),
     uniform1i: jest.fn(),
     uniform1f: jest.fn(),
+    uniform1ui: jest.fn(),
     uniform2f: jest.fn(),
+    uniform3fv: jest.fn(),
     uniform4f: jest.fn(),
     drawArrays: jest.fn(),
     isContextLost: jest.fn(() => false),
+    getShaderInfoLog: jest.fn(() => ""),
+    getProgramInfoLog: jest.fn(() => ""),
+    getParameter: jest.fn((pname: number) => (pname === 0x0d33 ? 4096 : 0)),
+    R8UI: 0x8229,
+    R16UI: 0x8234,
+    R32UI: 0x8236,
+    RED_INTEGER: 0x8d94,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    NEAREST: 0x2600,
+    TEXTURE1: 0x84c1,
+    TEXTURE2: 0x84c2,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    MAX_TEXTURE_SIZE: 0x0d33,
   };
 }
 
@@ -331,6 +364,148 @@ describe("SharedImageCompositor", () => {
     expect(gl.texImage2D).toHaveBeenCalledTimes(2);
     expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
 
+    compositor.dispose();
+  });
+
+  function integerImages(gl: MockGl2Context, which: "plane" | "dummy"): unknown[][] {
+    return gl.texImage2D.mock.calls.filter(
+      (call) => call[6] === gl.RED_INTEGER && (call[3] === 1) === (which === "dummy"),
+    );
+  }
+
+  function integerSubs(gl: MockGl2Context): unknown[][] {
+    return gl.texSubImage2D.mock.calls.filter((call) => call[6] === gl.RED_INTEGER);
+  }
+
+  function makeMask(
+    owner: object,
+    geometryId: number,
+    overrides: Partial<CompositeMaskDraw> = {},
+  ): CompositeMaskDraw {
+    const width = overrides.width ?? 8;
+    const height = overrides.height ?? 4;
+    const pixels = width * height;
+    return {
+      owner,
+      geometryId,
+      width,
+      height,
+      format: "R8UI",
+      planes: [new Uint8Array(pixels)],
+      colors: new Float32Array(64 * 3),
+      visLo: 1,
+      visHi: 0,
+      selLo: 0,
+      selHi: 0,
+      opacity: 0.35,
+      ...overrides,
+    };
+  }
+
+  it("draws an image without allocating integer textures when no mask is attached", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    const compositor = new SharedImageCompositor();
+    expect(compositor.renderToCanvas2D(makeRequest(), createTargetCtx().ctx)).toBe(true);
+    expect(gl.createTexture).toHaveBeenCalledTimes(1);
+    expect(integerImages(gl, "plane")).toHaveLength(0);
+    expect(integerImages(gl, "dummy")).toHaveLength(0);
+    compositor.dispose();
+  });
+
+  it("reuses a mask texture for the same geometry and sub-updates a new one of the same size", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    const compositor = new SharedImageCompositor();
+    const target = createTargetCtx();
+    const owner = {};
+    const first = makeMask(owner, 1);
+
+    expect(compositor.renderToCanvas2D(makeRequest({ mask: first }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(1);
+    // Transposed: texture width is the image height.
+    expect(integerImages(gl, "plane")[0]!.slice(3, 5)).toEqual([4, 8]);
+    expect(integerImages(gl, "dummy")).toHaveLength(1);
+    expect(gl.uniform2f).toHaveBeenCalledWith({ name: "uMaskSize" }, 8, 4);
+    expect(gl.uniform1i).toHaveBeenCalledWith({ name: "uTwoPlanes" }, 0);
+
+    expect(compositor.renderToCanvas2D(makeRequest({ mask: first }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(1);
+    expect(integerSubs(gl)).toHaveLength(0);
+
+    const next = makeMask(owner, 2, { planes: [new Uint8Array(32)] });
+    expect(compositor.renderToCanvas2D(makeRequest({ mask: next }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(1);
+    expect(integerSubs(gl)).toHaveLength(1);
+    expect(integerSubs(gl)[0]!.slice(4, 7)).toEqual([4, 8, gl.RED_INTEGER]);
+    expect(compositor.copyUploadStats().maskUploads).toBe(2);
+    compositor.dispose();
+  });
+
+  it("uploads two R32 planes and does not share one texture across owners", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    const compositor = new SharedImageCompositor();
+    const target = createTargetCtx();
+    const pixels = 8 * 4;
+    const planes = [new Uint32Array(pixels), new Uint32Array(pixels)];
+    const mask = makeMask({}, 3, { format: "R32UI", planes });
+    expect(compositor.renderToCanvas2D(makeRequest({ mask }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(2);
+    expect(integerImages(gl, "dummy")).toHaveLength(0);
+    expect(gl.uniform1i).toHaveBeenCalledWith({ name: "uTwoPlanes" }, 1);
+
+    const other = makeMask({ other: true }, 3, { format: "R32UI", planes });
+    expect(compositor.renderToCanvas2D(makeRequest({ mask: other }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(4);
+    compositor.dispose();
+  });
+
+  it("deletes mask textures on release and dispose, and re-uploads after a context restore", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    const compositor = new SharedImageCompositor();
+    const target = createTargetCtx();
+    const owner = {};
+    const mask = makeMask(owner, 4);
+    expect(compositor.renderToCanvas2D(makeRequest({ mask }), target.ctx)).toBe(true);
+    expect(compositor.copyUploadStats().maskTextureCount).toBe(2);
+
+    const deleted = gl.deleteTexture.mock.calls.length;
+    compositor.releaseMaskOwner(owner);
+    expect(gl.deleteTexture.mock.calls.length).toBe(deleted + 1);
+    expect(compositor.copyUploadStats().maskResidentBytes).toBe(0);
+
+    expect(compositor.renderToCanvas2D(makeRequest({ mask }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(2);
+
+    const offscreen = MockOffscreenCanvas.instances[0]!;
+    gl.isContextLost.mockReturnValue(true);
+    offscreen.dispatch("webglcontextlost", { preventDefault: jest.fn() });
+    expect(compositor.renderToCanvas2D(makeRequest({ mask }), target.ctx)).toBe(false);
+    gl.isContextLost.mockReturnValue(false);
+    offscreen.dispatch("webglcontextrestored");
+    const beforeRestore = integerImages(gl, "plane").length;
+    expect(compositor.renderToCanvas2D(makeRequest({ mask }), target.ctx)).toBe(true);
+    expect(integerImages(gl, "plane").length).toBe(beforeRestore + 1);
+
+    const beforeDispose = gl.deleteTexture.mock.calls.length;
+    compositor.dispose();
+    expect(gl.deleteTexture.mock.calls.length).toBeGreaterThan(beforeDispose);
+  });
+
+  it("still draws the image when the mask exceeds MAX_TEXTURE_SIZE", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    gl.getParameter.mockImplementation((pname: number) => (pname === gl.MAX_TEXTURE_SIZE ? 16 : 0));
+    const compositor = new SharedImageCompositor();
+    const mask = makeMask({}, 5, {
+      width: 32,
+      height: 8,
+      planes: [new Uint8Array(32 * 8)],
+    });
+    expect(compositor.renderToCanvas2D(makeRequest({ mask }), createTargetCtx().ctx)).toBe(true);
+    expect(integerImages(gl, "plane")).toHaveLength(0);
+    expect(compositor.copyUploadStats().maskUploads).toBe(0);
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining("exceeds MAX_TEXTURE_SIZE 16"),
+    );
+    (console.warn as jest.Mock).mockClear();
     compositor.dispose();
   });
 });

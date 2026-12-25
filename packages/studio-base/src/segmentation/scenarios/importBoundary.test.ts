@@ -19,7 +19,11 @@ const FEATURE = path.join(SRC, "segmentation");
  */
 const ALLOWED_VALUE_IMPORTS: Record<string, readonly string[]> = {
   "Workspace.tsx": ["components/SegmentationWorkspaceExtension"],
-  "panels/ThreeDeeRender/index.tsx": ["featureFlag", "segmentationHostContext"],
+  "panels/ThreeDeeRender/index.tsx": [
+    "fastImageMaskSetting",
+    "featureFlag",
+    "segmentationHostContext",
+  ],
 };
 
 function sourceFiles(dir: string): string[] {

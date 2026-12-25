@@ -12,6 +12,10 @@ import { createContext, useContext } from "react";
 import { AppSetting } from "@foxglove/studio-base/AppSetting";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import { CoreDataContext } from "@foxglove/studio-base/context/CoreDataContext";
+import {
+  resetFastImageMaskOverlayForTests,
+  setFastImageMaskOverlayEnabled,
+} from "@foxglove/studio-base/segmentation/fastImageMaskSetting";
 import { SEGMENTATION_FEATURE_FLAG } from "@foxglove/studio-base/segmentation/featureFlag";
 import type {
   SegmentationPanelBridge,
@@ -181,6 +185,7 @@ describe("Image panel rollout gate", () => {
     mockPlayerId = "player";
     mockEpoch = 1;
     mockLastSeekTime = undefined;
+    resetFastImageMaskOverlayForTests();
   });
 
   it("restores the previous Image renderer when synchronized playback is disabled", () => {
@@ -1066,6 +1071,86 @@ describe("Image panel rollout gate", () => {
 
     act(() => {
       fastProps.onRequestThreeDeeEscalation?.();
+    });
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("image-renderer")).toBeNull();
+  });
+
+  it("keeps FastImage and registers no retained participant when the mask overlay flag is on", async () => {
+    appConfig.get.mockImplementation((key) =>
+      key === AppSetting.FASTIMAGE_MASK_OVERLAY ? true : undefined,
+    );
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const registerParticipant = jest.fn();
+    const coordinator = {
+      getManagedVideoTopics: () => new Set(["/camera"]),
+      getEpoch: () => mockEpoch,
+      getPlaybackStartedAtMs: () => undefined,
+      registerParticipant,
+      unregisterParticipant: jest.fn(),
+    } as unknown as SyncPresentationCoordinator;
+    const { host } = renderOnSource(undefined, "available", undefined, coordinator);
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(screen.getByTestId("image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+    expect(screen.queryByTestId("staged-image-picture")).toBeNull();
+    expect(registerParticipant).not.toHaveBeenCalled();
+    expect(mockSetSubscriptions).not.toHaveBeenCalled();
+    const props = mockFastImagePanelProps.mock.calls.at(-1)![0] as {
+      drawSegmentationMasks?: boolean;
+    };
+    expect(props.drawSegmentationMasks).toBe(true);
+  });
+
+  it("returns to FastImage without a handoff when the mask overlay flag is turned on", async () => {
+    window.cosConfig = {
+      FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
+    } as typeof window.cosConfig;
+    const { host } = renderOnSource();
+    expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
+    act(() => {
+      host!.maskOverlay.set({
+        expects: (topic) => topic === "/camera",
+        frame: () => undefined,
+        upcoming: () => [],
+      });
+    });
+    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
+    mockSetSubscriptions.mockClear();
+
+    act(() => {
+      setFastImageMaskOverlayEnabled("on");
+    });
+    expect(screen.getByTestId("image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+    // The stand-in only drops the subscriptions it was holding. Nothing new is subscribed.
+    expect(mockSetSubscriptions).toHaveBeenCalledTimes(1);
+    expect(mockSetSubscriptions).toHaveBeenLastCalledWith(
+      expect.stringContaining("renderer-handoff"),
+      [],
+    );
+    const props = mockFastImagePanelProps.mock.calls.at(-1)![0] as {
+      drawSegmentationMasks?: boolean;
+    };
+    expect(props.drawSegmentationMasks).toBe(true);
+  });
+
+  it("still uses the 3D renderer for other Tier-3 reasons when the mask overlay flag is on", () => {
+    appConfig.get.mockImplementation((key) =>
+      key === AppSetting.FASTIMAGE_MASK_OVERLAY ? true : undefined,
+    );
+    renderOnSource(undefined, "available", {
+      imageMode: { imageTopic: "/camera", calibrationTopic: "/camera/info" },
+      topics: { "/lidar": { visible: true } },
     });
     expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
     expect(screen.queryByTestId("image-renderer")).toBeNull();

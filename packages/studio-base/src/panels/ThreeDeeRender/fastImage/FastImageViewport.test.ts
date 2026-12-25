@@ -6,10 +6,19 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { toNanoSec } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
+import type {
+  SegmentationMaskGeometry,
+  SegmentationMaskOverlay,
+  SegmentationMaskStyle,
+} from "@foxglove/studio-base/segmentation/imageSource";
+import type { MaskPlanes } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlanes";
+import type { SharedMaskPlanes } from "@foxglove/studio-base/segmentation/maskOverlay/sharedMaskPlanes";
 
+import type { FastImageMaskSource } from "./FastImageMaskSampler";
 import { FastImageViewport } from "./FastImageViewport";
-import { disposeSharedImageCompositor } from "./SharedImageCompositor";
+import { SharedImageCompositor, disposeSharedImageCompositor } from "./SharedImageCompositor";
 import type { FastImageFrameMeta, FastImageViewSettings, ParticipantViewportState } from "./types";
 import type { AnyImage } from "../renderables/Images/ImageTypes";
 
@@ -732,5 +741,169 @@ describe("FastImageViewport", () => {
     expect(ctx.fillRect).toHaveBeenCalledTimes(1);
 
     viewport.dispose();
+  });
+
+  function maskPlanes(): MaskPlanes {
+    return {
+      width: 8,
+      height: 4,
+      slots: 1,
+      format: "R8UI",
+      planes: [new Uint8Array(32)],
+      areas: [1],
+      buildMs: 0,
+    };
+  }
+
+  function maskSource(args: {
+    expects: boolean;
+    frameAt?: string;
+    planes?: MaskPlanes;
+  }): FastImageMaskSource {
+    const geometry: SegmentationMaskGeometry = {
+      id: 7,
+      topic: "/cam/front",
+      logTimeNs: args.frameAt ?? "0",
+      width: 8,
+      height: 4,
+      instanceIds: ["a"],
+      counts: ["unused"],
+    };
+    const style: SegmentationMaskStyle = {
+      colors: [[1, 0, 0]],
+      visible: [true],
+      selected: [false],
+      opacity: 0.35,
+    };
+    const overlay: SegmentationMaskOverlay = {
+      get: () => ({
+        expects: () => args.expects,
+        frame: (_topic, logTimeNs) =>
+          args.frameAt != undefined && logTimeNs === args.frameAt ? { geometry, style } : undefined,
+        upcoming: () => [],
+      }),
+      set: () => {},
+      invalidate: () => {},
+      subscribe: () => () => {},
+    };
+    const cache = {
+      addConsumer: () => () => {},
+      updateConsumer: () => {},
+      onReady: () => () => {},
+      get: () => args.planes,
+      error: () => undefined,
+      request: () => {},
+      framesAhead: () => 0,
+    };
+    return {
+      topic: () => "/cam/front",
+      overlay,
+      planes: { get: () => cache } as unknown as SharedMaskPlanes,
+      maxTextureSize: () => Number.POSITIVE_INFINITY,
+    };
+  }
+
+  function mountedViewport(): { viewport: FastImageViewport; ctx: Mock2DContext } {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+    return { viewport, ctx: contextsByCanvas.get(viewport.getCanvasElement()!)! };
+  }
+
+  it("forces WebGL2 and draws the mask for the exact receive time without closing a borrowed frame", () => {
+    const renderSpy = jest
+      .spyOn(SharedImageCompositor.prototype, "renderToCanvas2D")
+      .mockReturnValue(true);
+    try {
+      const { viewport } = mountedViewport();
+      const meta = makeMeta();
+      viewport.setMaskSource(
+        maskSource({
+          expects: true,
+          frameAt: toNanoSec(meta.receiveTime).toString(),
+          planes: maskPlanes(),
+        }),
+      );
+      const borrowed = new MockVideoFrame(1920, 1080);
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          frame: borrowed as unknown as VideoFrame,
+          borrowed: true,
+          width: 1920,
+          height: 1080,
+        },
+        meta,
+      );
+      expect(renderSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          forceWebGl2: true,
+          mask: expect.objectContaining({ geometryId: 7 }),
+        }),
+        expect.anything(),
+      );
+      expect(borrowed.close).not.toHaveBeenCalled();
+      viewport.dispose();
+    } finally {
+      renderSpy.mockRestore();
+    }
+  });
+
+  it("stays on WebGL2 but draws no mask when that receive time has none", () => {
+    const renderSpy = jest
+      .spyOn(SharedImageCompositor.prototype, "renderToCanvas2D")
+      .mockReturnValue(true);
+    try {
+      const { viewport } = mountedViewport();
+      viewport.setMaskSource(maskSource({ expects: true, planes: maskPlanes() }));
+      const borrowed = new MockVideoFrame(1920, 1080);
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          frame: borrowed as unknown as VideoFrame,
+          borrowed: true,
+          width: 1920,
+          height: 1080,
+        },
+        makeMeta(),
+      );
+      expect(renderSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ forceWebGl2: true, mask: undefined }),
+        expect.anything(),
+      );
+      expect(borrowed.close).not.toHaveBeenCalled();
+      viewport.dispose();
+    } finally {
+      renderSpy.mockRestore();
+    }
+  });
+
+  it("stays on Tier-1 Canvas2D when the camera has no masks", () => {
+    const renderSpy = jest
+      .spyOn(SharedImageCompositor.prototype, "renderToCanvas2D")
+      .mockReturnValue(true);
+    try {
+      const { viewport, ctx } = mountedViewport();
+      viewport.setMaskSource(maskSource({ expects: false }));
+      const borrowed = new MockVideoFrame(1920, 1080);
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          frame: borrowed as unknown as VideoFrame,
+          borrowed: true,
+          width: 1920,
+          height: 1080,
+        },
+        makeMeta(),
+      );
+      expect(renderSpy).not.toHaveBeenCalled();
+      expect(ctx.drawImage).toHaveBeenCalledWith(borrowed, 0, 0);
+      expect(borrowed.close).not.toHaveBeenCalled();
+      viewport.dispose();
+    } finally {
+      renderSpy.mockRestore();
+    }
   });
 });

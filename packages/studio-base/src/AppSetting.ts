@@ -28,6 +28,8 @@ export enum AppSetting {
 
   // Segmentation: the creation tool a new drawing starts with ("polygon" | "quick").
   SEGMENTATION_CREATION_TOOL = "segmentation.creationTool",
+  // Draw masks in FastImage's shared compositor instead of switching to the 3D renderer. Default off.
+  FASTIMAGE_MASK_OVERLAY = "segmentation.fastImageMaskOverlay",
   SEGMENTATION_DRAWING_HELP = "segmentation.drawingHelp",
   // The brush/eraser radius the user last chose, in screen (CSS) pixels; each canvas converts it
   // to source pixels at its zoom when it first shows the brush.
