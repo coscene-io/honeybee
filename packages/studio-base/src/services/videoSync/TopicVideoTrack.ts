@@ -282,6 +282,17 @@ export class TopicVideoTrack {
   // Worker GOP tracking & fallback for zero-copy replayGop()
   private readonly workerCachedGopStarts = new Set<bigint>();
   private readonly anchorReceiveTimes = new Set<bigint>();
+  /**
+   * Verified exact seek-coverage intervals proven by completed `recoverSeek` / `onSeekBackfill`:
+   * maps a proven frame's `receiveTimeNs` -> greatest `coveredTargetNs >= receiveTimeNs` for which
+   * zero video messages exist in `(receiveTimeNs, coveredTargetNs]`. Lets `canInstantSeek()` hit
+   * `DecodedFrameCache` in O(1) when `targetTimeNs` sits mid-slot past `VideoGopCache`'s last frame
+   * (e.g. `106.016s` for frame at `106.000s`).
+   */
+  private readonly verifiedSeekCoverage = new Map<
+    bigint,
+    { coveredTargetNs: bigint; event: MessageEvent<CompressedVideo> }
+  >();
   private pendingReplayFallback:
     | {
         epoch: number;
@@ -326,6 +337,7 @@ export class TopicVideoTrack {
         coordinatorEpoch: number;
         targetNs: bigint;
         gopFrames: MessageEvent[];
+        verifiedBackfillRecvNs?: bigint;
       }
     | undefined;
 
@@ -1031,6 +1043,40 @@ export class TopicVideoTrack {
   }
 
   /**
+   * Resolve the expected target frame for an O(1) instant seek at `targetTimeNs`:
+   * 1. First checks continuous `VideoGopCache` coverage (`framesForReceiveTime(targetTimeNs)`).
+   * 2. If `targetTimeNs` sits mid-slot past a cached GOP's tail frame (e.g. `106.016s` for a frame
+   *    at `106.000s`), checks `verifiedSeekCoverage` where a prior completed exact backfill already
+   *    proved zero frames exist in `(recvNs, coveredTargetNs]` AND the compressed GOP ending at
+   *    `recvNs` is still resident in `VideoGopCache` (guaranteeing lossless resume warmup!).
+   */
+  private resolveInstantSeekExpected(
+    targetTimeNs: bigint,
+  ): MessageEvent<CompressedVideo> | undefined {
+    const cachedGop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
+    if (cachedGop != undefined) {
+      return this.selectExpectedFromCachedGop(cachedGop, targetTimeNs);
+    }
+    if (this.ptsReorderDetected || this.verifiedSeekCoverage.size === 0) {
+      return undefined;
+    }
+    let bestRecvNs: bigint | undefined;
+    let bestEvent: MessageEvent<CompressedVideo> | undefined;
+    for (const [recvNs, entry] of this.verifiedSeekCoverage.entries()) {
+      if (
+        recvNs <= targetTimeNs &&
+        targetTimeNs <= entry.coveredTargetNs &&
+        (bestRecvNs == undefined || recvNs > bestRecvNs) &&
+        this.cache.framesForReceiveTime(this.topic, fromNanoSec(recvNs)) != undefined
+      ) {
+        bestRecvNs = recvNs;
+        bestEvent = entry.event;
+      }
+    }
+    return bestEvent;
+  }
+
+  /**
    * Returns true iff this track can satisfy `targetTimeNs` immediately in O(1) with ZERO decode
    * calls and ZERO network reads, backed by verified continuous GOP coverage in `VideoGopCache`
    * plus a ready surface in `DecodedFrameCache`, `DecodedSlotRing`, or `pausedFrame`.
@@ -1039,11 +1085,7 @@ export class TopicVideoTrack {
     if (this.disposed || !this.visible) {
       return true;
     }
-    const cachedGop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
-    const expected =
-      cachedGop == undefined
-        ? undefined
-        : this.selectExpectedFromCachedGop(cachedGop, targetTimeNs);
+    const expected = this.resolveInstantSeekExpected(targetTimeNs);
     if (expected == undefined) {
       return false;
     }
@@ -1076,11 +1118,7 @@ export class TopicVideoTrack {
         release: () => {},
       };
     }
-    const cachedGop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
-    const expected =
-      cachedGop == undefined
-        ? undefined
-        : this.selectExpectedFromCachedGop(cachedGop, targetTimeNs);
+    const expected = this.resolveInstantSeekExpected(targetTimeNs);
     if (expected == undefined) {
       return undefined;
     }
@@ -1162,8 +1200,9 @@ export class TopicVideoTrack {
     const checkedOutFrame = prepared.frame!;
     const usedDecodedCache = prepared.usedDecodedCache;
 
-    // Advance active GOP range in VideoGopCache now that commit is guaranteed.
-    this.cache.seekAndReturnFramesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
+    // Advance active GOP range in VideoGopCache using `expectedRecvNs` (not mid-slot `targetTimeNs`)
+    // so the cached range activates cleanly even when `targetTimeNs > expectedRecvNs`!
+    this.cache.seekAndReturnFramesForReceiveTime(this.topic, fromNanoSec(expectedRecvNs));
 
     this.clearScrubSettleTimer();
     this.cancelActiveLookback();
@@ -1448,6 +1487,7 @@ export class TopicVideoTrack {
 
     // Add to VideoGopCache (with pre-parsed metadata, 0 redundant NAL scans!).
     for (const item of parsedList) {
+      this.invalidateVerifiedSeekCoverageOver(toNanoSec(item.normalized.receiveTime));
       this.cache.addFrame(item.normalized, {
         isKeyframe: item.info.isKeyframe,
         mayNeedRewrite: item.info.mayNeedRewrite,
@@ -1759,6 +1799,7 @@ export class TopicVideoTrack {
         this.cache.clearTopic(this.topic);
         this.decodedFrameCache?.clearTopic(this.topic);
         this.workerCachedGopStarts.clear();
+        this.verifiedSeekCoverage.clear();
       }
     } else {
       this.rapidScrubActive = false;
@@ -1927,6 +1968,7 @@ export class TopicVideoTrack {
       this.cache.clearTopic(this.topic);
       this.decodedFrameCache?.clearTopic(this.topic);
       this.workerCachedGopStarts.clear();
+      this.verifiedSeekCoverage.clear();
       this.knownFrames.clear();
       this.knownBySeq.clear();
       this.pendingQueue.clear();
@@ -2528,6 +2570,7 @@ export class TopicVideoTrack {
     this.cache.clearTopic(this.topic);
     this.decodedFrameCache?.clearTopic(this.topic);
     this.workerCachedGopStarts.clear();
+    this.verifiedSeekCoverage.clear();
     this.pendingReplayFallback = undefined;
     this.diagnostics?.release(this.topic, this);
     if (this.session != undefined) {
@@ -2833,6 +2876,7 @@ export class TopicVideoTrack {
       }
       const receiveTimeNs = toNanoSec(frame.receiveTime);
       const publishTimeNs = toNanoSec(frame.message.timestamp);
+      this.invalidateVerifiedSeekCoverageOver(receiveTimeNs);
 
       const prevKnown = this.knownFrames.peekLast();
       if (prevKnown != undefined && sameVideoFrameMessage(prevKnown.event, frame)) {
@@ -2995,12 +3039,14 @@ export class TopicVideoTrack {
       }
     }
 
-    // On B-frame streams, allow a DPB reorder lookahead allowance past maxPlannedTargetNs
-    // (scaled to stream cadence up to B_FRAME_MAX_REORDER_DIP_NS) so WebCodecs naturally receives
-    // the 2-4 trailing chunks that flush reordered P-frames out of the internal HW DPB!
+    // On PTS-reordered B-frame streams (ptsReorderDetected === true), allow a DPB reorder lookahead
+    // allowance past maxPlannedTargetNs so WebCodecs naturally receives the 2-4 trailing chunks
+    // that flush reordered P-frames out of the internal HW DPB! NEVER extend past maxPlannedTargetNs
+    // when ptsReorderDetected === false (monotonic PTS disposable-B streams would otherwise drop
+    // future frames past maxPlannedTargetNs into nonRetainedSubmitted and trigger mid-stream resets!).
     const bframeDpbAllowanceNs = this.getBFrameReorderAllowanceNs();
     const effectiveMaxSubmitNs =
-      maxPlannedTargetNs != undefined && this.streamHasBFrames
+      maxPlannedTargetNs != undefined && this.ptsReorderDetected
         ? maxPlannedTargetNs + bframeDpbAllowanceNs
         : maxPlannedTargetNs;
 
@@ -3016,68 +3062,58 @@ export class TopicVideoTrack {
       }
 
       // Playback L2 DecodedFrameCache shortcut (S4 repeated re-watch loops):
-      // Only break an intact live DPB when either `decoderDpbSkipped` is already true OR the
-      // remaining planned targets in the same GOP are ALSO cached (avoids breaking a warm DPB for
-      // 1 isolated hit only to pay a full GOP replay on the very next frame!).
+      // - A single Disposable frame at head (`cacheWinnerIdx === 0`) never alters the HW decoder DPB,
+      //   so it can be served directly from L2 without setting `decoderDpbSkipped = true`!
+      // - Otherwise, only break an intact live DPB when either `decoderDpbSkipped` is ALREADY true
+      //   OR the GOP ahead is densely cached (`canSkipDpbForCachedTargets` verifies subsequent frames
+      //   in the same GOP are also in L2 — never breaking a warm HW DPB for an isolated 2Hz sample!).
       if (
         this.decodedFrameCache != undefined &&
         !this.ptsReorderDetected &&
-        targets.length > 0 &&
         this.ring.getSize() + inflightRetained < maxSlots
       ) {
-        const cacheWinnerIdx = this.findNextCachedTargetIndexInPending(targets, maxPlannedTargetNs);
-        if (
-          cacheWinnerIdx >= 0 &&
-          (this.decoderDpbSkipped ||
-            this.canSkipDpbForCachedTargets(cacheWinnerIdx, targets, maxPlannedTargetNs))
-        ) {
+        const cacheWinnerIdx =
+          targets.length > 0
+            ? this.findNextCachedTargetIndexInPending(targets, maxPlannedTargetNs)
+            : this.decoderDpbSkipped &&
+                this.decodedFrameCache.has(this.topic, current.receiveTimeNs)
+              ? 0
+              : -1;
+        if (cacheWinnerIdx >= 0) {
           const winner = this.pendingQueue.at(cacheWinnerIdx)!;
-          const hit = this.decodedFrameCache.checkout(this.topic, winner.receiveTimeNs);
-          if (hit != undefined) {
-            this.diagnostics?.recordDecodedFrameCacheHit(1);
-            for (let k = 0; k < cacheWinnerIdx; k++) {
-              const skipped = this.pendingQueue.shift()!;
-              this.nonRetainedSubmitted.add(skipped.frameSeq);
+          const isSingleDisposableHead =
+            cacheWinnerIdx === 0 && (winner.nalFlags & NalFlags.Disposable) !== 0;
+          if (
+            isSingleDisposableHead ||
+            this.decoderDpbSkipped ||
+            this.canSkipDpbForCachedTargets(cacheWinnerIdx, targets, maxPlannedTargetNs)
+          ) {
+            const hit = this.decodedFrameCache.checkout(this.topic, winner.receiveTimeNs);
+            if (hit != undefined) {
+              this.diagnostics?.recordDecodedFrameCacheHit(1);
+              for (let k = 0; k < cacheWinnerIdx; k++) {
+                const skipped = this.pendingQueue.shift()!;
+                this.nonRetainedSubmitted.add(skipped.frameSeq);
+              }
+              this.pendingQueue.shift();
+              if (!isSingleDisposableHead) {
+                this.warmChainIntact = false;
+                this.decoderDpbSkipped = true;
+              }
+              const nowMs = this.now();
+              this.ring.insert({
+                epoch: this.trackEpoch,
+                frameSeq: winner.frameSeq,
+                receiveTimeNs: winner.receiveTimeNs,
+                originalTimestampNs: winner.publishTimeNs,
+                frame: hit.frame,
+                event: winner.event,
+                submittedAtMs: nowMs,
+                decodedAtMs: nowMs,
+              });
+              continue;
             }
-            this.pendingQueue.shift();
-            this.warmChainIntact = false;
-            this.decoderDpbSkipped = true;
-            const nowMs = this.now();
-            this.ring.insert({
-              epoch: this.trackEpoch,
-              frameSeq: winner.frameSeq,
-              receiveTimeNs: winner.receiveTimeNs,
-              originalTimestampNs: winner.publishTimeNs,
-              frame: hit.frame,
-              event: winner.event,
-              submittedAtMs: nowMs,
-              decodedAtMs: nowMs,
-            });
-            continue;
           }
-        }
-      }
-
-      // If previous frames were served from DecodedFrameCache / tryInstantSeek (skipping the live
-      // decoder's DPB) and we now encounter a non-cached delta frame, wait for any prior inflight
-      // frames to finish, reset ONLY the decoder (preserving ready/cached entries in `this.ring`!),
-      // prepend the strictly preceding GOP prefix (`< current.receiveTimeNs`) as non-retained
-      // warmup chunks (sentinel frameSeq = -1), and then fall through so `current` is submitted ONCE!
-      if (this.decoderDpbSkipped && !current.isKeyframe) {
-        if (submittedRecords.length > 0 || this.inflight.size > 0) {
-          break;
-        }
-        this.resetDecoderPreserveRing();
-        const warmupPrefix = this.buildWarmupPrefixBefore(current.receiveTimeNs);
-        if (warmupPrefix == undefined || warmupPrefix.length === 0) {
-          this.needsKeyframe = true;
-          break;
-        }
-        this.needsKeyframe = false;
-        this.warmGopKeyframeNs = warmupPrefix[0]!.receiveTimeNs;
-        this.warmChainIntact = true;
-        for (const prefixRecord of warmupPrefix) {
-          submittedRecords.push({ record: prefixRecord, retainOutput: false });
         }
       }
 
@@ -3219,6 +3255,35 @@ export class TopicVideoTrack {
         this.ring.getSize() + inflightRetained >= maxSlots
       ) {
         break;
+      }
+
+      // Deferred DPB warmup after L2 cache hits / tryInstantSeek:
+      // Placed AFTER Tier 1b / L3 / Tier 1a / maxSlots so we NEVER reset or warm up a GOP prefix
+      // while the ring is already full (`>= maxSlots`) and upcoming targets in `pendingQueue` can
+      // still be served from L2 once a ring slot drains!
+      if (this.decoderDpbSkipped && !current.isKeyframe) {
+        if (
+          !isUrgentFirstTarget &&
+          this.decodedFrameCache != undefined &&
+          this.ring.getSize() + inflightRetained >= maxSlots
+        ) {
+          break;
+        }
+        if (submittedRecords.length > 0 || this.inflight.size > 0) {
+          break;
+        }
+        this.resetDecoderPreserveRing();
+        const warmupPrefix = this.buildWarmupPrefixBefore(current.receiveTimeNs);
+        if (warmupPrefix == undefined || warmupPrefix.length === 0) {
+          this.needsKeyframe = true;
+          break;
+        }
+        this.needsKeyframe = false;
+        this.warmGopKeyframeNs = warmupPrefix[0]!.receiveTimeNs;
+        this.warmChainIntact = true;
+        for (const prefixRecord of warmupPrefix) {
+          submittedRecords.push({ record: prefixRecord, retainOutput: false });
+        }
       }
 
       this.pendingQueue.shift();
@@ -4465,34 +4530,19 @@ export class TopicVideoTrack {
           this.lastSeekBaselineRecvNs - targetNs <= LOCAL_BACKWARD_STEP_MAX_GAP_NS &&
           framesToSubmit.length > 1;
 
-        // Two-Phase Coalesced Scrubbing: during rapid scrubbing (<80ms drags) over a multi-frame GOP,
-        // decode ONLY the IDR immediately (Phase 1: 1-3ms TTFF!), then refine forward after 16ms settle
-        // WITHOUT resetting the decoder (Phase 2)!
-        let submitSlice = framesToSubmit;
-        let isPhase1ScrubPreview = false;
-        if (
-          this.rapidScrubActive &&
-          !usedWarmForward &&
-          !isLocalBackwardStep &&
-          framesToSubmit.length > 2 &&
-          lookupFrameInfo(framesToSubmit[0]!)?.isKeyframe === true
-        ) {
-          submitSlice = [framesToSubmit[0]!];
-          isPhase1ScrubPreview = true;
-          this.scheduleScrubRefinement(generation, coordinatorEpoch, targetNs, framesToSubmit);
-        }
-
-        // Detect PTS reordering across submitSlice BEFORE directHit AND BEFORE building `submitted`
-        // (so cold paused seeks on bf=2 enable PTS reorder mode before disposable B-frames are
-        // pruned, never prematurely commit future-PTS P-frames, and keep `resolvedTargetEvent`!).
-        let resolvedTargetEvent = submitSlice[submitSlice.length - 1] as
+        // Detect PTS reordering & resolve exact target across `framesToSubmit` BEFORE Phase-1 rapid
+        // scrub preview AND BEFORE building `submitted`:
+        // 1. If the exact resolved target is ALREADY in `DecodedFrameCache`, serve it immediately in
+        //    <1ms with 0 decodes (never flashing a Phase-1 IDR preview or running a 60-frame refine!).
+        // 2. Cold paused seeks on bf=2 enable PTS reorder mode before disposable B-frames are pruned.
+        let resolvedTargetEvent = framesToSubmit[framesToSubmit.length - 1] as
           MessageEvent<CompressedVideo> | undefined;
         let sliceHasPtsReorder = this.ptsReorderDetected;
-        if (!isPhase1ScrubPreview && submitSlice.length > 0) {
+        if (framesToSubmit.length > 0) {
           let maxPub: bigint | undefined;
           let firstOffset: bigint | undefined;
-          for (let i = 0; i < submitSlice.length; i++) {
-            const ev = submitSlice[i] as MessageEvent<CompressedVideo>;
+          for (let i = 0; i < framesToSubmit.length; i++) {
+            const ev = framesToSubmit[i] as MessageEvent<CompressedVideo>;
             const cachedEvInfo = lookupFrameInfo(ev);
             const needsFastEvInfo =
               cachedEvInfo == undefined ||
@@ -4536,7 +4586,7 @@ export class TopicVideoTrack {
             this.enablePtsReorderMode();
             let bestEv: MessageEvent<CompressedVideo> | undefined;
             let bestPresNs: bigint | undefined;
-            for (const rawEv of submitSlice) {
+            for (const rawEv of framesToSubmit) {
               const ev = rawEv as MessageEvent<CompressedVideo>;
               const recvNs = toNanoSec(ev.receiveTime);
               if (recvNs > targetNs) {
@@ -4557,11 +4607,11 @@ export class TopicVideoTrack {
             }
           }
         }
-        if (
-          !isPhase1ScrubPreview &&
-          resolvedTargetEvent != undefined &&
-          this.decodedFrameCache != undefined
-        ) {
+
+        const verifiedBackfillRecvNs =
+          validBackfillTarget != undefined ? toNanoSec(validBackfillTarget.receiveTime) : undefined;
+
+        if (resolvedTargetEvent != undefined && this.decodedFrameCache != undefined) {
           const resolvedTargetRecvNs = toNanoSec(resolvedTargetEvent.receiveTime);
           const directHit = this.decodedFrameCache.checkout(this.topic, resolvedTargetRecvNs);
           if (directHit != undefined) {
@@ -4601,6 +4651,12 @@ export class TopicVideoTrack {
             this.knownFrames.push(record);
             this.knownBySeq.set(record.frameSeq, record);
             this.lastSeekBaselineRecvNs = targetRecvNs;
+            this.maxObservedPublishTimeNs = targetHasValidPub ? targetPubNs : undefined;
+            this.lastObservedInputReceiveNs = targetRecvNs;
+            this.lastObservedReceiveTimeNs = targetRecvNs;
+            if (!this.ptsReorderDetected && verifiedBackfillRecvNs === targetRecvNs) {
+              this.recordVerifiedSeekCoverage(targetRecvNs, targetNs, normalized);
+            }
             const hitNowMs = this.now();
             this.ring.insert({
               epoch: this.trackEpoch,
@@ -4623,6 +4679,29 @@ export class TopicVideoTrack {
             this.flushPostSeekPending();
             return;
           }
+        }
+
+        // Two-Phase Coalesced Scrubbing (ONLY on L2 cache miss!): during rapid scrubbing (<80ms drags)
+        // over a multi-frame GOP, decode ONLY the IDR immediately (Phase 1: 1-3ms TTFF, without
+        // polluting L2 anchor slots!), then refine forward after 16ms settle WITHOUT resetting decoder!
+        let submitSlice = framesToSubmit;
+        let isPhase1ScrubPreview = false;
+        if (
+          this.rapidScrubActive &&
+          !usedWarmForward &&
+          !isLocalBackwardStep &&
+          framesToSubmit.length > 2 &&
+          lookupFrameInfo(framesToSubmit[0]!)?.isKeyframe === true
+        ) {
+          submitSlice = [framesToSubmit[0]!];
+          isPhase1ScrubPreview = true;
+          this.scheduleScrubRefinement(
+            generation,
+            coordinatorEpoch,
+            targetNs,
+            framesToSubmit,
+            verifiedBackfillRecvNs,
+          );
         }
 
         const submitted: Array<{ record: TrackChunkRecord; retainOutput: boolean }> = [];
@@ -4751,7 +4830,16 @@ export class TopicVideoTrack {
           const anchorRecord = submitted[bestIdx]!.record;
           this.warmLastSubmittedReceiveNs = lastRecord.receiveTimeNs;
           this.lastSeekBaselineRecvNs = lastRecord.receiveTimeNs;
-          this.markAnchorReceiveTime(anchorRecord.receiveTimeNs);
+          if (!isPhase1ScrubPreview) {
+            this.markAnchorReceiveTime(anchorRecord.receiveTimeNs);
+            if (!this.ptsReorderDetected && verifiedBackfillRecvNs === anchorRecord.receiveTimeNs) {
+              this.recordVerifiedSeekCoverage(
+                anchorRecord.receiveTimeNs,
+                targetNs,
+                anchorRecord.event,
+              );
+            }
+          }
           this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
           this.sourceWatermarkNs =
             this.sourceWatermarkNs == undefined || targetNs > this.sourceWatermarkNs
@@ -4832,7 +4920,7 @@ export class TopicVideoTrack {
             this.submitRecords(submitted, this.trackEpoch, {
               cacheAllInGop,
               cacheCopyMinReceiveTimeNs,
-              cacheRetainedFrames: this.decodedFrameCache != undefined,
+              cacheRetainedFrames: !isPhase1ScrubPreview && this.decodedFrameCache != undefined,
               flushBFrames: shouldFlushBFrames,
             });
           }
@@ -4879,9 +4967,16 @@ export class TopicVideoTrack {
     coordinatorEpoch: number,
     targetNs: bigint,
     gopFrames: MessageEvent[],
+    verifiedBackfillRecvNs?: bigint,
   ): void {
     this.clearScrubSettleTimer();
-    this.scrubPendingRefinement = { generation, coordinatorEpoch, targetNs, gopFrames };
+    this.scrubPendingRefinement = {
+      generation,
+      coordinatorEpoch,
+      targetNs,
+      gopFrames,
+      verifiedBackfillRecvNs,
+    };
     this.scrubSettleTimer = setTimeout(() => {
       this.scrubSettleTimer = undefined;
       this.executePendingScrubRefinement();
@@ -4975,6 +5070,16 @@ export class TopicVideoTrack {
         this.warmLastSubmittedReceiveNs = lastRecord.receiveTimeNs;
         this.lastSeekBaselineRecvNs = lastRecord.receiveTimeNs;
         this.markAnchorReceiveTime(lastRecord.receiveTimeNs);
+        if (
+          !this.ptsReorderDetected &&
+          pending.verifiedBackfillRecvNs === lastRecord.receiveTimeNs
+        ) {
+          this.recordVerifiedSeekCoverage(
+            lastRecord.receiveTimeNs,
+            pending.targetNs,
+            lastRecord.event,
+          );
+        }
         this.updateObservedPublishBounds(submitted);
         this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
         this.submitRecords(submitted, this.trackEpoch, {
@@ -5335,11 +5440,17 @@ export class TopicVideoTrack {
             break;
           }
         }
-      } else if (
-        this.sourceExhausted ||
-        (this.sourceWatermarkNs != undefined && this.sourceWatermarkNs >= targets[0]!)
-      ) {
-        isWinner = rec.receiveTimeNs <= targets[0]!;
+      } else {
+        for (const targetNs of targets) {
+          if (
+            rec.receiveTimeNs <= targetNs &&
+            (this.sourceExhausted ||
+              (this.sourceWatermarkNs != undefined && this.sourceWatermarkNs >= targetNs))
+          ) {
+            isWinner = true;
+            break;
+          }
+        }
       }
       if (isWinner) {
         return cache.has(this.topic, rec.receiveTimeNs) ? i : -1;
@@ -5480,40 +5591,79 @@ export class TopicVideoTrack {
     }
   }
 
+  private recordVerifiedSeekCoverage(
+    receiveTimeNs: bigint,
+    targetNs: bigint,
+    event: MessageEvent<CompressedVideo>,
+  ): void {
+    if (targetNs < receiveTimeNs) {
+      return;
+    }
+    const existing = this.verifiedSeekCoverage.get(receiveTimeNs);
+    const coveredTargetNs =
+      existing != undefined && existing.coveredTargetNs > targetNs
+        ? existing.coveredTargetNs
+        : targetNs;
+    if (existing != undefined) {
+      this.verifiedSeekCoverage.delete(receiveTimeNs);
+    }
+    this.verifiedSeekCoverage.set(receiveTimeNs, { coveredTargetNs, event });
+    if (this.verifiedSeekCoverage.size > 64) {
+      const oldest = this.verifiedSeekCoverage.keys().next().value;
+      if (oldest != undefined) {
+        this.verifiedSeekCoverage.delete(oldest);
+      }
+    }
+  }
+
+  private invalidateVerifiedSeekCoverageOver(observedReceiveTimeNs: bigint): void {
+    if (this.verifiedSeekCoverage.size === 0) {
+      return;
+    }
+    for (const [recvNs, entry] of this.verifiedSeekCoverage.entries()) {
+      if (recvNs < observedReceiveTimeNs && observedReceiveTimeNs <= entry.coveredTargetNs) {
+        const shrunk = observedReceiveTimeNs - 1n;
+        if (shrunk >= recvNs) {
+          entry.coveredTargetNs = shrunk;
+        } else {
+          this.verifiedSeekCoverage.delete(recvNs);
+        }
+      }
+    }
+  }
+
   /**
    * Decide whether breaking a live warm DPB for a cached target at `cacheWinnerIdx` is net-positive:
-   * true only if every subsequent target-winning frame in the SAME GOP within `pendingQueue` is
-   * also cached (or no uncached target lies before the next keyframe).
+   * returns true ONLY when the remaining frames in the SAME GOP ahead in `pendingQueue` (stopping
+   * at the next keyframe or up to 16 frames) are ALSO cached in `DecodedFrameCache` — NEVER breaking
+   * a warm HW decoder DPB for an isolated 2Hz sampled frame on full-res playback!
    */
   private canSkipDpbForCachedTargets(
     cacheWinnerIdx: number,
-    targets: readonly bigint[],
-    maxPlannedTargetNs: bigint | undefined,
+    _targets: readonly bigint[],
+    _maxPlannedTargetNs: bigint | undefined,
   ): boolean {
-    if (this.decodedFrameCache == undefined) {
+    const cache = this.decodedFrameCache;
+    if (cache == undefined) {
       return false;
     }
     const qSize = this.pendingQueue.size();
-    for (let i = cacheWinnerIdx + 1; i < qSize; i++) {
+    let checkedFollowingInSameGop = 0;
+    for (let i = cacheWinnerIdx + 1; i < qSize && checkedFollowingInSameGop < 16; i++) {
       const item = this.pendingQueue.at(i)!;
       if (item.isKeyframe) {
+        // Next frame starts a brand-new GOP (IDR) -> skipping `winner` costs 0 DPB warmup!
         return true;
       }
-      if (maxPlannedTargetNs != undefined && item.receiveTimeNs > maxPlannedTargetNs) {
-        return true;
+      checkedFollowingInSameGop++;
+      if (!cache.has(this.topic, item.receiveTimeNs)) {
+        // An uncached delta lies ahead in this same GOP -> breaking the warm DPB would force a
+        // full GOP reset+warmup on the very next frame! Keep decoding sequentially instead.
+        return false;
       }
-      const next = i + 1 < qSize ? this.pendingQueue.at(i + 1) : undefined;
-      for (const targetNs of targets) {
-        if (
-          item.receiveTimeNs <= targetNs &&
-          (next == undefined || next.receiveTimeNs > targetNs)
-        ) {
-          if (!this.decodedFrameCache.has(this.topic, item.receiveTimeNs)) {
-            return false;
-          }
-          break;
-        }
-      }
+    }
+    if (checkedFollowingInSameGop === 0) {
+      return cache.getEstimatedFrameBytes(this.topic) <= SMALL_SYNTHETIC_FRAME_BYTES;
     }
     return true;
   }
