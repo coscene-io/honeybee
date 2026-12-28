@@ -740,4 +740,166 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
 
     await player.close();
   });
+
+  it("invalidates non-video snapshot when managedTopics shrinks or preparePresentation commits past endNs", async () => {
+    const timeline: MessageEvent[] = [
+      cameraInfoMsg(0),
+      videoFrame(0),
+      videoFrame(100),
+      videoFrame(200),
+      annotationMsg(150, 1),
+      annotationMsg(200, 2),
+    ];
+    const source = new MultiTopicTestSource(timeline);
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "managed-topics-shrink-test",
+    });
+
+    // Initially treat /annotations as managed (excluded from #latestNonVideoByTopic), then shrink
+    // managedTopics to only /cam0 while #allTopics stays identical!
+    let managed = new Set([VIDEO_TOPIC, ANNOTATION_TOPIC]);
+    const { bridge } = createMockSyncBridge({
+      tryInstantSeekResult: false,
+      tryWarmForwardStepResult: true,
+    });
+    bridge.getManagedVideoTopics = () => managed;
+    player.setPlaybackSyncBridge(bridge);
+
+    const states: PlayerState[] = [];
+    player.setListener(async (state) => {
+      states.push(state);
+    });
+    player.setSubscriptions([
+      { topic: VIDEO_TOPIC },
+      { topic: ANNOTATION_TOPIC },
+      { topic: CAMERA_INFO_TOPIC },
+    ]);
+
+    await waitFor(
+      () =>
+        states.at(-1)?.presence === PlayerPresence.PRESENT &&
+        states.at(-1)?.activeData?.isPlaying === false &&
+        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+    );
+
+    // Shrink managedTopics so /annotations becomes a non-video topic WITHOUT changing #allTopics.
+    managed = new Set([VIDEO_TOPIC]);
+    // Step forward to 200ms: must NOT falsely treat /annotations as having no prior messages;
+    // Fast Path 2 reads complete [0..200ms] and delivers both cameraInfo(0) and annotation(200).
+    player.seekPlayback(fromMillis(200));
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData != undefined &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(200)) === 0,
+    );
+    const stepState = [...states]
+      .reverse()
+      .find(
+        (s) =>
+          s.activeData != undefined &&
+          compare(s.activeData.currentTime, fromMillis(200)) === 0 &&
+          s.activeData.messages.length > 0,
+      );
+    expect(stepState?.activeData?.messages).toMatchObject([
+      { topic: CAMERA_INFO_TOPIC, receiveTime: fromMillis(0) },
+      { topic: ANNOTATION_TOPIC, receiveTime: fromMillis(200), message: { id: 2 } },
+    ]);
+
+    await player.close();
+  });
+
+  it("clears pre-seeded lookahead state if pausePlayback aborts #resetPlaybackIterator mid-reposition", async () => {
+    const timeline: MessageEvent[] = [];
+    for (let ms = 0; ms <= 1000; ms += 100) {
+      timeline.push(videoFrame(ms));
+    }
+    const source = new MultiTopicTestSource(timeline);
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "preseed-pause-abort-test",
+    });
+
+    const pushedOnResume: number[] = [];
+    const { bridge } = createMockSyncBridge({
+      tryInstantSeekResult: true,
+      onPushLookahead: ({ videoMessages }) => {
+        for (const msg of videoMessages) {
+          pushedOnResume.push(Math.round(Number(toNanoSec(msg.receiveTime)) / 1_000_000));
+        }
+      },
+    });
+    player.setPlaybackSyncBridge(bridge);
+
+    const states: PlayerState[] = [];
+    player.setListener(async (state) => {
+      states.push(state);
+    });
+    player.setSubscriptions([{ topic: VIDEO_TOPIC }]);
+
+    await waitFor(
+      () =>
+        states.at(-1)?.presence === PlayerPresence.PRESENT &&
+        states.at(-1)?.activeData?.isPlaying === false &&
+        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+    );
+
+    // Instant seek sets #iteratorNeedsReposition = true.
+    player.seekPlayback(fromMillis(100));
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData != undefined &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(100)) === 0,
+    );
+
+    // Gate stopProducer() once so pausePlayback() interrupts #resetPlaybackIterator after pre-seeding.
+    let releaseStop!: () => void;
+    let stopStarted!: () => void;
+    const stopStartedPromise = new Promise<void>((resolve) => {
+      stopStarted = resolve;
+    });
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+    const origStopDesc = Object.getOwnPropertyDescriptor(
+      BufferedIterableSource.prototype,
+      "stopProducer",
+    );
+    const origStop = origStopDesc?.value as (this: BufferedIterableSource) => Promise<void>;
+    let intercepted = false;
+    jest.spyOn(BufferedIterableSource.prototype, "stopProducer").mockImplementation(async function (
+      this: BufferedIterableSource,
+    ) {
+      if (!intercepted) {
+        intercepted = true;
+        stopStarted();
+        await stopGate;
+      }
+      await origStop.call(this);
+    });
+
+    pushedOnResume.length = 0;
+    player.startPlayback();
+    await stopStartedPromise;
+
+    // Pause while #resetPlaybackIterator is suspended after pre-seeding!
+    player.pausePlayback();
+    releaseStop();
+    await waitFor(() => states.at(-1)?.activeData?.isPlaying === false);
+
+    // Resuming cleanly re-seeds from 100ms without losing messages or sticking on stale watermark.
+    pushedOnResume.length = 0;
+    player.startPlayback();
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData?.isPlaying === true &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(200)) >= 0,
+    );
+    expect(pushedOnResume).toContain(200);
+
+    player.pausePlayback();
+    await player.close();
+  });
 });

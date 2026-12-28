@@ -284,6 +284,8 @@ export class IterablePlayer implements Player {
   #latestNonVideoByTopic = new Map<string, MessageEvent>();
   #latestNonVideoValidAtTime?: Time;
   #latestNonVideoTopics?: TopicSelection;
+  #latestNonVideoExcludedTopics = new Set<string>();
+  #currentTimeFromUnsettledSeekAck = false;
   #iteratorNeedsReposition = false;
   #pendingCompleteTopicState = false;
   #localSeekGeneration = 0;
@@ -396,6 +398,7 @@ export class IterablePlayer implements Player {
     this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
     this.#syncBridge = bridge;
     this.#presentationCommitId = undefined;
+    this.#latestNonVideoValidAtTime = undefined;
     this.#clearLookaheadBuffer();
     if (bridge != undefined) {
       bridge.setMultiTopicRangeReader?.(this.#multiTopicRangeReader);
@@ -488,6 +491,7 @@ export class IterablePlayer implements Player {
         this.#latestNonVideoByTopic.set(msg.topic, msg);
       }
     }
+    this.#latestNonVideoExcludedTopics = new Set(managedTopics);
     this.#latestNonVideoValidAtTime = atTime;
     this.#latestNonVideoTopics = this.#allTopics;
   }
@@ -503,6 +507,16 @@ export class IterablePlayer implements Player {
       compare(atTime, this.#latestNonVideoValidAtTime) < 0
     ) {
       return;
+    }
+    if (managedTopics.size !== this.#latestNonVideoExcludedTopics.size) {
+      this.#latestNonVideoValidAtTime = undefined;
+      return;
+    }
+    for (const topic of managedTopics) {
+      if (!this.#latestNonVideoExcludedTopics.has(topic)) {
+        this.#latestNonVideoValidAtTime = undefined;
+        return;
+      }
     }
     for (const msg of messages) {
       if (!managedTopics.has(msg.topic)) {
@@ -520,8 +534,17 @@ export class IterablePlayer implements Player {
       return undefined;
     }
 
+    let excludedOverlap = false;
+    for (const topic of topics) {
+      if (this.#latestNonVideoExcludedTopics.has(topic)) {
+        excludedOverlap = true;
+        break;
+      }
+    }
     const validAt =
-      this.#latestNonVideoTopics === this.#allTopics ? this.#latestNonVideoValidAtTime : undefined;
+      this.#latestNonVideoTopics === this.#allTopics && !excludedOverlap
+        ? this.#latestNonVideoValidAtTime
+        : undefined;
 
     // Fast path 1 (forward step from a known exact snapshot): reading strictly (validAt, targetTime]
     // from RAM and overlaying onto #latestNonVideoByTopic is provably exact even across earlier gaps
@@ -629,6 +652,7 @@ export class IterablePlayer implements Player {
     this.#untilTime = undefined;
     this.#presentationCommitId = undefined;
     this.#currentTime = targetTime;
+    this.#currentTimeFromUnsettledSeekAck = false;
     this.#messages = nonVideoBackfill;
     this.#recordNonVideoSnapshot(targetTime, nonVideoBackfill, syncBridge.getManagedVideoTopics());
     // Enforce strict monotonicity so consecutive same-millisecond local seeks still trigger didSeek.
@@ -712,6 +736,7 @@ export class IterablePlayer implements Player {
       !this.#start ||
       !this.#end ||
       !this.#currentTime ||
+      this.#currentTimeFromUnsettledSeekAck ||
       !this.#hasCompletedInitialBackfill ||
       this.#lastBackfillTopics !== this.#allTopics ||
       this.#problemManager.hasProblem("seek-snapshot-timeout")
@@ -1644,6 +1669,11 @@ export class IterablePlayer implements Player {
       this.#closePromise != undefined ||
       this.#nextState != undefined
     ) {
+      // Clear any pre-seeded lookahead owned by this interrupted reposition so pause()/close()
+      // never leaks stale lookahead queue or watermark state.
+      if (opt?.preserveLookahead === true && this.#localSeekGeneration === startLocalSeekGen) {
+        this.#clearLookaheadBuffer();
+      }
       return;
     }
 
@@ -1747,6 +1777,7 @@ export class IterablePlayer implements Player {
       this.#presence = PlayerPresence.BUFFERING;
       this.#messages = [];
       this.#currentTime = targetTime;
+      this.#currentTimeFromUnsettledSeekAck = true;
       this.#queueEmitState();
     }, 100);
 
@@ -1784,6 +1815,7 @@ export class IterablePlayer implements Player {
       const messages = snapshotTimedOut ? [] : snapshot;
       this.#messages = messages;
       this.#currentTime = targetTime;
+      this.#currentTimeFromUnsettledSeekAck = false;
       this.#lastSeekEmitTime = Date.now();
       this.#presence = PlayerPresence.PRESENT;
       if (snapshotTimedOut) {
@@ -2838,7 +2870,9 @@ export class IterablePlayer implements Player {
     this.#presence = PlayerPresence.PRESENT;
     this.#currentTime = fromNanoSec(presentationResult.targetTimeNs);
     this.#messages = msgEvents;
-    if (presentationResult.targetTimeNs >= endNs) {
+    // msgEvents only contains messages <= endNs; require strict equality so a commit past endNs
+    // never marks #latestNonVideoValidAtTime ahead of skipped non-video messages.
+    if (presentationResult.targetTimeNs === endNs) {
       this.#advanceNonVideoSnapshot(this.#currentTime, msgEvents, managedTopics);
     } else {
       this.#latestNonVideoValidAtTime = undefined;
