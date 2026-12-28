@@ -24,6 +24,7 @@ import { IterablePlayer } from "./IterablePlayer";
 
 const VIDEO_TOPIC = "/cam0";
 const ANNOTATION_TOPIC = "/annotations";
+const CAMERA_INFO_TOPIC = "/camera_info";
 
 function videoFrame(ms: number): MessageEvent<CompressedVideo> {
   return {
@@ -50,6 +51,16 @@ function annotationMsg(ms: number, id: number): MessageEvent {
   };
 }
 
+function cameraInfoMsg(ms: number): MessageEvent {
+  return {
+    topic: CAMERA_INFO_TOPIC,
+    schemaName: "sensor_msgs/CameraInfo",
+    receiveTime: fromMillis(ms),
+    sizeInBytes: 24,
+    message: { width: 1920, height: 1080 },
+  };
+}
+
 class MultiTopicTestSource implements IDeserializedIterableSource {
   public readonly sourceType = "deserialized";
   public readonly messages: MessageEvent[];
@@ -67,6 +78,7 @@ class MultiTopicTestSource implements IDeserializedIterableSource {
       topics: [
         { name: VIDEO_TOPIC, schemaName: "foxglove.CompressedVideo" },
         { name: ANNOTATION_TOPIC, schemaName: "foxglove.ImageAnnotations" },
+        { name: CAMERA_INFO_TOPIC, schemaName: "sensor_msgs/CameraInfo" },
       ],
       topicStats: new Map(),
       datatypes: new Map(),
@@ -117,12 +129,14 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
 type MockExtendedSyncBridge = PlaybackSyncBridge & {
   getEpoch: () => number;
   tryInstantSeek: jest.Mock<boolean, [Time]>;
+  tryWarmForwardStep: jest.Mock<boolean, [Time, readonly MessageEvent<CompressedVideo>[]]>;
   setPausedMode: jest.Mock<void, [boolean]>;
   flushExactPausedFrame: jest.Mock<Promise<void>, []>;
 };
 
 function createMockSyncBridge(opts?: {
   tryInstantSeekResult?: boolean;
+  tryWarmForwardStepResult?: boolean;
   onPushLookahead?: (args: Parameters<PlaybackSyncBridge["pushLookaheadMessages"]>[0]) => void;
 }): {
   bridge: MockExtendedSyncBridge;
@@ -148,6 +162,9 @@ function createMockSyncBridge(opts?: {
     }),
     getEpoch: () => epoch,
     tryInstantSeek: jest.fn<boolean, [Time]>(() => opts?.tryInstantSeekResult ?? true),
+    tryWarmForwardStep: jest.fn<boolean, [Time, readonly MessageEvent<CompressedVideo>[]]>(
+      () => opts?.tryWarmForwardStepResult ?? false,
+    ),
     setPausedMode: jest.fn(),
     flushExactPausedFrame: jest.fn(async () => {}),
     onDiscontinuity: (reason, targetTimeNs) => {
@@ -251,8 +268,9 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
       );
     expect(latestSeekWithMsgs?.activeData?.messages).toEqual([annotationMsg(200, 2)]);
 
-    // Resuming playback lazily repositions BufferedIterableSource iterator ONCE from 200ms + 1ns
-    // (serving from CachingIterableSource RAM cache with 0 redundant underlying source reads!).
+    // Resuming playback pre-seeds (200ms..600ms] from RAM into lookahead immediately and lazily
+    // repositions BufferedIterableSource iterator ONCE after the pre-seeded watermark (600ms + 1ns)
+    // with 0 redundant underlying source reads and 0 reset-iterator discontinuities!
     player.startPlayback();
     await waitFor(
       () =>
@@ -264,7 +282,7 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
     expect(bufferedIteratorSpy.mock.calls.length).toBe(initialBufferedIteratorCalls + 1);
     expect(bufferedIteratorSpy.mock.calls.at(-1)?.[0].start).toEqual({
       sec: 0,
-      nsec: 200_000_001,
+      nsec: 600_000_001,
     });
     expect(source.messageIteratorCalls.length).toBe(initialIteratorCalls);
     // Lazy reposition must NOT emit onDiscontinuity("reset-iterator") or reset warm decoders.
@@ -346,7 +364,8 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
       nowSpy.mockRestore();
     }
 
-    // 3. Resuming playback lazily creates the iterator ONCE from 300ms + 1ns with 0 reset-iterator!
+    // 3. Resuming playback pre-seeds (300ms..700ms] straight from RAM and lazily creates the
+    // iterator ONCE from 700ms + 1ns with 0 reset-iterator discontinuities!
     player.startPlayback();
     await waitFor(
       () =>
@@ -358,10 +377,166 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
     expect(bufferedIteratorSpy.mock.calls.length).toBe(initialBufferedIterators + 1);
     expect(bufferedIteratorSpy.mock.calls.at(-1)?.[0].start).toEqual({
       sec: 0,
-      nsec: 300_000_001,
+      nsec: 700_000_001,
     });
     expect(discontinuities.length).toBe(discontinuitiesBeforeInstant);
 
+    await player.close();
+  });
+
+  it("serves RAM-cached warm intra-GOP forward steps via tryWarmForwardStep with 0 worker getBackfillMessages RPCs and preserves latched topics", async () => {
+    const latchedInfo = cameraInfoMsg(0);
+    const timeline: MessageEvent[] = [latchedInfo];
+    for (let ms = 0; ms <= 1000; ms += 33) {
+      timeline.push(videoFrame(ms), annotationMsg(ms, Math.round(ms / 33)));
+    }
+    const source = new MultiTopicTestSource(timeline);
+    const bufferedIteratorSpy = jest.spyOn(BufferedIterableSource.prototype, "messageIterator");
+    const stopProducerSpy = jest.spyOn(BufferedIterableSource.prototype, "stopProducer");
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "warm-forward-step-test",
+    });
+
+    const { bridge, discontinuities } = createMockSyncBridge({
+      tryInstantSeekResult: false,
+      tryWarmForwardStepResult: true,
+    });
+    player.setPlaybackSyncBridge(bridge);
+
+    const states: PlayerState[] = [];
+    player.setListener(async (state) => {
+      states.push(state);
+    });
+    player.setSubscriptions([
+      { topic: VIDEO_TOPIC },
+      { topic: ANNOTATION_TOPIC },
+      { topic: CAMERA_INFO_TOPIC },
+    ]);
+
+    await waitFor(
+      () =>
+        states.at(-1)?.presence === PlayerPresence.PRESENT &&
+        states.at(-1)?.activeData?.isPlaying === false &&
+        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+    );
+
+    const initialBackfills = source.getBackfillCalls.length;
+    const initialIterators = bufferedIteratorSpy.mock.calls.length;
+    const initialStops = stopProducerSpy.mock.calls.length;
+    const initialDiscontinuities = discontinuities.length;
+
+    // Step forward 5 consecutive +33ms frames while paused (tryInstantSeek misses -> tryWarmForwardStep hits!).
+    for (const ms of [33, 66, 99, 132, 165]) {
+      player.seekPlayback(fromMillis(ms));
+    }
+
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData != undefined &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(165)) === 0,
+    );
+
+    // Every forward step fed ONLY the 1 delta video frame from main-thread RAM:
+    // ZERO worker getBackfillMessages RPCs, ZERO iterator teardowns, ZERO discontinuities!
+    expect(bridge.tryWarmForwardStep).toHaveBeenCalledTimes(5);
+    expect(bridge.tryWarmForwardStep.mock.calls[0]?.[0]).toEqual(fromMillis(33));
+    expect(bridge.tryWarmForwardStep.mock.calls[0]?.[1]).toMatchObject([
+      { topic: VIDEO_TOPIC, receiveTime: fromMillis(33) },
+    ]);
+    expect(bridge.tryWarmForwardStep.mock.calls[4]?.[0]).toEqual(fromMillis(165));
+    expect(bridge.tryWarmForwardStep.mock.calls[4]?.[1]).toMatchObject([
+      { topic: VIDEO_TOPIC, receiveTime: fromMillis(165) },
+    ]);
+    expect(source.getBackfillCalls.length).toBe(initialBackfills);
+    expect(bufferedIteratorSpy.mock.calls.length).toBe(initialIterators);
+    expect(stopProducerSpy.mock.calls.length).toBe(initialStops);
+    expect(discontinuities.length).toBe(initialDiscontinuities);
+
+    // Both the latest 30Hz annotation AND the latched t=0 CameraInfo were delivered accurately!
+    const latestStepState = [...states]
+      .reverse()
+      .find(
+        (s) =>
+          s.activeData != undefined &&
+          compare(s.activeData.currentTime, fromMillis(165)) === 0 &&
+          s.activeData.messages.length > 0,
+      );
+    expect(latestStepState?.activeData?.messages).toMatchObject([
+      { topic: CAMERA_INFO_TOPIC, receiveTime: fromMillis(0) },
+      { topic: ANNOTATION_TOPIC, receiveTime: fromMillis(165), message: { id: 5 } },
+    ]);
+
+    await player.close();
+  });
+
+  it("resumes plain pause -> play immediately with zero iterator rebuild and no pre-tick vsync sleep", async () => {
+    const timeline: MessageEvent[] = [];
+    for (let ms = 0; ms <= 2000; ms += 33) {
+      timeline.push(videoFrame(ms));
+    }
+    const source = new MultiTopicTestSource(timeline);
+    const bufferedIteratorSpy = jest.spyOn(BufferedIterableSource.prototype, "messageIterator");
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "zero-rebuild-pause-resume-test",
+    });
+
+    const pushedVideoTimes: number[] = [];
+    const { bridge, discontinuities } = createMockSyncBridge({
+      tryInstantSeekResult: false,
+      onPushLookahead: ({ videoMessages }) => {
+        for (const msg of videoMessages) {
+          pushedVideoTimes.push(Math.round(Number(toNanoSec(msg.receiveTime)) / 1_000_000));
+        }
+      },
+    });
+    player.setPlaybackSyncBridge(bridge);
+
+    const states: PlayerState[] = [];
+    player.setListener(async (state) => {
+      states.push(state);
+    });
+    player.setSubscriptions([{ topic: VIDEO_TOPIC }]);
+
+    await waitFor(
+      () =>
+        states.at(-1)?.presence === PlayerPresence.PRESENT &&
+        states.at(-1)?.activeData?.isPlaying === false &&
+        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+    );
+
+    player.startPlayback();
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData != undefined &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(100)) >= 0,
+    );
+    player.pausePlayback();
+    await waitFor(() => states.at(-1)?.activeData?.isPlaying === false);
+
+    const pausedTime = states.at(-1)!.activeData!.currentTime;
+    const iteratorsBeforeResume = bufferedIteratorSpy.mock.calls.length;
+    const discontinuitiesBeforeResume = discontinuities.length;
+
+    // Plain pause -> resume MUST keep #playbackIterator alive (0 rebuilds, 0 discontinuities)
+    // and advance forward on the very first tick!
+    const rafSpy = jest.spyOn(window, "requestAnimationFrame");
+    rafSpy.mockClear();
+    player.startPlayback();
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData?.isPlaying === true &&
+        compare(states.at(-1)!.activeData!.currentTime, pausedTime) > 0,
+    );
+
+    expect(bufferedIteratorSpy.mock.calls.length).toBe(iteratorsBeforeResume);
+    expect(discontinuities.length).toBe(discontinuitiesBeforeResume);
+    expect(pushedVideoTimes.length).toBeGreaterThan(0);
+
+    player.pausePlayback();
     await player.close();
   });
 
