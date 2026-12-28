@@ -1282,7 +1282,10 @@ describe("<EventsSyncAdapter />", () => {
     const eventsStore = makeEventsStore({ events, setEventMarks: jest.fn() });
     eventsStore.getState().selectEvent("events/existing");
     const updateEvent = Object.assign(
-      jest.fn(async () => ({})),
+      jest.fn<
+        Promise<Record<string, never>>,
+        [{ event: { triggerTime: { seconds: bigint; nanos: number } } }]
+      >(async () => ({})),
       { permission: () => true },
     );
     let pipelineStore: MockPipelineStore | undefined;
