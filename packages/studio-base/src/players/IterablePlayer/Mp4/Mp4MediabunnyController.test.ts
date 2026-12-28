@@ -348,6 +348,9 @@ describe("Mp4MediabunnyController", () => {
         [Symbol.asyncIterator]() {
           return this;
         },
+        async [Symbol.asyncDispose]() {
+          idx = timestamps.length;
+        },
       };
       return gen;
     };

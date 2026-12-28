@@ -597,6 +597,10 @@ function isRawImage(image: AnyImage, schemaName: string): image is RawImage | Ro
   return SUPPORTED_RAW_IMAGE_SCHEMAS.has(schemaName) && "encoding" in image;
 }
 
+function isImageDataResult(value: ImageBitmap | ImageData): value is ImageData {
+  return typeof ImageData !== "undefined" && value instanceof ImageData;
+}
+
 function isCompressedImageEvent(schemaName: string): boolean {
   return (
     COMPRESSED_IMAGE_DATATYPES.has(schemaName) || ROS_COMPRESSED_IMAGE_DATATYPES.has(schemaName)
@@ -978,16 +982,18 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
               });
               fromCache = false;
             }
-            const isDecodedImageData =
-              typeof ImageData !== "undefined" && decodedResult instanceof ImageData;
             const viewport = viewportRef.current;
             if (!isStillCurrent() || !viewport) {
-              if (!isDecodedImageData && !fromCache && !isCachedImageBitmap(decodedResult)) {
+              if (
+                !isImageDataResult(decodedResult) &&
+                !fromCache &&
+                !isCachedImageBitmap(decodedResult)
+              ) {
                 decodedResult.close();
               }
               return;
             }
-            if (!isDecodedImageData) {
+            if (!isImageDataResult(decodedResult)) {
               cachedBitmap = fromCache
                 ? decodedResult
                 : cache.set(cacheKey, event.topic, decodedResult);
@@ -1005,7 +1011,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             lastDisplayedMetaRef.current = meta;
             lastPresentedNonVideoRef.current = { epoch, seq };
             checkCameraFrameIdMatch(raw);
-            if (isDecodedImageData) {
+            if (isImageDataResult(decodedResult)) {
               viewport.presentFrame(
                 {
                   kind: "image-data",

@@ -16,7 +16,12 @@ import { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/m
 
 import { FastImageViewport } from "./FastImageViewport";
 import { disposeSharedImageCompositor } from "./SharedImageCompositor";
-import type { FastImageFrameMeta, FastImageViewSettings, ParticipantViewportState } from "./types";
+import type {
+  FastImageFrameMeta,
+  FastImageViewSettings,
+  NormalizedAnnotations,
+  ParticipantViewportState,
+} from "./types";
 import type { AnyImage } from "../renderables/Images/ImageTypes";
 import { DecodedImageBitmapCache } from "../renderables/Images/decodeImage";
 
@@ -731,14 +736,15 @@ describe("FastImageViewport", () => {
     const annCtx = contextsByCanvas.get(canvases[1]!)!;
     annCtx.clearRect.mockClear();
 
-    const annotations = new Map([
+    const annotations = new Map<string, NormalizedAnnotations>([
       [
         "/cam/ann",
         {
           annotations: [
             {
-              type: "circle" as const,
+              type: "circle",
               stamp: { sec: 1, nsec: 0 },
+              messagePath: ["circles", 0],
               position: { x: 100, y: 100 },
               radius: 10,
               thickness: 2,
@@ -746,7 +752,7 @@ describe("FastImageViewport", () => {
               fillColor: undefined,
             },
           ],
-          originalMessage: makeMeta().event,
+          originalMessage: makeMeta().event as unknown as NormalizedAnnotations["originalMessage"],
         },
       ],
     ]);
