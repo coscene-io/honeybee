@@ -100,9 +100,21 @@ const MEMORY_INFO_BUFFERED_MSGS = "Buffered messages";
 // ProgressPlot and the zero-React MessagePipeline fast path stay reference-stable.
 const PLAYBACK_PROGRESS_UPDATE_INTERVAL_MS = 250;
 
-// Lookback horizon used to verify complete non-video backfill from the in-memory cache
-// during instant local seeks/steps.
-const INSTANT_SEEK_CACHE_LOOKBACK_NS = 10_000_000_000n;
+// Lookback horizons used to verify complete non-video backfill from the in-memory cache
+// during instant local seeks/steps (tried widest-first so contiguous cached windows always match).
+const INSTANT_SEEK_CACHE_LOOKBACKS_NS: readonly bigint[] = [
+  10_000_000_000n,
+  2_000_000_000n,
+  500_000_000n,
+  100_000_000n,
+];
+
+// Max forward step delta eligible for the RAM-cached warm intra-GOP forward step fast path.
+const WARM_FORWARD_STEP_MAX_DELTA_NS = 2_000_000_000n;
+
+// Forward neighborhood window checked after a paused cold seek to decide whether to warm
+// the bounded paused read-ahead cache so subsequent +1 steps and resume hit main-thread RAM.
+const PAUSED_AHEAD_WARM_CHECK_TIME: Time = { sec: 1, nsec: 0 };
 
 // Tolerance (ms) when aligning cadence-widened playback ticks to display vsync.
 const VSYNC_CADENCE_TOLERANCE_MS = 2;
@@ -112,6 +124,10 @@ const EMPTY_ARRAY = Object.freeze([]);
 type ExtendedPlaybackSyncBridge = PlaybackSyncBridge & {
   getEpoch?: () => number;
   tryInstantSeek?: (targetTime: Time) => boolean;
+  tryWarmForwardStep?: (
+    targetTime: Time,
+    deltaVideoMessages: readonly MessageEvent<CompressedVideo>[],
+  ) => boolean;
   // eslint-disable-next-line @coscene-io/no-boolean-parameters
   setPausedMode?: (paused: boolean) => void;
   flushExactPausedFrame?: () => Promise<void>;
@@ -265,6 +281,11 @@ export class IterablePlayer implements Player {
   #tickAbort?: AbortController;
   #hasCompletedInitialBackfill = false;
   #lastBackfillTopics?: TopicSelection;
+  #latestNonVideoByTopic = new Map<string, MessageEvent>();
+  #latestNonVideoValidAtTime?: Time;
+  #latestNonVideoTopics?: TopicSelection;
+  #latestNonVideoExcludedTopics = new Set<string>();
+  #currentTimeFromUnsettledSeekAck = false;
   #iteratorNeedsReposition = false;
   #pendingCompleteTopicState = false;
   #localSeekGeneration = 0;
@@ -377,6 +398,7 @@ export class IterablePlayer implements Player {
     this.#syncBridge?.setMultiTopicRangeReader?.(undefined);
     this.#syncBridge = bridge;
     this.#presentationCommitId = undefined;
+    this.#latestNonVideoValidAtTime = undefined;
     this.#clearLookaheadBuffer();
     if (bridge != undefined) {
       bridge.setMultiTopicRangeReader?.(this.#multiTopicRangeReader);
@@ -458,6 +480,52 @@ export class IterablePlayer implements Player {
     };
   }
 
+  #recordNonVideoSnapshot(
+    atTime: Time,
+    messages: readonly MessageEvent[],
+    managedTopics: ReadonlySet<string>,
+  ): void {
+    this.#latestNonVideoByTopic.clear();
+    for (const msg of messages) {
+      if (!managedTopics.has(msg.topic)) {
+        this.#latestNonVideoByTopic.set(msg.topic, msg);
+      }
+    }
+    this.#latestNonVideoExcludedTopics = new Set(managedTopics);
+    this.#latestNonVideoValidAtTime = atTime;
+    this.#latestNonVideoTopics = this.#allTopics;
+  }
+
+  #advanceNonVideoSnapshot(
+    atTime: Time,
+    messages: readonly MessageEvent[],
+    managedTopics: ReadonlySet<string>,
+  ): void {
+    if (
+      this.#latestNonVideoValidAtTime == undefined ||
+      this.#latestNonVideoTopics !== this.#allTopics ||
+      compare(atTime, this.#latestNonVideoValidAtTime) < 0
+    ) {
+      return;
+    }
+    if (managedTopics.size !== this.#latestNonVideoExcludedTopics.size) {
+      this.#latestNonVideoValidAtTime = undefined;
+      return;
+    }
+    for (const topic of managedTopics) {
+      if (!this.#latestNonVideoExcludedTopics.has(topic)) {
+        this.#latestNonVideoValidAtTime = undefined;
+        return;
+      }
+    }
+    for (const msg of messages) {
+      if (!managedTopics.has(msg.topic)) {
+        this.#latestNonVideoByTopic.set(msg.topic, msg);
+      }
+    }
+    this.#latestNonVideoValidAtTime = atTime;
+  }
+
   #readCachedBackfill(topics: ReadonlySet<string>, targetTime: Time): MessageEvent[] | undefined {
     if (topics.size === 0) {
       return [];
@@ -465,37 +533,155 @@ export class IterablePlayer implements Player {
     if (!this.#start) {
       return undefined;
     }
+
+    let excludedOverlap = false;
+    for (const topic of topics) {
+      if (this.#latestNonVideoExcludedTopics.has(topic)) {
+        excludedOverlap = true;
+        break;
+      }
+    }
+    const validAt =
+      this.#latestNonVideoTopics === this.#allTopics && !excludedOverlap
+        ? this.#latestNonVideoValidAtTime
+        : undefined;
+
+    // Fast path 1 (forward step from a known exact snapshot): reading strictly (validAt, targetTime]
+    // from RAM and overlaying onto #latestNonVideoByTopic is provably exact even across earlier gaps
+    // and even with static/latched topics such as /camera_info or /tf_static.
+    if (validAt != undefined && compare(targetTime, validAt) > 0) {
+      const forwardRange = this.#bufferImpl.readCachedRange({
+        topics,
+        start: add(validAt, { sec: 0, nsec: 1 }),
+        end: targetTime,
+      });
+      if (forwardRange.complete) {
+        const merged = new Map<string, MessageEvent>();
+        for (const topic of topics) {
+          const prev = this.#latestNonVideoByTopic.get(topic);
+          if (prev != undefined) {
+            merged.set(topic, prev);
+          }
+        }
+        for (const msg of forwardRange.messages) {
+          merged.set(msg.topic, msg);
+        }
+        return Array.from(merged.values()).sort((a, b) => compare(a.receiveTime, b.receiveTime));
+      }
+    }
+
+    // Fast path 2 (backward step or random warm seek): probe progressively narrower lookback windows
+    // so a gap earlier in the recording never blocks a hit inside the warm local window.
     const startNs = toNanoSec(this.#start);
     const targetNs = toNanoSec(targetTime);
-    const windowStartNs =
-      targetNs - INSTANT_SEEK_CACHE_LOOKBACK_NS > startNs
-        ? targetNs - INSTANT_SEEK_CACHE_LOOKBACK_NS
-        : startNs;
-    const windowStart = windowStartNs === startNs ? this.#start : fromNanoSec(windowStartNs);
+    const triedWindowStarts = new Set<bigint>();
 
-    const cached = this.#bufferImpl.readCachedRange({
-      topics,
-      start: windowStart,
-      end: targetTime,
-    });
-    if (!cached.complete) {
-      return undefined;
-    }
+    for (const lookbackNs of INSTANT_SEEK_CACHE_LOOKBACKS_NS) {
+      const windowStartNs = targetNs - lookbackNs > startNs ? targetNs - lookbackNs : startNs;
+      if (triedWindowStarts.has(windowStartNs)) {
+        continue;
+      }
+      triedWindowStarts.add(windowStartNs);
+      const windowStart = windowStartNs === startNs ? this.#start : fromNanoSec(windowStartNs);
 
-    const latestByTopic = new Map<string, MessageEvent>();
-    for (const msg of cached.messages) {
-      latestByTopic.set(msg.topic, msg);
-    }
+      const cached = this.#bufferImpl.readCachedRange({
+        topics,
+        start: windowStart,
+        end: targetTime,
+      });
+      if (!cached.complete) {
+        continue;
+      }
 
-    // Complete from recording start OR every requested topic was observed in [windowStart, targetTime]:
-    // provably exact latest snapshot with zero missing latched topics.
-    if (windowStartNs === startNs || latestByTopic.size === topics.size) {
-      return Array.from(latestByTopic.values()).sort((a, b) =>
-        compare(a.receiveTime, b.receiveTime),
-      );
+      const latestByTopic = new Map<string, MessageEvent>();
+      for (const msg of cached.messages) {
+        latestByTopic.set(msg.topic, msg);
+      }
+
+      // Complete from recording start OR every requested topic observed in [windowStart, targetTime]:
+      // provably exact latest snapshot with zero missing latched topics.
+      if (windowStartNs === startNs || latestByTopic.size === topics.size) {
+        return Array.from(latestByTopic.values()).sort((a, b) =>
+          compare(a.receiveTime, b.receiveTime),
+        );
+      }
+
+      // For a backward seek from a known exact snapshot at validAt >= targetTime, any missing topic
+      // whose latest message <= validAt was ALREADY <= targetTime (or absent) is provably unchanged.
+      if (validAt != undefined && compare(targetTime, validAt) <= 0) {
+        let allSatisfied = true;
+        for (const topic of topics) {
+          if (latestByTopic.has(topic)) {
+            continue;
+          }
+          const prev = this.#latestNonVideoByTopic.get(topic);
+          if (prev == undefined) {
+            continue;
+          }
+          if (compare(prev.receiveTime, targetTime) <= 0) {
+            latestByTopic.set(topic, prev);
+          } else {
+            allSatisfied = false;
+            break;
+          }
+        }
+        if (allSatisfied) {
+          return Array.from(latestByTopic.values()).sort((a, b) =>
+            compare(a.receiveTime, b.receiveTime),
+          );
+        }
+      }
     }
 
     return undefined;
+  }
+
+  #commitLocalSeek(
+    targetTime: Time,
+    nonVideoBackfill: MessageEvent[],
+    syncBridge: ExtendedPlaybackSyncBridge,
+  ): void {
+    // Instant/warm local hit: commit exact frame(s) and non-video messages in 1 synchronous step
+    // WITHOUT destroying #playbackIterator, calling stopProducer(), or running worker getBackfillMessages.
+    this.#localSeekGeneration++;
+    this.#pendingPlaybackResults = undefined;
+    this.#clearLookaheadBuffer();
+    this.#lastStamp = undefined;
+    this.#lastTickMillis = undefined;
+    this.#lastRangeMillis = undefined;
+    this.#untilTime = undefined;
+    this.#presentationCommitId = undefined;
+    this.#currentTime = targetTime;
+    this.#currentTimeFromUnsettledSeekAck = false;
+    this.#messages = nonVideoBackfill;
+    this.#recordNonVideoSnapshot(targetTime, nonVideoBackfill, syncBridge.getManagedVideoTopics());
+    // Enforce strict monotonicity so consecutive same-millisecond local seeks still trigger didSeek.
+    const now = Date.now();
+    this.#lastSeekEmitTime = now > this.#lastSeekEmitTime ? now : this.#lastSeekEmitTime + 1;
+    this.#presence = PlayerPresence.PRESENT;
+    this.#iteratorNeedsReposition = true;
+    this.#pendingCompleteTopicState = false;
+    if (syncBridge.getEpoch != undefined) {
+      this.#syncEpoch = syncBridge.getEpoch();
+    }
+
+    if (this.#seekStartTime != undefined) {
+      this.#metricsCollector.recordSeekLatency(Date.now() - this.#seekStartTime, {
+        topicCount: this.#allTopics.size,
+        messageCount: nonVideoBackfill.length,
+      });
+      this.#seekStartTime = undefined;
+    }
+    this.#seekTarget = undefined;
+    this.#queueEmitState();
+
+    // If playing (e.g. tight Moment loop wrap inside cached window), abort both any active wait
+    // AND any blocked iterator read so #statePlay repositions inline immediately on the next loop turn.
+    if (this.#isPlaying) {
+      this.#tickAbort?.abort();
+      this.#tickAbort = undefined;
+      this.#abortPlaybackIterator();
+    }
   }
 
   #tryInstantLocalSeek(targetTime: Time): boolean {
@@ -533,46 +719,156 @@ export class IterablePlayer implements Player {
       return false;
     }
 
-    // Instant local hit: commit exact frame(s) and non-video messages in 1 synchronous step (<5ms)
-    // WITHOUT destroying #playbackIterator, calling stopProducer(), or starting a 20s read while paused.
-    this.#localSeekGeneration++;
-    this.#pendingPlaybackResults = undefined;
-    this.#clearLookaheadBuffer();
-    this.#lastStamp = undefined;
-    this.#lastTickMillis = undefined;
-    this.#lastRangeMillis = undefined;
-    this.#untilTime = undefined;
-    this.#presentationCommitId = undefined;
-    this.#currentTime = targetTime;
-    this.#messages = nonVideoBackfill;
-    // Enforce strict monotonicity so consecutive same-millisecond instant seeks still trigger didSeek.
-    const now = Date.now();
-    this.#lastSeekEmitTime = now > this.#lastSeekEmitTime ? now : this.#lastSeekEmitTime + 1;
-    this.#presence = PlayerPresence.PRESENT;
-    this.#iteratorNeedsReposition = true;
-    this.#pendingCompleteTopicState = false;
-    if (syncBridge.getEpoch != undefined) {
-      this.#syncEpoch = syncBridge.getEpoch();
-    }
-
-    if (this.#seekStartTime != undefined) {
-      this.#metricsCollector.recordSeekLatency(Date.now() - this.#seekStartTime, {
-        topicCount: this.#allTopics.size,
-        messageCount: nonVideoBackfill.length,
-      });
-      this.#seekStartTime = undefined;
-    }
-    this.#seekTarget = undefined;
-    this.#queueEmitState();
-
-    // If playing (e.g. tight Moment loop wrap inside cached window), abort both any active wait
-    // AND any blocked iterator read so #statePlay repositions inline immediately on the next loop turn.
-    if (this.#isPlaying) {
-      this.#tickAbort?.abort();
-      this.#tickAbort = undefined;
-      this.#abortPlaybackIterator();
-    }
+    this.#commitLocalSeek(targetTime, nonVideoBackfill, syncBridge);
     return true;
+  }
+
+  /**
+   * RAM-cached warm intra-GOP forward step fast path:
+   * When paused and stepping forward within <= 2s after tryInstantSeek missed DecodedFrameCache,
+   * read compressed video delta frames strictly in (currentTime, targetTime] directly from
+   * BufferedIterableSource's main-thread RAM cache and feed them to SyncPresentationCoordinator
+   * without a worker getBackfillMessages RPC, iterator teardown, or GOP replay.
+   */
+  #tryWarmForwardStep(targetTime: Time): boolean {
+    if (
+      this.#isPlaying ||
+      !this.#start ||
+      !this.#end ||
+      !this.#currentTime ||
+      this.#currentTimeFromUnsettledSeekAck ||
+      !this.#hasCompletedInitialBackfill ||
+      this.#lastBackfillTopics !== this.#allTopics ||
+      this.#problemManager.hasProblem("seek-snapshot-timeout")
+    ) {
+      return false;
+    }
+
+    const prevTime = this.#currentTime;
+    const prevNs = toNanoSec(prevTime);
+    const targetNs = toNanoSec(targetTime);
+    if (targetNs <= prevNs || targetNs - prevNs > WARM_FORWARD_STEP_MAX_DELTA_NS) {
+      return false;
+    }
+
+    const syncBridge = this.#syncBridge;
+    if (syncBridge?.isActive() !== true || syncBridge.tryWarmForwardStep == undefined) {
+      return false;
+    }
+
+    const managedTopics = syncBridge.getManagedVideoTopics();
+    if (managedTopics.size === 0) {
+      return false;
+    }
+
+    const nonVideoTopics = new Set<string>();
+    for (const topic of this.#allTopics.keys()) {
+      if (!managedTopics.has(topic)) {
+        nonVideoTopics.add(topic);
+      }
+    }
+
+    // Verify cached non-video backfill BEFORE submitting video delta frames so panels stay
+    // atomically synchronized if a non-video topic requires an async worker backfill fallback.
+    const nonVideoBackfill = this.#readCachedBackfill(nonVideoTopics, targetTime);
+    if (nonVideoBackfill == undefined) {
+      return false;
+    }
+
+    const deltaStart = add(prevTime, { sec: 0, nsec: 1 });
+    const cachedVideoDelta = this.#bufferImpl.readCachedRange({
+      topics: managedTopics,
+      start: deltaStart,
+      end: targetTime,
+    });
+    if (!cachedVideoDelta.complete) {
+      return false;
+    }
+
+    const deltaVideoMessages = cachedVideoDelta.messages as MessageEvent<CompressedVideo>[];
+    if (!syncBridge.tryWarmForwardStep(targetTime, deltaVideoMessages)) {
+      return false;
+    }
+
+    this.#commitLocalSeek(targetTime, nonVideoBackfill, syncBridge);
+    return true;
+  }
+
+  /**
+   * Synchronously pre-seed lookahead + push compressed video frames straight from main-thread RAM
+   * when resuming playback after a paused seek/step, so decode workers start at t=0ms instead of
+   * waiting behind iterator teardown and producer startup.
+   */
+  #preseedLookaheadFromCache(syncBridge: ExtendedPlaybackSyncBridge): Time | undefined {
+    if (
+      !this.#currentTime ||
+      !this.#start ||
+      !this.#end ||
+      this.#allTopics.size === 0 ||
+      this.#pendingCompleteTopicState
+    ) {
+      return undefined;
+    }
+
+    const preseedStart =
+      compare(this.#currentTime, this.#start) === 0
+        ? this.#start
+        : add(this.#currentTime, { sec: 0, nsec: 1 });
+    const upperBound = this.#untilTime ?? this.#end;
+    const upperBoundNs = toNanoSec(upperBound);
+    const startNs = toNanoSec(preseedStart);
+    if (startNs >= upperBoundNs) {
+      return undefined;
+    }
+
+    const lookaheadCfg = syncBridge.getLookaheadConfig();
+    const rawHorizonNs =
+      toNanoSec(this.#currentTime) +
+      BigInt(Math.max(150, Math.round(lookaheadCfg.maxWallAheadMs)) * 1_000_000);
+    // Keep preseedEnd strictly < upperBound so the subsequent iterator start (preseedEnd + 1ns)
+    // stays within [start, end] and never duplicates any pre-seeded message.
+    const maxPreseedEndNs = upperBoundNs - 1n;
+    const preseedEndNs = rawHorizonNs <= maxPreseedEndNs ? rawHorizonNs : maxPreseedEndNs;
+    if (preseedEndNs < startNs) {
+      return undefined;
+    }
+
+    const preseedEnd = fromNanoSec(preseedEndNs);
+    const cached = this.#bufferImpl.readCachedRange({
+      topics: new Set(this.#allTopics.keys()),
+      start: preseedStart,
+      end: preseedEnd,
+    });
+    if (!cached.complete || cached.messages.length === 0) {
+      return undefined;
+    }
+    if (cached.messages.length > lookaheadCfg.maxLookaheadMsgs) {
+      return undefined;
+    }
+    let totalBytes = 0;
+    const managedTopics = syncBridge.getManagedVideoTopics();
+    const videoMessages: MessageEvent<CompressedVideo>[] = [];
+    for (const msg of cached.messages) {
+      totalBytes += msg.sizeInBytes;
+      if (totalBytes > lookaheadCfg.maxLookaheadBytes) {
+        return undefined;
+      }
+      if (managedTopics.has(msg.topic)) {
+        videoMessages.push(msg as MessageEvent<CompressedVideo>);
+      }
+    }
+
+    this.#clearLookaheadBuffer();
+    this.#sourceWatermarkNs = preseedEndNs;
+    syncBridge.pushLookaheadMessages({
+      epoch: this.#syncEpoch,
+      videoMessages,
+      sourceWatermarkNs: preseedEndNs,
+      sourceExhausted: false,
+    });
+    this.#lookaheadQueue.pushMany(cached.messages);
+    this.#lookaheadBytes = totalBytes;
+    return add(preseedEnd, { sec: 0, nsec: 1 });
   }
 
   #activeCoalescedRangeCount = 0;
@@ -723,6 +1019,15 @@ export class IterablePlayer implements Player {
     // so entering idle does not overwrite this request to continue playing.
     if (this.#nextState === "idle" || (this.#state === "idle" && this.#nextState == undefined)) {
       this.#setState("play");
+      // On plain pause -> resume (iterator still warm and already streaming), push any
+      // already-buffered frames into decode workers synchronously at t=0ms before #stateIdle unwinds.
+      if (
+        this.#syncBridge?.isActive() === true &&
+        !this.#iteratorNeedsReposition &&
+        this.#sourceWatermarkNs != undefined
+      ) {
+        this.#topUpSynchronizedLookahead(this.#syncBridge);
+      }
     } else {
       this.#queueEmitState(); // update isPlaying state to UI
     }
@@ -820,7 +1125,7 @@ export class IterablePlayer implements Player {
     if (
       (this.#state === "idle" || this.#state === "play") &&
       (this.#nextState == undefined || this.#nextState === "idle" || this.#nextState === "play") &&
-      this.#tryInstantLocalSeek(targetTime)
+      (this.#tryInstantLocalSeek(targetTime) || this.#tryWarmForwardStep(targetTime))
     ) {
       return;
     }
@@ -1322,7 +1627,14 @@ export class IterablePlayer implements Player {
 
   // in general, getStreams req will not return not in target time`s topic, (like map, map only in first frame)
   // so we need need full param to notify the backend help us find last message in target time`s topic
-  async #resetPlaybackIterator(fetchCompleteTopicState?: "complete" | "incremental") {
+  async #resetPlaybackIterator(
+    fetchCompleteTopicState?: "complete" | "incremental",
+    opt?: {
+      startOverride?: Time;
+      preserveLookahead?: boolean;
+      skipMacrotaskYield?: boolean;
+    },
+  ) {
     if (!this.#currentTime) {
       throw new Error("Invariant: Tried to reset playback iterator with no current time.");
     }
@@ -1334,19 +1646,36 @@ export class IterablePlayer implements Player {
     // When resetting the iterator to the start of the source, we must not add 1 ns otherwise we
     // might skip messages whose timestamp is equal to the source start time.
     const next =
-      compare(this.#currentTime, this.#start) === 0
+      opt?.startOverride ??
+      (compare(this.#currentTime, this.#start) === 0
         ? this.#start
-        : add(this.#currentTime, { sec: 0, nsec: 1 });
+        : add(this.#currentTime, { sec: 0, nsec: 1 }));
+    const startLocalSeekGen = this.#localSeekGeneration;
 
     log.debug("Ending previous iterator");
     this.#pendingPlaybackResults = undefined;
-    this.#clearLookaheadBuffer();
+    if (opt?.preserveLookahead !== true) {
+      this.#clearLookaheadBuffer();
+    }
     this.#lastStamp = undefined;
     this.#abortPlaybackIterator();
     await this.#playbackIterator?.return?.();
 
     // set the playIterator to the seek time
     await this.#bufferImpl.stopProducer();
+
+    if (
+      this.#localSeekGeneration !== startLocalSeekGen ||
+      this.#closePromise != undefined ||
+      this.#nextState != undefined
+    ) {
+      // Clear any pre-seeded lookahead owned by this interrupted reposition so pause()/close()
+      // never leaks stale lookahead queue or watermark state.
+      if (opt?.preserveLookahead === true && this.#localSeekGeneration === startLocalSeekGen) {
+        this.#clearLookaheadBuffer();
+      }
+      return;
+    }
 
     log.debug("Initializing forward iterator from", next);
     const playbackIteratorAbort = new AbortController();
@@ -1361,6 +1690,10 @@ export class IterablePlayer implements Player {
       abortSignal: playbackIteratorAbort.signal,
     });
     this.#iteratorNeedsReposition = false;
+
+    if (opt?.skipMacrotaskYield === true) {
+      return;
+    }
 
     // Yield to the macrotask queue so that all pending microtasks from the new
     // producer's initial cache population in CachingIterableSource settle before
@@ -1424,7 +1757,7 @@ export class IterablePlayer implements Player {
     this.#clearLookaheadBuffer();
     this.#presentationCommitId = undefined;
 
-    if (this.#tryInstantLocalSeek(targetTime)) {
+    if (this.#tryInstantLocalSeek(targetTime) || this.#tryWarmForwardStep(targetTime)) {
       if (!this.#nextState) {
         this.#setState(this.#isPlaying ? "play" : "idle");
       }
@@ -1444,6 +1777,7 @@ export class IterablePlayer implements Player {
       this.#presence = PlayerPresence.BUFFERING;
       this.#messages = [];
       this.#currentTime = targetTime;
+      this.#currentTimeFromUnsettledSeekAck = true;
       this.#queueEmitState();
     }, 100);
 
@@ -1481,8 +1815,18 @@ export class IterablePlayer implements Player {
       const messages = snapshotTimedOut ? [] : snapshot;
       this.#messages = messages;
       this.#currentTime = targetTime;
+      this.#currentTimeFromUnsettledSeekAck = false;
       this.#lastSeekEmitTime = Date.now();
       this.#presence = PlayerPresence.PRESENT;
+      if (snapshotTimedOut) {
+        this.#latestNonVideoValidAtTime = undefined;
+      } else {
+        this.#recordNonVideoSnapshot(
+          targetTime,
+          messages,
+          this.#syncBridge?.getManagedVideoTopics() ?? new Set(),
+        );
+      }
 
       if (this.#seekStartTime != undefined) {
         this.#metricsCollector.recordSeekLatency(Date.now() - this.#seekStartTime, {
@@ -1561,16 +1905,32 @@ export class IterablePlayer implements Player {
         return;
       }
 
+      const aheadStart =
+        compare(targetTime, this.#end) < 0 ? add(targetTime, { sec: 0, nsec: 1 }) : targetTime;
+      const aheadEnd = clampTime(
+        add(targetTime, PAUSED_AHEAD_WARM_CHECK_TIME),
+        startTime,
+        this.#end,
+      );
+      const isAheadNeighborhoodCached =
+        this.#allTopics.size === 0 ||
+        compare(targetTime, this.#end) >= 0 ||
+        this.#bufferImpl.readCachedRange({
+          topics: new Set(this.#allTopics.keys()),
+          start: aheadStart,
+          end: aheadEnd,
+        }).complete;
       const skipPausedIteratorRestart =
         !this.#isPlaying &&
         this.#hasCompletedInitialBackfill &&
-        this.#lastBackfillTopics === this.#allTopics;
+        this.#lastBackfillTopics === this.#allTopics &&
+        isAheadNeighborhoodCached;
       this.#hasCompletedInitialBackfill = true;
       this.#lastBackfillTopics = this.#allTopics;
 
       if (skipPausedIteratorRestart) {
-        // Avoid spinning up a 20s background producer while paused on repeated steps/scrubs.
-        // #statePlay repositions the forward iterator inline once playback resumes.
+        // Neighborhood ahead is already warm in main-thread RAM; avoid redundant iterator churn
+        // while paused. #statePlay repositions inline once playback resumes.
         this.#iteratorNeedsReposition = true;
         this.#pendingCompleteTopicState = needsCompleteState;
       } else {
@@ -1847,6 +2207,11 @@ export class IterablePlayer implements Player {
     this.#pendingPlaybackResults = remainingResults;
     this.#currentTime = end;
     this.#messages = msgEvents;
+    this.#advanceNonVideoSnapshot(
+      end,
+      msgEvents,
+      this.#syncBridge?.getManagedVideoTopics() ?? new Set(),
+    );
     this.#queueEmitState();
 
     // This tick has reached the end of the untilTime so we go back to pause
@@ -1868,6 +2233,11 @@ export class IterablePlayer implements Player {
    * while tick N awaits rAF settlement.
    */
   #topUpSynchronizedLookahead(syncBridge: PlaybackSyncBridge): void {
+    const isPlayingOrEnteringPlay =
+      this.#isPlaying &&
+      (this.#nextState == undefined || this.#nextState === "play") &&
+      this.#closePromise == undefined &&
+      !this.#hasError;
     if (
       !this.#currentTime ||
       !this.#end ||
@@ -1875,7 +2245,7 @@ export class IterablePlayer implements Player {
       this.#iteratorNeedsReposition ||
       this.#sourceExhausted ||
       this.#pendingPlaybackResults != undefined ||
-      !this.#isPlaybackTickCurrent()
+      !isPlayingOrEnteringPlay
     ) {
       return;
     }
@@ -2500,6 +2870,13 @@ export class IterablePlayer implements Player {
     this.#presence = PlayerPresence.PRESENT;
     this.#currentTime = fromNanoSec(presentationResult.targetTimeNs);
     this.#messages = msgEvents;
+    // msgEvents only contains messages <= endNs; require strict equality so a commit past endNs
+    // never marks #latestNonVideoValidAtTime ahead of skipped non-video messages.
+    if (presentationResult.targetTimeNs === endNs) {
+      this.#advanceNonVideoSnapshot(this.#currentTime, msgEvents, managedTopics);
+    } else {
+      this.#latestNonVideoValidAtTime = undefined;
+    }
     this.#presentationCommitId =
       presentationResult.commitId > 0 ? presentationResult.commitId : undefined;
     this.#queueEmitState();
@@ -2607,8 +2984,16 @@ export class IterablePlayer implements Player {
             );
           }
           const fetchComplete = this.#pendingCompleteTopicState ? "complete" : undefined;
+          const preseedStartOverride =
+            this.#syncBridge?.isActive() === true && fetchComplete == undefined
+              ? this.#preseedLookaheadFromCache(this.#syncBridge)
+              : undefined;
           this.#pendingCompleteTopicState = false;
-          await this.#resetPlaybackIterator(fetchComplete);
+          await this.#resetPlaybackIterator(fetchComplete, {
+            startOverride: preseedStartOverride,
+            preserveLookahead: preseedStartOverride != undefined,
+            skipMacrotaskYield: true,
+          });
           // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, @typescript-eslint/strict-boolean-expressions
           if (!this.#isPlaying || this.#hasError || this.#nextState) {
             return;
