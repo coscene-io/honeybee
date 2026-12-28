@@ -145,6 +145,11 @@ export interface IHardwareDecoderBroker {
   /** Return a completion callback to invoke once the worker has actually closed the decoder. */
   beginClose(topic: string): () => void;
   /**
+   * Read-only check whether a previously software-assigned H.264 topic is eligible for
+   * immediate promotion to an available HW decoder slot.
+   */
+  canPromoteToHardware?(topic: string): boolean;
+  /**
    * Attempt to promote a previously software-assigned H.264 topic back to hardware acceleration
    * when an HW slot becomes available. Returns the promoted hint or undefined if unavailable.
    */
@@ -192,6 +197,8 @@ export interface TopicDecoderSession {
     retainAllInGop?: boolean;
     /** Optional upper bound timestamp when burst-caching beyond `targetReceiveTimeNs` inside the GOP. */
     burstEndReceiveTimeNs?: bigint;
+    /** Minimum expected prefix chunk count up to `targetReceiveTimeNs` (misses if worker GOP dropped disposable frames). */
+    expectedPrefixCount?: number;
     /** Immediately flush B-frame DPB on paused seek instead of waiting 60ms. */
     flushBFrames?: boolean;
   }): void;

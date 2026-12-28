@@ -28,6 +28,7 @@ import {
   TopicVideoTrack,
   type CoalescedRangeRequestFn,
   type CoalescedRangeResult,
+  type PreparedInstantSeek,
 } from "./TopicVideoTrack";
 import {
   LOOKBACK_RANGE_READ_TIMEOUT_MS,
@@ -703,21 +704,38 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
   /**
    * O(1) instant seek backed by `DecodedFrameCache` / warm ring / paused frame.
-   * When every visible managed track hits in cache, commits immediately with ZERO decoder resets,
-   * ZERO worker IPC, and ZERO network reads, returning `true` so callers can skip destructive
-   * iterator teardown. Returns `false` with zero side effects if any visible track misses.
+   * Atomically pre-checks out frames for ALL visible tracks before mutating any state:
+   * - If ANY visible track misses or fails checkout, rolls back all checked-out frames and returns
+   *   `false` with ZERO side effects.
+   * - When all visible tracks succeed, commits immediately in BOTH paused and playing modes with
+   *   ZERO decoder resets, ZERO worker IPC, and ZERO network reads, returning `true`.
    */
   public tryInstantSeek(targetTime: Time): boolean {
     if (this.disposed || !this.isActive()) {
       return false;
     }
     const targetTimeNs = toNanoSec(targetTime);
+    const preparedByTrack = new Map<TopicVideoTrack, PreparedInstantSeek>();
+
+    // Phase 1: Pure pre-checkout across all tracks (atomic rollback on any miss/failure!).
     for (const track of this.tracks.values()) {
       if (!track.canInstantSeek(targetTimeNs)) {
+        for (const p of preparedByTrack.values()) {
+          p.release();
+        }
         return false;
       }
+      const prepared = track.prepareInstantSeek(targetTimeNs);
+      if (prepared == undefined) {
+        for (const p of preparedByTrack.values()) {
+          p.release();
+        }
+        return false;
+      }
+      preparedByTrack.set(track, prepared);
     }
 
+    // Phase 2: All tracks guaranteed ready -> commit state atomically (cannot fail).
     this.epoch++;
     const epoch = this.epoch;
     this.lastKnownTimeNs = targetTimeNs;
@@ -731,19 +749,27 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.scheduler.resetAdaptation();
     this.resetAllTrackDegradation();
 
-    let allApplied = true;
-    for (const track of this.tracks.values()) {
-      if (!track.applyInstantSeek(epoch, targetTimeNs)) {
-        allApplied = false;
-      }
-    }
-    if (!allApplied) {
-      return false;
+    for (const [track, prepared] of preparedByTrack.entries()) {
+      track.commitPreparedInstantSeek(epoch, targetTimeNs, prepared);
     }
 
-    if (!this.isPlaying && this.tracks.size > 0) {
-      this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
-      this.tryCommitPausedSeek();
+    // Phase 3: Schedule immediate atomic presentation in BOTH paused and playing modes!
+    if (this.tracks.size > 0) {
+      if (!this.isPlaying) {
+        this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
+        this.tryCommitPausedSeek();
+      } else {
+        const commitId = this.buildAtomicCommit({
+          targetTimeNs,
+          untilTimeNs: targetTimeNs,
+          epoch,
+          nowMs: this.now(),
+          commitWallMs: 0,
+          hadGroupHold: false,
+          stalledTopics: EMPTY_TOPIC_SET,
+        });
+        this.dispatchImmediateCommit(commitId, targetTimeNs, "seek");
+      }
     }
     this.notifyWaiters();
     return true;
@@ -1988,12 +2014,20 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       hadGroupHold: false,
       stalledTopics: EMPTY_TOPIC_SET,
     });
+    this.dispatchImmediateCommit(commitId, seek.targetTimeNs, seek.source);
+  }
+
+  private dispatchImmediateCommit(
+    commitId: number,
+    targetTimeNs: bigint,
+    source: "seek" | "late-join" | "reveal",
+  ): void {
     const commit = this.pendingCommits.get(commitId);
     if (commit == undefined) {
       return;
     }
 
-    // Zero-React paused seek fast-path: if all participants are imperative, flush in 1 shared rAF!
+    // Zero-React seek fast-path: if all participants are imperative, flush in 1 shared rAF!
     if (commit.retainedExpectedParticipants.size === 0) {
       commit.dispatched = true;
       this.latestDispatchedCommitId = commitId;
@@ -2001,7 +2035,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
 
-    const requiresDidSeek = seek.source === "seek";
+    const requiresDidSeek = source === "seek";
     if (requiresDidSeek) {
       commit.dispatched = true;
       this.latestDispatchedCommitId = commitId;
@@ -2013,7 +2047,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       const cb = this.participants.get(panelId)?.onDirectCommit;
       if (cb != undefined) {
         try {
-          cb({ commitId, targetTimeNs: seek.targetTimeNs, requiresDidSeek });
+          cb({ commitId, targetTimeNs, requiresDidSeek });
         } catch (error) {
           log.error(`Direct seek commit callback failed for panel ${panelId}:`, error);
           this.abortParticipantCommit(panelId, commitId);

@@ -216,6 +216,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
           targetFrameSeq: args.targetFrameSeq,
           retainAllInGop: args.retainAllInGop,
           burstEndReceiveTimeNs: args.burstEndReceiveTimeNs,
+          expectedPrefixCount: args.expectedPrefixCount,
           flushBFrames: args.flushBFrames,
         };
         slot.port.postMessage(msg);

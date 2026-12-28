@@ -168,6 +168,18 @@ export type TrackCommitResult = {
   imperativePanelIds: string[];
 };
 
+export type PreparedInstantSeek = {
+  readonly visible: boolean;
+  readonly expected?: MessageEvent<CompressedVideo>;
+  readonly expectedRecvNs?: bigint;
+  readonly normalized?: MessageEvent<CompressedVideo>;
+  readonly info?: { isKeyframe: boolean; mayNeedRewrite: boolean; nalFlags?: number };
+  readonly frame?: VideoFrame;
+  readonly onFrameClosed?: () => void;
+  readonly usedDecodedCache: boolean;
+  release(): void;
+};
+
 export type TopicVideoTrackOptions = {
   topic: string;
   config: SyncCoordinatorConfig;
@@ -981,30 +993,30 @@ export class TopicVideoTrack {
   }
 
   /**
-   * Execute an O(1) instant seek from `DecodedFrameCache` / `ring` / `pausedFrame` without
-   * resetting the WebCodecs decoder, transferring bytes, or acquiring any UI lock.
+   * Pure pre-checkout phase for atomic multi-camera `tryInstantSeek()`: checks out the target
+   * `VideoFrame` WITHOUT mutating track state. Call `release()` to roll back if any peer track
+   * misses, or `commitPreparedInstantSeek()` once all visible tracks succeed.
    */
-  public applyInstantSeek(coordinatorEpoch: number, targetTimeNs: bigint): boolean {
+  public prepareInstantSeek(targetTimeNs: bigint): PreparedInstantSeek | undefined {
     if (this.disposed) {
-      return false;
+      return undefined;
     }
     if (!this.visible) {
-      this.coordinatorEpoch = coordinatorEpoch;
-      return true;
+      return {
+        visible: false,
+        usedDecodedCache: false,
+        release: () => {},
+      };
     }
-    const cachedGop = this.cache.seekAndReturnFramesForReceiveTime(
-      this.topic,
-      fromNanoSec(targetTimeNs),
-    );
+    const cachedGop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
     const expected = cachedGop?.at(-1) as MessageEvent<CompressedVideo> | undefined;
     if (expected == undefined) {
-      return false;
+      return undefined;
     }
     const expectedRecvNs = toNanoSec(expected.receiveTime);
     const normalized = normalizeCompressedVideoEvent(normalizeInputEvent(expected));
     const info = this.cache.getFrameInfo(expected) ?? this.fastParseFrame(normalized);
 
-    // 1. Check DecodedFrameCache first (reconstructs exact full-res VideoFrame with 0 HW pinning).
     const cacheCheckout = this.decodedFrameCache?.checkout(this.topic, expectedRecvNs);
     let checkedOutFrame: VideoFrame | undefined;
     let checkedOutOnClose: (() => void) | undefined;
@@ -1032,8 +1044,55 @@ export class TopicVideoTrack {
     }
 
     if (checkedOutFrame == undefined) {
-      return false;
+      return undefined;
     }
+
+    let released = false;
+    return {
+      visible: true,
+      expected,
+      expectedRecvNs,
+      normalized,
+      info,
+      frame: checkedOutFrame,
+      onFrameClosed: checkedOutOnClose,
+      usedDecodedCache,
+      release: () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        closeVideoFrameSafe(checkedOutFrame);
+        checkedOutOnClose?.();
+      },
+    };
+  }
+
+  /**
+   * Commit a previously prepared instant seek without failing (cannot throw or miss).
+   */
+  public commitPreparedInstantSeek(
+    coordinatorEpoch: number,
+    targetTimeNs: bigint,
+    prepared: PreparedInstantSeek,
+  ): void {
+    if (this.disposed) {
+      prepared.release();
+      return;
+    }
+    if (!prepared.visible) {
+      this.coordinatorEpoch = coordinatorEpoch;
+      return;
+    }
+    const expected = prepared.expected!;
+    const expectedRecvNs = prepared.expectedRecvNs!;
+    const normalized = prepared.normalized!;
+    const info = prepared.info;
+    const checkedOutFrame = prepared.frame!;
+    const usedDecodedCache = prepared.usedDecodedCache;
+
+    // Advance active GOP range in VideoGopCache now that commit is guaranteed.
+    this.cache.seekAndReturnFramesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
 
     this.clearScrubSettleTimer();
     this.cancelActiveLookback();
@@ -1083,10 +1142,7 @@ export class TopicVideoTrack {
     this.knownFrames.push(record);
     this.knownBySeq.set(record.frameSeq, record);
     const nowMs = this.now();
-    // ring.insert expects tracker.acquired() already accounted for (which checkout already did).
-    // Release checkout's close-wrapper only when ring does not own it; here ring takes ownership
-    // and will decrement tracker on eviction/checkout.
-    void checkedOutOnClose;
+    // ring.insert expects tracker.acquired() already accounted for (which prepareInstantSeek did).
     this.ring.insert({
       epoch: this.trackEpoch,
       frameSeq: record.frameSeq,
@@ -1105,6 +1161,18 @@ export class TopicVideoTrack {
       this.diagnostics?.recordDecodedFrameCacheHit(1);
     }
     this.onStateChange?.();
+  }
+
+  /**
+   * Execute an O(1) instant seek from `DecodedFrameCache` / `ring` / `pausedFrame` without
+   * resetting the WebCodecs decoder, transferring bytes, or acquiring any UI lock.
+   */
+  public applyInstantSeek(coordinatorEpoch: number, targetTimeNs: bigint): boolean {
+    const prepared = this.prepareInstantSeek(targetTimeNs);
+    if (prepared == undefined) {
+      return false;
+    }
+    this.commitPreparedInstantSeek(coordinatorEpoch, targetTimeNs, prepared);
     return true;
   }
 
@@ -2102,8 +2170,17 @@ export class TopicVideoTrack {
   }
 
   private bumpTrackEpochAndResetDecoder(): void {
-    this.trackEpoch++;
     this.ring.clear();
+    this.resetDecoderPreserveRing();
+  }
+
+  /**
+   * Reset the WebCodecs decoder stream and advance `trackEpoch` WITHOUT clearing already-decoded /
+   * cached frames sitting in `this.ring` (used when re-warming DPB after L2 cache hits or
+   * `tryInstantSeek` while earlier targets remain valid in `this.ring`).
+   */
+  private resetDecoderPreserveRing(): void {
+    this.trackEpoch++;
     this.inflight.clear();
     this.busyStartAtMs = undefined;
     this.lastProgressAtMs = this.now();
@@ -2517,24 +2594,32 @@ export class TopicVideoTrack {
         }
       }
 
-      // If previous frames were served from DecodedFrameCache (skipping the live decoder's DPB) and
-      // we now encounter a non-cached delta frame, cleanly replay its warm GOP once from IDR!
+      // If previous frames were served from DecodedFrameCache / tryInstantSeek (skipping the live
+      // decoder's DPB) and we now encounter a non-cached delta frame, wait for any prior inflight
+      // frames to finish, reset ONLY the decoder (preserving ready/cached entries in `this.ring`!),
+      // prepend the strictly preceding GOP prefix (`< current.receiveTimeNs`) as non-retained
+      // warmup chunks (sentinel frameSeq = -1), and then fall through so `current` is submitted ONCE!
       if (this.decoderDpbSkipped && !current.isKeyframe) {
-        this.decoderDpbSkipped = false;
-        if (submittedRecords.length > 0) {
-          this.submitRecords(submittedRecords, this.trackEpoch);
-          submittedRecords.length = 0;
+        if (submittedRecords.length > 0 || this.inflight.size > 0) {
+          break;
         }
-        this.bumpTrackEpochAndResetDecoder();
-        if (this.replayWarmGopAt(current.receiveTimeNs, this.trackEpoch)) {
-          return;
+        this.resetDecoderPreserveRing();
+        const warmupPrefix = this.buildWarmupPrefixBefore(current.receiveTimeNs);
+        if (warmupPrefix == undefined || warmupPrefix.length === 0) {
+          this.needsKeyframe = true;
+          break;
         }
-        this.needsKeyframe = true;
-        return;
+        this.needsKeyframe = false;
+        this.warmGopKeyframeNs = warmupPrefix[0]!.receiveTimeNs;
+        this.warmChainIntact = true;
+        for (const prefixRecord of warmupPrefix) {
+          submittedRecords.push({ record: prefixRecord, retainOutput: false });
+        }
       }
 
       // Dynamic HW promotion check at GOP boundary: if a peer camera released an HW decoder slot,
-      // seamlessly promote this software-fallback H.264 track back to hardware at the next IDR!
+      // wait until prior-GOP inflight frames drain (`inflight.size === 0 && submittedRecords.length === 0`)
+      // before recreating the decoder so ZERO prior-GOP frames are dropped or orphaned!
       if (
         current.isKeyframe &&
         this.session != undefined &&
@@ -2543,15 +2628,24 @@ export class TopicVideoTrack {
       ) {
         const gen = this.decodePool.broker.getHwSlotReleaseGeneration();
         if (gen !== this.lastCheckedBrokerGen) {
-          this.lastCheckedBrokerGen = gen;
-          const promoted = this.decodePool.broker.tryPromoteToHardware(this.topic);
-          if (promoted != undefined) {
-            if (submittedRecords.length > 0) {
-              this.submitRecords(submittedRecords, this.trackEpoch);
-              submittedRecords.length = 0;
+          const canPromote =
+            this.decodePool.broker.canPromoteToHardware != undefined
+              ? this.decodePool.broker.canPromoteToHardware(this.topic)
+              : this.inflight.size === 0 && submittedRecords.length === 0;
+          if (!canPromote) {
+            if (this.decodePool.broker.canPromoteToHardware != undefined) {
+              this.lastCheckedBrokerGen = gen;
             }
-            this.trackEpoch++;
-            this.session.recreateDecoder(this.trackEpoch, promoted);
+          } else if (this.inflight.size > 0 || submittedRecords.length > 0) {
+            // Drain prior GOP cleanly before promoting at this keyframe boundary!
+            break;
+          } else {
+            this.lastCheckedBrokerGen = gen;
+            const promoted = this.decodePool.broker.tryPromoteToHardware(this.topic);
+            if (promoted != undefined) {
+              this.trackEpoch++;
+              this.session.recreateDecoder(this.trackEpoch, promoted);
+            }
           }
         }
       }
@@ -2690,6 +2784,7 @@ export class TopicVideoTrack {
       cacheAllInGop?: boolean;
       cacheRetainedFrames?: boolean;
       flushBFrames?: boolean;
+      skipSubmittedCount?: boolean;
     },
   ): void {
     const nowMs = this.now();
@@ -2697,7 +2792,9 @@ export class TopicVideoTrack {
       this.lastProgressAtMs = nowMs;
       this.busyStartAtMs = nowMs;
     }
-    this.diagnostics?.recordChunksSubmitted(submittedRecords.length);
+    if (options?.skipSubmittedCount !== true) {
+      this.diagnostics?.recordChunksSubmitted(submittedRecords.length);
+    }
     for (const { record, retainOutput } of submittedRecords) {
       if (record.isKeyframe) {
         this.workerCachedGopStarts.add(record.receiveTimeNs);
@@ -2708,12 +2805,14 @@ export class TopicVideoTrack {
           }
         }
       }
-      this.inflight.set(record.frameSeq, {
-        ...record,
-        epoch,
-        retainOutput,
-        submittedAtMs: nowMs,
-      });
+      if (record.frameSeq >= 0) {
+        this.inflight.set(record.frameSeq, {
+          ...record,
+          epoch,
+          retainOutput,
+          submittedAtMs: nowMs,
+        });
+      }
     }
 
     if (this.session != undefined && this.decodePool != undefined) {
@@ -2812,12 +2911,14 @@ export class TopicVideoTrack {
       const fallback = this.pendingReplayFallback;
       this.pendingReplayFallback = undefined;
       if (fallback?.epoch === ev.epoch) {
-        // Worker evicted this GOP from its 28 MiB ring -> seamlessly re-submit from main-thread cache!
+        // Worker evicted or pruned this GOP -> seamlessly re-submit from main-thread cache without
+        // double-counting `totalChunksSubmitted`!
         this.inflight.clear();
         this.submitRecords(fallback.records, ev.epoch, {
           cacheAllInGop: fallback.cacheAllInGop,
           cacheRetainedFrames: this.decodedFrameCache != undefined,
           flushBFrames: fallback.flushBFrames,
+          skipSubmittedCount: true,
         });
       }
       return;
@@ -3286,6 +3387,69 @@ export class TopicVideoTrack {
         }
       });
     this.onStateChange?.();
+  }
+
+  /**
+   * Build strictly preceding GOP warmup records (`receiveTimeNs < beforeReceiveTimeNs`) from
+   * `VideoGopCache` using sentinel `frameSeq: -1` so `pumpToWorker` can re-warm a skipped DPB
+   * without duplicating `current` or clearing valid cached/decoded entries in `this.ring`.
+   */
+  private buildWarmupPrefixBefore(beforeReceiveTimeNs: bigint): TrackChunkRecord[] | undefined {
+    const gop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(beforeReceiveTimeNs));
+    if (gop == undefined || gop.length === 0) {
+      return undefined;
+    }
+    const prefix: TrackChunkRecord[] = [];
+    for (const rawEvent of gop) {
+      const recvNs = toNanoSec(rawEvent.receiveTime);
+      if (recvNs >= beforeReceiveTimeNs) {
+        break;
+      }
+      const event = rawEvent as MessageEvent<CompressedVideo>;
+      const sourceEvent = this.incompleteSources.get(event) ?? event;
+      const hasValidPublishTime = hasIntegerTime(
+        (sourceEvent.message as Partial<CompressedVideo>).timestamp,
+      );
+      const normalized = normalizeCompressedVideoEvent(normalizeInputEvent(event));
+      const cachedMeta = this.cache.getFrameInfo(event);
+      const needsFastParse =
+        cachedMeta?.nalFlags == undefined ||
+        ((cachedMeta.nalFlags & NalFlags.HasSps) !== 0 && cachedMeta.hasBFrames == undefined);
+      const fastMeta = needsFastParse ? this.fastParseFrame(normalized) : undefined;
+      const isKeyframe = cachedMeta?.isKeyframe ?? fastMeta?.isKeyframe;
+      const mayNeedRewrite = cachedMeta?.mayNeedRewrite ?? fastMeta?.mayNeedRewrite;
+      if (isKeyframe == undefined || mayNeedRewrite == undefined) {
+        continue;
+      }
+      const nalFlags =
+        cachedMeta?.nalFlags ??
+        fastMeta?.nalFlags ??
+        (isKeyframe ? NalFlags.AnnexB | NalFlags.Keyframe : NalFlags.AnnexB);
+      if (
+        cachedMeta?.hasBFrames === true ||
+        fastMeta?.hasBFrames === true ||
+        (nalFlags & NalFlags.IsBSlice) !== 0
+      ) {
+        this.streamHasBFrames = true;
+      }
+      if ((nalFlags & NalFlags.Disposable) !== 0) {
+        continue;
+      }
+      const format = normalized.message.format === "h265" ? "h265" : "h264";
+      prefix.push({
+        frameSeq: -1,
+        event: normalized,
+        receiveTimeNs: recvNs,
+        publishTimeNs: toNanoSec(normalized.message.timestamp),
+        hasValidPublishTime,
+        format,
+        isKeyframe,
+        mayNeedRewrite,
+        nalFlags,
+        gopId: this.currentGopId,
+      });
+    }
+    return prefix.length > 0 && prefix[0]!.isKeyframe ? prefix : undefined;
   }
 
   private replayWarmGopAt(targetTimeNs: bigint, expectedTrackEpoch: number): boolean {
@@ -3816,6 +3980,7 @@ export class TopicVideoTrack {
               hwAccel,
               targetFrameSeq: lastRecord.frameSeq,
               retainAllInGop: cacheAllInGop,
+              expectedPrefixCount: cacheAllInGop ? submitted.length : undefined,
               flushBFrames: shouldFlushBFrames,
             });
           } else {
@@ -3913,7 +4078,7 @@ export class TopicVideoTrack {
           this.streamHasBFrames = true;
         }
         const isTarget = i === deltas.length - 1;
-        if (!isTarget && (nalFlags & NalFlags.Disposable) !== 0) {
+        if (!isTarget && !this.pausedMode && (nalFlags & NalFlags.Disposable) !== 0) {
           continue;
         }
         const format = normalized.message.format === "h265" ? "h265" : "h264";

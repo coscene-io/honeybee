@@ -1069,6 +1069,225 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     await flushMicrotasks();
     expect(events.some((e) => e.type === "replay-gop-miss" && e.epoch === 3)).toBe(true);
 
+    // Requesting replayGop with expectedPrefixCount > stored prefix (incomplete playback GOP) emits replay-gop-miss!
+    session.replayGop({
+      epoch: 4,
+      targetReceiveTimeNs: 133_000_000n,
+      targetFrameSeq: 40,
+      hwAccel: "prefer-hardware",
+      retainAllInGop: true,
+      expectedPrefixCount: 5,
+    });
+    await flushMicrotasks();
+    expect(events.some((e) => e.type === "replay-gop-miss" && e.epoch === 4)).toBe(true);
+
+    pool.dispose();
+  });
+
+  it("never deadlocks waitForBurstCapacity() on B-frame streams holding 4+ queued chunks until flush()", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_bf_burst", (ev) => events.push(ev));
+
+    // MockVideoDecoder does NOT emit frames during decode(); all 5 B-frame chunks remain buffered
+    // in decodeQueueSize (reaching 4 and 5 >= MAX_BURST_INFLIGHT_SURFACES) until player.flush()!
+    MockVideoDecoder.autoEmitOnFlush = true;
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      cacheAllInGop: true,
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 0n,
+          format: "h264",
+          data: H264_BFRAME_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 2,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 33_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 4,
+          receiveTimeNs: 200_000_000n,
+          publishTimeNs: 66_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 5,
+          receiveTimeNs: 233_000_000n,
+          publishTimeNs: 133_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    // Must complete in microtasks WITHOUT advancing any deadlock timers!
+    await flushMicrotasks(20);
+
+    const decoder = MockVideoDecoder.instances[0]!;
+    expect(decoder.chunks).toHaveLength(5);
+    expect(decoder.flushCount).toBe(1);
+    const decoded = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(decoded.map((d) => d.frameSeq)).toEqual([5]);
+    decoded[0]!.frame.close();
+    pool.dispose();
+  });
+
+  it("never leaks stale frameSeq from warmup/replayGop and clears postFlushNeedsWarmup on concurrent resetStream during flush()", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_warmup_seq", (ev) => events.push(ev));
+
+    // Seed epoch 1 with HIGH frameSeq values (900, 901) + flushBFrames: true so postFlushNeedsWarmup arms!
+    MockVideoDecoder.autoEmitOnFlush = true;
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 900,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 0n,
+          format: "h264",
+          data: H264_BFRAME_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 901,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks(12);
+    for (const ev of events) {
+      if (ev.type === "decoded-frame") {
+        ev.frame.close();
+      }
+    }
+    events.length = 0;
+
+    // 1. Replay GOP with a LOWER targetFrameSeq (5 < 900): non-target chunk MUST use sentinel -1
+    // so progress/decoded events NEVER advance lastCompletedFrameSeq to 900!
+    MockVideoDecoder.autoEmitOnFlush = false;
+    session.replayGop({
+      epoch: 2,
+      targetReceiveTimeNs: 133_000_000n,
+      targetFrameSeq: 5,
+      hwAccel: "prefer-hardware",
+      retainAllInGop: true,
+    });
+    await flushMicrotasks(12);
+    const replayDec = MockVideoDecoder.instances[1]!;
+    replayDec.emitOutput(3); // non-target IDR (sentinel -1)
+    const progressBeforeTarget = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "progress" }> => e.type === "progress",
+    );
+    expect(progressBeforeTarget.every((p) => p.lastCompletedFrameSeq < 5)).toBe(true);
+    replayDec.emitOutput(4); // target (frameSeq = 5)
+    const targetEv = events.find(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(targetEv?.frameSeq).toBe(5);
+    expect(targetEv?.lastCompletedFrameSeq).toBe(5);
+    targetEv!.frame.close();
+    events.length = 0;
+
+    // 2. Concurrent resetStream DURING an in-flight await player.flush() must NOT leak postFlushNeedsWarmup!
+    let resolveFlush!: () => void;
+    const deferredFlush = new Promise<void>((resolve) => {
+      resolveFlush = resolve;
+    });
+    jest.spyOn(replayDec, "flush").mockImplementationOnce(async () => {
+      replayDec.flushCount++;
+      replayDec.needsKeyframe = true;
+      await deferredFlush;
+    });
+    session.submitBatch({
+      epoch: 2,
+      hwAccel: "prefer-hardware",
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 6,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 33_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks(12);
+    // Reset while flush() is still awaiting, then let old flush resolve!
+    session.resetStream(3);
+    resolveFlush();
+    await flushMicrotasks(12);
+
+    // After reset, submitting a new delta without a keyframe must NOT silently replay the stale GOP
+    // from leaked postFlushNeedsWarmup!
+    const chunksBefore = replayDec.chunks.length;
+    session.submitBatch({
+      epoch: 3,
+      hwAccel: "prefer-hardware",
+      items: [
+        {
+          frameSeq: 10,
+          receiveTimeNs: 200_000_000n,
+          publishTimeNs: 200_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks(12);
+    // Because decoder was reset and postFlushNeedsWarmup did NOT leak, 0 warmup chunks were submitted!
+    expect(replayDec.chunks.length).toBe(chunksBefore);
+
     pool.dispose();
   });
 });

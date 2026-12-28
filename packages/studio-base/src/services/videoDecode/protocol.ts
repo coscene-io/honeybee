@@ -71,6 +71,7 @@ export type PoolWorkerInMessage =
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       burstEndReceiveTimeNs?: bigint;
+      expectedPrefixCount?: number;
       flushBFrames?: boolean;
     }
   | {

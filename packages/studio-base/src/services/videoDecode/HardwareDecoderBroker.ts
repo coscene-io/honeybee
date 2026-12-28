@@ -213,7 +213,7 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
     return this.hwSlotReleaseGen;
   }
 
-  public tryPromoteToHardware(topic: string): HardwareAcceleration | undefined {
+  public canPromoteToHardware(topic: string): boolean {
     const lease = this.leases.get(topic);
     if (
       lease?.format !== "h264" ||
@@ -222,11 +222,16 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
       lease.userOverride === "prefer-software" ||
       lease.priority === "hidden"
     ) {
+      return false;
+    }
+    return this.countHwActive() < this.hwCap;
+  }
+
+  public tryPromoteToHardware(topic: string): HardwareAcceleration | undefined {
+    if (!this.canPromoteToHardware(topic)) {
       return undefined;
     }
-    if (this.countHwActive() >= this.hwCap) {
-      return undefined;
-    }
+    const lease = this.leases.get(topic)!;
     const desiredHint: HardwareAcceleration = lease.userOverride ?? "prefer-hardware";
     lease.usesHwSlot = true;
     lease.assigned = desiredHint;

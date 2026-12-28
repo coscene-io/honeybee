@@ -530,6 +530,7 @@ class WorkerTopicSession {
   public readonly pendingRetainedTargets = new Map<number, PendingRetainedTarget>();
   public ephemeralDrainInProgress = false;
   public postFlushNeedsWarmup = false;
+  public postFlushGopStartNs: bigint | undefined;
   public workerBusyStartMs: number | undefined;
   public workerBusyAccumMs = 0;
   public activeCopyCount = 0;
@@ -643,6 +644,7 @@ export class DecodePoolWorkerRuntime {
           targetFrameSeq: msg.targetFrameSeq,
           retainAllInGop: msg.retainAllInGop,
           burstEndReceiveTimeNs: msg.burstEndReceiveTimeNs,
+          expectedPrefixCount: msg.expectedPrefixCount,
           flushBFrames: msg.flushBFrames,
         });
         break;
@@ -691,7 +693,9 @@ export class DecodePoolWorkerRuntime {
 
     // Cache-only intermediate GOP burst frame: copy off HW surface inside worker & close immediately!
     if (metadata.cacheMode === "cache-only") {
-      session.lastCompletedFrameSeq = Math.max(session.lastCompletedFrameSeq, metadata.frameSeq);
+      if (metadata.frameSeq >= 0) {
+        session.lastCompletedFrameSeq = Math.max(session.lastCompletedFrameSeq, metadata.frameSeq);
+      }
       session.droppedSinceLast++;
       session.lastKnownQueueSize = decodeQueueSize;
       this.scheduleWorkerFrameCopy(session, frame, metadata);
@@ -706,7 +710,9 @@ export class DecodePoolWorkerRuntime {
     }
 
     session.pendingRetainedTargets.delete(metadata.decodeToken);
-    session.lastCompletedFrameSeq = Math.max(session.lastCompletedFrameSeq, metadata.frameSeq);
+    if (metadata.frameSeq >= 0) {
+      session.lastCompletedFrameSeq = Math.max(session.lastCompletedFrameSeq, metadata.frameSeq);
+    }
     const droppedSinceLast = session.droppedSinceLast;
     session.droppedSinceLast = 0;
     const workerBusyMs = session.workerBusyAccumMs;
@@ -774,7 +780,9 @@ export class DecodePoolWorkerRuntime {
 
     const nowMs = this.now();
     this.accountWorkerBusy(session, nowMs, decodeQueueSize);
-    session.lastCompletedFrameSeq = Math.max(session.lastCompletedFrameSeq, metadata.frameSeq);
+    if (metadata.frameSeq >= 0) {
+      session.lastCompletedFrameSeq = Math.max(session.lastCompletedFrameSeq, metadata.frameSeq);
+    }
     session.droppedSinceLast++;
     session.lastKnownQueueSize = decodeQueueSize;
     this.wakeCopyWaiters(session);
@@ -872,10 +880,22 @@ export class DecodePoolWorkerRuntime {
     epoch: number,
     expectedResetGen: number,
   ): Promise<void> {
+    // Only throttle while async off-surface `copyTo()` work is actually in flight (`activeCopyCount > 0`).
+    // When `activeCopyCount === 0`, queued items inside `player.decodeQueueSize()` may be B-frame
+    // reorder buffers waiting for subsequent chunks or `player.flush()` after the loop — waiting
+    // on them would deadlock!
+    const deadlineMs = this.now() + BURST_BACKPRESSURE_TIMEOUT_MS * 2;
     while (
       !isSessionGenerationStale(session, epoch, expectedResetGen) &&
-      player.decodeQueueSize() + session.activeCopyCount >= MAX_BURST_INFLIGHT_SURFACES
+      session.activeCopyCount > 0 &&
+      (session.activeCopyCount >= MAX_CONCURRENT_WORKER_COPY_TO ||
+        player.decodeQueueSize() + session.activeCopyCount >= MAX_BURST_INFLIGHT_SURFACES) &&
+      this.now() < deadlineMs
     ) {
+      const remainingMs = Math.max(
+        1,
+        Math.min(BURST_BACKPRESSURE_TIMEOUT_MS, deadlineMs - this.now()),
+      );
       await new Promise<void>((resolve) => {
         let done = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -895,7 +915,7 @@ export class DecodePoolWorkerRuntime {
           resolve();
         };
         session.copyWaiters.push(finish);
-        timer = setTimeout(finish, BURST_BACKPRESSURE_TIMEOUT_MS);
+        timer = setTimeout(finish, remainingMs);
       });
     }
   }
@@ -916,6 +936,7 @@ export class DecodePoolWorkerRuntime {
     session.workerBusyStartMs = undefined;
     session.workerBusyAccumMs = 0;
     session.postFlushNeedsWarmup = false;
+    session.postFlushGopStartNs = undefined;
     session.pendingRetainedTargets.clear();
     this.wakeCopyWaiters(session);
     this.clearProgressTimer(session);
@@ -950,6 +971,7 @@ export class DecodePoolWorkerRuntime {
     session.workerBusyStartMs = undefined;
     session.workerBusyAccumMs = 0;
     session.postFlushNeedsWarmup = false;
+    session.postFlushGopStartNs = undefined;
     session.pendingRetainedTargets.clear();
     this.wakeCopyWaiters(session);
     this.clearProgressTimer(session);
@@ -1045,6 +1067,7 @@ export class DecodePoolWorkerRuntime {
     session.workerBusyStartMs = undefined;
     session.workerBusyAccumMs = 0;
     session.postFlushNeedsWarmup = false;
+    session.postFlushGopStartNs = undefined;
     session.pendingRetainedTargets.clear();
     session.activeGop = undefined;
     session.ppsMap.clear();
@@ -1073,6 +1096,7 @@ export class DecodePoolWorkerRuntime {
     session.workerBusyStartMs = undefined;
     session.workerBusyAccumMs = 0;
     session.postFlushNeedsWarmup = false;
+    session.postFlushGopStartNs = undefined;
     session.pendingRetainedTargets.clear();
     session.activeGop = undefined;
     session.ppsMap.clear();
@@ -1457,9 +1481,11 @@ export class DecodePoolWorkerRuntime {
       // keyframe-required state per W3C spec §3.3), transparently re-warm its DPB from the
       // worker's own GOP ring when playback resumes on a delta frame (0 resets, 0 byte transfer!).
       if (session.postFlushNeedsWarmup) {
+        const preferredGopStartNs = session.postFlushGopStartNs;
         session.postFlushNeedsWarmup = false;
+        session.postFlushGopStartNs = undefined;
         if (!isKey) {
-          const warmupGop = this.findGopPreceding(session, receiveTimeNs);
+          const warmupGop = this.findGopPreceding(session, receiveTimeNs, preferredGopStartNs);
           if (warmupGop != undefined) {
             for (const prevChunk of warmupGop.chunks) {
               if (prevChunk.receiveTimeNs >= receiveTimeNs) {
@@ -1482,11 +1508,13 @@ export class DecodePoolWorkerRuntime {
                 }
               }
               const warmToken = session.nextDecodeToken++;
+              // Use sentinel frameSeq = -1 so warmup chunks never advance lastCompletedFrameSeq
+              // past any live in-flight frame in the current epoch!
               const warmMeta: StreamChunkMeta = {
                 epoch,
                 resetGeneration: enqueuedResetGen,
                 decodeToken: warmToken,
-                frameSeq: prevChunk.frameSeq,
+                frameSeq: -1,
                 receiveTimeNs: prevChunk.receiveTimeNs,
                 originalTimestampNs: prevChunk.publishTimeNs ?? 0n,
                 submittedAtMs: this.now(),
@@ -1580,7 +1608,9 @@ export class DecodePoolWorkerRuntime {
 
       const decodeToken = session.nextDecodeToken++;
       const submittedAtMs = this.now();
-      session.lastStreamFrameSeq = frameSeq;
+      if (frameSeq >= 0) {
+        session.lastStreamFrameSeq = frameSeq;
+      }
 
       const cacheMode: StreamChunkCacheMode = retainOutput
         ? cacheAllInGop || cacheRetainedFrames
@@ -1644,7 +1674,10 @@ export class DecodePoolWorkerRuntime {
         // Paused exact B-frame seek: flush reorder DPB immediately (0ms wait, 0 ephemeral decoder!).
         try {
           await player.flush();
-          session.postFlushNeedsWarmup = true;
+          if (!isSessionResetStale(session, enqueuedResetGen)) {
+            session.postFlushNeedsWarmup = true;
+            session.postFlushGopStartNs = session.activeGop?.startReceiveTimeNs;
+          }
         } catch {
           // Handled via player error callback or subsequent seek reset.
         }
@@ -1881,14 +1914,25 @@ export class DecodePoolWorkerRuntime {
   private findGopPreceding(
     session: WorkerTopicSession,
     targetReceiveTimeNs: bigint,
+    preferredStartNs?: bigint,
   ): GopEntry | undefined {
-    for (let i = session.gops.length - 1; i >= 0; i--) {
-      const gop = session.gops[i]!;
-      if (gop.startReceiveTimeNs <= targetReceiveTimeNs) {
-        return gop;
+    if (preferredStartNs != undefined && preferredStartNs <= targetReceiveTimeNs) {
+      for (const gop of session.gops) {
+        if (gop.startReceiveTimeNs === preferredStartNs) {
+          return gop;
+        }
       }
     }
-    return undefined;
+    let bestGop: GopEntry | undefined;
+    for (const gop of session.gops) {
+      if (
+        gop.startReceiveTimeNs <= targetReceiveTimeNs &&
+        (bestGop == undefined || gop.startReceiveTimeNs > bestGop.startReceiveTimeNs)
+      ) {
+        bestGop = gop;
+      }
+    }
+    return bestGop;
   }
 
   /**
@@ -2042,6 +2086,7 @@ export class DecodePoolWorkerRuntime {
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       burstEndReceiveTimeNs?: bigint;
+      expectedPrefixCount?: number;
       flushBFrames?: boolean;
     },
   ): void {
@@ -2075,6 +2120,7 @@ export class DecodePoolWorkerRuntime {
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       burstEndReceiveTimeNs?: bigint;
+      expectedPrefixCount?: number;
       flushBFrames?: boolean;
     },
   ): Promise<void> {
@@ -2114,9 +2160,11 @@ export class DecodePoolWorkerRuntime {
       return;
     }
     // When caller specified targetFrameSeq, ensure worker GOP actually covers the exact target frame.
+    // Also miss when burst-caching expects disposable frames that were dropped during playback!
     if (
-      options?.targetFrameSeq != undefined &&
-      prefix[targetIdx]!.receiveTimeNs !== targetReceiveTimeNs
+      (options?.targetFrameSeq != undefined &&
+        prefix[targetIdx]!.receiveTimeNs !== targetReceiveTimeNs) ||
+      (options?.expectedPrefixCount != undefined && targetIdx + 1 < options.expectedPrefixCount)
     ) {
       this.postEvent(session.topicId, {
         type: "replay-gop-miss",
@@ -2135,6 +2183,7 @@ export class DecodePoolWorkerRuntime {
     session.workerBusyStartMs = undefined;
     session.workerBusyAccumMs = 0;
     session.postFlushNeedsWarmup = false;
+    session.postFlushGopStartNs = undefined;
     session.pendingRetainedTargets.clear();
     this.clearProgressTimer(session);
     this.clearBFrameIdleFlushTimer(session);
@@ -2181,8 +2230,9 @@ export class DecodePoolWorkerRuntime {
       const rewritten = shouldRewrite ? H264.RewriteForLowLatencyDecoding(chunk.data) : undefined;
       const decodeToken = session.nextDecodeToken++;
       const isTarget = i === targetIdx;
-      const emittedFrameSeq =
-        isTarget && options?.targetFrameSeq != undefined ? options.targetFrameSeq : chunk.frameSeq;
+      // Only emit caller's current-epoch targetFrameSeq for the target chunk; non-target replay
+      // chunks use sentinel -1 so stale old-epoch seqs can never evict current-epoch inflight items!
+      const emittedFrameSeq = isTarget ? (options?.targetFrameSeq ?? chunk.frameSeq) : -1;
       const cacheMode: StreamChunkCacheMode = isTarget
         ? retainAllInGop
           ? "present-and-cache"
@@ -2203,7 +2253,9 @@ export class DecodePoolWorkerRuntime {
         isKeyframe: isKey,
         cacheMode,
       };
-      session.lastStreamFrameSeq = emittedFrameSeq;
+      if (emittedFrameSeq >= 0) {
+        session.lastStreamFrameSeq = emittedFrameSeq;
+      }
       session.lastSubmittedReceiveTimeNs = chunk.receiveTimeNs;
       session.workerBusyStartMs ??= submittedAtMs;
       session.errorReportedInSubmit = false;
@@ -2244,7 +2296,10 @@ export class DecodePoolWorkerRuntime {
       if (flushBFrames) {
         try {
           await player.flush();
-          session.postFlushNeedsWarmup = true;
+          if (!isSessionResetStale(session, enqueuedResetGen)) {
+            session.postFlushNeedsWarmup = true;
+            session.postFlushGopStartNs = prefix[0]?.receiveTimeNs;
+          }
         } catch {
           // Handled via player error callback or subsequent seek reset.
         }
