@@ -276,11 +276,11 @@ describe("<PlaybackControls />", () => {
     expect(screen.getByTestId("playback-speed").textContent).toBe("1");
   });
 
-  it("disables play controls and ignores spacebar playback while keyframe search is active", () => {
+  it("queues a Play pressed during keyframe search and starts playback once the search ends", () => {
     const play = jest.fn();
-    const { container } = render(
+    const renderControls = ({ active }: { active: boolean }) => (
       <Wrapper>
-        <KeyframeSearchLock />
+        <KeyframeSearchLock active={active} />
         <PlaybackControls
           isPlaying={false}
           repeatEnabled={false}
@@ -290,22 +290,74 @@ describe("<PlaybackControls />", () => {
           seek={jest.fn()}
           enableRepeatPlayback={jest.fn()}
         />
-      </Wrapper>,
+      </Wrapper>
     );
-
-    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(true);
+    const { container, rerender } = render(renderControls({ active: true }));
     jest.mocked(console.warn).mockClear();
+
+    // Play stays available; the other transport controls are held.
+    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Jump to start" }).disabled).toBe(
+      true,
+    );
 
     act(() => {
       document.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          bubbles: true,
-          code: "Space",
-          key: " ",
-        }),
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
       );
     });
+    expect(play).not.toHaveBeenCalled();
 
+    rerender(renderControls({ active: false }));
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes back a queued Play when pressed again during keyframe search", () => {
+    const play = jest.fn();
+    const renderControls = ({ active }: { active: boolean }) => (
+      <Wrapper>
+        <KeyframeSearchLock active={active} />
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>
+    );
+    const { container, rerender } = render(renderControls({ active: true }));
+    jest.mocked(console.warn).mockClear();
+
+    fireEvent.click(container.querySelector("#play-pause-button")!);
+    fireEvent.click(container.querySelector("#play-pause-button")!);
+    rerender(renderControls({ active: false }));
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("drops a queued Play when the search itself resumed playback", () => {
+    const play = jest.fn();
+    const renderControls = ({ active, isPlaying }: { active: boolean; isPlaying: boolean }) => (
+      <Wrapper>
+        <KeyframeSearchLock active={active} />
+        <PlaybackControls
+          isPlaying={isPlaying}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>
+    );
+    const { container, rerender } = render(renderControls({ active: true, isPlaying: false }));
+    jest.mocked(console.warn).mockClear();
+
+    fireEvent.click(container.querySelector("#play-pause-button")!);
+    rerender(renderControls({ active: false, isPlaying: true }));
     expect(play).not.toHaveBeenCalled();
   });
 

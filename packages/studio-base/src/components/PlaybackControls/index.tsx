@@ -334,22 +334,44 @@ export default function PlaybackControls(props: {
     [pauseOnScrub, isKeyframeSearchActive, pause, seekIfAllowed],
   );
 
+  const startPlayback = useCallback(() => {
+    const { startTime: start, endTime: end, currentTime: current } = getTimeInfo();
+    // if we are at the end, we need to go back to start
+    if (current && end && start && compare(current, end) >= 0) {
+      seekIfAllowed(start);
+    }
+    play();
+  }, [getTimeInfo, seekIfAllowed, play]);
+
+  // A Play pressed while a keyframe search holds playback (a seek backfill, an Image panel
+  // rebuilding its video track) is not dropped: it starts playback once the search ends. Pressing
+  // again before then takes it back.
+  const pendingPlayRef = useRef(false);
   const togglePlayPause = useCallback(() => {
     if (isKeyframeSearchActive) {
+      if (!isPlaying) {
+        pendingPlayRef.current = !pendingPlayRef.current;
+      }
       return;
     }
+    pendingPlayRef.current = false;
 
     if (isPlaying) {
       pause();
     } else {
-      const { startTime: start, endTime: end, currentTime: current } = getTimeInfo();
-      // if we are at the end, we need to go back to start
-      if (current && end && start && compare(current, end) >= 0) {
-        seekIfAllowed(start);
-      }
-      play();
+      startPlayback();
     }
-  }, [isKeyframeSearchActive, isPlaying, pause, getTimeInfo, seekIfAllowed, play]);
+  }, [isKeyframeSearchActive, isPlaying, pause, startPlayback]);
+  useEffect(() => {
+    if (isKeyframeSearchActive || !pendingPlayRef.current) {
+      return;
+    }
+    pendingPlayRef.current = false;
+    // The search's own resume (playback was running when it began) may already have started it.
+    if (!isPlaying) {
+      startPlayback();
+    }
+  }, [isKeyframeSearchActive, isPlaying, startPlayback]);
 
   // Track SeekStep editing state for KeyListener management
   const [seekStepEditing, setSeekStepEditing] = useState(false);
@@ -615,7 +637,7 @@ export default function PlaybackControls(props: {
                 }}
               />
               <HoverableIconButton
-                disabled={disableControls}
+                disabled={presence === PlayerPresence.ERROR}
                 size="small"
                 id="play-pause-button"
                 aria-label={
