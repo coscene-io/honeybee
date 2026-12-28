@@ -607,38 +607,28 @@ describe("<Scrubber />", () => {
     expect(screen.getByTestId("timeline-progress-loading")).toBeTruthy();
   });
 
-  it.each(["unlock", "change player"])(
-    "handles a released scrub across overlapping keyframe locks and %s",
-    (action) => {
-      const onSeek = jest.fn();
-      const element = (locks: number, playerId: string) => (
-        <Wrapper playerId={playerId}>
-          {locks >= 1 && <KeyframeSearchLock />}
-          {locks >= 2 && <KeyframeSearchLock />}
-          <Scrubber onSeek={onSeek} />
-        </Wrapper>
-      );
-      const { rerender } = render(element(0, "first"));
-      const slider = screen.getByTestId("scrubber-slider");
-      jest.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 20));
-      fireEvent(slider, new MouseEvent("pointerdown", { bubbles: true, clientX: 10 }));
-      expect(onSeek.mock.calls).toEqual([[{ sec: 1, nsec: 0 }]]);
+  it("preempts overlapping keyframe locks immediately during timeline scrubbing", () => {
+    const onSeek = jest.fn();
+    const element = (locks: number, playerId: string) => (
+      <Wrapper playerId={playerId}>
+        {locks >= 1 && <KeyframeSearchLock />}
+        {locks >= 2 && <KeyframeSearchLock />}
+        <Scrubber onSeek={onSeek} />
+      </Wrapper>
+    );
+    const { rerender } = render(element(0, "first"));
+    const slider = screen.getByTestId("scrubber-slider");
+    jest.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 20));
+    fireEvent(slider, new MouseEvent("pointerdown", { bubbles: true, clientX: 10 }));
+    expect(onSeek.mock.calls).toEqual([[{ sec: 1, nsec: 0 }]]);
 
-      rerender(element(2, "first"));
-      fireEvent(window, new MouseEvent("pointermove", { clientX: 60 }));
-      fireEvent(window, new MouseEvent("pointerup", { clientX: 90 }));
-      expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("90%");
-      const nextPlayer = action === "unlock" ? "first" : "second";
-      rerender(element(1, nextPlayer));
-      expect(onSeek).toHaveBeenCalledTimes(1);
-      rerender(element(0, nextPlayer));
-      expect(onSeek.mock.calls).toEqual(
-        action === "unlock"
-          ? [[{ sec: 1, nsec: 0 }], [{ sec: 9, nsec: 0 }]]
-          : [[{ sec: 1, nsec: 0 }]],
-      );
-    },
-  );
+    rerender(element(2, "first"));
+    expect(screen.getByTestId("timeline-progress-loading")).toBeTruthy();
+    fireEvent(window, new MouseEvent("pointermove", { clientX: 60 }));
+    fireEvent(window, new MouseEvent("pointerup", { clientX: 90 }));
+    // Release immediately flushes exact target without waiting for keyframe search locks to clear.
+    expect(onSeek.mock.calls).toEqual([[{ sec: 1, nsec: 0 }], [{ sec: 9, nsec: 0 }]]);
+  });
 
   it("uses the default cursor for the timeline slider", () => {
     render(
@@ -650,7 +640,7 @@ describe("<Scrubber />", () => {
     expect(mockSliderProps?.cursor).toBe("default");
   });
 
-  it("ignores timeline seek changes while keyframe search is active", () => {
+  it("allows timeline seek changes to preempt an active keyframe search", () => {
     const onSeek = jest.fn();
     render(
       <Wrapper>
@@ -663,7 +653,7 @@ describe("<Scrubber />", () => {
       mockSliderProps?.onChange(5);
     });
 
-    expect(onSeek).not.toHaveBeenCalled();
+    expect(onSeek).toHaveBeenCalledWith({ sec: 5, nsec: 0 });
   });
 
   it("renders and toggles the moment subtitle button when events are enabled", async () => {

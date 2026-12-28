@@ -14,8 +14,8 @@ import { Time } from "@foxglove/rostime";
 import {
   MessagePipelineContext,
   useMessagePipeline,
-  useMessagePipelineGetter,
-  useMessagePipelineSubscribe,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import {
   getCachedEventLaneLayout,
@@ -223,8 +223,8 @@ function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
   const events = useEvents(selectEvents);
   const startTime = useMessagePipeline(selectStartTime);
   const endTime = useMessagePipeline(selectEndTime);
-  const getMessagePipeline = useMessagePipelineGetter();
-  const subscribeMessagePipeline = useMessagePipelineSubscribe();
+  const getPresentedTime = usePresentedTimeGetter();
+  const subscribePresentedTime = usePresentedTimeSubscribe();
   const {
     playbackControlActions: { setMomentSubtitleFontSize, setMomentSubtitlePosition },
   } = useWorkspaceActions();
@@ -281,10 +281,10 @@ function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
     [startTime, subtitleTimeline],
   );
 
-  // Subscribe imperatively to currentTime so React only commits when the active subtitle set
-  // actually enters/leaves an event (0 React commits/s during steady playback!).
+  // Subscribe imperatively to presentedTime so subtitles match displayed video pixels and React
+  // only commits when the active subtitle set actually enters/leaves an event.
   const [activeEvents, setActiveEvents] = useState<TimelinePositionedEvent[]>(() =>
-    computeActiveEvents(getMessagePipeline().playerState.activeData?.currentTime),
+    computeActiveEvents(getPresentedTime()),
   );
   const activeEventsRef = useRef(activeEvents);
   activeEventsRef.current = activeEvents;
@@ -300,11 +300,9 @@ function ActiveMomentSubtitleOverlay(): React.JSX.Element | ReactNull {
       setActiveEvents(next);
     };
 
-    syncActiveEvents(getMessagePipeline().playerState.activeData?.currentTime);
-    return subscribeMessagePipeline((ctx) => {
-      syncActiveEvents(ctx.playerState.activeData?.currentTime);
-    });
-  }, [computeActiveEvents, getMessagePipeline, subscribeMessagePipeline]);
+    syncActiveEvents(getPresentedTime());
+    return subscribePresentedTime(syncActiveEvents);
+  }, [computeActiveEvents, getPresentedTime, subscribePresentedTime]);
 
   const subtitleLines = useMemo(
     () =>

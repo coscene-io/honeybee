@@ -31,7 +31,8 @@ import {
   MessagePipelineContext,
   useMessagePipeline,
   useMessagePipelineGetter,
-  useMessagePipelineSubscribe,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { type EventContextMenuRequest } from "@foxglove/studio-base/components/PlaybackControls/Scrubber";
 import { getSnappedEventMark } from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
@@ -688,8 +689,8 @@ function EventContextMenu({
 }): React.JSX.Element {
   const { t } = useTranslation("event");
   const confirm = useConfirm();
-  const getPipeline = useMessagePipelineGetter();
-  const subscribePipeline = useMessagePipelineSubscribe();
+  const getPresentedTime = usePresentedTimeGetter();
+  const subscribePresentedTime = usePresentedTimeSubscribe();
   const startTime = useMessagePipeline(selectStartTime);
   const computeCanAlign = useCallback(
     (currentTime: Time | undefined) => {
@@ -711,7 +712,7 @@ function EventContextMenu({
     [event.endTime, event.secondsSinceStart, event.startTime, startTime, viewport],
   );
   const [{ canAlignStart, canAlignEnd }, setAlignState] = useState(() =>
-    computeCanAlign(getPipeline().playerState.activeData?.currentTime),
+    computeCanAlign(getPresentedTime()),
   );
   useEffect(() => {
     const sync = (currentTime: Time | undefined) => {
@@ -722,11 +723,9 @@ function EventContextMenu({
           : next,
       );
     };
-    sync(getPipeline().playerState.activeData?.currentTime);
-    return subscribePipeline((ctx) => {
-      sync(ctx.playerState.activeData?.currentTime);
-    });
-  }, [computeCanAlign, getPipeline, subscribePipeline]);
+    sync(getPresentedTime());
+    return subscribePresentedTime(sync);
+  }, [computeCanAlign, getPresentedTime, subscribePresentedTime]);
   return (
     <Menu
       onPointerDown={(event) => {
@@ -1075,6 +1074,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
   const consoleApi = useConsoleApi();
   const eventsStore = useGuaranteedContext(EventsContext);
   const getPipeline = useMessagePipelineGetter();
+  const getPresentedTime = usePresentedTimeGetter();
   const permissions = useRef({ canWriteEvents, canDeleteEvents });
   permissions.current = { canWriteEvents, canDeleteEvents };
   const pendingTimeEdits = useRef(new Set<string>());
@@ -1591,7 +1591,13 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         .getState()
         .events.value?.find((entry) => entry.event.name === name);
       const active = getPipeline().playerState.activeData;
-      if (!permissions.current.canWriteEvents || target == undefined || active == undefined) {
+      const currentTime = getPresentedTime() ?? active?.currentTime;
+      if (
+        !permissions.current.canWriteEvents ||
+        target == undefined ||
+        active == undefined ||
+        currentTime == undefined
+      ) {
         return;
       }
       const sourceRange = {
@@ -1599,7 +1605,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         endSec: target.secondsSinceStart + toSec(subtract(target.endTime, target.startTime)),
       };
       const range = alignEventBoundaryToCursor({
-        cursorSec: toSec(subtract(active.currentTime, active.startTime)),
+        cursorSec: toSec(subtract(currentTime, active.startTime)),
         edge,
         range: sourceRange,
         viewport,
@@ -1613,7 +1619,7 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         });
       }
     },
-    [commitEventTimeEdit, eventsStore, getPipeline, viewport],
+    [commitEventTimeEdit, eventsStore, getPipeline, getPresentedTime, viewport],
   );
 
   const deleteEvent = useCallback(
@@ -2141,14 +2147,10 @@ function UnmemoizedEventsOverlay(props: Props): React.JSX.Element | ReactNull {
         return;
       }
 
-      if (seek != undefined) {
-        seek(targetEvent.startTime);
-        window.setTimeout(() => {
-          setLoopedEvent(targetEvent);
-        }, 1000);
-      } else {
-        setLoopedEvent(targetEvent);
-      }
+      // Enable loop immediately alongside seeking to startTime so 3x-5x playback never blows past
+      // short Moments while waiting on an artificial delay.
+      setLoopedEvent(targetEvent);
+      seek?.(targetEvent.startTime);
     },
     [loopedEvent?.event.name, seek, setLoopedEvent],
   );

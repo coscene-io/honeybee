@@ -344,4 +344,57 @@ describe("MessagePipeline store", () => {
     expect(store.getState().renderDone).toBeUndefined();
     store.getState().syncCoordinator?.dispose();
   });
+
+  it("updates presentedTimeStore immediately on didSeek and reuses empty subscriber map on empty ticks", () => {
+    const playbackPlayer = new FakePlayer();
+    Object.assign(playbackPlayer, {
+      setPlaybackSyncBridge: jest.fn(() => true),
+    });
+
+    const store = createMessagePipelineStore({
+      promisesToWaitForRef: { current: [] },
+      initialPlayer: playbackPlayer,
+      urdfStorage: {} as IUrdfStorage,
+      s3FileService: {} as S3FileService,
+    });
+
+    const coordinator = store.getState().syncCoordinator!;
+    coordinator.setAttachedToPlayer("attached");
+    const isActiveSpy = jest.spyOn(coordinator, "isActive").mockReturnValue(true);
+    const presentedStore = store.getState().presentedTimeStore!;
+
+    const makeState = (sec: number, lastSeekTime: number): PlayerState => ({
+      presence: PlayerPresence.PRESENT,
+      progress: {},
+      capabilities: [PlayerCapabilities.playbackControl],
+      profile: undefined,
+      playerId: "p1",
+      activeData: {
+        messages: [],
+        totalBytesReceived: 0,
+        currentTime: { sec, nsec: 0 },
+        startTime: { sec: 0, nsec: 0 },
+        endTime: { sec: 100, nsec: 0 },
+        isPlaying: false,
+        repeatEnabled: false,
+        speed: 1,
+        lastSeekTime,
+        topics: [],
+        topicStats: new Map(),
+        datatypes: new Map(),
+      },
+    });
+
+    store.getState().dispatch({ type: "update-player-state", playerState: makeState(10, 1) });
+    const firstEmptyMap = store.getState().public.messageEventsBySubscriberId;
+    presentedStore.setState({ presentedTime: { sec: 10, nsec: 0 } });
+
+    // Seek changes lastSeekTime -> presentedTimeStore updates immediately to the seek target.
+    store.getState().dispatch({ type: "update-player-state", playerState: makeState(2, 2) });
+    expect(presentedStore.getState().presentedTime).toEqual({ sec: 2, nsec: 0 });
+    expect(store.getState().public.messageEventsBySubscriberId).toBe(firstEmptyMap);
+
+    isActiveSpy.mockRestore();
+    coordinator.dispose();
+  });
 });

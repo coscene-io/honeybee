@@ -308,7 +308,7 @@ describe("Slider", () => {
     };
   }
 
-  it("previews every frame, seeks to the latest target every 500 ms and flushes on release", () => {
+  it("previews every frame, seeks to the latest target at ~33 Hz (every 30 ms) and flushes exact target on release", () => {
     const scrub = renderScrub();
     const indicator = screen.getByTestId("playback-current-time-indicator");
     scrub.down(100);
@@ -324,17 +324,17 @@ describe("Slider", () => {
       clientY: 25,
     });
 
-    advance(499);
+    advance(29);
     expect(scrub.onChange.mock.calls).toEqual([[1]]);
     scrub.move(700);
     advance(1);
     expect(scrub.onChange.mock.calls).toEqual([[1], [7]]);
 
     scrub.move(800);
-    advance(500);
+    advance(30);
     scrub.move(400);
     scrub.up(900);
-    advance(1000);
+    advance(100);
     expect(scrub.onChange.mock.calls).toEqual([[1], [7], [8], [9]]);
   });
 
@@ -345,10 +345,10 @@ describe("Slider", () => {
     scrub.move(400);
     act(flushAnimationFrames);
     expect(screen.getByTestId("playback-current-time-indicator").style.left).toBe("40%");
-    advance(300);
+    advance(15);
     scrub.setAvailability("ready");
     scrub.move(800);
-    advance(199);
+    advance(14);
     expect(scrub.onChange.mock.calls).toEqual([[1]]);
     advance(1);
     scrub.up(800);

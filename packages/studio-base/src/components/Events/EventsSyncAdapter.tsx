@@ -32,6 +32,8 @@ import {
   useMessagePipeline,
   useMessagePipelineGetter,
   useMessagePipelineSubscribe,
+  usePresentedTimeGetter,
+  usePresentedTimeSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import { getSnappedEventMark } from "@foxglove/studio-base/components/PlaybackControls/eventSnap";
 import { timelineDurationSeconds } from "@foxglove/studio-base/components/PlaybackControls/eventTimeContainment";
@@ -201,13 +203,22 @@ function ActiveLoopedEventPlaybackSync({
 }): ReactNull {
   const getMessagePipeline = useMessagePipelineGetter();
   const subscribeMessagePipeline = useMessagePipelineSubscribe();
+  const getPresentedTime = usePresentedTimeGetter();
+  const subscribePresentedTime = usePresentedTimeSubscribe();
   const setLoopedEvent = useTimelineInteractionState(selectSetLoopedEvent);
   const previousSeekTimeRef = useRef<number | undefined>(
     getMessagePipeline().playerState.activeData?.lastSeekTime,
   );
+  const pendingLoopSeekRef = useRef(false);
 
   useEffect(() => {
-    const handlePipelineState = (ctx: MessagePipelineContext) => {
+    pendingLoopSeekRef.current = false;
+    let exited = false;
+
+    const handleSyncCheck = (ctx: MessagePipelineContext, source: "pipeline" | "presented") => {
+      if (exited) {
+        return;
+      }
       // A slow seek can acknowledge its target before lastSeekTime changes.
       // Wait for completion so a manual seek is not mistaken for playback overshoot.
       if (ctx.playerState.presence === PlayerPresence.BUFFERING) {
@@ -216,26 +227,69 @@ function ActiveLoopedEventPlaybackSync({
 
       const activeData = ctx.playerState.activeData;
       const lastSeekTime = activeData?.lastSeekTime;
-      const hasSeeked = previousSeekTimeRef.current !== lastSeekTime;
-      previousSeekTimeRef.current = lastSeekTime;
+      let hasSeeked = false;
+      if (source === "pipeline") {
+        hasSeeked = previousSeekTimeRef.current !== lastSeekTime;
+        previousSeekTimeRef.current = lastSeekTime;
+      }
 
-      const currentTime = activeData?.currentTime;
+      // On explicit seek completion, inspect the seek's destination time directly; during steady
+      // playback, anchor strictly to the displayed presentedTime so wrapping matches video pixels.
+      const currentTime = hasSeeked
+        ? (activeData?.currentTime ?? getPresentedTime())
+        : getPresentedTime();
       const seek = ctx.seekPlayback;
-      if (currentTime != undefined && seek != undefined) {
-        if (!isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
-          // Playback can overshoot the boundary at high speed; only a seek exits the loop.
-          if (hasSeeked) {
-            setLoopedEvent(undefined);
-          } else {
-            seek(loopedEvent.startTime);
-          }
-        }
+      if (currentTime == undefined || seek == undefined) {
+        return;
+      }
+
+      if (isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
+        pendingLoopSeekRef.current = false;
+        return;
+      }
+
+      // If an accepted seek into the Moment is already in flight (e.g. immediately after
+      // clicking Loop Play from outside the Moment), wait for it to land without cancelling.
+      const acceptedSeek = activeData?.acceptedSeek;
+      if (
+        acceptedSeek?.backfillPending === true &&
+        isTimeInRangeInclusive(acceptedSeek.target, loopedEvent.startTime, loopedEvent.endTime)
+      ) {
+        pendingLoopSeekRef.current = true;
+        return;
+      }
+
+      // Playback can overshoot the boundary at high speed; only a seek exits the loop.
+      if (hasSeeked) {
+        exited = true;
+        pendingLoopSeekRef.current = false;
+        setLoopedEvent(undefined);
+      } else if (!pendingLoopSeekRef.current) {
+        pendingLoopSeekRef.current = true;
+        seek(loopedEvent.startTime);
       }
     };
 
-    handlePipelineState(getMessagePipeline());
-    return subscribeMessagePipeline(handlePipelineState);
-  }, [getMessagePipeline, loopedEvent, setLoopedEvent, subscribeMessagePipeline]);
+    handleSyncCheck(getMessagePipeline(), "pipeline");
+    const unsubPipeline = subscribeMessagePipeline((ctx) => {
+      handleSyncCheck(ctx, "pipeline");
+    });
+    const unsubPresented = subscribePresentedTime(() => {
+      handleSyncCheck(getMessagePipeline(), "presented");
+    });
+    return () => {
+      exited = true;
+      unsubPresented();
+      unsubPipeline();
+    };
+  }, [
+    getMessagePipeline,
+    getPresentedTime,
+    loopedEvent,
+    setLoopedEvent,
+    subscribeMessagePipeline,
+    subscribePresentedTime,
+  ]);
 
   return ReactNull;
 }
@@ -253,7 +307,7 @@ function LoopedEventPlaybackSync(): React.JSX.Element | ReactNull {
  */
 export function EventsSyncAdapter(): React.JSX.Element {
   const consoleApi = useConsoleApi();
-  const getMessagePipeline = useMessagePipelineGetter();
+  const getPresentedTime = usePresentedTimeGetter();
   const setEvents = useEvents(selectSetEvents);
   const setEventsAtHoverValue = useTimelineInteractionState(selectSetEventsAtHoverValue);
   const eventMarks = useEvents(selectEventMarks);
@@ -486,7 +540,7 @@ export function EventsSyncAdapter(): React.JSX.Element {
 
   const handleDigit1 = useCallback(
     (e: KeyboardEvent) => {
-      const current = getMessagePipeline().playerState.activeData?.currentTime;
+      const current = getPresentedTime();
       const start = startTimeRef.current;
       const end = endTimeRef.current;
       const marks = eventMarksRef.current;
@@ -516,7 +570,7 @@ export function EventsSyncAdapter(): React.JSX.Element {
       endTimeRef,
       eventMarksRef,
       eventsRef,
-      getMessagePipeline,
+      getPresentedTime,
       pauseRef,
       rollingEditEnabled,
       setEventMarks,
@@ -567,7 +621,7 @@ export function EventsSyncAdapter(): React.JSX.Element {
         return;
       }
       const event = getSelectedEvent();
-      const current = getMessagePipeline().playerState.activeData?.currentTime;
+      const current = getPresentedTime();
       const start = startTimeRef.current;
       if (event == undefined || current == undefined || start == undefined) {
         return;
@@ -600,7 +654,7 @@ export function EventsSyncAdapter(): React.JSX.Element {
         }
       })();
     },
-    [canWriteEvents, consoleApi, getMessagePipeline, getSelectedEvent, refreshEvents, startTimeRef],
+    [canWriteEvents, consoleApi, getPresentedTime, getSelectedEvent, refreshEvents, startTimeRef],
   );
 
   // Delete / Backspace : delete the selected moment after a confirmation.

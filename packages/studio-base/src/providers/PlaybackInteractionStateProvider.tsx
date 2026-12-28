@@ -14,6 +14,10 @@ import {
   PlaybackInteractionStateStore,
 } from "@foxglove/studio-base/context/PlaybackInteractionStateContext";
 
+/**
+ * Tracks active keyframe-search operations for non-blocking progress feedback and legacy
+ * pause/resume coordination without locking out preemptible playback UI controls.
+ */
 export function createPlaybackInteractionStateStore(): StoreApi<PlaybackInteractionStateStore> {
   return createStore((set, get) => {
     let resumePlaybackAfterKeyframeSearch: (() => void) | undefined;

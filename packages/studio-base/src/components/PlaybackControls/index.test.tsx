@@ -276,7 +276,7 @@ describe("<PlaybackControls />", () => {
     expect(screen.getByTestId("playback-speed").textContent).toBe("1");
   });
 
-  it("disables play controls and ignores spacebar playback while keyframe search is active", () => {
+  it("keeps play controls enabled and lets spacebar preempt keyframe search", () => {
     const play = jest.fn();
     const { container } = render(
       <Wrapper>
@@ -293,7 +293,7 @@ describe("<PlaybackControls />", () => {
       </Wrapper>,
     );
 
-    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(false);
     jest.mocked(console.warn).mockClear();
 
     act(() => {
@@ -306,7 +306,7 @@ describe("<PlaybackControls />", () => {
       );
     });
 
-    expect(play).not.toHaveBeenCalled();
+    expect(play).toHaveBeenCalledTimes(1);
   });
 
   it("does not own playback pause while keyframe search is active", () => {
@@ -364,7 +364,7 @@ describe("<PlaybackControls />", () => {
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("ignores seek and speed keyboard shortcuts while keyframe search is active", () => {
+  it("allows seek and speed keyboard shortcuts to preempt keyframe search", () => {
     const seek = jest.fn();
     render(
       <Wrapper>
@@ -414,8 +414,12 @@ describe("<PlaybackControls />", () => {
       );
     });
 
-    expect(seek).not.toHaveBeenCalled();
-    expect(screen.getByTestId("playback-speed").textContent).toBe("1");
+    expect(seek.mock.calls).toEqual([
+      [{ sec: 1, nsec: 100_000_000 }],
+      [{ sec: 1, nsec: 0 }],
+      [{ sec: 0, nsec: 0 }],
+    ]);
+    expect(screen.getByTestId("playback-speed").textContent).toBe("1.5");
   });
 
   it("lets the annotation session pause before seeking on the scrubber", () => {
@@ -446,7 +450,7 @@ describe("<PlaybackControls />", () => {
     expect(order).toEqual(["annotation", "other", "pause", "seek"]);
   });
 
-  it("blocks child seek callbacks while keyframe search is active", () => {
+  it("allows child seek callbacks to preempt active keyframe search", () => {
     const seek = jest.fn();
     render(
       <Wrapper>
@@ -471,7 +475,7 @@ describe("<PlaybackControls />", () => {
     fireEvent.click(screen.getByTestId("scrubber"));
     fireEvent.click(screen.getByTestId("playback-time-display"));
 
-    expect(seek).not.toHaveBeenCalled();
+    expect(seek).toHaveBeenCalledTimes(2);
   });
 
   it("resizes the timeline and stores the height in the workspace", () => {
@@ -771,17 +775,33 @@ describe("<RealtimeVizPlaybackControls />", () => {
       });
     };
 
-    it("plays forward up to the step and seeks backward, with Alt large and Shift small", () => {
+    it("routes both forward and backward steps through exact seek with Alt large, Shift small, and rapid accumulation", () => {
       const { seek, playUntil } = renderStepControls();
       press("ArrowRight");
-      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
       press("ArrowRight", { altKey: true });
-      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 500_000_000 });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 600_000_000 });
       press("ArrowRight", { shiftKey: true });
-      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 10_000_000 });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 610_000_000 });
       press("ArrowLeft");
-      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 900_000_000 });
-      expect(seek).toHaveBeenCalledTimes(1);
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 510_000_000 });
+      expect(seek).toHaveBeenCalledTimes(4);
+      expect(playUntil).not.toHaveBeenCalled();
+    });
+
+    it("accumulates rapid consecutive ArrowRight and ArrowLeft keypresses without dropping inputs", () => {
+      const { seek, playUntil } = renderStepControls();
+      press("ArrowRight");
+      press("ArrowRight");
+      press("ArrowRight");
+      press("ArrowLeft");
+      expect(seek.mock.calls).toEqual([
+        [{ sec: 1, nsec: 100_000_000 }],
+        [{ sec: 1, nsec: 200_000_000 }],
+        [{ sec: 1, nsec: 300_000_000 }],
+        [{ sec: 1, nsec: 200_000_000 }],
+      ]);
+      expect(playUntil).not.toHaveBeenCalled();
     });
 
     it("jumps to the recording start with the button and the Home key", () => {
@@ -901,9 +921,10 @@ describe("<RealtimeVizPlaybackControls />", () => {
         expect(playUntil).not.toHaveBeenCalled();
 
         press("ArrowRight", { altKey: true });
-        expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
+        expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
         press("ArrowRight", { altKey: true, shiftKey: true });
-        expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 10_000_000 });
+        expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 110_000_000 });
+        expect(playUntil).not.toHaveBeenCalled();
 
         fireEvent.click(screen.getByRole("button", { name: "Previous camera frame" }));
         expect(step).toHaveBeenLastCalledWith(

@@ -1276,4 +1276,134 @@ describe("<EventsSyncAdapter />", () => {
     });
     expect(timelineInteractionStore.getState().eventsAtHoverValue).toEqual({});
   });
+
+  it("anchors Alt+1 Moment creation and I/O edge alignment to presentedTimeStore instead of staging activeData.currentTime", async () => {
+    const events = [makeEvent("events/existing", 2, 4)];
+    const eventsStore = makeEventsStore({ events, setEventMarks: jest.fn() });
+    eventsStore.getState().selectEvent("events/existing");
+    const updateEvent = Object.assign(
+      jest.fn(async () => ({})),
+      { permission: () => true },
+    );
+    let pipelineStore: MockPipelineStore | undefined;
+
+    render(
+      <Wrapper
+        eventEnabled
+        currentTime={{ sec: 8, nsec: 0 }}
+        eventsStore={eventsStore}
+        timelineInteractionStore={makeTimelineInteractionStore()}
+        consoleApi={{ updateEvent, deleteEvent: { permission: () => true } } as never}
+      >
+        <WritableRecord />
+        <MessagePipelineStoreProbe
+          onStore={(store) => {
+            pipelineStore = store;
+          }}
+        />
+        <EventsSyncAdapter />
+        <div data-timeline-scrubber tabIndex={0} data-testid="keyboard-timeline" />
+      </Wrapper>,
+    );
+
+    // Simulate synchronized playback staging ahead (activeData.currentTime=8s) while displayed pixels are at 3.25s.
+    act(() => {
+      pipelineStore!.getState().presentedTimeStore!.setState({
+        presentedTime: { sec: 3, nsec: 250_000_000 },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "1", code: "Digit1", altKey: true });
+    });
+    expect(eventsStore.getState().eventMarks[0]?.time).toEqual({ sec: 3, nsec: 250_000_000 });
+
+    await act(async () => {
+      fireEvent.keyDown(screen.getByTestId("keyboard-timeline"), { key: "i", code: "KeyI" });
+    });
+    await waitFor(() => {
+      expect(updateEvent).toHaveBeenCalledTimes(1);
+    });
+    expect(updateEvent.mock.calls[0]![0].event.triggerTime.seconds).toBe(BigInt(3));
+    expect(updateEvent.mock.calls[0]![0].event.triggerTime.nanos).toBe(250_000_000);
+  });
+
+  it("wraps Moment loop strictly on presentedTimeStore and tolerates an accepted initial loop seek", async () => {
+    const event = makeEvent("events/loop", 1, 1);
+    const seekPlayback = jest.fn();
+    const timelineInteractionStore = makeTimelineInteractionStore();
+    timelineInteractionStore.getState().setLoopedEvent(event);
+    let pipelineStore: MockPipelineStore | undefined;
+
+    await act(async () => {
+      render(
+        <Wrapper
+          currentTime={fromSec(8)}
+          eventsStore={makeEventsStore({ events: [event], setEventMarks: jest.fn() })}
+          pipelineProps={{
+            seekPlayback,
+            isPlaying: true,
+            activeData: {
+              lastSeekTime: 1,
+              acceptedSeek: {
+                sequence: 1,
+                started: 0,
+                target: event.startTime,
+                backfillPending: true,
+              },
+            },
+          }}
+          timelineInteractionStore={timelineInteractionStore}
+        >
+          <MessagePipelineStoreProbe
+            onStore={(store) => {
+              pipelineStore = store;
+            }}
+          />
+          <EventsSyncAdapter />
+        </Wrapper>,
+      );
+    });
+
+    // While initial seek into Moment is in flight (acceptedSeek.backfillPending), keep loop alive without duplicate seek.
+    expect(timelineInteractionStore.getState().loopedEvent).toBe(event);
+    expect(seekPlayback).not.toHaveBeenCalled();
+
+    // Seek lands inside the Moment (lastSeekTime=2, currentTime=1.0s).
+    await act(async () => {
+      pipelineStore!.getState().presentedTimeStore!.setState({ presentedTime: fromSec(1.0) });
+      dispatchMockPipelineProps(pipelineStore!, {
+        startTime: fromSec(0),
+        endTime: fromSec(10),
+        currentTime: fromSec(1.0),
+        activeData: { lastSeekTime: 2 },
+        seekPlayback,
+        isPlaying: true,
+      });
+    });
+    expect(timelineInteractionStore.getState().loopedEvent).toBe(event);
+    expect(seekPlayback).not.toHaveBeenCalled();
+
+    // During playback, activeData stages ahead to 2.2s while displayed presentedTime is still 1.8s.
+    await act(async () => {
+      pipelineStore!.getState().presentedTimeStore!.setState({ presentedTime: fromSec(1.8) });
+      dispatchMockPipelineProps(pipelineStore!, {
+        startTime: fromSec(0),
+        endTime: fromSec(10),
+        currentTime: fromSec(2.2),
+        activeData: { lastSeekTime: 2 },
+        seekPlayback,
+        isPlaying: true,
+      });
+    });
+    expect(timelineInteractionStore.getState().loopedEvent).toBe(event);
+    expect(seekPlayback).not.toHaveBeenCalled();
+
+    // Once presentedTime itself crosses endTime (2.05s), loop wraps to startTime immediately.
+    await act(async () => {
+      pipelineStore!.getState().presentedTimeStore!.setState({ presentedTime: fromSec(2.05) });
+    });
+    expect(seekPlayback).toHaveBeenCalledTimes(1);
+    expect(seekPlayback).toHaveBeenCalledWith(event.startTime);
+  });
 });

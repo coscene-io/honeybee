@@ -118,6 +118,8 @@ type UpdatePlayerStateAction = {
   renderDone?: () => void;
 };
 
+const EMPTY_MESSAGES_BY_SUBSCRIBER_ID = new Map<string, MessageEvent[]>();
+
 export type MessagePipelineStateAction =
   | UpdateSubscriberAction
   | UpdatePlayerStateAction
@@ -195,25 +197,35 @@ export function createMessagePipelineStore({
       lastCapabilities: [],
 
       dispatch(action) {
-        const prevCurrentTime =
-          action.type === "update-player-state"
-            ? get().public.playerState.activeData?.currentTime
-            : undefined;
+        const prevActiveData =
+          action.type === "update-player-state" ? get().public.playerState.activeData : undefined;
+        const prevCurrentTime = prevActiveData?.currentTime;
+        const prevLastSeekTime = prevActiveData?.lastSeekTime;
         set((state) => reducer(state, action));
         if (action.type === "update-player-state") {
           const nextState = get();
+          const nextActiveData = nextState.public.playerState.activeData;
           const isSyncActive =
-            nextState.syncCoordinator?.isActive() === true &&
-            nextState.public.playerState.activeData != undefined;
+            nextState.syncCoordinator?.isActive() === true && nextActiveData != undefined;
           if (!isSyncActive) {
             if (presentedTimeStore.getState().presentedTime != undefined) {
               presentedTimeStore.setState({ presentedTime: undefined });
             }
-          } else if (
-            presentedTimeStore.getState().presentedTime == undefined &&
-            prevCurrentTime != undefined
-          ) {
-            presentedTimeStore.setState({ presentedTime: prevCurrentTime });
+          } else {
+            const didSeek =
+              prevLastSeekTime != undefined && nextActiveData.lastSeekTime !== prevLastSeekTime;
+            const currentPresented = presentedTimeStore.getState().presentedTime;
+            if (didSeek) {
+              const nextTime = nextActiveData.currentTime;
+              if (
+                currentPresented?.sec !== nextTime.sec ||
+                currentPresented.nsec !== nextTime.nsec
+              ) {
+                presentedTimeStore.setState({ presentedTime: nextTime });
+              }
+            } else if (currentPresented == undefined && prevCurrentTime != undefined) {
+              presentedTimeStore.setState({ presentedTime: prevCurrentTime });
+            }
           }
         }
       },
@@ -573,8 +585,9 @@ function updatePlayerStateAction(
   const messages = action.playerState.activeData?.messages;
 
   // We need a new set of message arrays for each subscriber since downstream users rely
-  // on object instance reference checks to determine if there are new messages
-  const messagesBySubscriberId = new Map<string, MessageEvent[]>();
+  // on object instance reference checks to determine if there are new messages.
+  // Avoid allocating a fresh empty Map on zero-message ticks (0-React fast path).
+  let messagesBySubscriberId: Map<string, MessageEvent[]> | undefined;
 
   const subscriberIdsByTopic = prevState.subscriberIdsByTopic;
 
@@ -601,6 +614,7 @@ function updatePlayerStateAction(
         continue;
       }
 
+      messagesBySubscriberId ??= new Map<string, MessageEvent[]>();
       for (const id of ids) {
         const subscriberMessageEvents = messagesBySubscriberId.get(id);
         if (!subscriberMessageEvents) {
@@ -615,7 +629,7 @@ function updatePlayerStateAction(
   const newPublicState = {
     ...prevState.public,
     playerState: action.playerState,
-    messageEventsBySubscriberId: messagesBySubscriberId,
+    messageEventsBySubscriberId: messagesBySubscriberId ?? EMPTY_MESSAGES_BY_SUBSCRIBER_ID,
   };
   const topics = action.playerState.activeData?.topics;
   if (topics !== prevState.public.playerState.activeData?.topics) {

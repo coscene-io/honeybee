@@ -11,13 +11,14 @@ import { DurationSchema, TimestampSchema } from "@bufbuild/protobuf/wkt";
 import { EventSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha2/resources/event_pb";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import i18n from "i18next";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 
 import { add } from "@foxglove/rostime";
 import {
   MOMENT_SUBTITLE_DEFAULT_FONT_SIZE_PX,
   MomentSubtitleOverlay,
 } from "@foxglove/studio-base/components/Events/MomentSubtitleOverlay";
+import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import { getCachedEventLaneLayout } from "@foxglove/studio-base/components/PlaybackControls/eventLanes";
 import { makeTimelineViewport } from "@foxglove/studio-base/components/PlaybackControls/timelineViewport";
@@ -359,5 +360,69 @@ describe("<MomentSubtitleOverlay />", () => {
     expect(
       screen.getByRole("button", { name: "Reset subtitle position" }).getAttribute("disabled"),
     ).not.toBeNull();
+  });
+
+  it("displays subtitles anchored to presentedTimeStore rather than staging activeData.currentTime", () => {
+    const events = [
+      makePositionedEvent("First moment", 1, 2),
+      makePositionedEvent("Second moment", 5, 2),
+    ];
+    let pipelineStore: React.ContextType<typeof ContextInternal>;
+
+    function Probe(): ReactNull {
+      const store = useContext(ContextInternal);
+      useEffect(() => {
+        pipelineStore = store;
+      }, [store]);
+      return ReactNull;
+    }
+
+    render(
+      <ThemeProvider isDark>
+        <WorkspaceContextProvider
+          disablePersistence
+          initialState={
+            {
+              playbackControls: {
+                repeat: false,
+                rollingEditEnabled: true,
+                speed: 1,
+                timelineHeight: 200,
+                momentSubtitle: {
+                  enabled: true,
+                  fontSize: MOMENT_SUBTITLE_DEFAULT_FONT_SIZE_PX,
+                  position: undefined,
+                },
+              },
+            } as never
+          }
+        >
+          <EventsProvider>
+            <MockMessagePipelineProvider
+              startTime={{ sec: 100, nsec: 0 }}
+              currentTime={{ sec: 106, nsec: 0 }}
+              endTime={{ sec: 110, nsec: 0 }}
+            >
+              <Probe />
+              <SeedEvents events={events} />
+              <MomentSubtitleOverlay />
+            </MockMessagePipelineProvider>
+          </EventsProvider>
+        </WorkspaceContextProvider>
+      </ThemeProvider>,
+    );
+
+    // Before presentedTimeStore is populated, falls back safely to activeData.currentTime (106s -> Second moment).
+    expect(screen.getByText("Second moment")).toBeTruthy();
+
+    // When presentedTimeStore is set to 102s (displayed video pixels), subtitle follows presentedTimeStore!
+    act(() => {
+      pipelineStore!.getState().presentedTimeStore!.setState({
+        presentedTime: { sec: 102, nsec: 0 },
+      });
+    });
+
+    expect(screen.getByText("First moment")).toBeTruthy();
+    expect(screen.queryByText("Second moment")).toBeNull();
   });
 });

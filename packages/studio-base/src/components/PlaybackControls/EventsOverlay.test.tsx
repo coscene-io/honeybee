@@ -13,12 +13,13 @@ import { CustomFieldValueSchema } from "@coscene-io/cosceneapis-es-v2/coscene/da
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import i18n from "i18next";
 import * as _ from "lodash-es";
-import { useEffect } from "react";
+import { useContext, useEffect } from "react";
 import type { AsyncState } from "react-use/lib/useAsyncFn";
 import { createStore } from "zustand";
 import type { StoreApi } from "zustand";
 
 import { add, fromSec, type Time } from "@foxglove/rostime";
+import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
@@ -2042,4 +2043,71 @@ it("does not align a Moment while its linked boundary update is still pending", 
     pending.resolve({});
     await pending.promise;
   });
+});
+
+it("enables Moment loop immediately without a 1000ms delay and aligns edges to presentedTimeStore", async () => {
+  const event = makeEvent("events/current", 2, 4);
+  const eventsStore = makeEventsStore({
+    events: [event],
+    eventMarks: [],
+    setEventMarks: jest.fn(),
+  });
+  const timelineStore = makeTimelineInteractionStore();
+  const seekPlayback = jest.fn<void, [Time]>();
+  const updateEvent = jest.fn().mockResolvedValue({});
+  let pipelineStore: React.ContextType<typeof ContextInternal>;
+
+  function Probe(): ReactNull {
+    const store = useContext(ContextInternal);
+    useEffect(() => {
+      pipelineStore = store;
+    }, [store]);
+    return ReactNull;
+  }
+
+  render(
+    <Wrapper
+      consoleApi={makeConsoleApiMock({ updateEvent })}
+      eventsStore={eventsStore}
+      seekPlayback={seekPlayback}
+      currentTime={fromSec(8)}
+      timelineInteractionStore={timelineStore}
+    >
+      <Probe />
+      <EventsOverlay
+        componentId="test-component"
+        canWriteEvents
+        isDragging={false}
+        eventContextMenuRequest={undefined}
+        onEventContextMenuHandled={jest.fn()}
+        setCursor={jest.fn()}
+        viewport={viewport}
+      />
+    </Wrapper>,
+  );
+
+  // Set displayed presentedTime inside [2s, 6s] while staging activeData.currentTime is outside (8s).
+  act(() => {
+    pipelineStore!.getState().presentedTimeStore!.setState({
+      presentedTime: fromSec(3.5),
+    });
+  });
+
+  const bar = screen.getAllByTestId("timeline-event")[0]!;
+  fireEvent.contextMenu(bar, { clientX: 240, clientY: 100 });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Loop Play" }));
+
+  // Loop activates synchronously on the same turn (no 1000ms timeout!) alongside seek to startTime.
+  expect(timelineStore.getState().loopedEvent?.event.name).toBe("events/current");
+  expect(seekPlayback).toHaveBeenCalledWith(event.startTime);
+
+  fireEvent.contextMenu(bar, { clientX: 240, clientY: 100 });
+  const alignStartItem = screen.getByRole("menuitem", { name: "Align start to cursor" });
+  expect(alignStartItem.getAttribute("aria-disabled")).not.toBe("true");
+  fireEvent.click(alignStartItem);
+  await waitFor(() => {
+    expect(updateEvent).toHaveBeenCalledTimes(1);
+  });
+  expect(updateEvent.mock.calls[0]![0].event.triggerTime.seconds).toBe(BigInt(3));
+  expect(updateEvent.mock.calls[0]![0].event.triggerTime.nanos).toBe(500_000_000);
 });
