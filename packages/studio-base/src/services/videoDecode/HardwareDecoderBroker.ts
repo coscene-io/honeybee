@@ -59,6 +59,7 @@ function detectDefaultHwCap(): number {
 export class HardwareDecoderBroker implements IHardwareDecoderBroker {
   private hwCap: number;
   private closingHw = 0;
+  private hwSlotReleaseGen = 0;
   private readonly leases = new Map<string, TopicLease>();
 
   public constructor(options: HardwareDecoderBrokerOptions = {}) {
@@ -157,6 +158,7 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
     if (priority === "hidden" && !lease.submitted && lease.format === "h264" && lease.usesHwSlot) {
       lease.usesHwSlot = false;
       lease.assigned = "prefer-software";
+      this.hwSlotReleaseGen++;
     }
   }
 
@@ -196,9 +198,45 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
     }
     // A new session may reuse the same topic name before the old worker acknowledges close.
     this.closingHw++;
+    let completed = false;
     return () => {
-      this.closingHw--;
+      if (completed) {
+        return;
+      }
+      completed = true;
+      this.closingHw = Math.max(0, this.closingHw - 1);
+      this.hwSlotReleaseGen++;
     };
+  }
+
+  public getHwSlotReleaseGeneration(): number {
+    return this.hwSlotReleaseGen;
+  }
+
+  public canPromoteToHardware(topic: string): boolean {
+    const lease = this.leases.get(topic);
+    if (
+      lease?.format !== "h264" ||
+      lease.usesHwSlot ||
+      lease.quotaDowngraded ||
+      lease.userOverride === "prefer-software" ||
+      lease.priority === "hidden"
+    ) {
+      return false;
+    }
+    return this.countHwActive() < this.hwCap;
+  }
+
+  public tryPromoteToHardware(topic: string): HardwareAcceleration | undefined {
+    if (!this.canPromoteToHardware(topic)) {
+      return undefined;
+    }
+    const lease = this.leases.get(topic)!;
+    const desiredHint: HardwareAcceleration = lease.userOverride ?? "prefer-hardware";
+    lease.usesHwSlot = true;
+    lease.assigned = desiredHint;
+    lease.submitted = false;
+    return desiredHint;
   }
 
   public getStats(): { hwActive: number; hwCap: number; swActive: number } {

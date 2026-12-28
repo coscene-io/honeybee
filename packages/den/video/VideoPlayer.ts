@@ -70,11 +70,15 @@ export type StreamDecodedVideoFrame<TMetadata> = {
   frame: VideoFrame;
   metadata: TMetadata;
   decodeQueueSize: number;
+  /** Pure decoder wall time from `VideoDecoder.decode()` call to `output` callback in ms. */
+  pureDecodeMs?: number;
 };
 
 export type StreamChunkProgress<TMetadata> = {
   metadata: TMetadata;
   decodeQueueSize: number;
+  /** Pure decoder wall time from `VideoDecoder.decode()` call to `output` callback in ms. */
+  pureDecodeMs?: number;
 };
 
 export type StreamChunkCallbacks<TMetadata> = {
@@ -89,6 +93,7 @@ type TransferableEncodedVideoChunkInit = EncodedVideoChunkInit & {
 type StreamCallbackEntry = {
   retainOutput: boolean;
   metadata: unknown;
+  submittedAtMs: number;
   onOutput: (frame: StreamDecodedVideoFrame<unknown>) => void;
   onProgress?: (progress: StreamChunkProgress<unknown>) => void;
 };
@@ -110,30 +115,44 @@ const MAX_TIMED_OUT_TIMESTAMPS = 1024;
  */
 const configSupportCacheByDecoder = new WeakMap<typeof VideoDecoder, Map<string, boolean>>();
 
-function buildConfigSupportCacheKey(config: VideoDecoderConfig): string | undefined {
-  if (config.description != undefined || config.colorSpace != undefined) {
-    return undefined;
+function hashDescriptionBytes(description: AllowSharedBufferSource): string {
+  const bytes =
+    description instanceof ArrayBuffer
+      ? new Uint8Array(description)
+      : ArrayBuffer.isView(description)
+        ? new Uint8Array(description.buffer, description.byteOffset, description.byteLength)
+        : new Uint8Array(description);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    hash ^= bytes[i]!;
+    hash = Math.imul(hash, 0x01000193);
   }
+  return `${bytes.byteLength}:${(hash >>> 0).toString(16)}`;
+}
+
+function serializeColorSpaceKey(colorSpace: VideoColorSpaceInit): string {
+  return `${colorSpace.primaries ?? ""}/${colorSpace.transfer ?? ""}/${colorSpace.matrix ?? ""}/${
+    colorSpace.fullRange === true ? 1 : colorSpace.fullRange === false ? 0 : ""
+  }`;
+}
+
+function buildConfigSupportCacheKey(config: VideoDecoderConfig): string {
+  const descKey = config.description != undefined ? hashDescriptionBytes(config.description) : "";
+  const colorKey = config.colorSpace != undefined ? serializeColorSpaceKey(config.colorSpace) : "";
   return `${config.codec}|${config.codedWidth ?? 0}x${config.codedHeight ?? 0}|${
     config.displayAspectWidth ?? 0
   }x${config.displayAspectHeight ?? 0}|${config.hardwareAcceleration ?? "default"}|${
     config.optimizeForLatency === true ? 1 : 0
-  }`;
+  }|${descKey}|${colorKey}`;
 }
 
 function getCachedConfigSupport(config: VideoDecoderConfig): boolean | undefined {
   const key = buildConfigSupportCacheKey(config);
-  if (key == undefined) {
-    return undefined;
-  }
   return configSupportCacheByDecoder.get(VideoDecoder)?.get(key);
 }
 
 function setCachedConfigSupport(config: VideoDecoderConfig, support: { supported: boolean }): void {
   const key = buildConfigSupportCacheKey(config);
-  if (key == undefined) {
-    return;
-  }
   let cache = configSupportCacheByDecoder.get(VideoDecoder);
   if (cache == undefined) {
     cache = new Map();
@@ -260,17 +279,20 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     if (streamEntry != undefined) {
       this.streamCallbacks.delete(videoFrame.timestamp);
       const queueSize = this.decodeQueueSize();
+      const pureDecodeMs = Math.max(0, performance.now() - streamEntry.submittedAtMs);
       if (!streamEntry.retainOutput) {
         videoFrame.close();
         streamEntry.onProgress?.({
           metadata: streamEntry.metadata,
           decodeQueueSize: queueSize,
+          pureDecodeMs,
         });
       } else {
         streamEntry.onOutput({
           frame: videoFrame,
           metadata: streamEntry.metadata,
           decodeQueueSize: queueSize,
+          pureDecodeMs,
         });
       }
       return;
@@ -558,6 +580,7 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
     this.streamCallbacks.set(ts, {
       retainOutput: chunk.retainOutput,
       metadata: chunk.metadata,
+      submittedAtMs: performance.now(),
       onOutput: callbacks.onOutput as (frame: StreamDecodedVideoFrame<unknown>) => void,
       onProgress: callbacks.onProgress as
         ((progress: StreamChunkProgress<unknown>) => void) | undefined,

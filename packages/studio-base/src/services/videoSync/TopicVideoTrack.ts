@@ -40,6 +40,11 @@ import { VideoRun } from "@foxglove/studio-base/services/videoDiagnostics";
 import { hasIntegerTime } from "@foxglove/studio-base/util/time";
 
 import { CircularQueue, RollingNumberRing } from "./CircularQueue";
+import {
+  DecodedFrameCache,
+  canCopyVideoFrameToPlanes,
+  captureVideoFramePlanes,
+} from "./DecodedFrameCache";
 import { DecodedSlotRing, type CheckedOutFrame } from "./DecodedSlotRing";
 import { computeEffectiveMaxSkewMs } from "./PresentationScheduler";
 import { LOOKBACK_RANGE_READ_TIMEOUT_MS, LOOKBACK_RANGE_RETRY_DELAYS_MS } from "./seekRead";
@@ -55,6 +60,7 @@ import {
   type SubscribeMessageRangeFn,
   type SyncCoordinatorConfig,
   type TopicPresentationSlot,
+  type TrackDegradationLevel,
   type TrackRuntimeState,
 } from "./types";
 
@@ -66,7 +72,12 @@ const MAX_THROUGHPUT_SAMPLES = 24;
 const THROUGHPUT_WINDOW_MS = 1_500;
 const MAX_POST_SEEK_PENDING = 512;
 const MAX_WARM_FORWARD_SEEK_DELTAS = 60;
-const SCRUB_SETTLE_DELAY_MS = 60;
+/** Fast 16ms Phase-2 settle debounce (0ms on pause/pointerup via flushExactPausedFrame). */
+const SCRUB_SETTLE_DELAY_MS = 16;
+/** Mandatory GOP-boundary auto-recovery probe interval so L3 never locks permanently to keyframes. */
+const L3_RECOVERY_PROBE_INTERVAL_MS = 1_200;
+const L2_RECOVERY_HYSTERESIS_MS = 1_000;
+const L2_TO_L3_SUSTAINED_BACKLOG_MS = 600;
 const B_FRAME_MAX_REORDER_DIP_NS = 1_000_000_000n;
 /** Stop main-thread NAL scanning right after the first VCL slice header on packets > 512B (~700x faster). */
 const MAIN_THREAD_SCAN_OPTIONS = { stopAtFirstVclOverBytes: 512 } as const;
@@ -141,6 +152,7 @@ export type TrackTargetEvaluation =
       streamEnded?: boolean;
       recoveringReason?: string;
       error?: string;
+      isScrubPreview?: boolean;
     }
   | {
       ready: false;
@@ -156,10 +168,23 @@ export type TrackCommitResult = {
   imperativePanelIds: string[];
 };
 
+export type PreparedInstantSeek = {
+  readonly visible: boolean;
+  readonly expected?: MessageEvent<CompressedVideo>;
+  readonly expectedRecvNs?: bigint;
+  readonly normalized?: MessageEvent<CompressedVideo>;
+  readonly info?: { isKeyframe: boolean; mayNeedRewrite: boolean; nalFlags?: number };
+  readonly frame?: VideoFrame;
+  readonly onFrameClosed?: () => void;
+  readonly usedDecodedCache: boolean;
+  release(): void;
+};
+
 export type TopicVideoTrackOptions = {
   topic: string;
   config: SyncCoordinatorConfig;
   tracker: LiveVideoFrameTracker;
+  decodedFrameCache?: DecodedFrameCache;
   initialCoordinatorEpoch?: number;
   diagnostics?: PlaybackDiagnostics;
   startTimeNs?: () => bigint | undefined;
@@ -189,6 +214,7 @@ export class TopicVideoTrack {
 
   private config: SyncCoordinatorConfig;
   private readonly tracker: LiveVideoFrameTracker;
+  private readonly decodedFrameCache?: DecodedFrameCache;
   private readonly diagnostics?: PlaybackDiagnostics;
   private readonly startTimeNs?: () => bigint | undefined;
   private readonly subscribeMessageRange?: SubscribeMessageRangeFn;
@@ -223,12 +249,36 @@ export class TopicVideoTrack {
   private readonly tier3SkippedSeqs = new Set<number>();
   private plannedTargetsNs: bigint[] = [];
 
-  // Visibility, priority & Tier-3 HW-saturation fast-forward controls
+  // Visibility, priority, paused caching & per-track 4-level degradation controls
   private visible = true;
   private priority: DecoderPriority = "visible";
   private lastFormat: "h264" | "h265" = "h264";
-  private saturatedFastForward = false;
+  private pausedMode = true;
+  private degradationLevel: TrackDegradationLevel = 1;
+  private overloadStreak = 0;
+  private l2OverloadStreak = 0;
+  private l2BacklogStartMs: number | undefined;
+  private lastRecoveryProbeAtMs = 0;
+  private isolatedLagging = false;
+  private isolatedSinceMs: number | undefined;
   private suspendedWhileHidden = false;
+  private lastCheckedBrokerGen = -1;
+
+  // Worker GOP tracking & fallback for zero-copy replayGop()
+  private readonly workerCachedGopStarts = new Set<bigint>();
+  private pendingReplayFallback:
+    | {
+        epoch: number;
+        targetReceiveTimeNs: bigint;
+        records: ReadonlyArray<{ record: TrackChunkRecord; retainOutput: boolean }>;
+        cacheAllInGop: boolean;
+        flushBFrames: boolean;
+      }
+    | undefined;
+  private decoderDpbSkipped = false;
+  private lastCacheHitSeekEpoch: number | undefined;
+  private lastCacheHitSeekTargetNs: bigint | undefined;
+  private mainThreadCopyInflight = 0;
 
   // Single retained paused frame (owned when !isPlaying; released immediately on play/discontinuity/dispose)
   private pausedFrame: PausedRetainedFrame | undefined;
@@ -296,6 +346,7 @@ export class TopicVideoTrack {
     this.topic = options.topic;
     this.config = options.config;
     this.tracker = options.tracker;
+    this.decodedFrameCache = options.decodedFrameCache;
     this.diagnostics = options.diagnostics;
     this.startTimeNs = options.startTimeNs;
     this.subscribeMessageRange = options.subscribeMessageRange;
@@ -308,6 +359,7 @@ export class TopicVideoTrack {
         : undefined;
     this.now = options.now ?? (() => performance.now());
     this.onStateChange = options.onStateChange;
+    this.degradationLevel = options.config.highSpeedDecodePolicy === "strict" ? 0 : 1;
     this.ring = new DecodedSlotRing(this.config.lookaheadSlots, this.tracker, (evictedSeq) => {
       if (this.lastCommitted == undefined || evictedSeq > this.lastCommitted.frameSeq) {
         this.nonRetainedSubmitted.add(evictedSeq);
@@ -364,7 +416,148 @@ export class TopicVideoTrack {
     this.config = config;
     this.ring.setMaxSlots(config.lookaheadSlots);
     if (config.highSpeedDecodePolicy === "strict") {
-      this.setSaturatedFastForward("disabled");
+      this.setDegradationLevel(0, this.now());
+    } else if (this.degradationLevel === 0) {
+      this.degradationLevel = 1;
+    }
+  }
+
+  public setPausedMode(mode: "paused" | "playing"): void {
+    this.pausedMode = mode === "paused";
+    if (this.pausedMode) {
+      this.resetDegradation();
+      this.isolatedLagging = false;
+      this.isolatedSinceMs = undefined;
+    }
+  }
+
+  public getDegradationLevel(): TrackDegradationLevel {
+    return this.degradationLevel;
+  }
+
+  public isIsolatedLagging(): boolean {
+    return this.isolatedLagging;
+  }
+
+  public setIsolatedLagging(mode: "isolated" | "normal", nowMs = this.now()): void {
+    const isolated = mode === "isolated";
+    if (this.isolatedLagging === isolated) {
+      return;
+    }
+    this.isolatedLagging = isolated;
+    this.isolatedSinceMs = isolated ? nowMs : undefined;
+  }
+
+  public hasPendingScrubRefinement(): boolean {
+    return this.scrubPendingRefinement != undefined;
+  }
+
+  public resetDegradation(): void {
+    const baseLevel: TrackDegradationLevel = this.config.highSpeedDecodePolicy === "strict" ? 0 : 1;
+    this.setDegradationLevel(baseLevel, this.now());
+    this.overloadStreak = 0;
+    this.l2OverloadStreak = 0;
+    this.l2BacklogStartMs = undefined;
+  }
+
+  /**
+   * Per-track 4-level adaptive degradation with mandatory GOP-boundary auto-recovery.
+   * Healthy peer cameras are NEVER dragged into L2/L3 by a slow camera, and L3 ALWAYS probes
+   * recovery back to L2 -> L1 every ~1.2s so no camera ever permanently locks to keyframes.
+   */
+  public evaluateDegradationAndRecovery(args: {
+    nowMs: number;
+    targetSpeed: number;
+    isPlaying: boolean;
+    hadTrackStall: boolean;
+    degradedByThroughput: boolean;
+  }): void {
+    const { nowMs, targetSpeed, isPlaying, hadTrackStall, degradedByThroughput } = args;
+    if (
+      !isPlaying ||
+      !this.visible ||
+      this.config.highSpeedDecodePolicy === "strict" ||
+      targetSpeed < 3
+    ) {
+      this.resetDegradation();
+      return;
+    }
+
+    const ratio = this.getDecodeThroughputRatio(nowMs);
+    const sourceHz = this.getEstimatedFrequencyHz() ?? 30;
+    const measuredFps = this.getMeasuredDecodeFps(nowMs);
+    const requiredFps = sourceHz * targetSpeed;
+    const trackBudgetExceeded =
+      measuredFps != undefined && measuredFps > 0 && requiredFps > 1.5 * measuredFps;
+    const trackThroughputUnsustainable = ratio == undefined || ratio < targetSpeed * 0.85;
+    const severeThroughputDeficit =
+      (ratio != undefined && ratio < targetSpeed * 0.55) ||
+      (measuredFps != undefined && measuredFps > 0 && requiredFps > 2.2 * measuredFps);
+
+    // 1. Mandatory auto-recovery probes (ZERO permanent keyframe lock!).
+    if (this.degradationLevel === 3) {
+      if (targetSpeed < 4) {
+        this.setDegradationLevel(2, nowMs);
+        return;
+      }
+      if (
+        nowMs - this.lastRecoveryProbeAtMs >= L3_RECOVERY_PROBE_INTERVAL_MS &&
+        this.inflight.size <= 1
+      ) {
+        // Probe step-down L3 -> L2 so the track resumes P-frame decoding cleanly at next GOP.
+        this.setDegradationLevel(2, nowMs);
+        this.overloadStreak = 0;
+        this.l2OverloadStreak = 0;
+        this.l2BacklogStartMs = undefined;
+        return;
+      }
+    } else if (this.degradationLevel === 2) {
+      if (
+        nowMs - this.lastRecoveryProbeAtMs >= L2_RECOVERY_HYSTERESIS_MS &&
+        !hadTrackStall &&
+        !trackBudgetExceeded &&
+        (ratio == undefined || ratio >= targetSpeed * 0.85)
+      ) {
+        // Clean recovery L2 -> L1 (full exact P-frame decode).
+        this.setDegradationLevel(1, nowMs);
+        this.overloadStreak = 0;
+        this.l2OverloadStreak = 0;
+        this.l2BacklogStartMs = undefined;
+        return;
+      }
+    }
+
+    // 2. Per-track overload escalation (on B-frame streams, only escalate when EWMA degraded).
+    const trackOverloaded =
+      (degradedByThroughput && (hadTrackStall || trackThroughputUnsustainable)) ||
+      (!this.streamHasBFrames &&
+        hadTrackStall &&
+        trackBudgetExceeded &&
+        trackThroughputUnsustainable);
+
+    if (trackOverloaded) {
+      this.overloadStreak++;
+      if (this.degradationLevel < 2 && this.overloadStreak >= 2) {
+        if (targetSpeed >= 4 && severeThroughputDeficit) {
+          this.setDegradationLevel(3, nowMs);
+        } else {
+          this.setDegradationLevel(2, nowMs);
+          this.l2BacklogStartMs = nowMs;
+        }
+      } else if (this.degradationLevel === 2 && targetSpeed >= 4) {
+        this.l2OverloadStreak++;
+        this.l2BacklogStartMs ??= nowMs;
+        if (
+          nowMs - this.l2BacklogStartMs >= L2_TO_L3_SUSTAINED_BACKLOG_MS ||
+          (severeThroughputDeficit && this.l2OverloadStreak >= 2)
+        ) {
+          this.setDegradationLevel(3, nowMs);
+        }
+      }
+    } else if (!hadTrackStall && !trackBudgetExceeded) {
+      this.overloadStreak = 0;
+      this.l2OverloadStreak = 0;
+      this.l2BacklogStartMs = undefined;
     }
   }
 
@@ -394,31 +587,45 @@ export class TopicVideoTrack {
     return false;
   }
 
-  /** Enable or disable Tier-3 Keyframe-Aligned Fast-Forward under measured HW saturation. */
+  /** Enable or disable Tier-3 Keyframe-Aligned Fast-Forward (legacy helper mapped to L3/L1). */
   public setSaturatedFastForward(mode: "enabled" | "disabled"): void {
-    const effective = mode === "enabled" && this.config.highSpeedDecodePolicy !== "strict";
-    if (this.saturatedFastForward === effective) {
+    const nowMs = this.now();
+    if (mode === "enabled" && this.config.highSpeedDecodePolicy !== "strict") {
+      this.setDegradationLevel(3, nowMs);
+    } else if (this.degradationLevel === 3) {
+      this.setDegradationLevel(this.config.highSpeedDecodePolicy === "strict" ? 0 : 1, nowMs);
+    }
+  }
+
+  private setDegradationLevel(level: TrackDegradationLevel, nowMs: number): void {
+    const effective: TrackDegradationLevel =
+      this.config.highSpeedDecodePolicy === "strict" ? 0 : level;
+    if (this.degradationLevel === effective) {
       return;
     }
-    this.saturatedFastForward = effective;
-    if (!effective && this.tier3SkippedSeqs.size > 0) {
-      // Promote any Tier-3 skipped frames into normal non-retained tracking so slowdown/pause
+    const wasL3 = this.degradationLevel === 3;
+    this.degradationLevel = effective;
+    this.lastRecoveryProbeAtMs = nowMs;
+    if (wasL3 && effective < 3 && this.tier3SkippedSeqs.size > 0) {
+      // Promote any Tier-3 skipped frames into normal non-retained tracking so recovery/pause
       // snaps immediately to exact frames via warm GOP replay!
       for (const seq of this.tier3SkippedSeqs) {
         this.nonRetainedSubmitted.add(seq);
       }
       this.tier3SkippedSeqs.clear();
       this.warmChainIntact = false;
+      this.decoderDpbSkipped = true;
     }
   }
 
   /** Retain the single paused full-resolution VideoFrame for synchronous Download PNG / Segmentation. */
   public retainPausedFrame(slot: TopicPresentationSlot): void {
-    if (
-      this.disposed ||
-      (slot.status !== "ready" && slot.status !== "stale_source") ||
-      slot.frame == undefined
-    ) {
+    if ((slot.status !== "ready" && slot.status !== "stale_source") || slot.frame == undefined) {
+      return;
+    }
+    if (this.disposed) {
+      closeVideoFrameSafe(slot.frame);
+      slot.onFrameClosed?.();
       return;
     }
     this.releasePausedFrame();
@@ -474,6 +681,23 @@ export class TopicVideoTrack {
         };
         return;
       }
+    }
+
+    // O(1) L2 DecodedFrameCache hit: reconstruct exact full-res paused frame without spawning
+    // an ephemeral VideoDecoder!
+    const fromDecodedCache = this.decodedFrameCache?.checkout(this.topic, record.receiveTimeNs);
+    if (fromDecodedCache != undefined) {
+      this.diagnostics?.recordDecodedFrameCacheHit(1);
+      this.pausedHydrationGen++;
+      this.pausedFrame = {
+        frame: fromDecodedCache.frame,
+        event: record.event,
+        frameSeq: record.frameSeq,
+        receiveTimeNs: record.receiveTimeNs,
+        publishTimeNs: record.publishTimeNs,
+        onFrameClosed: fromDecodedCache.onFrameClosed,
+      };
+      return;
     }
 
     if (this.session == undefined) {
@@ -571,6 +795,20 @@ export class TopicVideoTrack {
           frame: checkedOut.frame,
           event: checkedOut.event,
           onFrameClosed: checkedOut.onFrameClosed,
+        };
+      }
+    }
+
+    // Check shared L2 DecodedFrameCache before spinning up an ephemeral worker snapshot decoder.
+    const lookupNs = receiveTimeNs ?? this.lastCommitted?.receiveTimeNs;
+    if (lookupNs != undefined && this.decodedFrameCache != undefined) {
+      const exactHit = this.decodedFrameCache.checkout(this.topic, lookupNs);
+      if (exactHit != undefined) {
+        this.diagnostics?.recordDecodedFrameCacheHit(1);
+        return {
+          frame: exactHit.frame,
+          event: exactHit.event,
+          onFrameClosed: exactHit.onFrameClosed,
         };
       }
     }
@@ -709,7 +947,7 @@ export class TopicVideoTrack {
         this.lastCommitted?.frameSeq === latest.frameSeq
       ) {
         count++;
-      } else if (this.saturatedFastForward && this.tier3SkippedSeqs.has(latest.frameSeq)) {
+      } else if (this.degradationLevel === 3 && this.tier3SkippedSeqs.has(latest.frameSeq)) {
         const keyFallback = this.findReadyKeyframeAtOrBefore(targetNs);
         if (keyFallback != undefined) {
           count++;
@@ -728,14 +966,228 @@ export class TopicVideoTrack {
   }
 
   /**
+   * Returns true iff this track can satisfy `targetTimeNs` immediately in O(1) with ZERO decode
+   * calls and ZERO network reads, backed by verified continuous GOP coverage in `VideoGopCache`
+   * plus a ready surface in `DecodedFrameCache`, `DecodedSlotRing`, or `pausedFrame`.
+   */
+  public canInstantSeek(targetTimeNs: bigint): boolean {
+    if (this.disposed || !this.visible) {
+      return true;
+    }
+    const cachedGop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
+    const expected = cachedGop?.at(-1) as MessageEvent<CompressedVideo> | undefined;
+    if (expected == undefined) {
+      return false;
+    }
+    const expectedRecvNs = toNanoSec(expected.receiveTime);
+    if (this.decodedFrameCache?.has(this.topic, expectedRecvNs) === true) {
+      return true;
+    }
+    if (this.ring.findByReceiveTimeNs(expectedRecvNs) != undefined) {
+      return true;
+    }
+    if (this.pausedFrame?.receiveTimeNs === expectedRecvNs) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Pure pre-checkout phase for atomic multi-camera `tryInstantSeek()`: checks out the target
+   * `VideoFrame` WITHOUT mutating track state. Call `release()` to roll back if any peer track
+   * misses, or `commitPreparedInstantSeek()` once all visible tracks succeed.
+   */
+  public prepareInstantSeek(targetTimeNs: bigint): PreparedInstantSeek | undefined {
+    if (this.disposed) {
+      return undefined;
+    }
+    if (!this.visible) {
+      return {
+        visible: false,
+        usedDecodedCache: false,
+        release: () => {},
+      };
+    }
+    const cachedGop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
+    const expected = cachedGop?.at(-1) as MessageEvent<CompressedVideo> | undefined;
+    if (expected == undefined) {
+      return undefined;
+    }
+    const expectedRecvNs = toNanoSec(expected.receiveTime);
+    const normalized = normalizeCompressedVideoEvent(normalizeInputEvent(expected));
+    const info = this.cache.getFrameInfo(expected) ?? this.fastParseFrame(normalized);
+
+    const cacheCheckout = this.decodedFrameCache?.checkout(this.topic, expectedRecvNs);
+    let checkedOutFrame: VideoFrame | undefined;
+    let checkedOutOnClose: (() => void) | undefined;
+    let usedDecodedCache = false;
+
+    if (cacheCheckout != undefined) {
+      checkedOutFrame = cacheCheckout.frame;
+      checkedOutOnClose = cacheCheckout.onFrameClosed;
+      usedDecodedCache = true;
+    } else if (this.pausedFrame?.receiveTimeNs === expectedRecvNs) {
+      const cloned = this.clonePausedFrame();
+      if (cloned != undefined) {
+        checkedOutFrame = cloned.frame;
+        checkedOutOnClose = cloned.onFrameClosed;
+      }
+    } else {
+      const inRing = this.ring.findByReceiveTimeNs(expectedRecvNs);
+      if (inRing != undefined) {
+        const cloned = this.ring.checkout(inRing.frameSeq, "clone");
+        if (cloned != undefined) {
+          checkedOutFrame = cloned.frame;
+          checkedOutOnClose = cloned.onFrameClosed;
+        }
+      }
+    }
+
+    if (checkedOutFrame == undefined) {
+      return undefined;
+    }
+
+    let released = false;
+    return {
+      visible: true,
+      expected,
+      expectedRecvNs,
+      normalized,
+      info,
+      frame: checkedOutFrame,
+      onFrameClosed: checkedOutOnClose,
+      usedDecodedCache,
+      release: () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        closeVideoFrameSafe(checkedOutFrame);
+        checkedOutOnClose?.();
+      },
+    };
+  }
+
+  /**
+   * Commit a previously prepared instant seek without failing (cannot throw or miss).
+   */
+  public commitPreparedInstantSeek(
+    coordinatorEpoch: number,
+    targetTimeNs: bigint,
+    prepared: PreparedInstantSeek,
+  ): void {
+    if (this.disposed) {
+      prepared.release();
+      return;
+    }
+    if (!prepared.visible) {
+      this.coordinatorEpoch = coordinatorEpoch;
+      return;
+    }
+    const expected = prepared.expected!;
+    const expectedRecvNs = prepared.expectedRecvNs!;
+    const normalized = prepared.normalized!;
+    const info = prepared.info;
+    const checkedOutFrame = prepared.frame!;
+    const usedDecodedCache = prepared.usedDecodedCache;
+
+    // Advance active GOP range in VideoGopCache now that commit is guaranteed.
+    this.cache.seekAndReturnFramesForReceiveTime(this.topic, fromNanoSec(targetTimeNs));
+
+    this.clearScrubSettleTimer();
+    this.cancelActiveLookback();
+    this.releaseSeekLock();
+    this.coordinatorEpoch = coordinatorEpoch;
+    this.seekGeneration++;
+    this.seekTargetNs = undefined;
+    this.pendingWarmForwardSeek = undefined;
+    this.pendingReplayFallback = undefined;
+    this.plannedTargetsNs = [];
+    this.postSeekPendingChunks = [];
+    this.pendingQueue.clear();
+    this.afterTimestampReset = [];
+    this.rapidScrubActive = false;
+    this.isolatedLagging = false;
+    this.isolatedSinceMs = undefined;
+    this.releasePausedFrame();
+    this.ring.clear();
+    this.knownFrames.clear();
+    this.knownBySeq.clear();
+    this.nonRetainedSubmitted.clear();
+    this.tier3SkippedSeqs.clear();
+    this.lastCommitted = undefined;
+    // Mark DPB as skipped so any future non-cached delta frame replays cleanly from IDR!
+    this.warmChainIntact = false;
+    this.decoderDpbSkipped = true;
+    this.needsKeyframe = false;
+    this.cacheNeedsKeyframe = false;
+    this.fatalError = undefined;
+    this.recoveringReason = undefined;
+    this.state = "STREAMING_CONTINUOUS";
+
+    const record: TrackChunkRecord = {
+      frameSeq: this.nextFrameSeq++,
+      event: normalized,
+      receiveTimeNs: expectedRecvNs,
+      publishTimeNs: toNanoSec(normalized.message.timestamp),
+      hasValidPublishTime: hasIntegerTime((expected.message as Partial<CompressedVideo>).timestamp),
+      format: normalized.message.format === "h265" ? "h265" : "h264",
+      isKeyframe: info?.isKeyframe === true,
+      mayNeedRewrite: info?.mayNeedRewrite === true,
+      nalFlags:
+        info?.nalFlags ??
+        (info?.isKeyframe === true ? NalFlags.AnnexB | NalFlags.Keyframe : NalFlags.AnnexB),
+      gopId: this.currentGopId,
+    };
+    this.knownFrames.push(record);
+    this.knownBySeq.set(record.frameSeq, record);
+    const nowMs = this.now();
+    // ring.insert expects tracker.acquired() already accounted for (which prepareInstantSeek did).
+    this.ring.insert({
+      epoch: this.trackEpoch,
+      frameSeq: record.frameSeq,
+      receiveTimeNs: record.receiveTimeNs,
+      originalTimestampNs: record.publishTimeNs,
+      frame: checkedOutFrame,
+      event: record.event,
+      submittedAtMs: nowMs,
+      decodedAtMs: nowMs,
+    });
+    this.sourceWatermarkNs = targetTimeNs;
+    this.sourceExhausted = false;
+    this.lastCacheHitSeekEpoch = coordinatorEpoch;
+    this.lastCacheHitSeekTargetNs = targetTimeNs;
+    if (usedDecodedCache) {
+      this.diagnostics?.recordDecodedFrameCacheHit(1);
+    }
+    this.onStateChange?.();
+  }
+
+  /**
+   * Execute an O(1) instant seek from `DecodedFrameCache` / `ring` / `pausedFrame` without
+   * resetting the WebCodecs decoder, transferring bytes, or acquiring any UI lock.
+   */
+  public applyInstantSeek(coordinatorEpoch: number, targetTimeNs: bigint): boolean {
+    const prepared = this.prepareInstantSeek(targetTimeNs);
+    if (prepared == undefined) {
+      return false;
+    }
+    this.commitPreparedInstantSeek(coordinatorEpoch, targetTimeNs, prepared);
+    return true;
+  }
+
+  /**
    * Handle discontinuity (seek, repeat, reset-iterator, pause-rewind, close).
-   * Attempts Warm Intra-GOP Forward Seek when seeking forward within the same healthy GOP!
+   * 1. First checks O(1) DecodedFrameCache (0 decoder reset, 0 worker IPC, 0 decodes!).
+   * 2. Next checks Warm Intra-GOP Forward Seek (0 decoder reset, feeds only delta suffix!).
+   * 3. Never acquires global UI-blocking `acquireKeyframeSearchLock` on routine seeks — uses
+   *    monotonic `seekGeneration` + `AbortController` preemption instead.
    */
   public onDiscontinuity(
     coordinatorEpoch: number,
     reason: "seek" | "reset-iterator" | "repeat" | "close" | "pause-rewind",
     targetTimeNs?: bigint,
-    options?: { isRapidScrub?: boolean },
+    options?: { isRapidScrub?: boolean; skipInstantCache?: boolean },
   ): void {
     if (this.disposed) {
       return;
@@ -747,11 +1199,25 @@ export class TopicVideoTrack {
         : undefined;
     this.coordinatorEpoch = coordinatorEpoch;
     this.cancelActiveLookback();
-
-    // Acquire replacement seek lock before releasing old lock so UI controls never unlock between seeks.
-    const nextSeekLock = reason === "seek" ? this.acquireKeyframeSearchLock?.() : undefined;
     this.releaseSeekLock();
-    this.releaseSeekPlaybackLock = nextSeekLock;
+    this.pendingReplayFallback = undefined;
+    this.lastCacheHitSeekEpoch = undefined;
+    this.lastCacheHitSeekTargetNs = undefined;
+    this.isolatedLagging = false;
+    this.isolatedSinceMs = undefined;
+
+    // Fast path 0: O(1) DecodedFrameCache hit on backward step, rewind, or warm scrub!
+    if (
+      reason === "seek" &&
+      targetTimeNs != undefined &&
+      options?.skipInstantCache !== true &&
+      this.decodedFrameCache != undefined &&
+      this.canInstantSeek(targetTimeNs)
+    ) {
+      if (this.applyInstantSeek(coordinatorEpoch, targetTimeNs)) {
+        return;
+      }
+    }
 
     // Warm Intra-GOP Forward Seek check: if seeking forward within the exact same warm GOP (<= 60 deltas),
     // avoid resetting the hardware VideoDecoder and feed only the remaining delta frames!
@@ -769,6 +1235,7 @@ export class TopicVideoTrack {
       this.decoderReady &&
       this.warmChainIntact &&
       !this.needsKeyframe &&
+      !this.decoderDpbSkipped &&
       this.state === "STREAMING_CONTINUOUS" &&
       this.warmGopKeyframeNs != undefined &&
       this.warmLastSubmittedReceiveNs != undefined &&
@@ -836,6 +1303,7 @@ export class TopicVideoTrack {
       this.warmGopKeyframeNs = undefined;
       this.warmLastSubmittedReceiveNs = undefined;
       this.warmChainIntact = false;
+      this.decoderDpbSkipped = false;
     } else {
       // Keep decoder DPB + warm frontier intact; discard only unsubmitted future queue items.
       this.pendingQueue.clear();
@@ -872,6 +1340,8 @@ export class TopicVideoTrack {
       this.needsKeyframe = true;
       if (reason === "close") {
         this.cache.clearTopic(this.topic);
+        this.decodedFrameCache?.clearTopic(this.topic);
+        this.workerCachedGopStarts.clear();
       }
     } else {
       this.rapidScrubActive = false;
@@ -906,8 +1376,36 @@ export class TopicVideoTrack {
     if (this.disposed || coordinatorEpoch !== this.coordinatorEpoch) {
       return;
     }
+    // If onDiscontinuity("seek") already satisfied this exact seek via O(1) DecodedFrameCache hit,
+    // verify backfill matches (no newer uncached frame) before skipping decode completely!
+    if (
+      this.lastCacheHitSeekEpoch === coordinatorEpoch &&
+      this.lastCacheHitSeekTargetNs === targetTimeNs &&
+      this.state === "STREAMING_CONTINUOUS"
+    ) {
+      let topicBackfillTarget: MessageEvent<CompressedVideo> | undefined;
+      for (let i = videoMessages.length - 1; i >= 0; i--) {
+        if (videoMessages[i]!.topic === this.topic) {
+          topicBackfillTarget = videoMessages[i]!;
+          break;
+        }
+      }
+      const cachedTarget = this.findLatestKnownAtOrBefore(targetTimeNs);
+      if (
+        topicBackfillTarget == undefined ||
+        (cachedTarget != undefined &&
+          toNanoSec(topicBackfillTarget.receiveTime) <= cachedTarget.receiveTimeNs)
+      ) {
+        this.onStateChange?.();
+        return;
+      }
+      // Backfill revealed a newer uncached frame for this targetTimeNs -> fall through to normal recovery.
+      this.lastCacheHitSeekEpoch = undefined;
+      this.lastCacheHitSeekTargetNs = undefined;
+      this.onDiscontinuity(coordinatorEpoch, "seek", targetTimeNs, { skipInstantCache: true });
+    }
     if (this.state !== "SEEK_RECOVERING" || this.seekTargetNs !== targetTimeNs) {
-      this.onDiscontinuity(coordinatorEpoch, "seek", targetTimeNs);
+      this.onDiscontinuity(coordinatorEpoch, "seek", targetTimeNs, { skipInstantCache: true });
     }
     const generation = this.seekGeneration;
     const topicMessages: MessageEvent<CompressedVideo>[] = [];
@@ -1010,6 +1508,8 @@ export class TopicVideoTrack {
       }
       this.bumpTrackEpochAndResetDecoder();
       this.cache.clearTopic(this.topic);
+      this.decodedFrameCache?.clearTopic(this.topic);
+      this.workerCachedGopStarts.clear();
       this.knownFrames.clear();
       this.knownBySeq.clear();
       this.pendingQueue.clear();
@@ -1068,7 +1568,7 @@ export class TopicVideoTrack {
     // Tier-3 HW-saturation Keyframe-Aligned Fast-Forward: when deltas in the current GOP were
     // intentionally skipped under HW overload, wait for the GOP's IDR if still decoding/pending,
     // then present that decoded IDR <= targetTimeNs cleanly (0 causal violations, true timestamp).
-    if (this.saturatedFastForward && this.tier3SkippedSeqs.has(latest.frameSeq)) {
+    if (this.degradationLevel === 3 && this.tier3SkippedSeqs.has(latest.frameSeq)) {
       const gopKey = this.findLatestKnownKeyframeAtOrBefore(targetTimeNs);
       if (gopKey != undefined) {
         const gopKeyInRing = this.ring.hasFrameSeq(gopKey.frameSeq);
@@ -1228,7 +1728,28 @@ export class TopicVideoTrack {
         receiveTimeNs: latest.receiveTimeNs,
         mediaTimeNs: latest.publishTimeNs,
         skewMs,
+        isScrubPreview: this.scrubPendingRefinement != undefined ? true : undefined,
       };
+    }
+
+    // Check DecodedFrameCache before replaying a warm GOP on non-retained/pruned targets!
+    if (this.decodedFrameCache?.has(this.topic, latest.receiveTimeNs) === true) {
+      const cacheHit = this.decodedFrameCache.checkout(this.topic, latest.receiveTimeNs);
+      if (cacheHit != undefined) {
+        this.diagnostics?.recordDecodedFrameCacheHit(1);
+        this.nonRetainedSubmitted.delete(latest.frameSeq);
+        this.ring.insert({
+          epoch: this.trackEpoch,
+          frameSeq: latest.frameSeq,
+          receiveTimeNs: latest.receiveTimeNs,
+          originalTimestampNs: latest.publishTimeNs,
+          frame: cacheHit.frame,
+          event: latest.event,
+          submittedAtMs: nowMs,
+          decodedAtMs: nowMs,
+        });
+        return this.evaluateAtTarget(targetTimeNs, skewPolicy, nowMs);
+      }
     }
 
     // If this target landed on an intermediate frame previously submitted with retainOutput=false
@@ -1259,7 +1780,7 @@ export class TopicVideoTrack {
 
     // If pumping just skipped `latest` under Tier-3 or dropped it as disposable/dead-tail,
     // re-evaluate immediately rather than returning a phantom `decoding` stall with 0 inflight!
-    if (this.saturatedFastForward && this.tier3SkippedSeqs.has(latest.frameSeq)) {
+    if (this.degradationLevel === 3 && this.tier3SkippedSeqs.has(latest.frameSeq)) {
       return this.evaluateAtTarget(targetTimeNs, skewPolicy, nowMs);
     }
     if (this.nonRetainedSubmitted.has(latest.frameSeq)) {
@@ -1350,10 +1871,16 @@ export class TopicVideoTrack {
     const retainedSlots = new Map<string, TopicPresentationSlot>();
 
     if (!evaluation.ready) {
+      const lagMs =
+        this.lastCommitted != undefined
+          ? Math.max(0, Number(targetTimeNs - this.lastCommitted.receiveTimeNs) / 1e6)
+          : evaluation.stallDurationMs;
       const slot: TopicPresentationSlot = {
         status: "decoder_stalled",
         lastCommittedReceiveTimeNs: this.lastCommitted?.receiveTimeNs,
         stallDurationMs: evaluation.stallDurationMs,
+        isCatchingUp: this.isolatedLagging ? true : undefined,
+        lagMs: this.isolatedLagging ? lagMs : undefined,
       };
       for (const panelId of retainedPanelIds) {
         retainedSlots.set(panelId, slot);
@@ -1475,6 +2002,9 @@ export class TopicVideoTrack {
         receiveTimeNs,
         mediaTimeNs,
         skewMs,
+        isCatchingUp: this.isolatedLagging ? true : undefined,
+        lagMs: this.isolatedLagging ? skewMs : undefined,
+        isScrubPreview: evaluation.isScrubPreview,
         onFrameClosed: checkedOut?.onFrameClosed,
       };
     };
@@ -1568,6 +2098,9 @@ export class TopicVideoTrack {
     this.nonRetainedSubmitted.clear();
     this.tier3SkippedSeqs.clear();
     this.cache.clearTopic(this.topic);
+    this.decodedFrameCache?.clearTopic(this.topic);
+    this.workerCachedGopStarts.clear();
+    this.pendingReplayFallback = undefined;
     this.diagnostics?.release(this.topic, this);
     if (this.session != undefined) {
       this.session.flushDiagnostics();
@@ -1637,14 +2170,25 @@ export class TopicVideoTrack {
   }
 
   private bumpTrackEpochAndResetDecoder(): void {
-    this.trackEpoch++;
     this.ring.clear();
+    this.resetDecoderPreserveRing();
+  }
+
+  /**
+   * Reset the WebCodecs decoder stream and advance `trackEpoch` WITHOUT clearing already-decoded /
+   * cached frames sitting in `this.ring` (used when re-warming DPB after L2 cache hits or
+   * `tryInstantSeek` while earlier targets remain valid in `this.ring`).
+   */
+  private resetDecoderPreserveRing(): void {
+    this.trackEpoch++;
     this.inflight.clear();
     this.busyStartAtMs = undefined;
     this.lastProgressAtMs = this.now();
     this.warmGopKeyframeNs = undefined;
     this.warmLastSubmittedReceiveNs = undefined;
     this.warmChainIntact = false;
+    this.decoderDpbSkipped = false;
+    this.pendingReplayFallback = undefined;
     const epoch = this.trackEpoch;
     if (this.session != undefined) {
       this.session.flushDiagnostics();
@@ -1980,6 +2524,28 @@ export class TopicVideoTrack {
     const maxInflight = Math.max(2, this.config.maxInflightChunks);
     const maxSlots = this.ring.getMaxSlots();
 
+    // Isolated slow-camera catch-up boost: if this single camera is catching up asynchronously and
+    // a newer IDR keyframe already sits in #pendingQueue at or before T_1, jump directly to that IDR
+    // instead of decoding stale frames behind the playback clock!
+    if (this.isolatedLagging && firstTargetNs != undefined && this.pendingQueue.size() > 1) {
+      let latestEligibleKeyIdx = -1;
+      for (let i = this.pendingQueue.size() - 1; i >= 1; i--) {
+        const item = this.pendingQueue.at(i)!;
+        if (item.isKeyframe && item.receiveTimeNs <= firstTargetNs) {
+          latestEligibleKeyIdx = i;
+          break;
+        }
+      }
+      if (latestEligibleKeyIdx > 0) {
+        for (let k = 0; k < latestEligibleKeyIdx; k++) {
+          const skipped = this.pendingQueue.shift()!;
+          this.nonRetainedSubmitted.add(skipped.frameSeq);
+        }
+        this.warmChainIntact = false;
+        this.decoderDpbSkipped = false;
+      }
+    }
+
     while (
       this.pendingQueue.size() > 0 &&
       this.inflight.size + submittedRecords.length < maxInflight
@@ -1989,6 +2555,99 @@ export class TopicVideoTrack {
       // Do not pre-submit or prune frames beyond the planned lookahead horizon; wait until target slots shift.
       if (maxPlannedTargetNs != undefined && current.receiveTimeNs > maxPlannedTargetNs) {
         break;
+      }
+
+      // Playback L2 DecodedFrameCache shortcut (S4 repeated re-watch loops):
+      // If the upcoming planned target frame in #pendingQueue is ALREADY decoded in L2 RAM,
+      // check it out directly into #ring and skip decoding the entire preceding delta prefix!
+      if (
+        this.decodedFrameCache != undefined &&
+        targets.length > 0 &&
+        this.ring.getSize() + inflightRetained < maxSlots
+      ) {
+        const cacheWinnerIdx = this.findNextCachedTargetIndexInPending(targets, maxPlannedTargetNs);
+        if (cacheWinnerIdx >= 0) {
+          const winner = this.pendingQueue.at(cacheWinnerIdx)!;
+          const hit = this.decodedFrameCache.checkout(this.topic, winner.receiveTimeNs);
+          if (hit != undefined) {
+            this.diagnostics?.recordDecodedFrameCacheHit(1);
+            for (let k = 0; k < cacheWinnerIdx; k++) {
+              const skipped = this.pendingQueue.shift()!;
+              this.nonRetainedSubmitted.add(skipped.frameSeq);
+            }
+            this.pendingQueue.shift();
+            this.warmChainIntact = false;
+            this.decoderDpbSkipped = true;
+            const nowMs = this.now();
+            this.ring.insert({
+              epoch: this.trackEpoch,
+              frameSeq: winner.frameSeq,
+              receiveTimeNs: winner.receiveTimeNs,
+              originalTimestampNs: winner.publishTimeNs,
+              frame: hit.frame,
+              event: winner.event,
+              submittedAtMs: nowMs,
+              decodedAtMs: nowMs,
+            });
+            continue;
+          }
+        }
+      }
+
+      // If previous frames were served from DecodedFrameCache / tryInstantSeek (skipping the live
+      // decoder's DPB) and we now encounter a non-cached delta frame, wait for any prior inflight
+      // frames to finish, reset ONLY the decoder (preserving ready/cached entries in `this.ring`!),
+      // prepend the strictly preceding GOP prefix (`< current.receiveTimeNs`) as non-retained
+      // warmup chunks (sentinel frameSeq = -1), and then fall through so `current` is submitted ONCE!
+      if (this.decoderDpbSkipped && !current.isKeyframe) {
+        if (submittedRecords.length > 0 || this.inflight.size > 0) {
+          break;
+        }
+        this.resetDecoderPreserveRing();
+        const warmupPrefix = this.buildWarmupPrefixBefore(current.receiveTimeNs);
+        if (warmupPrefix == undefined || warmupPrefix.length === 0) {
+          this.needsKeyframe = true;
+          break;
+        }
+        this.needsKeyframe = false;
+        this.warmGopKeyframeNs = warmupPrefix[0]!.receiveTimeNs;
+        this.warmChainIntact = true;
+        for (const prefixRecord of warmupPrefix) {
+          submittedRecords.push({ record: prefixRecord, retainOutput: false });
+        }
+      }
+
+      // Dynamic HW promotion check at GOP boundary: if a peer camera released an HW decoder slot,
+      // wait until prior-GOP inflight frames drain (`inflight.size === 0 && submittedRecords.length === 0`)
+      // before recreating the decoder so ZERO prior-GOP frames are dropped or orphaned!
+      if (
+        current.isKeyframe &&
+        this.session != undefined &&
+        this.decodePool?.broker.getHwSlotReleaseGeneration != undefined &&
+        this.decodePool.broker.tryPromoteToHardware != undefined
+      ) {
+        const gen = this.decodePool.broker.getHwSlotReleaseGeneration();
+        if (gen !== this.lastCheckedBrokerGen) {
+          const canPromote =
+            this.decodePool.broker.canPromoteToHardware != undefined
+              ? this.decodePool.broker.canPromoteToHardware(this.topic)
+              : this.inflight.size === 0 && submittedRecords.length === 0;
+          if (!canPromote) {
+            if (this.decodePool.broker.canPromoteToHardware != undefined) {
+              this.lastCheckedBrokerGen = gen;
+            }
+          } else if (this.inflight.size > 0 || submittedRecords.length > 0) {
+            // Drain prior GOP cleanly before promoting at this keyframe boundary!
+            break;
+          } else {
+            this.lastCheckedBrokerGen = gen;
+            const promoted = this.decodePool.broker.tryPromoteToHardware(this.topic);
+            if (promoted != undefined) {
+              this.trackEpoch++;
+              this.session.recreateDecoder(this.trackEpoch, promoted);
+            }
+          }
+        }
       }
 
       // Tier 1b (100% Lossless Dead GOP-Tail Pruning — ALWAYS ON):
@@ -2019,7 +2678,13 @@ export class TopicVideoTrack {
       if (targets.length > 0) {
         if (next != undefined) {
           let isTargetWinner = false;
-          for (const targetNs of targets) {
+          for (let ti = 0; ti < targets.length; ti++) {
+            // Level 2 per-track cadence widening: skip odd future targets past T_1 while still
+            // decoding non-keyframe P-frames for smooth intra-GOP motion!
+            if (this.degradationLevel === 2 && ti > 0 && (ti & 1) === 1 && targets.length > 2) {
+              continue;
+            }
+            const targetNs = targets[ti]!;
             if (current.receiveTimeNs <= targetNs && next.receiveTimeNs > targetNs) {
               isTargetWinner = true;
               break;
@@ -2049,16 +2714,16 @@ export class TopicVideoTrack {
         }
       }
 
-      // Tier 3 (Budget-Aware HW Saturation Keyframe-Aligned Fast-Forward):
-      // ONLY active when coordinator detected sustained HW decode saturation!
-      if (this.saturatedFastForward) {
+      // Level 3 (Temporary Per-Track HW Saturation Keyframe-Aligned Fast-Forward):
+      // ONLY active on this specific overloaded track and auto-probes recovery every ~1.2s!
+      if (this.degradationLevel === 3) {
         if (!current.isKeyframe) {
           this.pendingQueue.shift();
           this.tier3SkippedSeqs.add(current.frameSeq);
           this.warmChainIntact = false;
           continue;
         }
-        // Under Tier-3 FF, always retain the IDR so every target <= next IDR has a crisp decoded keyframe!
+        // Under L3 FF, always retain the IDR so every target <= next IDR has a crisp decoded keyframe!
         retainOutput = true;
       }
 
@@ -2085,6 +2750,7 @@ export class TopicVideoTrack {
       this.pendingQueue.shift();
       if (current.isKeyframe) {
         this.needsKeyframe = false;
+        this.decoderDpbSkipped = false;
         this.warmGopKeyframeNs = current.receiveTimeNs;
         this.warmChainIntact = true;
         if (this.state === "ERROR_RECOVERING" || this.state === "HANG_RESETTING") {
@@ -2106,25 +2772,47 @@ export class TopicVideoTrack {
       return;
     }
 
-    this.submitRecords(submittedRecords, this.trackEpoch);
+    this.submitRecords(submittedRecords, this.trackEpoch, {
+      cacheRetainedFrames: this.decodedFrameCache != undefined,
+    });
   }
 
   private submitRecords(
     submittedRecords: ReadonlyArray<{ record: TrackChunkRecord; retainOutput: boolean }>,
     epoch: number,
+    options?: {
+      cacheAllInGop?: boolean;
+      cacheRetainedFrames?: boolean;
+      flushBFrames?: boolean;
+      skipSubmittedCount?: boolean;
+    },
   ): void {
     const nowMs = this.now();
     if (this.inflight.size === 0) {
       this.lastProgressAtMs = nowMs;
       this.busyStartAtMs = nowMs;
     }
+    if (options?.skipSubmittedCount !== true) {
+      this.diagnostics?.recordChunksSubmitted(submittedRecords.length);
+    }
     for (const { record, retainOutput } of submittedRecords) {
-      this.inflight.set(record.frameSeq, {
-        ...record,
-        epoch,
-        retainOutput,
-        submittedAtMs: nowMs,
-      });
+      if (record.isKeyframe) {
+        this.workerCachedGopStarts.add(record.receiveTimeNs);
+        if (this.workerCachedGopStarts.size > 128) {
+          const oldest = this.workerCachedGopStarts.values().next().value;
+          if (oldest != undefined) {
+            this.workerCachedGopStarts.delete(oldest);
+          }
+        }
+      }
+      if (record.frameSeq >= 0) {
+        this.inflight.set(record.frameSeq, {
+          ...record,
+          epoch,
+          retainOutput,
+          submittedAtMs: nowMs,
+        });
+      }
     }
 
     if (this.session != undefined && this.decodePool != undefined) {
@@ -2148,7 +2836,14 @@ export class TopicVideoTrack {
         this.priority,
         this.config.h264HardwareAcceleration,
       );
-      this.session.submitBatch({ epoch, items, hwAccel });
+      this.session.submitBatch({
+        epoch,
+        items,
+        hwAccel,
+        cacheAllInGop: options?.cacheAllInGop,
+        cacheRetainedFrames: options?.cacheRetainedFrames,
+        flushBFrames: options?.flushBFrames,
+      });
       return;
     }
 
@@ -2192,6 +2887,43 @@ export class TopicVideoTrack {
       return;
     }
 
+    if (ev.type === "cached-frame-planes") {
+      if (!this.disposed && this.decodedFrameCache != undefined) {
+        const event = this.resolveEventForReceiveTime(ev.frameSeq, ev.receiveTimeNs);
+        if (event != undefined) {
+          this.decodedFrameCache.putPlanes({
+            topic: this.topic,
+            receiveTimeNs: ev.receiveTimeNs,
+            publishTimeNs: ev.originalTimestampNs,
+            isKeyframe: ev.isKeyframe,
+            event,
+            planes: ev.planes,
+          });
+        }
+      }
+      return;
+    }
+
+    if (ev.type === "replay-gop-miss") {
+      if (this.disposed || ev.epoch !== this.trackEpoch) {
+        return;
+      }
+      const fallback = this.pendingReplayFallback;
+      this.pendingReplayFallback = undefined;
+      if (fallback?.epoch === ev.epoch) {
+        // Worker evicted or pruned this GOP -> seamlessly re-submit from main-thread cache without
+        // double-counting `totalChunksSubmitted`!
+        this.inflight.clear();
+        this.submitRecords(fallback.records, ev.epoch, {
+          cacheAllInGop: fallback.cacheAllInGop,
+          cacheRetainedFrames: this.decodedFrameCache != undefined,
+          flushBFrames: fallback.flushBFrames,
+          skipSubmittedCount: true,
+        });
+      }
+      return;
+    }
+
     if (this.disposed || ev.epoch !== this.trackEpoch) {
       if (ev.type === "decoded-frame") {
         closeVideoFrameSafe(ev.frame);
@@ -2203,6 +2935,7 @@ export class TopicVideoTrack {
 
     if (ev.type === "decoded-frame") {
       this.lastProgressAtMs = nowMs;
+      this.pendingReplayFallback = undefined;
       this.tracker.acquired();
       const inflight = this.inflight.get(ev.frameSeq);
       this.inflight.delete(ev.frameSeq);
@@ -2220,11 +2953,14 @@ export class TopicVideoTrack {
           }
         }
       }
+      const effectiveCompletedCount = Math.max(completedCount, 1 + ev.droppedSinceLast);
+      this.diagnostics?.recordFramesDecoded(effectiveCompletedCount);
       this.completeSeqAccounting(
         Math.max(ev.frameSeq, ev.lastCompletedFrameSeq),
         inflight,
         nowMs,
-        completedCount,
+        effectiveCompletedCount,
+        ev.workerBusyMs,
       );
 
       const event = inflight?.event ?? this.knownBySeq.get(ev.frameSeq)?.event;
@@ -2235,9 +2971,10 @@ export class TopicVideoTrack {
       }
 
       const decodeMsFromSubmit =
-        inflight != undefined
+        ev.pureDecodeMs ??
+        (inflight != undefined
           ? Math.max(0, nowMs - inflight.submittedAtMs)
-          : Math.max(0, ev.decodedAtMs - ev.submittedAtMs);
+          : Math.max(0, ev.decodedAtMs - ev.submittedAtMs));
       this.diagnostics?.recordDecodeFromSubmit(this.topic, decodeMsFromSubmit, droppedNonPresented);
 
       this.ring.insert({
@@ -2262,11 +2999,74 @@ export class TopicVideoTrack {
     }
 
     if (ev.type === "progress") {
-      this.handleProgressEvent(ev.lastCompletedFrameSeq, ev.droppedSinceLast, nowMs);
+      this.handleProgressEvent(
+        ev.lastCompletedFrameSeq,
+        ev.droppedSinceLast,
+        nowMs,
+        ev.workerBusyMs,
+      );
       return;
     }
 
     this.handleDecoderFailure(ev.epoch, ev.frameSeq, ev.message, ev.type);
+  }
+
+  private resolveEventForReceiveTime(
+    frameSeq: number,
+    receiveTimeNs: bigint,
+  ): MessageEvent<CompressedVideo> | undefined {
+    const bySeq = this.knownBySeq.get(frameSeq);
+    if (bySeq?.receiveTimeNs === receiveTimeNs) {
+      return bySeq.event;
+    }
+    if (this.pendingReplayFallback != undefined) {
+      for (const item of this.pendingReplayFallback.records) {
+        if (item.record.receiveTimeNs === receiveTimeNs) {
+          return item.record.event;
+        }
+      }
+    }
+    const gop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(receiveTimeNs));
+    const tail = gop?.at(-1) as MessageEvent<CompressedVideo> | undefined;
+    if (tail != undefined && toNanoSec(tail.receiveTime) === receiveTimeNs) {
+      return normalizeCompressedVideoEvent(normalizeInputEvent(tail));
+    }
+    return undefined;
+  }
+
+  private scheduleMainThreadFrameCache(args: {
+    frame: VideoFrame;
+    event: MessageEvent<CompressedVideo>;
+    receiveTimeNs: bigint;
+    publishTimeNs: bigint;
+    isKeyframe: boolean;
+  }): void {
+    const { frame, event, receiveTimeNs, publishTimeNs, isKeyframe } = args;
+    let cloned: VideoFrame | undefined;
+    try {
+      cloned = frame.clone();
+    } catch {
+      return;
+    }
+    this.mainThreadCopyInflight++;
+    void captureVideoFramePlanes(cloned)
+      .then((planes) => {
+        if (planes != undefined && !this.disposed && this.decodedFrameCache != undefined) {
+          this.decodedFrameCache.putPlanes({
+            topic: this.topic,
+            receiveTimeNs,
+            publishTimeNs,
+            isKeyframe,
+            event,
+            planes,
+          });
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        closeVideoFrameSafe(cloned);
+        this.mainThreadCopyInflight = Math.max(0, this.mainThreadCopyInflight - 1);
+      });
   }
 
   private handleWorkerMessage(msg: WorkerStreamOutMessage): void {
@@ -2291,6 +3091,7 @@ export class TopicVideoTrack {
       this.tracker.acquired();
       const inflight = this.inflight.get(msg.frameSeq);
       this.inflight.delete(msg.frameSeq);
+      this.diagnostics?.recordFramesDecoded(1);
       this.completeSeqAccounting(msg.frameSeq, inflight, nowMs, 1);
 
       const event = inflight?.event ?? this.knownBySeq.get(msg.frameSeq)?.event;
@@ -2305,6 +3106,23 @@ export class TopicVideoTrack {
           ? Math.max(0, nowMs - inflight.submittedAtMs)
           : Math.max(0, msg.decodedAtMs - msg.submittedAtMs);
       this.diagnostics?.recordDecodeFromSubmit(this.topic, decodeMsFromSubmit, 0);
+
+      // Off-surface L2 capture for legacy decoderFactory path (pooled workers capture off main thread).
+      if (
+        this.decodedFrameCache != undefined &&
+        !this.decodedFrameCache.has(this.topic, msg.receiveTimeNs) &&
+        canCopyVideoFrameToPlanes(msg.frame) &&
+        this.mainThreadCopyInflight < 2 &&
+        typeof msg.frame.clone === "function"
+      ) {
+        this.scheduleMainThreadFrameCache({
+          frame: msg.frame,
+          event,
+          receiveTimeNs: msg.receiveTimeNs,
+          publishTimeNs: msg.originalTimestampNs,
+          isKeyframe: inflight?.isKeyframe === true,
+        });
+      }
 
       this.ring.insert({
         epoch: msg.epoch,
@@ -2339,6 +3157,7 @@ export class TopicVideoTrack {
     lastCompletedFrameSeq: number,
     reportedDropped: number,
     nowMs: number,
+    workerBusyMs?: number,
   ): void {
     this.lastProgressAtMs = nowMs;
     let droppedNonPresented = 0;
@@ -2355,11 +3174,14 @@ export class TopicVideoTrack {
       }
     }
     const effectiveDropped = Math.max(droppedNonPresented, reportedDropped);
+    const decodedDelta = Math.max(1, completedCount, reportedDropped);
+    this.diagnostics?.recordFramesDecoded(decodedDelta);
     this.completeSeqAccounting(
       lastCompletedFrameSeq,
       latestCompletedInflight,
       nowMs,
-      Math.max(1, completedCount),
+      decodedDelta,
+      workerBusyMs,
     );
     if (effectiveDropped > 0) {
       this.diagnostics?.recordDecodeFromSubmit(
@@ -2379,6 +3201,7 @@ export class TopicVideoTrack {
     inflight: InflightChunk | undefined,
     nowMs: number,
     framesDecoded: number,
+    workerBusyMs?: number,
   ): void {
     if (completedSeq > this.lastCompletedFrameSeq) {
       this.lastCompletedFrameSeq = completedSeq;
@@ -2388,10 +3211,14 @@ export class TopicVideoTrack {
       if (
         this.lastCompletedMediaNs != undefined &&
         mediaNs > this.lastCompletedMediaNs &&
-        this.busyStartAtMs != undefined
+        (workerBusyMs != undefined || this.busyStartAtMs != undefined)
       ) {
         const mediaMs = Number(mediaNs - this.lastCompletedMediaNs) / 1e6;
-        const busyMs = Math.max(0.5, nowMs - this.busyStartAtMs);
+        // Prefer pure worker-side decoder busy time (decoupled from main-thread/rAF latency).
+        const busyMs =
+          workerBusyMs != undefined && Number.isFinite(workerBusyMs) && workerBusyMs > 0
+            ? Math.max(0.2, workerBusyMs)
+            : Math.max(0.5, nowMs - (this.busyStartAtMs ?? nowMs));
         if (mediaMs > 0 && mediaMs < 10_000) {
           this.throughputSamples.push({ atMs: nowMs, mediaMs, busyMs, framesDecoded });
           if (this.throughputSamples.size() > MAX_THROUGHPUT_SAMPLES) {
@@ -2560,6 +3387,69 @@ export class TopicVideoTrack {
         }
       });
     this.onStateChange?.();
+  }
+
+  /**
+   * Build strictly preceding GOP warmup records (`receiveTimeNs < beforeReceiveTimeNs`) from
+   * `VideoGopCache` using sentinel `frameSeq: -1` so `pumpToWorker` can re-warm a skipped DPB
+   * without duplicating `current` or clearing valid cached/decoded entries in `this.ring`.
+   */
+  private buildWarmupPrefixBefore(beforeReceiveTimeNs: bigint): TrackChunkRecord[] | undefined {
+    const gop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(beforeReceiveTimeNs));
+    if (gop == undefined || gop.length === 0) {
+      return undefined;
+    }
+    const prefix: TrackChunkRecord[] = [];
+    for (const rawEvent of gop) {
+      const recvNs = toNanoSec(rawEvent.receiveTime);
+      if (recvNs >= beforeReceiveTimeNs) {
+        break;
+      }
+      const event = rawEvent as MessageEvent<CompressedVideo>;
+      const sourceEvent = this.incompleteSources.get(event) ?? event;
+      const hasValidPublishTime = hasIntegerTime(
+        (sourceEvent.message as Partial<CompressedVideo>).timestamp,
+      );
+      const normalized = normalizeCompressedVideoEvent(normalizeInputEvent(event));
+      const cachedMeta = this.cache.getFrameInfo(event);
+      const needsFastParse =
+        cachedMeta?.nalFlags == undefined ||
+        ((cachedMeta.nalFlags & NalFlags.HasSps) !== 0 && cachedMeta.hasBFrames == undefined);
+      const fastMeta = needsFastParse ? this.fastParseFrame(normalized) : undefined;
+      const isKeyframe = cachedMeta?.isKeyframe ?? fastMeta?.isKeyframe;
+      const mayNeedRewrite = cachedMeta?.mayNeedRewrite ?? fastMeta?.mayNeedRewrite;
+      if (isKeyframe == undefined || mayNeedRewrite == undefined) {
+        continue;
+      }
+      const nalFlags =
+        cachedMeta?.nalFlags ??
+        fastMeta?.nalFlags ??
+        (isKeyframe ? NalFlags.AnnexB | NalFlags.Keyframe : NalFlags.AnnexB);
+      if (
+        cachedMeta?.hasBFrames === true ||
+        fastMeta?.hasBFrames === true ||
+        (nalFlags & NalFlags.IsBSlice) !== 0
+      ) {
+        this.streamHasBFrames = true;
+      }
+      if ((nalFlags & NalFlags.Disposable) !== 0) {
+        continue;
+      }
+      const format = normalized.message.format === "h265" ? "h265" : "h264";
+      prefix.push({
+        frameSeq: -1,
+        event: normalized,
+        receiveTimeNs: recvNs,
+        publishTimeNs: toNanoSec(normalized.message.timestamp),
+        hasValidPublishTime,
+        format,
+        isKeyframe,
+        mayNeedRewrite,
+        nalFlags,
+        gopId: this.currentGopId,
+      });
+    }
+    return prefix.length > 0 && prefix[0]!.isKeyframe ? prefix : undefined;
   }
 
   private replayWarmGopAt(targetTimeNs: bigint, expectedTrackEpoch: number): boolean {
@@ -2767,10 +3657,12 @@ export class TopicVideoTrack {
         const cachedTarget = cached?.at(-1);
         if (cachedTarget != undefined && sameVideoFrameMessage(cachedTarget, validBackfillTarget)) {
           playbackPerformanceMetrics.recordGopCacheLookup("hit");
+          this.diagnostics?.recordGopCacheLookup("hit");
           frames = cached;
           this.cache.addFrames(normalizedBackfill, lookupFrameInfo);
         } else {
           playbackPerformanceMetrics.recordGopCacheLookup("miss");
+          this.diagnostics?.recordGopCacheLookup("miss");
           let keyIdx = normalizedBackfill.length - 1;
           while (keyIdx >= 0 && lookupFrameInfo(normalizedBackfill[keyIdx]!)?.isKeyframe !== true) {
             keyIdx--;
@@ -2784,9 +3676,11 @@ export class TopicVideoTrack {
         const cached = this.cache.seekAndReturnFramesForReceiveTime(this.topic, targetTime);
         if (cached != undefined && cached.length > 0) {
           playbackPerformanceMetrics.recordGopCacheLookup("hit");
+          this.diagnostics?.recordGopCacheLookup("hit");
           frames = cached;
         } else {
           playbackPerformanceMetrics.recordGopCacheLookup("miss");
+          this.diagnostics?.recordGopCacheLookup("miss");
         }
       }
 
@@ -2883,9 +3777,10 @@ export class TopicVideoTrack {
         }
 
         // Two-Phase Coalesced Scrubbing: during rapid scrubbing (<80ms drags) over a multi-frame GOP,
-        // decode ONLY the IDR immediately (Phase 1: 1-3ms TTFF!), then refine forward after 60ms settle
+        // decode ONLY the IDR immediately (Phase 1: 1-3ms TTFF!), then refine forward after 16ms settle
         // WITHOUT resetting the decoder (Phase 2)!
         let submitSlice = framesToSubmit;
+        let isPhase1ScrubPreview = false;
         if (
           this.rapidScrubActive &&
           !usedWarmForward &&
@@ -2893,7 +3788,69 @@ export class TopicVideoTrack {
           lookupFrameInfo(framesToSubmit[0]!)?.isKeyframe === true
         ) {
           submitSlice = [framesToSubmit[0]!];
+          isPhase1ScrubPreview = true;
           this.scheduleScrubRefinement(generation, coordinatorEpoch, targetNs, framesToSubmit);
+        }
+
+        // O(1) DecodedFrameCache check on resolved seek target (handles post-backfill / lookback hits too!):
+        const resolvedTargetEvent = submitSlice[submitSlice.length - 1] as
+          MessageEvent<CompressedVideo> | undefined;
+        if (
+          !isPhase1ScrubPreview &&
+          resolvedTargetEvent != undefined &&
+          this.decodedFrameCache != undefined
+        ) {
+          const resolvedTargetRecvNs = toNanoSec(resolvedTargetEvent.receiveTime);
+          const directHit = this.decodedFrameCache.checkout(this.topic, resolvedTargetRecvNs);
+          if (directHit != undefined) {
+            this.diagnostics?.recordDecodedFrameCacheHit(1);
+            const normalized = normalizeCompressedVideoEvent(
+              normalizeInputEvent(resolvedTargetEvent),
+            );
+            const targetInfo =
+              lookupFrameInfo(resolvedTargetEvent) ?? this.fastParseFrame(normalized);
+            const record: TrackChunkRecord = {
+              frameSeq: this.nextFrameSeq++,
+              event: normalized,
+              receiveTimeNs: resolvedTargetRecvNs,
+              publishTimeNs: toNanoSec(normalized.message.timestamp),
+              hasValidPublishTime: hasIntegerTime(
+                (resolvedTargetEvent.message as Partial<CompressedVideo>).timestamp,
+              ),
+              format: normalized.message.format === "h265" ? "h265" : "h264",
+              isKeyframe: targetInfo?.isKeyframe === true,
+              mayNeedRewrite: targetInfo?.mayNeedRewrite === true,
+              nalFlags:
+                targetInfo?.nalFlags ??
+                (targetInfo?.isKeyframe === true
+                  ? NalFlags.AnnexB | NalFlags.Keyframe
+                  : NalFlags.AnnexB),
+              gopId: this.currentGopId,
+            };
+            this.knownFrames.push(record);
+            this.knownBySeq.set(record.frameSeq, record);
+            const hitNowMs = this.now();
+            this.ring.insert({
+              epoch: this.trackEpoch,
+              frameSeq: record.frameSeq,
+              receiveTimeNs: record.receiveTimeNs,
+              originalTimestampNs: record.publishTimeNs,
+              frame: directHit.frame,
+              event: record.event,
+              submittedAtMs: hitNowMs,
+              decodedAtMs: hitNowMs,
+            });
+            this.warmChainIntact = false;
+            this.decoderDpbSkipped = true;
+            this.sourceWatermarkNs =
+              this.sourceWatermarkNs == undefined || targetNs > this.sourceWatermarkNs
+                ? targetNs
+                : this.sourceWatermarkNs;
+            this.state = "STREAMING_CONTINUOUS";
+            this.seekTargetNs = undefined;
+            this.flushPostSeekPending();
+            return;
+          }
         }
 
         const submitted: Array<{ record: TrackChunkRecord; retainOutput: boolean }> = [];
@@ -2928,8 +3885,8 @@ export class TopicVideoTrack {
           }
           const format = normalized.message.format === "h265" ? "h265" : "h264";
           const isTarget = i === submitSlice.length - 1;
-          // Drop non-target disposable frames even during seek prefix decode!
-          if (!isTarget && (nalFlags & NalFlags.Disposable) !== 0) {
+          // During paused GOP burst caching, keep disposable frames too so -1/+1 steps hit 100% of frames!
+          if (!isTarget && !this.pausedMode && (nalFlags & NalFlags.Disposable) !== 0) {
             continue;
           }
           if (info.isKeyframe) {
@@ -2959,9 +3916,12 @@ export class TopicVideoTrack {
         if (submitted.length > 0 && (this.session != undefined || this.decoder != undefined)) {
           const firstRecord = submitted[0]!.record;
           const lastRecord = submitted[submitted.length - 1]!.record;
+          const shouldFlushBFrames =
+            this.pausedMode && !isPhase1ScrubPreview && this.streamHasBFrames;
           if (firstRecord.isKeyframe) {
             this.warmGopKeyframeNs = firstRecord.receiveTimeNs;
-            this.warmChainIntact = true;
+            // Worker handles post-flush DPB warmup transparently from its GOP ring if playback resumes on a delta!
+            this.warmChainIntact = !shouldFlushBFrames;
           }
           this.warmLastSubmittedReceiveNs = lastRecord.receiveTimeNs;
           this.updateObservedPublishBounds(submitted);
@@ -2971,7 +3931,65 @@ export class TopicVideoTrack {
               ? targetNs
               : this.sourceWatermarkNs;
 
-          this.submitRecords(submitted, this.trackEpoch);
+          const cacheAllInGop =
+            this.pausedMode &&
+            !usedWarmForward &&
+            !isPhase1ScrubPreview &&
+            this.decodedFrameCache != undefined &&
+            submitted.length > 1;
+
+          // Zero-copy worker-side replayGop() when the worker GOP ring already holds this GOP!
+          if (
+            this.session?.replayGop != undefined &&
+            this.decodePool != undefined &&
+            !usedWarmForward &&
+            !isPhase1ScrubPreview &&
+            firstRecord.isKeyframe &&
+            this.workerCachedGopStarts.has(firstRecord.receiveTimeNs)
+          ) {
+            const nowMs = this.now();
+            if (this.inflight.size === 0) {
+              this.lastProgressAtMs = nowMs;
+              this.busyStartAtMs = nowMs;
+            }
+            this.diagnostics?.recordChunksSubmitted(submitted.length);
+            for (const { record, retainOutput } of submitted) {
+              this.inflight.set(record.frameSeq, {
+                ...record,
+                epoch: this.trackEpoch,
+                retainOutput,
+                submittedAtMs: nowMs,
+              });
+            }
+            const hwAccel = this.decodePool.broker.acquireHint(
+              this.topic,
+              firstRecord.format,
+              this.priority,
+              this.config.h264HardwareAcceleration,
+            );
+            this.pendingReplayFallback = {
+              epoch: this.trackEpoch,
+              targetReceiveTimeNs: lastRecord.receiveTimeNs,
+              records: submitted,
+              cacheAllInGop,
+              flushBFrames: shouldFlushBFrames,
+            };
+            this.session.replayGop({
+              epoch: this.trackEpoch,
+              targetReceiveTimeNs: lastRecord.receiveTimeNs,
+              hwAccel,
+              targetFrameSeq: lastRecord.frameSeq,
+              retainAllInGop: cacheAllInGop,
+              expectedPrefixCount: cacheAllInGop ? submitted.length : undefined,
+              flushBFrames: shouldFlushBFrames,
+            });
+          } else {
+            this.submitRecords(submitted, this.trackEpoch, {
+              cacheAllInGop,
+              cacheRetainedFrames: this.decodedFrameCache != undefined,
+              flushBFrames: shouldFlushBFrames,
+            });
+          }
         }
       } else {
         this.sourceWatermarkNs =
@@ -3060,7 +4078,7 @@ export class TopicVideoTrack {
           this.streamHasBFrames = true;
         }
         const isTarget = i === deltas.length - 1;
-        if (!isTarget && (nalFlags & NalFlags.Disposable) !== 0) {
+        if (!isTarget && !this.pausedMode && (nalFlags & NalFlags.Disposable) !== 0) {
           continue;
         }
         const format = normalized.message.format === "h265" ? "h265" : "h264";
@@ -3088,7 +4106,11 @@ export class TopicVideoTrack {
         this.warmLastSubmittedReceiveNs = lastRecord.receiveTimeNs;
         this.updateObservedPublishBounds(submitted);
         this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
-        this.submitRecords(submitted, this.trackEpoch);
+        this.submitRecords(submitted, this.trackEpoch, {
+          cacheAllInGop: this.pausedMode && this.decodedFrameCache != undefined,
+          cacheRetainedFrames: this.decodedFrameCache != undefined,
+          flushBFrames: this.pausedMode && this.streamHasBFrames,
+        });
       }
     }
 
@@ -3399,6 +4421,46 @@ export class TopicVideoTrack {
     for (let i = startIndex; i < this.pendingQueue.size(); i++) {
       if (this.pendingQueue.at(i)!.isKeyframe) {
         return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Look ahead in `#pendingQueue` for the earliest target-winning record within `maxPlannedTargetNs`
+   * that is already materialized in `DecodedFrameCache` (enables 0-decode playback on S4 re-watch loops!).
+   */
+  private findNextCachedTargetIndexInPending(
+    targets: readonly bigint[],
+    maxPlannedTargetNs: bigint | undefined,
+  ): number {
+    const cache = this.decodedFrameCache;
+    if (cache == undefined || targets.length === 0) {
+      return -1;
+    }
+    const len = this.pendingQueue.size();
+    for (let i = 0; i < len; i++) {
+      const rec = this.pendingQueue.at(i)!;
+      if (maxPlannedTargetNs != undefined && rec.receiveTimeNs > maxPlannedTargetNs) {
+        break;
+      }
+      const next = i + 1 < len ? this.pendingQueue.at(i + 1) : undefined;
+      let isWinner = false;
+      if (next != undefined) {
+        for (const targetNs of targets) {
+          if (rec.receiveTimeNs <= targetNs && next.receiveTimeNs > targetNs) {
+            isWinner = true;
+            break;
+          }
+        }
+      } else if (
+        this.sourceExhausted ||
+        (this.sourceWatermarkNs != undefined && this.sourceWatermarkNs >= targets[0]!)
+      ) {
+        isWinner = rec.receiveTimeNs <= targets[0]!;
+      }
+      if (isWinner) {
+        return cache.has(this.topic, rec.receiveTimeNs) ? i : -1;
       }
     }
     return -1;

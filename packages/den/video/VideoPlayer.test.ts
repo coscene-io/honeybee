@@ -572,11 +572,13 @@ describe("VideoPlayer", () => {
       ),
     ).toBe(true);
     const freshFrame = newDecoder.emitFrame(100);
-    expect(onOutput).toHaveBeenCalledWith({
-      frame: freshFrame,
-      metadata: "fresh",
-      decodeQueueSize: 0,
-    });
+    expect(onOutput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        frame: freshFrame,
+        metadata: "fresh",
+        decodeQueueSize: 0,
+      }),
+    );
   });
 
   it("emits codecReclaimed for QuotaExceededError and falls back to error when unhandled", async () => {
@@ -679,16 +681,20 @@ describe("VideoPlayer", () => {
     const frame1 = decoder.emitFrame(10);
     expect(frame1.close).toHaveBeenCalledTimes(1);
     expect(onOutput).not.toHaveBeenCalled();
-    expect(onProgress).toHaveBeenCalledWith({ metadata: { seq: 1 }, decodeQueueSize: 2 });
+    expect(onProgress).toHaveBeenCalledWith(
+      expect.objectContaining({ metadata: { seq: 1 }, decodeQueueSize: 2 }),
+    );
 
     // Retained frame is handed to onOutput without being closed.
     const frame2 = decoder.emitFrame(20);
     expect(frame2.close).not.toHaveBeenCalled();
-    expect(onOutput).toHaveBeenCalledWith({
-      frame: frame2,
-      metadata: { seq: 2 },
-      decodeQueueSize: 1,
-    });
+    expect(onOutput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        frame: frame2,
+        metadata: { seq: 2 },
+        decodeQueueSize: 1,
+      }),
+    );
 
     // cancelPendingStream discards remaining callback without resetting decoder.
     player.cancelPendingStream();
@@ -874,5 +880,80 @@ describe("VideoPlayer", () => {
     const discarded = decoder.emitFrame(6);
     expect(discarded.close).toHaveBeenCalledTimes(1);
     expect(outputs).toHaveLength(4);
+  });
+
+  it("caches VideoDecoder.isConfigSupported() for configs with description and colorSpace, and reports pureDecodeMs", async () => {
+    const descA = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const descASame = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const descB = new Uint8Array([1, 2, 3, 4, 5, 7]);
+    const colorSpace: VideoColorSpaceInit = {
+      primaries: "bt709",
+      transfer: "bt709",
+      matrix: "bt709",
+      fullRange: false,
+    };
+
+    const p1 = new VideoPlayer();
+    await p1.init({
+      codec: "avc1.640028",
+      codedWidth: 1920,
+      codedHeight: 1080,
+      description: descA,
+      colorSpace,
+    });
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(1);
+
+    // Identical description bytes + colorSpace MUST hit the cache (no second isConfigSupported call)!
+    const p2 = new VideoPlayer();
+    await p2.init({
+      codec: "avc1.640028",
+      codedWidth: 1920,
+      codedHeight: 1080,
+      description: descASame,
+      colorSpace: { ...colorSpace },
+    });
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(1);
+
+    // Different description bytes MUST miss cache.
+    const p3 = new VideoPlayer();
+    await p3.init({
+      codec: "avc1.640028",
+      codedWidth: 1920,
+      codedHeight: 1080,
+      description: descB,
+      colorSpace,
+    });
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(2);
+
+    // Different colorSpace MUST miss cache.
+    const p4 = new VideoPlayer();
+    await p4.init({
+      codec: "avc1.640028",
+      codedWidth: 1920,
+      codedHeight: 1080,
+      description: descA,
+      colorSpace: { ...colorSpace, fullRange: true },
+    });
+    expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(3);
+
+    // pureDecodeMs is populated on streaming decoded frames.
+    let observedPureDecodeMs: number | undefined;
+    p1.submitStreamChunk(
+      {
+        data: new Uint8Array([9]),
+        timestampMicros: 10,
+        type: "key",
+        retainOutput: true,
+        metadata: { id: 1 },
+      },
+      {
+        onOutput: ({ frame, pureDecodeMs }) => {
+          observedPureDecodeMs = pureDecodeMs;
+          frame.close();
+        },
+      },
+    );
+    MockVideoDecoder.instances[0]!.emitFrame(10);
+    expect(observedPureDecodeMs).toBeGreaterThanOrEqual(0);
   });
 });

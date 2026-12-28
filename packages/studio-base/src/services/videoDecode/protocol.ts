@@ -39,6 +39,9 @@ export type PoolWorkerInMessage =
       flags: Uint16Array;
       retainMask: Uint8Array;
       formatMask: Uint8Array;
+      cacheAllInGop?: boolean;
+      cacheRetainedFrames?: boolean;
+      flushBFrames?: boolean;
     }
   | {
       type: "reset-stream";
@@ -65,6 +68,11 @@ export type PoolWorkerInMessage =
       epoch: number;
       targetReceiveTimeNs: bigint;
       hwAccel: HardwareAcceleration;
+      targetFrameSeq?: number;
+      retainAllInGop?: boolean;
+      burstEndReceiveTimeNs?: bigint;
+      expectedPrefixCount?: number;
+      flushBFrames?: boolean;
     }
   | {
       type: "flush-diagnostics";
