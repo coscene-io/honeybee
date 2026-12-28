@@ -9,7 +9,10 @@ import { Immutable } from "immer";
 
 import { pickFields } from "@foxglove/den/records";
 import { MessageEvent } from "@foxglove/studio";
-import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryEstimation";
+import {
+  estimateObjectStructureSize,
+  sumArrayBufferViewBytes,
+} from "@foxglove/studio-base/players/messageMemoryEstimation";
 
 import {
   IDeserializedIterableSource,
@@ -41,7 +44,7 @@ function computeSubscriptionHash(topic: string, fields?: readonly string[]): str
  */
 export class DeserializedSourceWrapper implements IDeserializedIterableSource {
   #source: IIterableSource;
-  #messageSizeEstimateBySubHash: Record<string, number> = {};
+  #messageStructureSizeBySubHash: Record<string, number> = {};
 
   public readonly sourceType = "deserialized";
 
@@ -134,6 +137,10 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
     return slicedMsgs;
   }
 
+  public setPlaybackSpeed(speed: number): void {
+    (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
   public async terminate(): Promise<void> {
     await this.#source.terminate?.();
   }
@@ -144,12 +151,15 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
     // Apply field slicing if fields are specified
     const slicedMessage = subscription.fields ? pickFields(message, subscription.fields) : message;
 
-    // Lookup the size estimate for this subscription hash or compute it if not found in the cache.
-    let msgSizeEstimate = this.#messageSizeEstimateBySubHash[subscription.subscriptionHash];
-    if (msgSizeEstimate == undefined) {
-      msgSizeEstimate = estimateObjectSize(slicedMessage);
-      this.#messageSizeEstimateBySubHash[subscription.subscriptionHash] = msgSizeEstimate;
+    // Cache only the fixed structural object overhead per subscription hash and add exact dynamic
+    // ArrayBufferView byte lengths per message so variable-size binary frames (e.g. I-frame vs
+    // P-frame) are accounted accurately.
+    let structureSize = this.#messageStructureSizeBySubHash[subscription.subscriptionHash];
+    if (structureSize == undefined) {
+      structureSize = estimateObjectStructureSize(slicedMessage);
+      this.#messageStructureSizeBySubHash[subscription.subscriptionHash] = structureSize;
     }
+    const msgSizeEstimate = structureSize + sumArrayBufferViewBytes(slicedMessage);
 
     // For sliced messages we use the estimated message size whereas for non-sliced messages
     // take whatever size is bigger.

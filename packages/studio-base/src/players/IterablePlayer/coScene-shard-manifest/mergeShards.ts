@@ -83,13 +83,15 @@ export async function* mergeShards<T>(
   };
 
   try {
-    // Prime all entries.
-    for (const entry of entries) {
-      if (abortSignal?.aborted === true) {
-        return;
-      }
-      await advance(entry);
+    // Prime all shard iterators in parallel so multi-camera seeks pay max(RTT) instead of sum(RTT).
+    if (abortSignal?.aborted === true) {
+      return;
     }
+    await Promise.all(
+      entries.map(async (entry) => {
+        await advance(entry);
+      }),
+    );
 
     for (;;) {
       if (abortSignal?.aborted === true) {
@@ -143,13 +145,7 @@ export async function* mergeShards<T>(
       await advance(winner);
     }
   } finally {
-    // Ensure iterators are closed.
-    for (const entry of entries) {
-      try {
-        await entry.iterator.return?.();
-      } catch {
-        // best-effort
-      }
-    }
+    // Ensure all shard iterators are closed in parallel.
+    await Promise.allSettled(entries.map(async (entry) => await entry.iterator.return?.()));
   }
 }

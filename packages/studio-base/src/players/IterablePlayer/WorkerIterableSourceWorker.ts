@@ -8,6 +8,7 @@
 import * as Comlink from "@coscene-io/comlink";
 
 import { abortSignalTransferHandler } from "@foxglove/comlink-transfer-handlers";
+import { add as addTime, compare } from "@foxglove/rostime";
 import { Immutable, MessageEvent, Time } from "@foxglove/studio";
 
 import type {
@@ -19,6 +20,9 @@ import type {
   MessageIteratorArgs,
 } from "./IIterableSource";
 import { IteratorCursor } from "./IteratorCursor";
+import { WORKER_CURSOR_MAX_BATCH_BYTES } from "./workerCursorBatchDuration";
+
+const TIME_ZERO = Object.freeze({ sec: 0, nsec: 0 });
 
 function isDedicatedWorkerContext(): boolean {
   return (
@@ -28,80 +32,195 @@ function isDedicatedWorkerContext(): boolean {
   );
 }
 
-/**
- * Collect sole-owned, deduplicated ArrayBuffers from deserialized MessageEvents (e.g., DataPlatform
- * CompressedVideo / CompressedImage Uint8Array payloads) so Comlink transfers them zero-copy instead
- * of structured-cloning multi-MB frames across the worker boundary.
- *
- * Strictly checks `byteOffset === 0 && byteLength === buffer.byteLength` so shared slab buffers
- * (which could be aliased by multiple messages or retained internally) are NEVER detached.
- */
-function collectTransferableArrayBuffers(events: readonly MessageEvent[]): Transferable[] {
-  const seen = new Set<ArrayBuffer>();
-  for (const event of events) {
-    const msg = event.message;
-    if (msg instanceof Uint8Array) {
-      if (
-        msg.byteOffset === 0 &&
-        msg.byteLength === msg.buffer.byteLength &&
-        msg.buffer instanceof ArrayBuffer
-      ) {
-        seen.add(msg.buffer);
-      }
-      continue;
-    }
-    if (msg != undefined && typeof msg === "object" && "data" in msg) {
-      const data = (msg as { data?: unknown }).data;
-      if (
-        data instanceof Uint8Array &&
-        data.byteOffset === 0 &&
-        data.byteLength === data.buffer.byteLength &&
-        data.buffer instanceof ArrayBuffer
-      ) {
-        seen.add(data.buffer);
-      }
-    }
-  }
-  return seen.size > 0 ? Array.from(seen) : [];
+type PackEntry = {
+  index: number;
+  kind: "direct" | "data";
+  view: Uint8Array;
+};
+
+function isSoleOwnedArrayBufferView(view: Uint8Array): boolean {
+  return (
+    view.byteOffset === 0 &&
+    view.byteLength === view.buffer.byteLength &&
+    view.buffer instanceof ArrayBuffer
+  );
 }
 
-function collectTransferablesFromResults(results: readonly IteratorResult[]): Transferable[] {
-  const seen = new Set<ArrayBuffer>();
-  for (const iterResult of results) {
+function extractBinaryView(
+  msg: unknown,
+): { kind: "direct" | "data"; view: Uint8Array } | undefined {
+  if (msg instanceof Uint8Array) {
+    return msg.byteLength > 0 ? { kind: "direct", view: msg } : undefined;
+  }
+  if (msg != undefined && typeof msg === "object" && "data" in msg) {
+    const data = (msg as { data?: unknown }).data;
+    if (data instanceof Uint8Array && data.byteLength > 0) {
+      return { kind: "data", view: data };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Prepare deserialized MessageEvents for zero-copy Comlink transfer across the worker boundary:
+ * - Sole-owned, non-aliased `Uint8Array` backing `ArrayBuffer`s transfer directly with 0 copies.
+ * - Subarray views (`byteOffset > 0 || byteLength < buffer.byteLength`, which Protobuf, ROS1, and
+ *   ROS2 CDR decoders always produce from shared chunk buffers) or duplicate buffer aliases are
+ *   packed into a SINGLE contiguous transferable `ArrayBuffer` slab so 100% of frame bytes cross
+ *   `postMessage` zero-copy without detaching or corrupting worker-cached chunk slabs.
+ */
+export function prepareTransferableEvents<T extends MessageEvent>(
+  events: readonly T[],
+): { events: T[]; transferables: Transferable[] } {
+  const soleBuffers = new Set<ArrayBuffer>();
+  const toPack: PackEntry[] = [];
+  let totalPackBytes = 0;
+
+  for (let i = 0; i < events.length; i++) {
+    const extracted = extractBinaryView(events[i]!.message);
+    if (!extracted) {
+      continue;
+    }
+    const { kind, view } = extracted;
+    if (isSoleOwnedArrayBufferView(view) && !soleBuffers.has(view.buffer as ArrayBuffer)) {
+      soleBuffers.add(view.buffer as ArrayBuffer);
+    } else {
+      toPack.push({ index: i, kind, view });
+      totalPackBytes += view.byteLength;
+    }
+  }
+
+  if (totalPackBytes === 0) {
+    return {
+      events: events as T[],
+      transferables: soleBuffers.size > 0 ? Array.from(soleBuffers) : [],
+    };
+  }
+
+  const packSlab = new Uint8Array(totalPackBytes);
+  const outEvents = events.slice();
+  let cursor = 0;
+  for (const entry of toPack) {
+    const len = entry.view.byteLength;
+    packSlab.set(entry.view, cursor);
+    const packedView = packSlab.subarray(cursor, cursor + len);
+    cursor += len;
+    const orig = outEvents[entry.index]!;
+    if (entry.kind === "direct") {
+      outEvents[entry.index] = {
+        ...orig,
+        message: packedView,
+      };
+    } else {
+      const origMsg = orig.message as Record<string, unknown>;
+      outEvents[entry.index] = {
+        ...orig,
+        message: {
+          ...origMsg,
+          data: packedView,
+        },
+      };
+    }
+  }
+
+  const transferables: Transferable[] = Array.from(soleBuffers);
+  transferables.push(packSlab.buffer);
+  return { events: outEvents, transferables };
+}
+
+/**
+ * Prepare IteratorResults for zero-copy Comlink transfer (both sole-owned buffers and packed
+ * shared-slab Protobuf/CDR `Uint8Array` views).
+ */
+export function prepareTransferableResults<T extends IteratorResult>(
+  results: readonly T[],
+): { results: T[]; transferables: Transferable[] } {
+  const soleBuffers = new Set<ArrayBuffer>();
+  const toPack: PackEntry[] = [];
+  let totalPackBytes = 0;
+
+  for (let i = 0; i < results.length; i++) {
+    const iterResult = results[i]!;
     if (iterResult.type !== "message-event") {
       continue;
     }
-    const msg = iterResult.msgEvent.message;
-    if (msg instanceof Uint8Array) {
-      if (
-        msg.byteOffset === 0 &&
-        msg.byteLength === msg.buffer.byteLength &&
-        msg.buffer instanceof ArrayBuffer
-      ) {
-        seen.add(msg.buffer);
-      }
+    const extracted = extractBinaryView(iterResult.msgEvent.message);
+    if (!extracted) {
       continue;
     }
-    if (msg != undefined && typeof msg === "object" && "data" in msg) {
-      const data = (msg as { data?: unknown }).data;
-      if (
-        data instanceof Uint8Array &&
-        data.byteOffset === 0 &&
-        data.byteLength === data.buffer.byteLength &&
-        data.buffer instanceof ArrayBuffer
-      ) {
-        seen.add(data.buffer);
-      }
+    const { kind, view } = extracted;
+    if (isSoleOwnedArrayBufferView(view) && !soleBuffers.has(view.buffer as ArrayBuffer)) {
+      soleBuffers.add(view.buffer as ArrayBuffer);
+    } else {
+      toPack.push({ index: i, kind, view });
+      totalPackBytes += view.byteLength;
     }
   }
-  return seen.size > 0 ? Array.from(seen) : [];
+
+  if (totalPackBytes === 0) {
+    return {
+      results: results as T[],
+      transferables: soleBuffers.size > 0 ? Array.from(soleBuffers) : [],
+    };
+  }
+
+  const packSlab = new Uint8Array(totalPackBytes);
+  const outResults = results.slice();
+  let cursor = 0;
+  for (const entry of toPack) {
+    const len = entry.view.byteLength;
+    packSlab.set(entry.view, cursor);
+    const packedView = packSlab.subarray(cursor, cursor + len);
+    cursor += len;
+    const origResult = outResults[entry.index] as Extract<T, { type: "message-event" }>;
+    if (entry.kind === "direct") {
+      outResults[entry.index] = {
+        ...origResult,
+        msgEvent: {
+          ...origResult.msgEvent,
+          message: packedView,
+        },
+      };
+    } else {
+      const origMsg = origResult.msgEvent.message as Record<string, unknown>;
+      outResults[entry.index] = {
+        ...origResult,
+        msgEvent: {
+          ...origResult.msgEvent,
+          message: {
+            ...origMsg,
+            data: packedView,
+          },
+        },
+      };
+    }
+  }
+
+  const transferables: Transferable[] = Array.from(soleBuffers);
+  transferables.push(packSlab.buffer);
+  return { results: outResults, transferables };
 }
 
-class SafeComlinkTransferCursor implements IMessageCursor {
-  readonly #cursor: IMessageCursor;
+function estimateResultPayloadBytes(result: IteratorResult): number {
+  if (result.type !== "message-event") {
+    return 0;
+  }
+  const extracted = extractBinaryView(result.msgEvent.message);
+  if (extracted != undefined) {
+    return extracted.view.byteLength;
+  }
+  return Number.isFinite(result.msgEvent.sizeInBytes) && result.msgEvent.sizeInBytes > 0
+    ? result.msgEvent.sizeInBytes
+    : 0;
+}
 
-  public constructor(cursor: IMessageCursor) {
+export class SafeComlinkTransferCursor implements IMessageCursor {
+  readonly #cursor: IMessageCursor;
+  readonly #maxBatchBytes: number;
+
+  public constructor(cursor: IMessageCursor, maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES) {
     this.#cursor = cursor;
+    this.#maxBatchBytes = maxBatchBytes;
   }
 
   public async next(): ReturnType<IMessageCursor["next"]> {
@@ -109,17 +228,25 @@ class SafeComlinkTransferCursor implements IMessageCursor {
     if (next == undefined) {
       return next;
     }
-    const transferables = collectTransferablesFromResults([next]);
-    return transferables.length > 0 ? Comlink.transfer(next, transferables) : next;
+    const prepared = prepareTransferableResults([next]);
+    const item = prepared.results[0]!;
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(item, prepared.transferables)
+      : item;
   }
 
   public async nextBatch(durationMs: number): Promise<IteratorResult[] | undefined> {
-    const batch = await this.#cursor.nextBatch(durationMs);
+    const batch =
+      this.#maxBatchBytes > 0
+        ? await this.#collectByteBoundedBatch(durationMs)
+        : await this.#cursor.nextBatch(durationMs);
     if (batch == undefined) {
       return batch;
     }
-    const transferables = collectTransferablesFromResults(batch);
-    return transferables.length > 0 ? Comlink.transfer(batch, transferables) : batch;
+    const prepared = prepareTransferableResults(batch);
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(prepared.results, prepared.transferables)
+      : prepared.results;
   }
 
   public async readUntil(end: Time): ReturnType<IMessageCursor["readUntil"]> {
@@ -127,12 +254,57 @@ class SafeComlinkTransferCursor implements IMessageCursor {
     if (results == undefined) {
       return results;
     }
-    const transferables = collectTransferablesFromResults(results);
-    return transferables.length > 0 ? Comlink.transfer(results, transferables) : results;
+    const prepared = prepareTransferableResults(results);
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(prepared.results, prepared.transferables)
+      : prepared.results;
   }
 
   public async end(): ReturnType<IMessageCursor["end"]> {
     await this.#cursor.end();
+  }
+
+  async #collectByteBoundedBatch(durationMs: number): Promise<IteratorResult[] | undefined> {
+    const firstResult = await this.#cursor.next();
+    if (!firstResult) {
+      return undefined;
+    }
+    if (firstResult.type === "problem") {
+      return [firstResult];
+    }
+
+    const results: IteratorResult[] = [firstResult];
+    let batchBytes = estimateResultPayloadBytes(firstResult);
+    let cutoffTime: Time = TIME_ZERO;
+    switch (firstResult.type) {
+      case "stamp":
+        cutoffTime = addTime(firstResult.stamp, { sec: 0, nsec: durationMs * 1e6 });
+        break;
+      case "message-event":
+        cutoffTime = addTime(firstResult.msgEvent.receiveTime, { sec: 0, nsec: durationMs * 1e6 });
+        break;
+    }
+
+    while (batchBytes < this.#maxBatchBytes) {
+      const result = await this.#cursor.next();
+      if (!result) {
+        return results;
+      }
+
+      results.push(result);
+      batchBytes += estimateResultPayloadBytes(result);
+
+      if (result.type === "problem") {
+        break;
+      }
+      if (result.type === "stamp" && compare(result.stamp, cutoffTime) > 0) {
+        break;
+      }
+      if (result.type === "message-event" && compare(result.msgEvent.receiveTime, cutoffTime) > 0) {
+        break;
+      }
+    }
+    return results;
   }
 }
 
@@ -164,10 +336,11 @@ export class WorkerIterableSourceWorker implements IIterableSource {
       abortSignal,
     });
     if (isDedicatedWorkerContext()) {
-      const transferables = collectTransferableArrayBuffers(messages);
-      if (transferables.length > 0) {
-        return Comlink.transfer(messages, transferables);
+      const prepared = prepareTransferableEvents(messages);
+      if (prepared.transferables.length > 0) {
+        return Comlink.transfer(prepared.events, prepared.transferables);
       }
+      return prepared.events;
     }
     return messages;
   }

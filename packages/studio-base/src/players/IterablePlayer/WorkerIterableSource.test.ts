@@ -295,6 +295,41 @@ describe("WorkerIterableSource", () => {
     await iteratorEnd;
     expect(remoteCursor.end).toHaveBeenCalledTimes(1);
   });
+
+  it("scales worker cursor batch duration with playback speed and enables double-buffered prefetch above 1x", async () => {
+    const { first, second, remoteCursor } = setupWorkerRemote();
+    const third = deferred<IteratorResult[] | undefined>();
+    remoteCursor.nextBatch
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise)
+      .mockResolvedValueOnce(undefined);
+
+    const source = new WorkerIterableSource({
+      initWorker: () => ({}) as Worker,
+      initArgs: {},
+    });
+    await source.initialize();
+    source.setPlaybackSpeed(5);
+
+    const iterator = source.messageIterator(iteratorArgs);
+    const firstRead = iterator.next();
+    await flushPromises();
+    expect(remoteCursor.nextBatch).toHaveBeenCalledWith(750);
+    expect(remoteCursor.nextBatch).toHaveBeenCalledTimes(1);
+
+    // At 5x speed (prefetchDepth=2), resolving batch 1 launches 2 pipelined batches in flight.
+    first.resolve([stamp(1)]);
+    await expect(firstRead).resolves.toEqual({ done: false, value: stamp(1) });
+    expect(remoteCursor.nextBatch).toHaveBeenCalledTimes(3);
+    expect(remoteCursor.nextBatch).toHaveBeenNthCalledWith(2, 750);
+    expect(remoteCursor.nextBatch).toHaveBeenNthCalledWith(3, 750);
+
+    second.resolve(undefined);
+    third.resolve(undefined);
+    await iterator.return?.();
+  });
 });
 
 describe("WorkerSerializedIterableSource", () => {
@@ -363,5 +398,40 @@ describe("WorkerSerializedIterableSource", () => {
     expect(getCursorAbortSignal()?.aborted).toBe(true);
     await iteratorEnd;
     expect(remoteCursor.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("scales serialized worker cursor batch duration with playback speed and enables double-buffered prefetch above 1x", async () => {
+    const { first, second, remoteCursor } = setupWorkerRemote();
+    const third = deferred<IteratorResult[] | undefined>();
+    remoteCursor.nextBatch
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise)
+      .mockResolvedValueOnce(undefined);
+
+    const source = new WorkerSerializedIterableSource({
+      initWorker: () => ({}) as Worker,
+      initArgs: {},
+    });
+    await source.initialize();
+    source.setPlaybackSpeed(5);
+
+    const iterator = source.messageIterator(iteratorArgs);
+    const firstRead = iterator.next();
+    await flushPromises();
+    expect(remoteCursor.nextBatch).toHaveBeenCalledWith(750);
+    expect(remoteCursor.nextBatch).toHaveBeenCalledTimes(1);
+
+    // At 5x speed (prefetchDepth=2), resolving batch 1 launches 2 pipelined batches in flight.
+    first.resolve([stamp(1)]);
+    await expect(firstRead).resolves.toEqual({ done: false, value: stamp(1) });
+    expect(remoteCursor.nextBatch).toHaveBeenCalledTimes(3);
+    expect(remoteCursor.nextBatch).toHaveBeenNthCalledWith(2, 750);
+    expect(remoteCursor.nextBatch).toHaveBeenNthCalledWith(3, 750);
+
+    second.resolve(undefined);
+    third.resolve(undefined);
+    await iterator.return?.();
   });
 });

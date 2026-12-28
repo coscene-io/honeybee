@@ -23,7 +23,7 @@ import type {
 } from "./IIterableSource";
 import { PrefetchingMessageCursor } from "./PrefetchingMessageCursor";
 import type { WorkerIterableSourceWorker } from "./WorkerIterableSourceWorker";
-import { WORKER_CURSOR_BATCH_DURATION_MS } from "./workerCursorBatchDuration";
+import { computeWorkerCursorBatchDurationMs } from "./workerCursorBatchDuration";
 
 Comlink.transferHandlers.set("abortsignal", abortSignalTransferHandler);
 
@@ -44,11 +44,16 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
   #disposeRemote?: () => void;
   #lifecycleGeneration = 0;
   #preinitialized?: Promise<Initalization>;
+  #playbackSpeed = 1.0;
 
   public readonly sourceType = "deserialized";
 
   public constructor(args: ConstructorArgs) {
     this.#args = args;
+  }
+
+  public setPlaybackSpeed(speed: number): void {
+    this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
   }
 
   public async initialize(): Promise<Initalization> {
@@ -145,16 +150,15 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
     }
     const cursor = new PrefetchingMessageCursor(
       this.getMessageCursor({ ...rest, abort: cursorAbortController.signal }),
+      { prefetchDepth: () => (this.#playbackSpeed > 1 ? 2 : 1) },
     );
     try {
       for (;;) {
-        // We previously used 17ms batches (roughly one 60fps frame) so each fetch could feed a frame,
-        // but profiling showed each Comlink round trip costs ~6-15ms regardless of payload size.
-        // Pulling ~100ms per batch trades a bit more latency for ~6x fewer worker round trips,
-        // significantly reducing time lost to cross-thread overhead while still returning data fast enough
-        // for playback and preloading consumers. With the same 6-15ms per-call cost but 5-6x more payload per call,
-        // our downstream consumers see roughly 2x higher effective throughput even though the per-batch latency grew modestly.
-        const results = await cursor.nextBatch(WORKER_CURSOR_BATCH_DURATION_MS);
+        // Scale worker cursor batch duration dynamically with playback speed (100ms at <=1x up to
+        // 1000ms at high speed, byte-capped at 4 MiB in the worker) paired with double-buffered
+        // prefetching at >1x to reduce Comlink RPC frequency 5x-10x during fast multi-camera review.
+        const batchDurationMs = computeWorkerCursorBatchDurationMs(this.#playbackSpeed);
+        const results = await cursor.nextBatch(batchDurationMs);
         if (!results || results.length === 0) {
           break;
         }

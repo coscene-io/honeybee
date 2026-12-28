@@ -20,8 +20,7 @@ import type {
   Initalization,
 } from "./IIterableSource";
 import { IteratorCursor } from "./IteratorCursor";
-
-const pickTransferableBuffer = (msg: MessageEvent<Uint8Array>) => msg.message.buffer;
+import { prepareTransferableEvents } from "./WorkerIterableSourceWorker";
 
 export class WorkerSerializedIterableSourceWorker implements ISerializedIterableSource {
   #source: ISerializedIterableSource;
@@ -52,7 +51,10 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
       ...args,
       abortSignal,
     });
-    return Comlink.transfer(messages, messages.map(pickTransferableBuffer));
+    const prepared = prepareTransferableEvents(messages);
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(prepared.events, prepared.transferables)
+      : prepared.events;
   }
 
   public getMessageCursor(

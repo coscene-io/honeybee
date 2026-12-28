@@ -25,7 +25,7 @@ import { McapIndexedIterableSource } from "@foxglove/studio-base/players/Iterabl
 import { PlayerProblem, TopicStats } from "@foxglove/studio-base/players/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 
-import { CoalescingRemoteReadable } from "./CoalescingRemoteReadable";
+import { CoalescingRemoteReadable, ExactByteRange } from "./CoalescingRemoteReadable";
 import { Manifest, parseManifest, ShardEntry } from "./manifest";
 import { mergeShards } from "./mergeShards";
 import { selectActiveShards } from "./profileSelection";
@@ -34,8 +34,16 @@ const log = Logger.getLogger(__filename);
 
 type ShardChild = {
   shard: ShardEntry;
+  readable: CoalescingRemoteReadable;
   source: McapIndexedIterableSource;
   init: Initalization;
+};
+
+type PendingShardOpen = {
+  abortController: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<ShardChild>;
 };
 
 // Returns the set of topic names a shard will yield. For tail shards we know
@@ -63,6 +71,48 @@ function isAbortError(error: unknown): boolean {
       error.name === "AbortError")
   );
 }
+
+function abortError(): DOMException {
+  return new DOMException("signal is aborted without reason", "AbortError");
+}
+
+function collectMessageIndexRanges(
+  chunkIndexes: readonly McapTypes.TypedMcapRecords["ChunkIndex"][] | undefined,
+): ExactByteRange[] {
+  if (!Array.isArray(chunkIndexes)) {
+    return [];
+  }
+  const ranges: ExactByteRange[] = [];
+  for (const chunk of chunkIndexes) {
+    const messageIndexLength: bigint = chunk.messageIndexLength;
+    const messageIndexOffsets: ReadonlyMap<number, bigint> = chunk.messageIndexOffsets;
+    if (messageIndexLength <= 0n || messageIndexOffsets.size === 0) {
+      continue;
+    }
+    let minOffset: bigint | undefined;
+    for (const offset of messageIndexOffsets.values()) {
+      if (minOffset == undefined || offset < minOffset) {
+        minOffset = offset;
+      }
+    }
+    if (minOffset != undefined) {
+      ranges.push({
+        start: minOffset,
+        end: minOffset + messageIndexLength,
+      });
+    }
+  }
+  return ranges;
+}
+
+// Keep initial Range reads small so McapIndexedReader.Initialize only fetches
+// header, footer, and summary — never a multi-MB body before playback begins.
+const INIT_READ_AHEAD_BYTES = 4 * 1024;
+// Total shared Range LRU cache budget across active shard readers (192 MiB total, bounded per shard
+// to [16 MiB, 64 MiB]) so nearby seeks, step-backs, and multi-topic backfills hit RAM.
+const TOTAL_SHARD_LRU_CACHE_BYTES = 192 * 1024 * 1024;
+const MIN_PER_SHARD_LRU_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_PER_SHARD_LRU_CACHE_BYTES = 64 * 1024 * 1024;
 
 // Pick a read-ahead window for a shard. Two regimes:
 //   1. Small shards (sizeBytes ≤ WHOLE_FILE_THRESHOLD): fetch the entire
@@ -153,10 +203,12 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
   #activeShards: ShardEntry[] = [];
   #decompressHandlers?: McapTypes.DecompressHandlers;
 
-  // Promise cache so concurrent ensureOpen() calls for the same shard share
-  // a single open. Resolved children are stored in #openChildren too.
-  #openPromises = new Map<string, Promise<ShardChild>>();
+  // Pending lazy open cache so concurrent ensureOpen() calls for the same shard share
+  // a single open, while canceling all waiters cleanly aborts an unfinished lazy open without
+  // caching it. Completed children persist in #openChildren across seeks and iterators.
+  #openPromises = new Map<string, PendingShardOpen>();
   #openChildren = new Map<string, ShardChild>();
+  #terminateAbortController = new AbortController();
 
   public constructor(args: { manifestUrl: string; preferredProfile?: string }) {
     this.#manifestUrl = args.manifestUrl;
@@ -351,32 +403,71 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     };
   }
 
-  // Open a single shard if it isn't already open. Concurrent callers share
-  // one in-flight open. Returns the resolved ShardChild.
-  async #openShardSource(shard: ShardEntry, abortSignal?: AbortSignal): Promise<ShardChild> {
+  #perShardCacheBytes(): number {
+    const activeCount = Math.max(1, this.#activeShards.length);
+    return Math.min(
+      MAX_PER_SHARD_LRU_CACHE_BYTES,
+      Math.max(
+        MIN_PER_SHARD_LRU_CACHE_BYTES,
+        Math.floor(TOTAL_SHARD_LRU_CACHE_BYTES / activeCount),
+      ),
+    );
+  }
+
+  // Open a single persistent shard reader. Initial open uses `openAbortSignal` temporarily so
+  // cancelling a lazy open aborts the header/footer/summary fetch without binding the reader's
+  // lifetime to a single iterator or backfill call.
+  async #openShardSource(shard: ShardEntry, openAbortSignal?: AbortSignal): Promise<ShardChild> {
     const handlers = this.#decompressHandlers;
     if (!handlers) {
       throw new Error("decompressHandlers not loaded; initialize() must run first");
     }
     const url = new URL(shard.filename, this.#manifestUrl).toString();
     const readAhead = readAheadBytesForShard(shard);
+    const cacheBytes = this.#perShardCacheBytes();
     log.info(
       `opening shard ${shard.id} (${shard.filename}, read-ahead ${(readAhead / 1024 / 1024).toFixed(
         1,
-      )} MiB)`,
+      )} MiB, lru ${(cacheBytes / 1024 / 1024).toFixed(0)} MiB)`,
     );
-    const readable = new CoalescingRemoteReadable(url, readAhead, shard.sizeBytes, abortSignal);
-    await readable.open();
-    const reader = await McapIndexedReader.Initialize({
-      readable,
-      decompressHandlers: handlers,
-    });
-    const source = new McapIndexedIterableSource(reader);
-    const init = await source.initialize();
-    return { shard, source, init };
+    const initReadAhead = Math.min(INIT_READ_AHEAD_BYTES, Math.max(0, shard.sizeBytes));
+    const readable = new CoalescingRemoteReadable(
+      url,
+      initReadAhead,
+      shard.sizeBytes,
+      this.#terminateAbortController.signal,
+      { maxCachedBytes: cacheBytes },
+    );
+    const maybeReadable = readable as Partial<CoalescingRemoteReadable>;
+    if (openAbortSignal != undefined) {
+      maybeReadable.setTemporaryAbortSignal?.(openAbortSignal);
+    }
+    try {
+      await readable.open();
+      const reader = await McapIndexedReader.Initialize({
+        readable,
+        decompressHandlers: handlers,
+      });
+      maybeReadable.setTemporaryAbortSignal?.(undefined);
+      maybeReadable.setExactReadRanges?.(collectMessageIndexRanges(reader.chunkIndexes));
+      maybeReadable.setReadAheadBytes?.(readAhead);
+      const source = new McapIndexedIterableSource(reader, {
+        exactBackfillReads: true,
+        exactBoundedRangeReads: true,
+      });
+      const init = await source.initialize();
+      return { shard, readable, source, init };
+    } catch (error) {
+      maybeReadable.setTemporaryAbortSignal?.(undefined);
+      maybeReadable.clearCache?.();
+      throw error;
+    }
   }
 
-  async #ensureOpen(shard: ShardEntry): Promise<ShardChild> {
+  async #ensureOpen(shard: ShardEntry, abortSignal?: AbortSignal): Promise<ShardChild> {
+    if (isAborted(abortSignal)) {
+      throw abortError();
+    }
     const cached = this.#openChildren.get(shard.id);
     if (cached) {
       return cached;
@@ -384,14 +475,94 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
 
     let pending = this.#openPromises.get(shard.id);
     if (!pending) {
-      pending = (async () => {
-        const child = await this.#openShardSource(shard);
-        this.#openChildren.set(shard.id, child);
-        return child;
+      const abortController = new AbortController();
+      const entry: PendingShardOpen = {
+        abortController,
+        waiters: 0,
+        settled: false,
+        promise: Promise.resolve(undefined as unknown as ShardChild),
+      };
+      entry.promise = (async () => {
+        try {
+          const child = await this.#openShardSource(shard, abortController.signal);
+          if (abortController.signal.aborted || this.#terminateAbortController.signal.aborted) {
+            (child.readable as Partial<CoalescingRemoteReadable>).clearCache?.();
+            throw abortError();
+          }
+          this.#openChildren.set(shard.id, child);
+          return child;
+        } finally {
+          entry.settled = true;
+          if (this.#openPromises.get(shard.id) === entry) {
+            this.#openPromises.delete(shard.id);
+          }
+        }
       })();
-      this.#openPromises.set(shard.id, pending);
+      // Avoid unhandled rejection noise if all waiters abort before the underlying promise settles.
+      entry.promise.catch(() => {});
+      this.#openPromises.set(shard.id, entry);
+      pending = entry;
     }
-    return await pending;
+
+    if (abortSignal == undefined) {
+      pending.waiters++;
+      try {
+        return await pending.promise;
+      } finally {
+        pending.waiters--;
+      }
+    }
+
+    pending.waiters++;
+    let released = false;
+    const releaseWaiter = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      pending.waiters--;
+      if (
+        pending.waiters === 0 &&
+        !pending.settled &&
+        this.#openPromises.get(shard.id) === pending
+      ) {
+        this.#openPromises.delete(shard.id);
+        pending.abortController.abort();
+      }
+    };
+
+    let onAbort: (() => void) | undefined;
+    try {
+      return await new Promise<ShardChild>((resolve, reject) => {
+        onAbort = () => {
+          releaseWaiter();
+          reject(abortError());
+        };
+        if (abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+        pending.promise.then(resolve, reject);
+      });
+    } finally {
+      if (onAbort != undefined) {
+        abortSignal.removeEventListener("abort", onAbort);
+      }
+      releaseWaiter();
+    }
+  }
+
+  public async terminate(): Promise<void> {
+    this.#terminateAbortController.abort();
+    for (const pending of this.#openPromises.values()) {
+      pending.abortController.abort();
+    }
+    this.#openPromises.clear();
+    for (const child of this.#openChildren.values()) {
+      (child.readable as Partial<CoalescingRemoteReadable>).clearCache?.();
+    }
+    this.#openChildren.clear();
   }
 
   public async *messageIterator(
@@ -468,14 +639,24 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
 
     let children: Array<{ child: ShardChild; topics: MessageIteratorArgs["topics"] }>;
     try {
-      // P2 tradeoff: playback uses temporary readers instead of #openChildren because cached
-      // readers are not bound to this iterator's abortSignal. Revisit when reads can be
-      // canceled per iterator without binding cancellation to the reader lifetime.
+      // Reuse persistent #openChildren across seeks/iterators; per-read abortSignal is threaded
+      // through McapIndexedIterableSource -> CoalescingRemoteReadable.read(..., { abortSignal }).
       children = await Promise.all(
-        shardsToOpen.map(async ({ shard, topics }) => ({
-          child: await this.#openShardSource(shard, args.abortSignal),
-          topics,
-        })),
+        shardsToOpen.map(async ({ shard, topics }) => {
+          const child = await this.#ensureOpen(shard, args.abortSignal);
+          // Re-narrow against the opened child's actual topic catalog in case it differs from manifest.
+          const actualTopics = new Set(child.init.topics.map((t) => t.name));
+          const narrowed = new Map<string, unknown>();
+          for (const [topic, value] of topics) {
+            if (actualTopics.has(topic)) {
+              narrowed.set(topic, value);
+            }
+          }
+          return {
+            child,
+            topics: narrowed as MessageIteratorArgs["topics"],
+          };
+        }),
       );
     } catch (error) {
       if (isAborted(args.abortSignal) && isAbortError(error)) {
@@ -490,6 +671,9 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
 
     const iterators: AsyncIterator<Readonly<IteratorResult<Uint8Array>>>[] = [];
     for (const { child, topics } of children) {
+      if (topics.size === 0) {
+        continue;
+      }
       const childArgs: MessageIteratorArgs = {
         ...args,
         topics,
@@ -543,11 +727,53 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     let children: ShardChild[];
     try {
       children = await Promise.all(
-        matchingShards.map(async (shard) => {
-          return args.abortSignal != undefined
-            ? await this.#openShardSource(shard, args.abortSignal)
-            : await this.#ensureOpen(shard);
-        }),
+        matchingShards.map(async (shard) => await this.#ensureOpen(shard, args.abortSignal)),
+      );
+    } catch (error) {
+      if (isAborted(args.abortSignal) && isAbortError(error)) {
+        return [];
+      }
+      throw error;
+    }
+
+    if (isAborted(args.abortSignal)) {
+      return [];
+    }
+
+    const perShardRequests: Array<{
+      child: ShardChild;
+      topics: GetBackfillMessagesArgs["topics"];
+    }> = [];
+    for (const child of children) {
+      const childTopicNames = new Set(child.init.topics.map((t) => t.name));
+      const childSelection = new Map<string, unknown>();
+      for (const [topic, value] of requestedTopics) {
+        if (childTopicNames.has(topic)) {
+          childSelection.set(topic, value);
+        }
+      }
+      if (childSelection.size > 0) {
+        perShardRequests.push({
+          child,
+          topics: childSelection as GetBackfillMessagesArgs["topics"],
+        });
+      }
+    }
+
+    if (perShardRequests.length === 0) {
+      return [];
+    }
+
+    let shardResults: MessageEvent<Uint8Array>[][];
+    try {
+      shardResults = await Promise.all(
+        perShardRequests.map(
+          async ({ child, topics }) =>
+            await child.source.getBackfillMessages({
+              ...args,
+              topics,
+            }),
+        ),
       );
     } catch (error) {
       if (isAborted(args.abortSignal) && isAbortError(error)) {
@@ -561,36 +787,7 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     }
 
     const out: MessageEvent<Uint8Array>[] = [];
-    for (const child of children) {
-      if (isAborted(args.abortSignal)) {
-        return [];
-      }
-
-      const childTopicNames = new Set(child.init.topics.map((t) => t.name));
-      const childSelection = new Map<string, unknown>();
-      for (const [topic, value] of requestedTopics) {
-        if (childTopicNames.has(topic)) {
-          childSelection.set(topic, value);
-        }
-      }
-      if (childSelection.size === 0) {
-        continue;
-      }
-      let childMsgs: MessageEvent<Uint8Array>[];
-      try {
-        childMsgs = await child.source.getBackfillMessages({
-          ...args,
-          topics: childSelection as GetBackfillMessagesArgs["topics"],
-        });
-      } catch (error) {
-        if (isAborted(args.abortSignal) && isAbortError(error)) {
-          return [];
-        }
-        throw error;
-      }
-      if (isAborted(args.abortSignal)) {
-        return [];
-      }
+    for (const childMsgs of shardResults) {
       for (const m of childMsgs) {
         out.push(m);
       }

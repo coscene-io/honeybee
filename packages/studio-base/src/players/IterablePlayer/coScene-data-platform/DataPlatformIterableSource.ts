@@ -300,57 +300,11 @@ export class DataPlatformIterableSource implements IIterableSource {
       return;
     }
 
-    let localStart = streamStart;
-    let localEnd = clampTime(addTime(localStart, this.#requestWindow), streamStart, streamEnd);
-
-    for (;;) {
-      if (isAborted(args.abortSignal)) {
-        return;
+    const computeNextWindow = (prevEnd: Time): { start: Time; end: Time } | undefined => {
+      if (compare(prevEnd, streamEnd) >= 0) {
+        return undefined;
       }
-
-      const streamByParams: StreamParams = {
-        start: localStart,
-        end: localEnd,
-        id: this.#params.key,
-        projectName: this.#params.projectName,
-        topics: topicNames,
-        fetchCompleteTopicState,
-      };
-
-      const stream = streamMessages({
-        api: this.#consoleApi,
-        signal: args.abortSignal,
-        parsedChannelsByTopic,
-        params: streamByParams,
-      });
-
-      for await (const messages of stream) {
-        if (isAborted(args.abortSignal)) {
-          return;
-        }
-        for (const message of messages) {
-          if (isAborted(args.abortSignal)) {
-            return;
-          }
-          yield message;
-        }
-      }
-
-      if (isAborted(args.abortSignal)) {
-        return;
-      }
-
-      if (compare(localEnd, streamEnd) >= 0) {
-        return;
-      }
-
-      if (fetchCompleteTopicState === "complete") {
-        fetchCompleteTopicState = "incremental";
-      }
-
-      yield { type: "stamp", stamp: localEnd };
-
-      localStart = addTime(localEnd, { sec: 0, nsec: 1 });
+      let nextStart = addTime(prevEnd, { sec: 0, nsec: 1 });
 
       // Assumes coverage regions are sorted by start time
       for (const coverage of this.#coverage) {
@@ -360,23 +314,201 @@ export class DataPlatformIterableSource implements IIterableSource {
           continue;
         }
 
-        // if localStart is in a coverage region, then allow this localStart to be used
-        if (compare(localStart, start) >= 0 && compare(localStart, end) <= 0) {
+        // if nextStart is in a coverage region, then allow this nextStart to be used
+        if (compare(nextStart, start) >= 0 && compare(nextStart, end) <= 0) {
           break;
         }
 
-        // if localStart is completely before a coverage region then we reset the localStart to the
+        // if nextStart is completely before a coverage region then we reset nextStart to the
         // start of the coverage region. Since coverage regions are sorted by start time, if we get
-        // here we know that localStart did not fall into a previous coverage region
-        if (compare(localStart, end) <= 0 && compare(localStart, start) < 0) {
-          localStart = start;
+        // here we know that nextStart did not fall into a previous coverage region
+        if (compare(nextStart, end) <= 0 && compare(nextStart, start) < 0) {
+          nextStart = start;
           log.debug("start is in a coverage gap, adjusting start to next coverage range", start);
           break;
         }
       }
 
-      localStart = clampTime(localStart, streamStart, streamEnd);
-      localEnd = clampTime(addTime(localStart, this.#requestWindow), streamStart, streamEnd);
+      nextStart = clampTime(nextStart, streamStart, streamEnd);
+      const nextEnd = clampTime(addTime(nextStart, this.#requestWindow), streamStart, streamEnd);
+      return { start: nextStart, end: nextEnd };
+    };
+
+    type PrefetchedWindow = {
+      start: Time;
+      end: Time;
+      abortController: AbortController;
+      stream: AsyncGenerator<Readonly<IteratorResult>[]>;
+      firstNext: Promise<globalThis.IteratorResult<Readonly<IteratorResult>[]>>;
+    };
+
+    let prefetched: PrefetchedWindow | undefined;
+    const cancelPrefetched = () => {
+      if (!prefetched) {
+        return;
+      }
+      const target = prefetched;
+      prefetched = undefined;
+      target.abortController.abort();
+      void target.firstNext.catch(() => {});
+      void target.stream.return(undefined).catch(() => {});
+    };
+
+    const onExternalAbort = () => {
+      cancelPrefetched();
+    };
+    args.abortSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    let localStart = streamStart;
+    let localEnd = clampTime(addTime(localStart, this.#requestWindow), streamStart, streamEnd);
+
+    const startPrefetchFor = (rangeWindow: { start: Time; end: Time }): void => {
+      if (prefetched != undefined || isAborted(args.abortSignal)) {
+        return;
+      }
+      const prefetchAbortController = new AbortController();
+      const nextStream = streamMessages({
+        api: this.#consoleApi,
+        signal: prefetchAbortController.signal,
+        parsedChannelsByTopic,
+        params: {
+          start: rangeWindow.start,
+          end: rangeWindow.end,
+          id: this.#params.key,
+          projectName: this.#params.projectName,
+          topics: topicNames,
+          fetchCompleteTopicState:
+            fetchCompleteTopicState === "complete" ? "incremental" : fetchCompleteTopicState,
+        },
+      });
+      const firstNext = nextStream.next();
+      // Prevent unhandled rejection if the iterator terminates/aborts before consuming prefetched.
+      firstNext.catch(() => {});
+      prefetched = {
+        start: rangeWindow.start,
+        end: rangeWindow.end,
+        abortController: prefetchAbortController,
+        stream: nextStream,
+        firstNext,
+      };
+    };
+
+    try {
+      for (;;) {
+        if (isAborted(args.abortSignal)) {
+          return;
+        }
+
+        const nextWindow = computeNextWindow(localEnd);
+        let activePrefetch: PrefetchedWindow | undefined;
+        let stream: AsyncGenerator<Readonly<IteratorResult>[]>;
+
+        if (
+          prefetched != undefined &&
+          compare(prefetched.start, localStart) === 0 &&
+          compare(prefetched.end, localEnd) === 0
+        ) {
+          activePrefetch = prefetched;
+          prefetched = undefined;
+          stream = activePrefetch.stream;
+        } else {
+          cancelPrefetched();
+          const streamByParams: StreamParams = {
+            start: localStart,
+            end: localEnd,
+            id: this.#params.key,
+            projectName: this.#params.projectName,
+            topics: topicNames,
+            fetchCompleteTopicState,
+          };
+          stream = streamMessages({
+            api: this.#consoleApi,
+            signal: args.abortSignal,
+            parsedChannelsByTopic,
+            params: streamByParams,
+          });
+        }
+
+        let startedNextPrefetch = false;
+        const maybeStartNextPrefetch = () => {
+          if (!startedNextPrefetch && nextWindow != undefined && !isAborted(args.abortSignal)) {
+            startedNextPrefetch = true;
+            startPrefetchFor(nextWindow);
+          }
+        };
+
+        try {
+          if (activePrefetch != undefined) {
+            const first = await activePrefetch.firstNext;
+            if (isAborted(args.abortSignal)) {
+              return;
+            }
+            if (first.done !== true) {
+              maybeStartNextPrefetch();
+              for (const message of first.value) {
+                if (isAborted(args.abortSignal)) {
+                  return;
+                }
+                yield message;
+              }
+              for await (const messages of stream) {
+                if (isAborted(args.abortSignal)) {
+                  return;
+                }
+                for (const message of messages) {
+                  if (isAborted(args.abortSignal)) {
+                    return;
+                  }
+                  yield message;
+                }
+              }
+            }
+          } else {
+            for await (const messages of stream) {
+              if (isAborted(args.abortSignal)) {
+                return;
+              }
+              // Only launch pipelined prefetch once the active window has established its stream
+              // and delivered its first batch so immediately-aborted windows never fire extra RPCs.
+              maybeStartNextPrefetch();
+              for (const message of messages) {
+                if (isAborted(args.abortSignal)) {
+                  return;
+                }
+                yield message;
+              }
+            }
+          }
+        } finally {
+          if (activePrefetch != undefined) {
+            activePrefetch.abortController.abort();
+          }
+          void stream.return(undefined).catch(() => {});
+        }
+
+        if (isAborted(args.abortSignal)) {
+          return;
+        }
+
+        if (compare(localEnd, streamEnd) >= 0) {
+          return;
+        }
+
+        if (fetchCompleteTopicState === "complete") {
+          fetchCompleteTopicState = "incremental";
+        }
+
+        yield { type: "stamp", stamp: localEnd };
+
+        if (!nextWindow) {
+          return;
+        }
+        localStart = nextWindow.start;
+        localEnd = nextWindow.end;
+      }
+    } finally {
+      args.abortSignal?.removeEventListener("abort", onExternalAbort);
+      cancelPrefetched();
     }
   }
 

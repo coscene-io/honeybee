@@ -23,6 +23,51 @@ import { PlayerProblem, TopicStats } from "@foxglove/studio-base/players/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 
 const log = Logger.getLogger(__filename);
+const MAX_PARALLEL_BACKFILL_GROUPS = 6;
+
+type ChunkIndex = McapTypes.TypedMcapRecords["ChunkIndex"];
+
+function findLastChunkStartingAtOrBefore(
+  chunks: readonly ChunkIndex[],
+  targetTimeNs: bigint,
+): ChunkIndex | undefined {
+  let lo = 0;
+  let hi = chunks.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (chunks[mid]!.messageStartTime <= targetTimeNs) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best >= 0 ? chunks[best] : undefined;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length <= 1 || limit <= 1) {
+    for (const item of items) {
+      await worker(item);
+    }
+    return;
+  }
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        await worker(items[idx]!);
+      }
+    }),
+  );
+}
 
 export type McapIndexedReadOptions = {
   abortSignal?: AbortSignal;
@@ -75,6 +120,10 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
   >();
   #start?: Time;
   #end?: Time;
+  // Lazily built per-channel sorted chunk lists for O(log C) range/backfill lookups.
+  #chunksByChannelId?: Map<number, ChunkIndex[]>;
+  #channelIdsByTopic = new Map<string, number[]>();
+  #hasUnindexedChunks = false;
 
   public readonly sourceType = "serialized";
 
@@ -106,6 +155,9 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     const publishersByTopic = new Map<string, Set<string>>();
 
     this.#channelInfoById.clear();
+    this.#channelIdsByTopic.clear();
+    this.#chunksByChannelId = undefined;
+    this.#hasUnindexedChunks = false;
 
     for (const channel of this.#reader.channelsById.values()) {
       const schema = this.#reader.schemasById.get(channel.schemaId);
@@ -133,6 +185,12 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
         parsedChannel,
         schemaName: schema?.name,
       });
+      let topicChannelIds = this.#channelIdsByTopic.get(channel.topic);
+      if (!topicChannelIds) {
+        topicChannelIds = [];
+        this.#channelIdsByTopic.set(channel.topic, topicChannelIds);
+      }
+      topicChannelIds.push(channel.id);
 
       let topic = topicsByName.get(channel.topic);
       if (!topic) {
@@ -283,42 +341,71 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
         : undefined;
 
     const messages: MessageEvent<Uint8Array>[] = [];
-    try {
-      for (const topic of topics.keys()) {
-        if (isAborted(abortSignal)) {
-          return [];
-        }
-        // NOTE: An iterator is made for each topic to get the latest message on that topic.
-        // A single iterator for all the topics could result in iterating through many
-        // irrelevant messages to get to an older message on a topic.
-        for await (const message of this.#reader.readMessages({
-          endTime: targetTimeNs,
-          topics: [topic],
-          reverse: true,
-          validateCrcs: false,
-          readOptions,
-        })) {
-          if (isAborted(abortSignal)) {
-            return [];
-          }
-          const channelInfo = this.#channelInfoById.get(message.channelId);
-          if (!channelInfo) {
-            log.error(`Missing channel info for channel: ${message.channelId} on topic: ${topic}`);
-            continue;
-          }
 
-          messages.push({
-            topic: channelInfo.channel.topic,
-            receiveTime: fromNanoSec(message.logTime),
-            publishTime: fromNanoSec(message.publishTime),
-            message: message.data,
-            sizeInBytes: message.data.byteLength,
-            schemaName: channelInfo.schemaName ?? "",
-          });
-
-          break;
-        }
+    // Group topics by their latest candidate chunk offset so topics living in different chunks
+    // execute in parallel (1 RTT across cameras/latched topics) while topics sharing the same
+    // chunk coalesce onto the loaded chunk without redundant fetches.
+    const groupsByChunkKey = new Map<string, string[]>();
+    for (const topic of topics.keys()) {
+      const latestChunk = this.#findLatestChunkForTopic(topic, targetTimeNs);
+      const key =
+        latestChunk != undefined
+          ? `chunk:${latestChunk.chunkStartOffset.toString()}`
+          : `topic:${topic}`;
+      let group = groupsByChunkKey.get(key);
+      if (!group) {
+        group = [];
+        groupsByChunkKey.set(key, group);
       }
+      group.push(topic);
+    }
+
+    const fetchTopicBackfill = async (topic: string): Promise<void> => {
+      if (isAborted(abortSignal)) {
+        return;
+      }
+      // NOTE: An iterator is made for each topic to get the latest message on that topic.
+      // A single iterator for all the topics could result in iterating through many
+      // irrelevant messages to get to an older message on a topic.
+      for await (const message of this.#reader.readMessages({
+        endTime: targetTimeNs,
+        topics: [topic],
+        reverse: true,
+        validateCrcs: false,
+        readOptions,
+      })) {
+        if (isAborted(abortSignal)) {
+          return;
+        }
+        const channelInfo = this.#channelInfoById.get(message.channelId);
+        if (!channelInfo) {
+          log.error(`Missing channel info for channel: ${message.channelId} on topic: ${topic}`);
+          continue;
+        }
+
+        messages.push({
+          topic: channelInfo.channel.topic,
+          receiveTime: fromNanoSec(message.logTime),
+          publishTime: fromNanoSec(message.publishTime),
+          message: message.data,
+          sizeInBytes: message.data.byteLength,
+          schemaName: channelInfo.schemaName ?? "",
+        });
+
+        break;
+      }
+    };
+
+    try {
+      const groups = Array.from(groupsByChunkKey.values());
+      await runWithConcurrency(groups, MAX_PARALLEL_BACKFILL_GROUPS, async (groupTopics) => {
+        for (const topic of groupTopics) {
+          if (isAborted(abortSignal)) {
+            return;
+          }
+          await fetchTopicBackfill(topic);
+        }
+      });
     } catch (error) {
       if (isAborted(abortSignal) && isAbortError(error)) {
         return [];
@@ -333,19 +420,137 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     return messages;
   }
 
+  #ensureChunkIndexByChannel(): Map<number, ChunkIndex[]> {
+    if (this.#chunksByChannelId != undefined) {
+      return this.#chunksByChannelId;
+    }
+    const byChannel = new Map<number, ChunkIndex[]>();
+    let hasUnindexed = false;
+    for (const chunk of this.#reader.chunkIndexes) {
+      if (chunk.messageIndexOffsets.size === 0) {
+        hasUnindexed = true;
+        continue;
+      }
+      for (const channelId of chunk.messageIndexOffsets.keys()) {
+        let list = byChannel.get(channelId);
+        if (!list) {
+          list = [];
+          byChannel.set(channelId, list);
+        }
+        list.push(chunk);
+      }
+    }
+    for (const list of byChannel.values()) {
+      list.sort((a, b) =>
+        a.messageStartTime < b.messageStartTime
+          ? -1
+          : a.messageStartTime > b.messageStartTime
+            ? 1
+            : 0,
+      );
+    }
+    this.#hasUnindexedChunks = hasUnindexed;
+    this.#chunksByChannelId = byChannel;
+    return byChannel;
+  }
+
+  #findLatestChunkForTopic(topic: string, targetTimeNs: bigint): ChunkIndex | undefined {
+    const channelIds = this.#channelIdsByTopic.get(topic);
+    if (!channelIds || channelIds.length === 0) {
+      return undefined;
+    }
+    const byChannel = this.#ensureChunkIndexByChannel();
+    let best: ChunkIndex | undefined;
+    for (const channelId of channelIds) {
+      const chunks = byChannel.get(channelId);
+      if (!chunks || chunks.length === 0) {
+        continue;
+      }
+      const candidate = findLastChunkStartingAtOrBefore(chunks, targetTimeNs);
+      if (
+        candidate != undefined &&
+        (best == undefined || candidate.messageEndTime > best.messageEndTime)
+      ) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
   #computeBoundedRangeEndOffset(
     startNs: bigint,
     endNs: bigint,
     topics: MessageIteratorArgs["topics"],
   ): bigint | undefined {
+    const byChannel = this.#ensureChunkIndexByChannel();
     const relevantChannels = new Set<number>();
-    for (const channel of this.#reader.channelsById.values()) {
-      if (topics.has(channel.topic)) {
-        relevantChannels.add(channel.id);
+    for (const topic of topics.keys()) {
+      const ids = this.#channelIdsByTopic.get(topic);
+      if (ids) {
+        for (const id of ids) {
+          relevantChannels.add(id);
+        }
       }
     }
 
+    const updateMaxEnd = (chunk: ChunkIndex, currentMax: bigint | undefined): bigint => {
+      let chunkEnd = chunk.chunkStartOffset + chunk.chunkLength;
+      if (chunk.messageIndexLength > 0n && chunk.messageIndexOffsets.size > 0) {
+        let minMsgIndexOffset: bigint | undefined;
+        for (const offset of chunk.messageIndexOffsets.values()) {
+          if (minMsgIndexOffset == undefined || offset < minMsgIndexOffset) {
+            minMsgIndexOffset = offset;
+          }
+        }
+        if (minMsgIndexOffset != undefined) {
+          const msgIndexEnd = minMsgIndexOffset + chunk.messageIndexLength;
+          if (msgIndexEnd > chunkEnd) {
+            chunkEnd = msgIndexEnd;
+          }
+        }
+      }
+      return currentMax == undefined || chunkEnd > currentMax ? chunkEnd : currentMax;
+    };
+
     let maxEndOffset: bigint | undefined;
+
+    if (!this.#hasUnindexedChunks && relevantChannels.size > 0) {
+      // Fast O(C_topic) lookup via lazy per-channel chunk time index.
+      const seenChunks = new Set<bigint>();
+      for (const channelId of relevantChannels) {
+        const chunks = byChannel.get(channelId);
+        if (!chunks) {
+          continue;
+        }
+        // Binary search to skip chunks starting strictly after endNs.
+        let hi = chunks.length - 1;
+        let lo = 0;
+        let lastPossible = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (chunks[mid]!.messageStartTime <= endNs) {
+            lastPossible = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        for (let i = lastPossible; i >= 0; i--) {
+          const chunk = chunks[i]!;
+          if (chunk.messageEndTime < startNs) {
+            // Chunks are sorted by messageStartTime; keep scanning only if earlier chunks could
+            // overlap (rare out-of-order endTimes), otherwise stop early once well before startNs.
+            continue;
+          }
+          if (seenChunks.has(chunk.chunkStartOffset)) {
+            continue;
+          }
+          seenChunks.add(chunk.chunkStartOffset);
+          maxEndOffset = updateMaxEnd(chunk, maxEndOffset);
+        }
+      }
+      return maxEndOffset;
+    }
 
     for (const chunk of this.#reader.chunkIndexes) {
       if (chunk.messageStartTime > endNs || chunk.messageEndTime < startNs) {
@@ -363,26 +568,7 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
           continue;
         }
       }
-
-      let chunkEnd = chunk.chunkStartOffset + chunk.chunkLength;
-      if (chunk.messageIndexLength > 0n && chunk.messageIndexOffsets.size > 0) {
-        let minMsgIndexOffset: bigint | undefined;
-        for (const offset of chunk.messageIndexOffsets.values()) {
-          if (minMsgIndexOffset == undefined || offset < minMsgIndexOffset) {
-            minMsgIndexOffset = offset;
-          }
-        }
-        if (minMsgIndexOffset != undefined) {
-          const msgIndexEnd = minMsgIndexOffset + chunk.messageIndexLength;
-          if (msgIndexEnd > chunkEnd) {
-            chunkEnd = msgIndexEnd;
-          }
-        }
-      }
-
-      if (maxEndOffset == undefined || chunkEnd > maxEndOffset) {
-        maxEndOffset = chunkEnd;
-      }
+      maxEndOffset = updateMaxEnd(chunk, maxEndOffset);
     }
 
     return maxEndOffset;

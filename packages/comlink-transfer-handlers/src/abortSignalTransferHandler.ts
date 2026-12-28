@@ -27,8 +27,12 @@ const abortSignalTransferHandler: TransferHandler<AbortSignal, [boolean, Message
 
     if (aborted) {
       controller.abort();
+      msgPort.close();
     } else {
       msgPort.onmessage = () => {
+        // eslint-disable-next-line no-restricted-syntax
+        msgPort.onmessage = null;
+        msgPort.close();
         controller.abort();
       };
     }
@@ -37,9 +41,18 @@ const abortSignalTransferHandler: TransferHandler<AbortSignal, [boolean, Message
   },
   serialize: (abortSignal) => {
     const { port1, port2 } = new MessageChannel();
-    abortSignal.addEventListener("abort", () => {
-      port1.postMessage("aborted");
-    });
+    if (abortSignal.aborted) {
+      port1.close();
+    } else {
+      const onAbort = () => {
+        try {
+          port1.postMessage("aborted");
+        } finally {
+          port1.close();
+        }
+      };
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
 
     return [[abortSignal.aborted, port2], [port2]];
   },

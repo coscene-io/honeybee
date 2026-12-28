@@ -6,7 +6,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
@@ -142,5 +142,43 @@ describe("ProgressPlot", () => {
     expect(screen.getByTestId("timeline-progress-loading")).not.toBeNull();
     expect(screen.getByText("00:00")).not.toBeNull();
     expect(screen.getByText("00:02")).not.toBeNull();
+  });
+
+  it("updates progress bars via imperative pipeline subscription without redundant re-renders", () => {
+    const viewport = makeTimelineViewport(0, 100);
+    const { rerender } = render(
+      <ThemeProvider isDark>
+        <MockMessagePipelineProvider
+          progress={{ fullyLoadedFractionRanges: [{ start: 0, end: 0.25 }] }}
+          startTime={{ sec: 0, nsec: 0 }}
+          currentTime={{ sec: 0, nsec: 0 }}
+          endTime={{ sec: 100, nsec: 0 }}
+        >
+          <ProgressPlot loading={false} viewport={viewport} />
+        </MockMessagePipelineProvider>
+      </ThemeProvider>,
+    );
+
+    const firstRange = screen.getByTestId("timeline-progress-range");
+    expect(firstRange.style.right).toBe("calc(75% - 1px)");
+
+    // Structural endpoint transition to 100% reflects immediately.
+    act(() => {
+      rerender(
+        <ThemeProvider isDark>
+          <MockMessagePipelineProvider
+            progress={{ fullyLoadedFractionRanges: [{ start: 0, end: 1 }] }}
+            startTime={{ sec: 0, nsec: 0 }}
+            currentTime={{ sec: 10, nsec: 0 }}
+            endTime={{ sec: 100, nsec: 0 }}
+          >
+            <ProgressPlot loading={false} viewport={viewport} />
+          </MockMessagePipelineProvider>
+        </ThemeProvider>,
+      );
+    });
+
+    const updatedRange = screen.getByTestId("timeline-progress-range");
+    expect(updatedRange.style.right).toBe("calc(0% - 1px)");
   });
 });

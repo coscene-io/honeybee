@@ -191,4 +191,37 @@ describe("PrefetchingMessageCursor", () => {
     expect(readUntil).toHaveBeenCalledWith(end);
     expect(nextBatch).not.toHaveBeenCalled();
   });
+
+  it("keeps two batches in flight when configured with prefetchDepth: 2", async () => {
+    const first = deferred<IteratorResult[] | undefined>();
+    const second = deferred<IteratorResult[] | undefined>();
+    const third = deferred<IteratorResult[] | undefined>();
+    const fourth = deferred<IteratorResult[] | undefined>();
+    const nextBatch = jest
+      .fn<Promise<IteratorResult[] | undefined>, [number]>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise)
+      .mockReturnValueOnce(fourth.promise)
+      .mockResolvedValueOnce(undefined);
+    const cursor = new PrefetchingMessageCursor(makeCursor(nextBatch), { prefetchDepth: 2 });
+
+    const firstRead = cursor.nextBatch(500);
+    expect(nextBatch).toHaveBeenCalledTimes(1);
+
+    first.resolve([stamp(1)]);
+    await expect(firstRead).resolves.toEqual([stamp(1)]);
+    // Both batch 2 and batch 3 are now in flight concurrently.
+    expect(nextBatch).toHaveBeenCalledTimes(3);
+
+    second.resolve([stamp(2)]);
+    await expect(cursor.nextBatch(500)).resolves.toEqual([stamp(2)]);
+    // Batch 4 is launched to maintain depth 2.
+    expect(nextBatch).toHaveBeenCalledTimes(4);
+
+    third.resolve([stamp(3)]);
+    fourth.resolve(undefined);
+    await expect(cursor.nextBatch(500)).resolves.toEqual([stamp(3)]);
+    await expect(cursor.nextBatch(500)).resolves.toBeUndefined();
+  });
 });

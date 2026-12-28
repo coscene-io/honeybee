@@ -8,7 +8,7 @@
 import { keyframes } from "@emotion/react";
 import { simplify } from "intervals-fn";
 import * as _ from "lodash-es";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useResizeDetector } from "react-resize-detector";
 import tinycolor from "tinycolor2";
 import { makeStyles } from "tss-react/mui";
@@ -16,9 +16,10 @@ import { makeStyles } from "tss-react/mui";
 import { filterMap } from "@foxglove/den/collection";
 import { Immutable } from "@foxglove/studio";
 import {
-  MessagePipelineContext,
-  useMessagePipeline,
+  useMessagePipelineGetter,
+  useMessagePipelineSubscribe,
 } from "@foxglove/studio-base/components/MessagePipeline";
+import type { Range } from "@foxglove/studio-base/util/ranges";
 
 import { TIMELINE_PROGRESS_HEIGHT_PX, TIMELINE_RULER_HEIGHT_PX } from "./constants";
 import {
@@ -37,6 +38,8 @@ const STRIPE_WIDTH = 8;
 const MIN_MAJOR_TICK_SPACING_PX = 96;
 const MINOR_TICKS_PER_MAJOR_INTERVAL = 8;
 const TICK_EPSILON = 0.000001;
+const PROGRESS_UPDATE_THROTTLE_MS = 250;
+const RANGE_VISUAL_EPSILON = 0.0005;
 const TIME_STEP_SECONDS = [
   0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200,
   14400, 21600, 43200, 86400,
@@ -144,8 +147,49 @@ const useStyles = makeStyles()((theme) => ({
   },
 }));
 
-const selectRanges = (ctx: MessagePipelineContext) =>
-  ctx.playerState.progress.fullyLoadedFractionRanges;
+function rangesVisuallyEqual(
+  prev: readonly Range[] | undefined,
+  next: readonly Range[] | undefined,
+): boolean {
+  if (prev === next) {
+    return true;
+  }
+  if (prev == undefined || prev.length !== next?.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    // Always reflect exact boundary transitions (0% or 100%) immediately.
+    if ((a.start === 0) !== (b.start === 0) || (a.end === 1) !== (b.end === 1)) {
+      return false;
+    }
+    if (
+      Math.abs(a.start - b.start) >= RANGE_VISUAL_EPSILON ||
+      Math.abs(a.end - b.end) >= RANGE_VISUAL_EPSILON
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isStructuralRangeChange(
+  prev: readonly Range[] | undefined,
+  next: readonly Range[] | undefined,
+): boolean {
+  if (prev == undefined || prev.length !== next?.length) {
+    return true;
+  }
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if ((a.start === 0) !== (b.start === 0) || (a.end === 1) !== (b.end === 1)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function formatTickTime(timeSec: number, stepSec: number): string {
   const isNegative = timeSec < -TICK_EPSILON;
@@ -229,7 +273,81 @@ function makeMinorTicks(viewport: TimelineViewport, majorStepSec: number): Tick[
 
 function UnmemoizedProgressPlot(props: ProgressProps): React.JSX.Element {
   const { loading, viewport } = props;
-  const availableRanges = useMessagePipeline(selectRanges);
+  const getPipeline = useMessagePipelineGetter();
+  const subscribePipeline = useMessagePipelineSubscribe();
+  const [availableRanges, setAvailableRanges] = useState<readonly Range[] | undefined>(
+    () => getPipeline().playerState.progress.fullyLoadedFractionRanges,
+  );
+  const lastCommittedRef = useRef<readonly Range[] | undefined>(availableRanges);
+  const lastCommittedAtRef = useRef<number>(0);
+
+  // Subscribe imperatively so ProgressPlot never triggers MessagePipeline's reactConsumerChanged
+  // flag on steady playback ticks, and throttle visual progress updates to <=4 Hz.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pendingRanges: readonly Range[] | undefined;
+    let hasPending = false;
+
+    const commit = (next: readonly Range[] | undefined) => {
+      if (timer != undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      hasPending = false;
+      pendingRanges = undefined;
+      lastCommittedRef.current = next;
+      lastCommittedAtRef.current = performance.now();
+      setAvailableRanges(next);
+    };
+
+    const handleRanges = (next: readonly Range[] | undefined) => {
+      if (rangesVisuallyEqual(lastCommittedRef.current, next)) {
+        return;
+      }
+      const now = performance.now();
+      const elapsed = now - lastCommittedAtRef.current;
+      if (
+        lastCommittedAtRef.current === 0 ||
+        elapsed >= PROGRESS_UPDATE_THROTTLE_MS ||
+        isStructuralRangeChange(lastCommittedRef.current, next)
+      ) {
+        commit(next);
+        return;
+      }
+      pendingRanges = next;
+      hasPending = true;
+      timer ??= setTimeout(
+        () => {
+          timer = undefined;
+          if (hasPending) {
+            const toCommit = pendingRanges;
+            if (!rangesVisuallyEqual(lastCommittedRef.current, toCommit)) {
+              commit(toCommit);
+            } else {
+              hasPending = false;
+              pendingRanges = undefined;
+            }
+          }
+        },
+        Math.max(1, PROGRESS_UPDATE_THROTTLE_MS - elapsed),
+      );
+    };
+
+    // Sync immediately in case ranges updated between initial render and effect mount.
+    handleRanges(getPipeline().playerState.progress.fullyLoadedFractionRanges);
+
+    const unsubscribe = subscribePipeline((ctx) => {
+      handleRanges(ctx.playerState.progress.fullyLoadedFractionRanges);
+    });
+
+    return () => {
+      unsubscribe();
+      if (timer != undefined) {
+        clearTimeout(timer);
+      }
+    };
+  }, [getPipeline, subscribePipeline]);
+
   const { classes } = useStyles();
   const { width, ref } = useResizeDetector<HTMLDivElement>({
     handleHeight: false,

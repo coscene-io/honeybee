@@ -201,6 +201,83 @@ export function estimateMessageFieldSizes(
  * @returns Estimated size in bytes
  */
 export function estimateObjectSize(obj: unknown): number {
+  return estimateObjectSizeImpl(obj, "full");
+}
+
+/**
+ * Estimate the fixed structural overhead in bytes of an arbitrary object or primitive,
+ * excluding dynamic `ArrayBufferView` (`Uint8Array`, `Float32Array`, etc.) byte payloads.
+ *
+ * Pair this cached per-schema structural estimate with `sumArrayBufferViewBytes(obj)` per message
+ * so variable-size binary payloads (e.g. H.264/H.265 I-frames vs P-frames) are accounted accurately
+ * without re-traversing the entire schema or locking P-frames to the first I-frame's byte size.
+ */
+export function estimateObjectStructureSize(obj: unknown): number {
+  return estimateObjectSizeImpl(obj, "structure-only");
+}
+
+/**
+ * Fast, allocation-free traversal summing `byteLength` of all `ArrayBufferView` instances
+ * (e.g. `Uint8Array` video/image/pointcloud payloads) reachable from `obj`.
+ */
+export function sumArrayBufferViewBytes(obj: unknown, maxDepth = 32): number {
+  if (obj == undefined || typeof obj !== "object" || maxDepth <= 0) {
+    return 0;
+  }
+  if (ArrayBuffer.isView(obj)) {
+    return obj.byteLength;
+  }
+  if (Array.isArray(obj)) {
+    let total = 0;
+    for (const val of obj as readonly unknown[]) {
+      if (val != undefined && typeof val === "object") {
+        total += ArrayBuffer.isView(val)
+          ? val.byteLength
+          : sumArrayBufferViewBytes(val, maxDepth - 1);
+      }
+    }
+    return total;
+  }
+  if (obj instanceof Map) {
+    let total = 0;
+    for (const val of obj.values()) {
+      if (val != undefined && typeof val === "object") {
+        total += ArrayBuffer.isView(val)
+          ? val.byteLength
+          : sumArrayBufferViewBytes(val, maxDepth - 1);
+      }
+    }
+    return total;
+  }
+  if (obj instanceof Set) {
+    let total = 0;
+    for (const val of obj.values()) {
+      if (val != undefined && typeof val === "object") {
+        total += ArrayBuffer.isView(val)
+          ? val.byteLength
+          : sumArrayBufferViewBytes(val, maxDepth - 1);
+      }
+    }
+    return total;
+  }
+
+  let total = 0;
+  const record = obj as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      continue;
+    }
+    const val = record[key];
+    if (val != undefined && typeof val === "object") {
+      total += ArrayBuffer.isView(val)
+        ? val.byteLength
+        : sumArrayBufferViewBytes(val, maxDepth - 1);
+    }
+  }
+  return total;
+}
+
+function estimateObjectSizeImpl(obj: unknown, mode: "full" | "structure-only"): number {
   // catches null and undefined
   // typeof null == "object"
   if (obj == undefined) {
@@ -226,16 +303,19 @@ export function estimateObjectSize(obj: unknown): number {
         return (
           COMPRESSED_POINTER_SIZE +
           ARRAY_BASE_SIZE +
-          Object.values(obj).reduce((acc: number, val: unknown) => acc + estimateObjectSize(val), 0)
+          Object.values(obj).reduce(
+            (acc: number, val: unknown) => acc + estimateObjectSizeImpl(val, mode),
+            0,
+          )
         );
       } else if (ArrayBuffer.isView(obj)) {
-        return TYPED_ARRAY_BASE_SIZE + obj.byteLength;
+        return mode === "full" ? TYPED_ARRAY_BASE_SIZE + obj.byteLength : TYPED_ARRAY_BASE_SIZE;
       } else if (obj instanceof Set) {
         return (
           COMPRESSED_POINTER_SIZE +
           OBJECT_BASE_SIZE +
           Array.from(obj.values()).reduce(
-            (acc: number, val: unknown) => acc + estimateObjectSize(val),
+            (acc: number, val: unknown) => acc + estimateObjectSizeImpl(val, mode),
             0,
           )
         );
@@ -244,7 +324,8 @@ export function estimateObjectSize(obj: unknown): number {
           COMPRESSED_POINTER_SIZE +
           OBJECT_BASE_SIZE +
           Array.from(obj.entries()).reduce(
-            (acc, [key, val]) => acc + estimateObjectSize(key) + estimateObjectSize(val),
+            (acc, [key, val]) =>
+              acc + estimateObjectSizeImpl(key, mode) + estimateObjectSizeImpl(val, mode),
             0,
           )
         );
@@ -265,7 +346,7 @@ export function estimateObjectSize(obj: unknown): number {
       }
 
       const valuesSize = Object.values(obj).reduce(
-        (acc: number, val: unknown) => acc + estimateObjectSize(val),
+        (acc: number, val: unknown) => acc + estimateObjectSizeImpl(val, mode),
         0,
       );
       return OBJECT_BASE_SIZE + propertiesSize + valuesSize;

@@ -5,9 +5,12 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import * as Comlink from "@coscene-io/comlink";
+
 import { MessageEvent } from "@foxglove/studio";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
+import { ComlinkTransferIteratorCursor } from "./ComlinkTransferIteratorCursor";
 import {
   GetBackfillMessagesArgs,
   IIterableSource,
@@ -16,8 +19,21 @@ import {
   IteratorResult,
   MessageIteratorArgs,
 } from "./IIterableSource";
-import { WorkerIterableSourceWorker } from "./WorkerIterableSourceWorker";
+import { IteratorCursor } from "./IteratorCursor";
+import {
+  SafeComlinkTransferCursor,
+  WorkerIterableSourceWorker,
+  prepareTransferableResults,
+} from "./WorkerIterableSourceWorker";
 import { WorkerSerializedIterableSourceWorker } from "./WorkerSerializedIterableSourceWorker";
+
+jest.mock("@coscene-io/comlink", () => {
+  const actual = jest.requireActual<typeof Comlink>("@coscene-io/comlink");
+  return {
+    ...actual,
+    transfer: jest.fn(actual.transfer),
+  };
+});
 
 class TestSource implements IIterableSource {
   public messageIteratorArgs: MessageIteratorArgs | undefined;
@@ -95,6 +111,83 @@ describe("WorkerIterableSourceWorker", () => {
 
     expect(source.messageIteratorArgs?.abortSignal).toBe(abortController.signal);
   });
+
+  it("packs Protobuf/CDR subarray Uint8Array payloads (byteOffset > 0) into a single transferable slab without mutating source slabs", async () => {
+    const sharedChunkSlab = new Uint8Array(1024);
+    for (let i = 0; i < sharedChunkSlab.byteLength; i++) {
+      sharedChunkSlab[i] = i & 0xff;
+    }
+    const sliceA = sharedChunkSlab.subarray(16, 116); // byteOffset > 0
+    const sliceB = sharedChunkSlab.subarray(200, 400); // byteOffset > 0
+    const soleOwned = new Uint8Array([1, 2, 3, 4]);
+
+    const rawResults: IteratorResult[] = [
+      {
+        type: "message-event",
+        msgEvent: {
+          topic: "/cam0",
+          receiveTime: { sec: 0, nsec: 0 },
+          message: { format: "h264", data: sliceA },
+          sizeInBytes: sliceA.byteLength,
+          schemaName: "foxglove.CompressedVideo",
+        },
+      },
+      {
+        type: "message-event",
+        msgEvent: {
+          topic: "/cam1",
+          receiveTime: { sec: 0, nsec: 10_000_000 },
+          message: { format: "h264", data: sliceB },
+          sizeInBytes: sliceB.byteLength,
+          schemaName: "foxglove.CompressedVideo",
+        },
+      },
+      {
+        type: "message-event",
+        msgEvent: {
+          topic: "/cam2",
+          receiveTime: { sec: 0, nsec: 20_000_000 },
+          message: { format: "h264", data: soleOwned },
+          sizeInBytes: soleOwned.byteLength,
+          schemaName: "foxglove.CompressedVideo",
+        },
+      },
+    ];
+
+    const prepared = prepareTransferableResults(rawResults);
+    // 1 sole-owned buffer + 1 packed slab buffer covering BOTH byteOffset>0 views (never the source chunk slab!).
+    expect(prepared.transferables).toHaveLength(2);
+    expect(prepared.transferables).toContain(soleOwned.buffer);
+    expect(prepared.transferables).not.toContain(sharedChunkSlab.buffer);
+
+    const out0 = prepared.results[0] as Extract<IteratorResult, { type: "message-event" }>;
+    const out1 = prepared.results[1] as Extract<IteratorResult, { type: "message-event" }>;
+    const out0Data = (out0.msgEvent.message as { data: Uint8Array }).data;
+    const out1Data = (out1.msgEvent.message as { data: Uint8Array }).data;
+    expect(out0Data).toEqual(sliceA);
+    expect(out1Data).toEqual(sliceB);
+    expect(out0Data.buffer).toBe(out1Data.buffer);
+    expect(out0Data.buffer).not.toBe(sharedChunkSlab.buffer);
+    expect(prepared.transferables).toContain(out0Data.buffer);
+
+    // SafeComlinkTransferCursor respects byte cap and passes transferables to Comlink.transfer.
+    const transferMock = jest.mocked(Comlink.transfer);
+    transferMock.mockClear();
+    async function* gen(): AsyncIterableIterator<Readonly<IteratorResult>> {
+      yield* rawResults;
+    }
+    const safeCursor = new SafeComlinkTransferCursor(new IteratorCursor(gen()), 150);
+    const batch1 = await safeCursor.nextBatch(500);
+    // Byte cap 150 stops after 2 messages (100 + 200 >= 150), deferring the 3rd to the next batch.
+    expect(batch1).toHaveLength(2);
+    expect(transferMock).toHaveBeenCalledTimes(1);
+    const passedTransferables = transferMock.mock.calls[0]?.[1];
+    expect(passedTransferables).toHaveLength(1);
+    expect(passedTransferables).not.toContain(sharedChunkSlab.buffer);
+
+    const batch2 = await safeCursor.nextBatch(500);
+    expect(batch2).toHaveLength(1);
+  });
 });
 
 describe("WorkerSerializedIterableSourceWorker", () => {
@@ -113,5 +206,41 @@ describe("WorkerSerializedIterableSourceWorker", () => {
     await cursor.next();
 
     expect(source.messageIteratorArgs?.abortSignal).toBe(abortController.signal);
+  });
+
+  it("transfers buffers cleanly on ComlinkTransferIteratorCursor.readUntil without detaching shared slabs", async () => {
+    const sharedSlab = new Uint8Array([10, 20, 30, 40, 50, 60]);
+    const transferMock = jest.mocked(Comlink.transfer);
+    transferMock.mockClear();
+    async function* gen(): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "/cam",
+          receiveTime: { sec: 0, nsec: 100 },
+          message: sharedSlab.subarray(0, 3),
+          sizeInBytes: 3,
+          schemaName: "foxglove.CompressedVideo",
+        },
+      };
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "/cam",
+          receiveTime: { sec: 0, nsec: 200 },
+          message: sharedSlab.subarray(3, 6),
+          sizeInBytes: 3,
+          schemaName: "foxglove.CompressedVideo",
+        },
+      };
+    }
+
+    const cursor = new ComlinkTransferIteratorCursor(new IteratorCursor<Uint8Array>(gen()));
+    const results = await cursor.readUntil({ sec: 1, nsec: 0 });
+    expect(results).toHaveLength(2);
+    expect(transferMock).toHaveBeenCalledTimes(1);
+    const transferables = transferMock.mock.calls[0]?.[1];
+    expect(transferables).toHaveLength(1);
+    expect(transferables).not.toContain(sharedSlab.buffer);
   });
 });

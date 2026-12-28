@@ -3231,4 +3231,201 @@ describe("CachingIterableSource", () => {
       restoreBrowserEvents();
     }
   });
+
+  it("protects a ±15s hot window around readHead by evicting furthest blocks outside ±15s first", async () => {
+    const source = new TestSource();
+    source.initialize = async () => ({
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 120, nsec: 0 },
+      topics: [],
+      topicStats: new Map(),
+      profile: undefined,
+      problems: [],
+      datatypes: new Map(),
+      publishersByTopic: new Map(),
+    });
+    const bufferedSource = new CachingIterableSource(source, {
+      maxBlockSize: 100,
+      maxTotalSize: 300,
+    });
+    await bufferedSource.initialize();
+
+    const makeRangeSource = (secs: number[]) =>
+      async function* (): AsyncIterableIterator<Readonly<IteratorResult>> {
+        for (const sec of secs) {
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic: "cam",
+              receiveTime: { sec, nsec: 0 },
+              message: { sec },
+              sizeInBytes: 100,
+              schemaName: "foo",
+            },
+          };
+        }
+      };
+
+    // 1. Load a distant future island at [100s, 101s] (50s ahead of t=50s).
+    source.messageIterator = makeRangeSource([100]);
+    for await (const _ of bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 100, nsec: 0 },
+      end: { sec: 101, nsec: 0 },
+    })) {
+      void _;
+    }
+
+    // 2. Load a warm rewind block at [42s, 45s] (5s behind t=50s — inside ±15s hot window!).
+    source.messageIterator = makeRangeSource([42]);
+    for await (const _ of bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 42, nsec: 0 },
+      end: { sec: 45, nsec: 0 },
+    })) {
+      void _;
+    }
+
+    // 3. Load playhead block at [49s, 51s] and advance into a 4th block [52s, 54s] while readHead=50s.
+    // Total exceeds 300B -> MUST evict the distant [100s, 101s] block (50s away), NOT the warm
+    // [42s, 45s] rewind block (5s behind readHead)!
+    source.messageIterator = makeRangeSource([49]);
+    for await (const _ of bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 49, nsec: 0 },
+      end: { sec: 51, nsec: 0 },
+    })) {
+      void _;
+    }
+    bufferedSource.setCurrentReadHead({ sec: 50, nsec: 0 });
+
+    source.messageIterator = makeRangeSource([52]);
+    for await (const _ of bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 52, nsec: 0 },
+      end: { sec: 54, nsec: 0 },
+    })) {
+      void _;
+    }
+
+    // Warm rewind block [42s, 45s] must still be served directly from RAM!
+    const rewindHit = bufferedSource.readCachedRange({
+      topics: new Set(["cam"]),
+      start: { sec: 42, nsec: 0 },
+      end: { sec: 45, nsec: 0 },
+    });
+    expect(rewindHit.complete).toBe(true);
+    expect(rewindHit.messages).toHaveLength(1);
+
+    // Distant [100s, 101s] block was evicted first.
+    const distantHit = bufferedSource.readCachedRange({
+      topics: new Set(["cam"]),
+      start: { sec: 100, nsec: 0 },
+      end: { sec: 101, nsec: 0 },
+    });
+    expect(distantHit.complete).toBe(false);
+  });
+
+  it("preserves unaffected cached camera topics when subscriptions add or remove another topic", async () => {
+    const source = new TestSource();
+    const bufferedSource = new CachingIterableSource(source);
+    await bufferedSource.initialize();
+
+    const requestedTopicSets: string[][] = [];
+    source.messageIterator = async function* (args: MessageIteratorArgs) {
+      requestedTopicSets.push(Array.from(args.topics.keys()).sort());
+      for (const topic of args.topics.keys()) {
+        for (let i = 0; i < 3; i++) {
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic,
+              receiveTime: { sec: i, nsec: topic === "/cam1" ? 0 : 100 },
+              message: { topic, i },
+              sizeInBytes: 32,
+              schemaName: "foo",
+            },
+          };
+        }
+      }
+    };
+
+    // 1. Load /cam1 completely into cache.
+    const initial: unknown[] = [];
+    for await (const res of bufferedSource.messageIterator({
+      topics: mockTopicSelection("/cam1"),
+    })) {
+      if (res.type === "message-event") {
+        initial.push(res.msgEvent.message);
+      }
+    }
+    expect(initial).toHaveLength(3);
+    expect(requestedTopicSets).toEqual([["/cam1"]]);
+
+    // 2. Add /annotation topic: /cam1 must be served from preserved RAM and source ONLY called for /annotation!
+    const combined: Array<{ topic: string; i: number }> = [];
+    for await (const res of bufferedSource.messageIterator({
+      topics: mockTopicSelection("/cam1", "/annotation"),
+    })) {
+      if (res.type === "message-event") {
+        combined.push(res.msgEvent.message as { topic: string; i: number });
+      }
+    }
+    expect(requestedTopicSets).toEqual([["/cam1"], ["/annotation"]]);
+    expect(combined).toEqual([
+      { topic: "/cam1", i: 0 },
+      { topic: "/annotation", i: 0 },
+      { topic: "/cam1", i: 1 },
+      { topic: "/annotation", i: 1 },
+      { topic: "/cam1", i: 2 },
+      { topic: "/annotation", i: 2 },
+    ]);
+
+    // 3. Remove /annotation topic (back to /cam1): ZERO underlying source calls!
+    const subset: Array<{ topic: string; i: number }> = [];
+    for await (const res of bufferedSource.messageIterator({
+      topics: mockTopicSelection("/cam1"),
+    })) {
+      if (res.type === "message-event") {
+        subset.push(res.msgEvent.message as { topic: string; i: number });
+      }
+    }
+    expect(requestedTopicSets).toEqual([["/cam1"], ["/annotation"]]);
+    expect(subset).toEqual([
+      { topic: "/cam1", i: 0 },
+      { topic: "/cam1", i: 1 },
+      { topic: "/cam1", i: 2 },
+    ]);
+  });
+
+  it("keeps loadedRanges() reference-stable when ranges have not changed", async () => {
+    const source = new TestSource();
+    const bufferedSource = new CachingIterableSource(source);
+    await bufferedSource.initialize();
+
+    source.messageIterator = async function* () {
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "a",
+          receiveTime: { sec: 1, nsec: 0 },
+          message: { v: 1 },
+          sizeInBytes: 16,
+          schemaName: "foo",
+        },
+      };
+    };
+
+    for await (const _ of bufferedSource.messageIterator({ topics: mockTopicSelection("a") })) {
+      void _;
+    }
+    const firstRef = bufferedSource.loadedRanges();
+    expect(firstRef).toEqual([{ start: 0, end: 1 }]);
+
+    // Reading from cache must not allocate a new loadedRanges array reference.
+    for await (const _ of bufferedSource.messageIterator({ topics: mockTopicSelection("a") })) {
+      void _;
+    }
+    expect(bufferedSource.loadedRanges()).toBe(firstRef);
+  });
 });

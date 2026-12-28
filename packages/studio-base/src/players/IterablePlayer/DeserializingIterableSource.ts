@@ -17,7 +17,10 @@ import {
   Initalization,
   IIterableSource,
 } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
-import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryEstimation";
+import {
+  estimateObjectStructureSize,
+  sumArrayBufferViewBytes,
+} from "@foxglove/studio-base/players/messageMemoryEstimation";
 import { SubscribePayload } from "@foxglove/studio-base/players/types";
 
 const log = Logger.getLogger(__filename);
@@ -36,7 +39,7 @@ function computeSubscriptionHash(topic: string, subscribePayload: SubscribePaylo
 export class DeserializingIterableSource implements IDeserializedIterableSource {
   #source: IIterableSource<Uint8Array>;
   #deserializersByTopic: Record<string, (data: ArrayBufferView) => unknown> = {};
-  #messageSizeEstimateBySubHash: Record<string, number> = {};
+  #messageStructureSizeBySubHash: Record<string, number> = {};
   #connectionIdByTopic: Record<string, number> = {};
 
   public readonly sourceType = "deserialized";
@@ -193,6 +196,10 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
     return deserializedMsgs;
   }
 
+  public setPlaybackSpeed(speed: number): void {
+    (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
   public async terminate(): Promise<void> {
     await this.#source.terminate?.();
   }
@@ -213,12 +220,15 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       ? pickFields(deserializedMessage, subscription.fields)
       : deserializedMessage;
 
-    // Lookup the size estimate for this subscription hash or compute it if not found in the cache.
-    let msgSizeEstimate = this.#messageSizeEstimateBySubHash[subscription.subscriptionHash];
-    if (msgSizeEstimate == undefined) {
-      msgSizeEstimate = estimateObjectSize(msg);
-      this.#messageSizeEstimateBySubHash[subscription.subscriptionHash] = msgSizeEstimate;
+    // Cache only the fixed structural object overhead per subscription hash and add exact dynamic
+    // ArrayBufferView byte lengths per message so an initial 400 KB video I-frame never inflates
+    // every subsequent 10 KB P-frame's cache accounting.
+    let structureSize = this.#messageStructureSizeBySubHash[subscription.subscriptionHash];
+    if (structureSize == undefined) {
+      structureSize = estimateObjectStructureSize(msg);
+      this.#messageStructureSizeBySubHash[subscription.subscriptionHash] = structureSize;
     }
+    const msgSizeEstimate = structureSize + sumArrayBufferViewBytes(msg);
 
     // For sliced messages we use the estimated message size whereas for non-sliced messages
     // take whatever size is bigger.

@@ -6,21 +6,33 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 import * as Comlink from "@coscene-io/comlink";
 
+import { add as addTime, compare } from "@foxglove/rostime";
 import { Time } from "@foxglove/studio";
 
 import type { IMessageCursor, IteratorResult } from "./IIterableSource";
+import { prepareTransferableResults } from "./WorkerIterableSourceWorker";
+import { WORKER_CURSOR_MAX_BATCH_BYTES } from "./workerCursorBatchDuration";
+
+const TIME_ZERO = Object.freeze({ sec: 0, nsec: 0 });
 
 /**
  * Wraps a IMessageCursor<Uint8Array> and returns message-events with calls to Comlink.transfer.
- * This allows ArrayBuffers to be transferred rather than being structureClone'd which is significantly faster.
- * This class must only be used for worker communication because otherwise Comlink's interal transfer buffer
- * will never be emptied leading to an OOM.
+ * This allows ArrayBuffers to be transferred rather than being structuredClone'd which is significantly faster.
+ * Shared-slab subarray views (`byteOffset > 0` or aliased buffers) are safely packed into a single
+ * transferable slab so worker-cached chunks are never detached and `DataCloneError` cannot occur.
+ * This class must only be used for worker communication because otherwise Comlink's internal transfer
+ * buffer will never be emptied leading to an OOM.
  */
 class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
   #cursor: IMessageCursor<Uint8Array>;
+  readonly #maxBatchBytes: number;
 
-  public constructor(cursor: IMessageCursor<Uint8Array>) {
+  public constructor(
+    cursor: IMessageCursor<Uint8Array>,
+    maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES,
+  ) {
     this.#cursor = cursor;
+    this.#maxBatchBytes = maxBatchBytes;
   }
 
   public async next(): ReturnType<IMessageCursor<Uint8Array>["next"]> {
@@ -29,37 +41,90 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
       return next;
     }
 
-    if (next.type === "message-event" && next.msgEvent.message instanceof Uint8Array) {
-      return Comlink.transfer(next, [next.msgEvent.message.buffer]);
-    }
-
-    return next;
+    const prepared = prepareTransferableResults([next]);
+    const item = prepared.results[0]!;
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(item, prepared.transferables)
+      : item;
   }
 
   public async nextBatch(durationMs: number): Promise<IteratorResult<Uint8Array>[] | undefined> {
-    const batch = await this.#cursor.nextBatch(durationMs);
+    const batch =
+      this.#maxBatchBytes > 0
+        ? await this.#collectByteBoundedBatch(durationMs)
+        : await this.#cursor.nextBatch(durationMs);
     if (batch == undefined) {
       return batch;
     }
 
-    const transferables: Transferable[] = [];
-    for (const iterResult of batch) {
-      if (
-        iterResult.type === "message-event" &&
-        iterResult.msgEvent.message instanceof Uint8Array
-      ) {
-        transferables.push(iterResult.msgEvent.message.buffer);
-      }
-    }
-    return Comlink.transfer(batch, transferables);
+    const prepared = prepareTransferableResults(batch);
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(prepared.results, prepared.transferables)
+      : prepared.results;
   }
 
   public async readUntil(end: Time): ReturnType<IMessageCursor<Uint8Array>["readUntil"]> {
-    return await this.#cursor.readUntil(end);
+    const results = await this.#cursor.readUntil(end);
+    if (results == undefined) {
+      return results;
+    }
+
+    const prepared = prepareTransferableResults(results);
+    return prepared.transferables.length > 0
+      ? Comlink.transfer(prepared.results, prepared.transferables)
+      : prepared.results;
   }
 
   public async end(): ReturnType<IMessageCursor<Uint8Array>["end"]> {
     await this.#cursor.end();
+  }
+
+  async #collectByteBoundedBatch(
+    durationMs: number,
+  ): Promise<IteratorResult<Uint8Array>[] | undefined> {
+    const firstResult = await this.#cursor.next();
+    if (!firstResult) {
+      return undefined;
+    }
+    if (firstResult.type === "problem") {
+      return [firstResult];
+    }
+
+    const results: IteratorResult<Uint8Array>[] = [firstResult];
+    let batchBytes =
+      firstResult.type === "message-event" ? firstResult.msgEvent.message.byteLength : 0;
+    let cutoffTime: Time = TIME_ZERO;
+    switch (firstResult.type) {
+      case "stamp":
+        cutoffTime = addTime(firstResult.stamp, { sec: 0, nsec: durationMs * 1e6 });
+        break;
+      case "message-event":
+        cutoffTime = addTime(firstResult.msgEvent.receiveTime, { sec: 0, nsec: durationMs * 1e6 });
+        break;
+    }
+
+    while (batchBytes < this.#maxBatchBytes) {
+      const result = await this.#cursor.next();
+      if (!result) {
+        return results;
+      }
+
+      results.push(result);
+      if (result.type === "message-event") {
+        batchBytes += result.msgEvent.message.byteLength;
+      }
+
+      if (result.type === "problem") {
+        break;
+      }
+      if (result.type === "stamp" && compare(result.stamp, cutoffTime) > 0) {
+        break;
+      }
+      if (result.type === "message-event" && compare(result.msgEvent.receiveTime, cutoffTime) > 0) {
+        break;
+      }
+    }
+    return results;
   }
 }
 

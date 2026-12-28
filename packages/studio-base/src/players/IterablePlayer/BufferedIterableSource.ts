@@ -32,6 +32,7 @@ const log = Log.getLogger(__filename);
 
 const DEFAULT_READ_AHEAD_DURATION = getReadAheadDurationDefaultTime();
 const DEFAULT_MIN_READ_AHEAD_DURATION = getReadAheadDurationMinTime();
+const PAUSED_PREFETCH_MAX_SEC = 2;
 
 type Options = {
   // How far ahead to buffer
@@ -95,6 +96,8 @@ class BufferedIterableSource<MessageType = unknown>
   // Base and speed-adjusted lookahead durations
   readonly #baseReadAheadDuration: Time;
   #readAheadDuration: Time;
+  #playbackSpeed = 1.0;
+  #pausedPrefetchMode = false;
 
   // The minimum duration to buffer before playback resumes
   #minReadAheadDuration: Time;
@@ -350,14 +353,41 @@ class BufferedIterableSource<MessageType = unknown>
     return this.#readDone;
   }
 
-  /** Scale the producer read-ahead horizon for high-speed playback (e.g. 4x-16x), clamped [2s, 30s]. */
-  public setPlaybackSpeed(speed: number): void {
-    const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
+  #computeEffectiveReadAheadDuration(): Time {
     const baseSec = toSec(this.#baseReadAheadDuration);
     const minSec = toSec(this.#minReadAheadDuration);
+    if (this.#pausedPrefetchMode) {
+      return fromSec(Math.max(minSec, Math.min(PAUSED_PREFETCH_MAX_SEC, baseSec)));
+    }
     const scaledSec =
-      safeSpeed <= 1 ? baseSec : Math.max(minSec, Math.min(30, Math.max(2, baseSec * safeSpeed)));
-    this.#readAheadDuration = fromSec(scaledSec);
+      this.#playbackSpeed <= 1
+        ? baseSec
+        : Math.max(minSec, Math.min(30, Math.max(2, baseSec * this.#playbackSpeed)));
+    return fromSec(scaledSec);
+  }
+
+  /**
+   * Toggle compact paused prefetch mode. When paused (e.g. seeking, scrubbing, or stepping
+   * frame-by-frame), caps producer read-ahead to a tight <=2s local neighborhood instead of
+   * fetching 20s+ of video. Expands back to speed-scaled read-ahead immediately on playback resume.
+   */
+  // eslint-disable-next-line @coscene-io/no-boolean-parameters
+  public setPausedPrefetchMode(paused: boolean): void {
+    if (this.#pausedPrefetchMode === paused) {
+      return;
+    }
+    this.#pausedPrefetchMode = paused;
+    this.#readAheadDuration = this.#computeEffectiveReadAheadDuration();
+    if (!paused) {
+      this.#writeSignal.notifyAll();
+    }
+  }
+
+  /** Scale the producer read-ahead horizon for high-speed playback (e.g. 4x-16x), clamped [2s, 30s]. */
+  public setPlaybackSpeed(speed: number): void {
+    this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
+    this.#readAheadDuration = this.#computeEffectiveReadAheadDuration();
+    this.#source.setPlaybackSpeed(this.#playbackSpeed);
     this.#writeSignal.notifyAll();
   }
 

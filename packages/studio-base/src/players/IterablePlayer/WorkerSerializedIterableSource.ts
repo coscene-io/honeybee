@@ -22,7 +22,7 @@ import type {
 } from "./IIterableSource";
 import { PrefetchingMessageCursor } from "./PrefetchingMessageCursor";
 import type { WorkerSerializedIterableSourceWorker } from "./WorkerSerializedIterableSourceWorker";
-import { WORKER_CURSOR_BATCH_DURATION_MS } from "./workerCursorBatchDuration";
+import { computeWorkerCursorBatchDurationMs } from "./workerCursorBatchDuration";
 
 Comlink.transferHandlers.set("abortsignal", abortSignalTransferHandler);
 
@@ -36,10 +36,15 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
 
   #sourceWorkerRemote?: Comlink.Remote<WorkerSerializedIterableSourceWorker>;
   #disposeRemote?: () => void;
+  #playbackSpeed = 1.0;
   public readonly sourceType = "serialized";
 
   public constructor(args: ConstructorArgs) {
     this.#args = args;
+  }
+
+  public setPlaybackSpeed(speed: number): void {
+    this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
   }
 
   public async initialize(): Promise<Initalization> {
@@ -77,10 +82,12 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
     }
     const cursor = new PrefetchingMessageCursor(
       this.getMessageCursor({ ...rest, abort: cursorAbortController.signal }),
+      { prefetchDepth: () => (this.#playbackSpeed > 1 ? 2 : 1) },
     );
     try {
       for (;;) {
-        const results = await cursor.nextBatch(WORKER_CURSOR_BATCH_DURATION_MS);
+        const batchDurationMs = computeWorkerCursorBatchDurationMs(this.#playbackSpeed);
+        const results = await cursor.nextBatch(batchDurationMs);
         if (!results || results.length === 0) {
           break;
         }

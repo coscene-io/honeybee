@@ -8,6 +8,7 @@
 import { MessageEvent } from "@foxglove/studio";
 import {
   GetBackfillMessagesArgs,
+  IIterableSource,
   ISerializedIterableSource,
   Initalization,
   IteratorResult,
@@ -15,6 +16,7 @@ import {
 } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
 import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryEstimation";
 
+import { DeserializedSourceWrapper } from "./DeserializedSourceWrapper";
 import { DeserializingIterableSource } from "./DeserializingIterableSource";
 
 const textEncoder = new TextEncoder();
@@ -275,5 +277,150 @@ describe("DeserializingIterableSources", () => {
     expect(messages.length).toBe(4);
     expect(console.error).toHaveBeenCalledTimes(4);
     (console.error as jest.Mock).mockClear();
+  });
+
+  it("does not inflate P-frame sizeInBytes to the first I-frame size for binary video topics", async () => {
+    const schemaData = textEncoder.encode("string frame_id\nuint8[] data\n");
+    const encodeRos1Msg = (frameId: string, payloadBytes: number): Uint8Array => {
+      const frameBytes = textEncoder.encode(frameId);
+      const buf = new Uint8Array(4 + frameBytes.byteLength + 4 + payloadBytes);
+      const view = new DataView(buf.buffer);
+      view.setUint32(0, frameBytes.byteLength, true);
+      buf.set(frameBytes, 4);
+      view.setUint32(4 + frameBytes.byteLength, payloadBytes, true);
+      buf.fill(0xab, 4 + frameBytes.byteLength + 4);
+      return buf;
+    };
+
+    const iFrameBytes = encodeRos1Msg("cam0", 400_000);
+    const pFrameBytes = encodeRos1Msg("cam0", 10_000);
+
+    const videoSource: ISerializedIterableSource = {
+      sourceType: "serialized",
+      async initialize() {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 1, nsec: 0 },
+          topics: [
+            {
+              name: "/cam0/h264",
+              schemaName: "test_msgs/CompressedVideo",
+              messageEncoding: "ros1",
+              schemaEncoding: "ros1msg",
+              schemaData,
+            },
+          ],
+          topicStats: new Map(),
+          profile: "ros1",
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      },
+      async *messageIterator() {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0/h264",
+            receiveTime: { sec: 0, nsec: 0 },
+            message: iFrameBytes,
+            sizeInBytes: iFrameBytes.byteLength,
+            schemaName: "test_msgs/CompressedVideo",
+          },
+        };
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0/h264",
+            receiveTime: { sec: 0, nsec: 33_000_000 },
+            message: pFrameBytes,
+            sizeInBytes: pFrameBytes.byteLength,
+            schemaName: "test_msgs/CompressedVideo",
+          },
+        };
+      },
+      async getBackfillMessages() {
+        return [];
+      },
+    };
+
+    const deserSource = new DeserializingIterableSource(videoSource);
+    await deserSource.initialize();
+
+    const received: MessageEvent[] = [];
+    for await (const res of deserSource.messageIterator({
+      topics: new Map([["/cam0/h264", { topic: "/cam0/h264" }]]),
+    })) {
+      if (res.type === "message-event") {
+        received.push(res.msgEvent);
+      }
+    }
+
+    expect(received).toHaveLength(2);
+    expect(received[0]!.sizeInBytes).toBeGreaterThanOrEqual(400_000);
+    expect(received[0]!.sizeInBytes).toBeLessThan(402_000);
+    // P-frame must reflect its ~10 KB payload, NOT the 400 KB I-frame size!
+    expect(received[1]!.sizeInBytes).toBeGreaterThanOrEqual(10_000);
+    expect(received[1]!.sizeInBytes).toBeLessThan(12_000);
+  });
+
+  it("accounts dynamic binary payloads accurately in DeserializedSourceWrapper without I-frame inflation", async () => {
+    const inner: IIterableSource = {
+      async initialize() {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 1, nsec: 0 },
+          topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo" }],
+          topicStats: new Map(),
+          profile: undefined,
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      },
+      async *messageIterator() {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0",
+            receiveTime: { sec: 0, nsec: 0 },
+            message: { frame_id: "cam0", format: "h264", data: new Uint8Array(350_000) },
+            sizeInBytes: 350_000,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0",
+            receiveTime: { sec: 0, nsec: 33_000_000 },
+            message: { frame_id: "cam0", format: "h264", data: new Uint8Array(8_000) },
+            sizeInBytes: 8_000,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+      },
+      async getBackfillMessages() {
+        return [];
+      },
+    };
+
+    const wrapper = new DeserializedSourceWrapper(inner);
+    await wrapper.initialize();
+
+    const received: MessageEvent[] = [];
+    for await (const res of wrapper.messageIterator({
+      topics: new Map([["/cam0", { topic: "/cam0" }]]),
+    })) {
+      if (res.type === "message-event") {
+        received.push(res.msgEvent);
+      }
+    }
+
+    expect(received).toHaveLength(2);
+    expect(received[0]!.sizeInBytes).toBeGreaterThanOrEqual(350_000);
+    expect(received[0]!.sizeInBytes).toBeLessThan(352_000);
+    expect(received[1]!.sizeInBytes).toBeGreaterThanOrEqual(8_000);
+    expect(received[1]!.sizeInBytes).toBeLessThan(10_000);
   });
 });

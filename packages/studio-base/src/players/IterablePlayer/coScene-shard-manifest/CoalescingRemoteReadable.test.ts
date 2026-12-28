@@ -1410,4 +1410,88 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("pipelines next-window prefetch past 50% sequential consumption, promotes on advance, and aborts immediately on seek", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(64);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i;
+    }
+    const requestedRanges: string[] = [];
+    const fetchSignals: AbortSignal[] = [];
+    const stalledPrefetch = deferred<Uint8Array>();
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const signal = init?.signal as AbortSignal | undefined;
+      if (signal != undefined) {
+        fetchSignals.push(signal);
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const slice = fileData.subarray(start, end + 1);
+
+      // Keep the 3rd window ([32..47]) in-flight so we can assert immediate abort on seek.
+      if (start === 32 && end === 47) {
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+          body: {
+            getReader: () => ({
+              cancel: jest.fn().mockResolvedValue(undefined),
+              read: async () => {
+                const value = await stalledPrefetch.promise;
+                return { done: false, value };
+              },
+            }),
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://prefetch-test.example.com/stream.mcap",
+        16,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 64, enablePipelinedPrefetch: true, prefetchMinWindowBytes: 16 },
+      );
+
+      // Window 0 [0..16): initial read does not prefetch yet.
+      await expect(readable.read(0n, 4n)).resolves.toEqual(fileData.subarray(0, 4));
+      expect(requestedRanges).toEqual(["bytes=0-15"]);
+
+      // Sequential read past 50% of Window 0 triggers speculative prefetch of Window 1 [16..32).
+      await expect(readable.read(8n, 4n)).resolves.toEqual(fileData.subarray(8, 12));
+      expect(requestedRanges).toEqual(["bytes=0-15", "bytes=16-31"]);
+
+      // Advancing sequentially into Window 1 promotes the already-prefetched window with 0 extra fetches!
+      await expect(readable.read(16n, 4n)).resolves.toEqual(fileData.subarray(16, 20));
+      expect(requestedRanges).toEqual(["bytes=0-15", "bytes=16-31"]);
+
+      // Crossing 50% of Window 1 starts speculative prefetch of Window 2 [32..48) (which stalls).
+      await expect(readable.read(24n, 4n)).resolves.toEqual(fileData.subarray(24, 28));
+      expect(requestedRanges).toEqual(["bytes=0-15", "bytes=16-31", "bytes=32-47"]);
+      expect(fetchSignals[2]?.aborted).toBe(false);
+
+      // Jumping to a cold seek offset [48..64) immediately aborts the in-flight Window 2 prefetch!
+      await expect(readable.read(48n, 4n)).resolves.toEqual(fileData.subarray(48, 52));
+      expect(fetchSignals[2]?.aborted).toBe(true);
+    } finally {
+      stalledPrefetch.resolve(fileData.subarray(32, 48));
+      global.fetch = originalFetch;
+    }
+  });
 });

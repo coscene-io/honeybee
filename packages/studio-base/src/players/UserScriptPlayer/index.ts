@@ -169,6 +169,14 @@ export default class UserScriptPlayer implements Player {
   #lastMessageByInputTopic = new Map<string, MessageEvent>();
   #userScriptIdsNeedUpdate = new Set<string>();
 
+  // Zero-cost pass-through tracking when no user scripts are configured or active.
+  #hasUserScripts = false;
+  #hasActiveScripts = false;
+  #passthroughActiveData?: PlayerStateActiveData;
+  #passthroughEmitPromise?: Promise<void>;
+  #lastPassthroughDatatypesInput?: RosDatatypes;
+  #lastPassthroughDatatypesOutput?: RosDatatypes;
+
   #protectedState = new MutexLocked<ProtectedState>({
     userScripts: {},
     utilities: [],
@@ -553,8 +561,17 @@ export default class UserScriptPlayer implements Player {
     userScripts: UserScripts,
     utilities: readonly UserScriptUtility[] = [],
   ): Promise<void> {
+    if (Object.keys(userScripts).length > 0) {
+      // Disengage the pass-through fast path synchronously before acquiring the state lock so
+      // concurrent ticks route through the script pipeline cleanly.
+      this.#hasUserScripts = true;
+    }
     const lifecycleGeneration = this.#lifecycleGeneration;
     const newPlayerState = await this.#protectedState.runExclusive(async (state) => {
+      if (this.#passthroughActiveData != undefined) {
+        state.lastPlayerStateActiveData = this.#passthroughActiveData;
+        this.#passthroughActiveData = undefined;
+      }
       const utilitiesChanged =
         state.utilities !== utilities && !_.isEqual(state.utilities, utilities);
       if (utilitiesChanged) {
@@ -576,6 +593,7 @@ export default class UserScriptPlayer implements Player {
         }
       }
       state.userScripts = userScripts;
+      this.#hasUserScripts = Object.keys(userScripts).length > 0;
 
       // Prune the script registration cache so it doesn't grow forever.
       // We add one to the count so we don't have to recompile scripts if users undo/redo script changes.
@@ -987,6 +1005,7 @@ export default class UserScriptPlayer implements Player {
     // `scriptRegistrations` array is not re-defined, which will invalidate
     // downstream caches. (i.e. `this._getTopics`)
     if (state.scriptRegistrations.length === 0 && Object.entries(state.userScripts).length === 0) {
+      this.#hasActiveScripts = false;
       this.timings.clear();
       return;
     }
@@ -996,6 +1015,7 @@ export default class UserScriptPlayer implements Player {
       scriptRegistration.terminate();
     }
     state.scriptRegistrations = [];
+    this.#hasActiveScripts = false;
     this.#scriptRegistrationsByOutputTopic = new Map();
     this.#syncBridge?.setExcludedTopics?.(new Set());
 
@@ -1103,6 +1123,7 @@ export default class UserScriptPlayer implements Player {
 
     let changedTopicsRequireEmitState = false;
     state.scriptRegistrations = validScriptRegistrations;
+    this.#hasActiveScripts = validScriptRegistrations.length > 0;
     this.#scriptRegistrationsByOutputTopic = new Map(
       validScriptRegistrations.map((registration) => [registration.output.name, registration]),
     );
@@ -1188,6 +1209,61 @@ export default class UserScriptPlayer implements Player {
       return;
     }
 
+    // True zero-cost pass-through when no user scripts are configured or active:
+    // bypasses #protectedState mutex, #emitLock mutex, per-message `await Promise.all([])`,
+    // `.concat().sort()`, and unnecessary progress/messages cloning.
+    if (
+      !this.#hasUserScripts &&
+      !this.#hasActiveScripts &&
+      this.#userScriptIdsNeedUpdate.size === 0 &&
+      this.#alertStore.size === 0 &&
+      !this.#protectedState.isLocked() &&
+      !this.#emitLock.isLocked() &&
+      this.#passthroughEmitPromise == undefined
+    ) {
+      const { activeData } = playerState;
+      let outState: PlayerState;
+      if (!activeData) {
+        outState = playerState;
+      } else {
+        this.#passthroughActiveData = activeData;
+        const { messages, datatypes } = activeData;
+        for (const msg of messages) {
+          this.#lastMessageByInputTopic.set(msg.topic, msg);
+        }
+        let mergedDatatypes = this.#lastPassthroughDatatypesOutput;
+        if (this.#lastPassthroughDatatypesInput !== datatypes || mergedDatatypes == undefined) {
+          mergedDatatypes = this.#getDatatypes(datatypes, this.#memoizedScriptDatatypes);
+          this.#lastPassthroughDatatypesInput = datatypes;
+          this.#lastPassthroughDatatypesOutput = mergedDatatypes;
+        }
+        outState =
+          mergedDatatypes === datatypes
+            ? playerState
+            : {
+                ...playerState,
+                activeData: {
+                  ...activeData,
+                  datatypes: mergedDatatypes,
+                },
+              };
+      }
+      this.#playerState = outState;
+      const listener = this.#listener;
+      if (listener && this.#isCurrentLifecycle(lifecycleGeneration)) {
+        const emitPromise = listener(outState);
+        this.#passthroughEmitPromise = emitPromise;
+        try {
+          await emitPromise;
+        } finally {
+          if (this.#passthroughEmitPromise === emitPromise) {
+            this.#passthroughEmitPromise = undefined;
+          }
+        }
+      }
+      return;
+    }
+
     try {
       const globalVariables = this.#globalVariables;
       const { activeData } = playerState;
@@ -1218,6 +1294,10 @@ export default class UserScriptPlayer implements Player {
       const newPlayerState = await this.#protectedState.runExclusive(async (state) => {
         if (!this.#isCurrentLifecycle(lifecycleGeneration)) {
           return undefined;
+        }
+        if (this.#passthroughActiveData != undefined) {
+          state.lastPlayerStateActiveData = this.#passthroughActiveData;
+          this.#passthroughActiveData = undefined;
         }
         if (!state.lastPlayerStateActiveData) {
           state.lastPlayerStateActiveData = activeData;
@@ -1292,38 +1372,45 @@ export default class UserScriptPlayer implements Player {
           this.#lastMessageByInputTopic.set(message.topic, message);
         }
 
-        // These are new messages generated from input messages
-        const computed = await this.#getMessages(
-          messages,
-          globalVariables,
-          state.scriptRegistrations,
-        );
-        if (!this.#isCurrentLifecycle(lifecycleGeneration)) {
-          return undefined;
+        // Skip per-message async Promise.all([]) and array concat/sort when there are no
+        // registered scripts producing output messages.
+        let currentFrameMessages: readonly MessageEvent[];
+        if (state.scriptRegistrations.length === 0) {
+          currentFrameMessages = messages;
+        } else {
+          // These are new messages generated from input messages
+          const computed = await this.#getMessages(
+            messages,
+            globalVariables,
+            state.scriptRegistrations,
+          );
+          if (!this.#isCurrentLifecycle(lifecycleGeneration)) {
+            return undefined;
+          }
+
+          // These are messages generated from previously saved messages on input topics
+          const recomputed = await this.#getMessages(
+            messagesForRecompute,
+            globalVariables,
+            state.scriptRegistrations,
+          );
+          if (!this.#isCurrentLifecycle(lifecycleGeneration)) {
+            return undefined;
+          }
+
+          // The current frame messages are the input messages + recomputed + computed sorted by
+          // receive time
+          currentFrameMessages =
+            computed.length === 0 && recomputed.length === 0
+              ? messages
+              : messages
+                  .concat(recomputed)
+                  .concat(computed)
+                  .sort((a, b) => compare(a.receiveTime, b.receiveTime));
         }
 
-        // These are messages generated from previously saved messages on input topics
-        const recomputed = await this.#getMessages(
-          messagesForRecompute,
-          globalVariables,
-          state.scriptRegistrations,
-        );
-        if (!this.#isCurrentLifecycle(lifecycleGeneration)) {
-          return undefined;
-        }
-
-        // The current frame messages are the input messages + recomputed + computed sorted by
-        // receive time
-        const currentFrameMessages = messages
-          .concat(recomputed)
-          .concat(computed)
-          .sort((a, b) => compare(a.receiveTime, b.receiveTime));
-
-        const playerProgress = {
-          ...playerState.progress,
-        };
-
-        if (playerProgress.messageCache) {
+        let playerProgress = playerState.progress;
+        if (playerProgress.messageCache && state.scriptRegistrations.length > 0) {
           const newBlocks = await this.#getBlocks(
             playerProgress.messageCache.blocks,
             globalVariables,
@@ -1333,10 +1420,15 @@ export default class UserScriptPlayer implements Player {
             return undefined;
           }
 
-          playerProgress.messageCache = {
-            startTime: playerProgress.messageCache.startTime,
-            blocks: newBlocks,
-          };
+          if (newBlocks !== playerProgress.messageCache.blocks) {
+            playerProgress = {
+              ...playerProgress,
+              messageCache: {
+                startTime: playerProgress.messageCache.startTime,
+                blocks: newBlocks,
+              },
+            };
+          }
         }
 
         return {
@@ -1379,6 +1471,9 @@ export default class UserScriptPlayer implements Player {
     if (!this.#isCurrentLifecycle(lifecycleGeneration)) {
       return;
     }
+    if (this.#passthroughEmitPromise != undefined) {
+      await this.#passthroughEmitPromise.catch(() => {});
+    }
     // Wrap in mutex in case the emitState triggered by changed script registrations happens
     // to run at the same time as an emitstate triggered by the underlying player.
     await this.#emitLock.runExclusive(async () => {
@@ -1418,6 +1513,11 @@ export default class UserScriptPlayer implements Player {
 
   public setSubscriptions(subscriptions: SubscribePayload[]): void {
     this.#subscriptions = subscriptions;
+    if (!this.#hasUserScripts && !this.#hasActiveScripts && !this.#protectedState.isLocked()) {
+      this.#scriptSubscriptions = getPreloadTypes(subscriptions);
+      this.#player.setSubscriptions(subscriptions);
+      return;
+    }
     this.#protectedState
       .runExclusive(async (state) => {
         this.#setSubscriptionsUnlocked(subscriptions, state);
@@ -1598,6 +1698,10 @@ export default class UserScriptPlayer implements Player {
   async #closeImpl(): Promise<void> {
     const closeGeneration = this.#beginLifecycle("closed");
     this.#playerState = undefined;
+    this.#hasActiveScripts = false;
+    this.#passthroughActiveData = undefined;
+    this.#lastPassthroughDatatypesInput = undefined;
+    this.#lastPassthroughDatatypesOutput = undefined;
     const transformRpc = this.#transformRpc;
     const transformDispose = this.#transformDispose;
     const results = await Promise.allSettled([

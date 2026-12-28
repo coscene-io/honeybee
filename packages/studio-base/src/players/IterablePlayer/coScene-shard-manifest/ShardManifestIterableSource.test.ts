@@ -151,12 +151,14 @@ describe("ShardManifestIterableSource", () => {
     global.fetch = originalFetch;
   });
 
-  it("opens temporary message iterator shard readers in parallel", async () => {
+  it("reuses persistent eager readers and lazily opens uncached shard readers across seeks", async () => {
     const source = new ShardManifestIterableSource({
       manifestUrl: "https://example.com/manifest.json",
     });
 
     await source.initialize();
+    // input-a was opened eagerly during initialize(); input-b stays lazy.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
 
     const pendingOpens: Array<ReturnType<typeof mockDeferred<McapIndexedReader>>> = [];
     mockInitializeReader.mockReset();
@@ -176,15 +178,33 @@ describe("ShardManifestIterableSource", () => {
     const next = iterator.next();
     await Promise.resolve();
 
-    expect(pendingOpens).toHaveLength(2);
+    // Only input-b needs a lazy open; input-a is reused directly from #openChildren.
+    expect(pendingOpens).toHaveLength(1);
 
     pendingOpens[0]!.resolve(mockReader);
-    pendingOpens[1]!.resolve(mockReader);
-
     await expect(next).resolves.toEqual({ done: true, value: undefined });
+
+    // A subsequent seek / messageIterator over the same shards must reuse BOTH persistent readers
+    // with zero header/footer/summary re-fetches!
+    mockInitializeReader.mockClear();
+    const secondIterator = source.messageIterator({
+      topics: mockTopicSelection("/cam/h264"),
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 1, nsec: 0 },
+      consumptionType: "partial",
+    });
+    await expect(secondIterator.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(mockInitializeReader).not.toHaveBeenCalled();
+
+    // Subsequent backfill also reuses both persistent readers with 0 re-opens.
+    await source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264"),
+      time: { sec: 0, nsec: 500_000_000 },
+    });
+    expect(mockInitializeReader).not.toHaveBeenCalled();
   });
 
-  it("cancels temporary reader opens without caching them", async () => {
+  it("cancels an in-flight lazy shard open without caching it when aborted", async () => {
     const source = new ShardManifestIterableSource({
       manifestUrl: "https://example.com/manifest.json",
     });
@@ -210,18 +230,18 @@ describe("ShardManifestIterableSource", () => {
 
     const next = iterator.next();
     await Promise.resolve();
-    expect(pendingOpens).toHaveLength(2);
+    expect(pendingOpens).toHaveLength(1);
 
     abortController.abort();
     const abortError = new DOMException("signal is aborted without reason", "AbortError");
     pendingOpens[0]!.reject(abortError);
-    pendingOpens[1]!.reject(abortError);
 
     await expect(next).resolves.toEqual({ done: true, value: undefined });
 
     mockInitializeReader.mockReset();
     mockInitializeReader.mockResolvedValue(mockReader);
 
+    // input-b was never cached when its lazy open aborted, so backfill now opens it once.
     await source.getBackfillMessages({
       topics: mockTopicSelection("/cam/h264"),
       time: { sec: 0, nsec: 0 },
@@ -230,7 +250,7 @@ describe("ShardManifestIterableSource", () => {
     expect(mockInitializeReader).toHaveBeenCalledTimes(1);
   });
 
-  it("cancels abortable backfill shard opens without reusing cached eager readers", async () => {
+  it("cancels an abortable lazy backfill shard open via temporary abort signal while reusing eager readers", async () => {
     const source = new ShardManifestIterableSource({
       manifestUrl: "https://example.com/manifest.json",
     });
@@ -264,7 +284,8 @@ describe("ShardManifestIterableSource", () => {
     abortController.abort();
 
     await expect(backfill).resolves.toEqual([]);
-    expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+    // Only lazy input-b attempted to open; eager input-a was already cached.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
 
     mockInitializeReader.mockReset();
     mockInitializeReader.mockResolvedValue(mockReader);
@@ -275,6 +296,58 @@ describe("ShardManifestIterableSource", () => {
     });
 
     expect(mockInitializeReader).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs getBackfillMessages in parallel across matching shards", async () => {
+    const gateA = mockDeferred<void>();
+    const gateB = mockDeferred<void>();
+    let startedCount = 0;
+    const sources: McapIndexedIterableSource[] = [];
+    mockMcapIndexedIterableSource.mockImplementation(() => {
+      const idx = sources.length;
+      const src = {
+        sourceType: "serialized",
+        initialize: jest.fn(async () => initResult()),
+        messageIterator: jest.fn(async function* () {
+          yield* [];
+        }),
+        getBackfillMessages: jest.fn(async () => {
+          startedCount++;
+          await (idx === 0 ? gateA.promise : gateB.promise);
+          return [
+            {
+              topic: "/cam/h264",
+              receiveTime: { sec: 0, nsec: idx === 0 ? 100 : 200 },
+              message: new Uint8Array([idx]),
+              sizeInBytes: 1,
+              schemaName: "CompressedImage",
+            },
+          ];
+        }),
+      } as unknown as McapIndexedIterableSource;
+      sources.push(src);
+      return src;
+    });
+
+    const source = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+    });
+    await source.initialize();
+
+    const backfillPromise = source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264"),
+      time: { sec: 1, nsec: 0 },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Both shard backfill calls must be in flight simultaneously (not serialized).
+    expect(startedCount).toBe(2);
+
+    gateB.resolve();
+    gateA.resolve();
+    const results = await backfillPromise;
+    expect(results.map((m) => m.receiveTime.nsec)).toEqual([100, 200]);
   });
 
   it("preserves non-abort errors from backfill lazy shard opens", async () => {
@@ -345,7 +418,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
+    // input-a is reused from #openChildren and input-b is pruned -> 0 new opens.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(0);
   });
 
   it("skips message iterator shards that end before the requested time range", async () => {
@@ -365,7 +439,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
+    // input-a is reused from #openChildren and input-b is pruned -> 0 new opens.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(0);
   });
 
   it("includes a message iterator shard that starts at the requested range end", async () => {
@@ -385,7 +460,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+    // input-a is reused from #openChildren; input-b is lazily opened -> 1 new open.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -415,7 +491,8 @@ describe("ShardManifestIterableSource", () => {
       });
       await iterator.next();
 
-      expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+      // input-a is reused from #openChildren; input-b is lazily opened -> 1 new open.
+      expect(mockInitializeReader).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -475,7 +552,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+    // input-a is reused from #openChildren; input-b is lazily opened -> 1 new open.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
   });
 
   it("reports hasCompressedVideoTopic as true even when preferredProfile excludes the compressed video shard", async () => {

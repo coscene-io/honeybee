@@ -870,4 +870,58 @@ describe("BufferedIterableSource", () => {
     expect(bufferedSource.hasBufferedResult()).toBe(false);
     expect(bufferedSource.isProducerDone()).toBe(true);
   });
+
+  it("caps producer read-ahead to <=2s in paused prefetch mode and expands on resume", async () => {
+    const source = new TestSource();
+    const bufferedSource = new BufferedIterableSource(source, {
+      readAheadDuration: { sec: 10, nsec: 0 },
+      minReadAheadDuration: { sec: 0, nsec: 0 },
+    });
+    await bufferedSource.initialize();
+
+    let yieldedCount = 0;
+    let stopSignal = waiter(1);
+    const debounceStop = _.debounce(() => {
+      stopSignal.notify();
+    }, 100);
+
+    source.messageIterator = async function* messageIterator(
+      _args: MessageIteratorArgs,
+    ): AsyncIterableIterator<Readonly<IteratorResult>> {
+      for (let sec = 0; sec <= 10; sec++) {
+        yieldedCount++;
+        debounceStop();
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "cam",
+            receiveTime: { sec, nsec: 0 },
+            message: { sec },
+            sizeInBytes: 10,
+            schemaName: "foo",
+          },
+        };
+      }
+    };
+
+    bufferedSource.setPausedPrefetchMode(true);
+    const iter = bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 0, nsec: 0 },
+    });
+
+    await stopSignal.wait();
+    // With paused prefetch capped at 2s, producer stops right past t=2s (sec=0,1,2,3 -> 4 msgs),
+    // rather than eagerly reading the full 10s window.
+    expect(yieldedCount).toBeLessThanOrEqual(4);
+
+    // Resuming playback expands read-ahead back to 10s and wakes the producer immediately.
+    stopSignal = waiter(1);
+    bufferedSource.setPausedPrefetchMode(false);
+    await stopSignal.wait();
+    expect(yieldedCount).toBe(11);
+
+    await iter.return?.();
+    await bufferedSource.terminate();
+  });
 });

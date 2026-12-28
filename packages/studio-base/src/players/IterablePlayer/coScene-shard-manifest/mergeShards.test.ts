@@ -177,4 +177,40 @@ describe("mergeShards", () => {
 
     await expect(next).resolves.toEqual({ done: true, value: undefined });
   });
+
+  it("primes all shard iterators in parallel on initial pull", async () => {
+    const gateA = deferred<void>();
+    const gateB = deferred<void>();
+    const gateC = deferred<void>();
+    let primedCount = 0;
+
+    async function* gatedIter(gate: Promise<void>, sec: number) {
+      primedCount++;
+      await gate;
+      yield msg(t(sec));
+    }
+
+    const merged = mergeShards([
+      gatedIter(gateA.promise, 3),
+      gatedIter(gateB.promise, 1),
+      gatedIter(gateC.promise, 2),
+    ]);
+
+    const firstNext = merged.next();
+    await Promise.resolve();
+    // All 3 iterators must have started priming concurrently before any resolved.
+    expect(primedCount).toBe(3);
+
+    gateA.resolve();
+    gateB.resolve();
+    gateC.resolve();
+
+    const first = await firstNext;
+    expect(first.done).toBe(false);
+    expect(first.value?.type === "message-event" && first.value.msgEvent.receiveTime.sec).toBe(1);
+    const rest = await collect(merged);
+    expect(rest.map((r) => (r.type === "message-event" ? r.msgEvent.receiveTime.sec : -1))).toEqual(
+      [2, 3],
+    );
+  });
 });
