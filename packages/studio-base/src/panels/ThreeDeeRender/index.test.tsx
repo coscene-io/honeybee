@@ -15,10 +15,6 @@ import { SEGMENTATION_FEATURE_FLAG } from "@foxglove/studio-base/segmentation/fe
 import { createSegmentationHost } from "@foxglove/studio-base/segmentation/segmentationHost";
 import { SegmentationHostContext } from "@foxglove/studio-base/segmentation/segmentationHostContext";
 import { createCoreDataSourceStore } from "@foxglove/studio-base/segmentation/testing/coreDataSource";
-import {
-  SyncPresentationContext,
-  type SyncPresentationCoordinator,
-} from "@foxglove/studio-base/services/videoSync";
 
 import { ImagePanel, shouldUseThreeDeeRenderer } from "./index";
 
@@ -87,7 +83,6 @@ function renderOnSource(
   source?: Parameters<typeof createCoreDataSourceStore>[0],
   hostStatus: "available" | "loading" = "available",
   config: Record<string, unknown> = { imageMode: { imageTopic: "/camera" } },
-  syncCoordinator?: SyncPresentationCoordinator,
 ): { host: ReturnType<typeof createSegmentationHost> | undefined } {
   // The workspace extension supplies the host once the flag is on; here the test does.
   const host =
@@ -97,9 +92,7 @@ function renderOnSource(
     <AppConfigurationContext.Provider value={appConfig}>
       <CoreDataContext.Provider value={core}>
         <SegmentationHostContext.Provider value={host}>
-          <SyncPresentationContext.Provider value={syncCoordinator}>
-            <Image config={config} saveConfig={jest.fn()} />
-          </SyncPresentationContext.Provider>
+          <Image config={config} saveConfig={jest.fn()} />
         </SegmentationHostContext.Provider>
       </CoreDataContext.Provider>
     </AppConfigurationContext.Provider>,
@@ -202,96 +195,6 @@ describe("Image panel rollout gate", () => {
       host!.maskOverlay.set(undefined);
     });
     expect(screen.getByTestId("image-renderer")).toBeTruthy();
-  });
-
-  describe("switching to the 3D renderer around the start of playback", () => {
-    let startedAt: number | undefined;
-    const coordinator = {
-      getPlaybackStartedAtMs: () => startedAt,
-    } as unknown as SyncPresentationCoordinator;
-    const masksOn = (host: ReturnType<typeof createSegmentationHost>) => {
-      act(() => {
-        host.maskOverlay.set({
-          frame: () => undefined,
-          upcoming: (topic) =>
-            topic === "/camera"
-              ? [
-                  {
-                    id: 1,
-                    topic: "/camera",
-                    logTimeNs: "1000",
-                    width: 64,
-                    height: 64,
-                    instanceIds: ["inst-1"],
-                    counts: ["0"],
-                  },
-                ]
-              : [],
-        });
-      });
-    };
-    const renderWithFlag = async () => {
-      window.cosConfig = {
-        FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
-      } as typeof window.cosConfig;
-      const { host } = renderOnSource(undefined, "available", undefined, coordinator);
-      expect(await screen.findByTestId("segmentation-entry")).toBeTruthy();
-      expect(screen.getByTestId("image-renderer")).toBeTruthy();
-      return host!;
-    };
-
-    it("switches at once while paused", async () => {
-      startedAt = undefined;
-      const host = await renderWithFlag();
-      masksOn(host);
-      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-      expect(screen.queryByTestId("image-renderer")).toBeNull();
-    });
-
-    it("holds a switch due in the first second of playback until that second is over", async () => {
-      startedAt = performance.now() - 300;
-      const host = await renderWithFlag();
-      masksOn(host);
-      // Still the fast renderer while playback is starting.
-      expect(screen.getByTestId("image-renderer")).toBeTruthy();
-      expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 850));
-      });
-      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-      expect(screen.queryByTestId("image-renderer")).toBeNull();
-    });
-
-    it("switches at once later in playback", async () => {
-      startedAt = performance.now() - 5000;
-      const host = await renderWithFlag();
-      masksOn(host);
-      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-    });
-
-    it("keeps a switch made before playback started", async () => {
-      startedAt = undefined;
-      const host = await renderWithFlag();
-      masksOn(host);
-      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-      // Playback starts; the overlay changes as more masks load.
-      startedAt = performance.now();
-      masksOn(host);
-      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-      expect(screen.queryByTestId("image-renderer")).toBeNull();
-    });
-
-    it("returns to the fast renderer when the masks go away, as before", async () => {
-      startedAt = performance.now() - 5000;
-      const host = await renderWithFlag();
-      masksOn(host);
-      expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-      act(() => {
-        host.maskOverlay.set(undefined);
-      });
-      expect(screen.getByTestId("image-renderer")).toBeTruthy();
-      expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
-    });
   });
 
   it("evaluates shouldUseThreeDeeRenderer escalation rules accurately", () => {

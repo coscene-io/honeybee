@@ -1864,29 +1864,3 @@ describe("videoSync pipeline", () => {
     });
   });
 });
-
-describe("SyncPresentationCoordinator playback start time", () => {
-  it("records when playback starts via injected clock and forgets it on pause/detach/dispose", () => {
-    let clock = 1000;
-    const coordinator = new SyncPresentationCoordinator({ now: () => clock });
-    expect(coordinator.getPlaybackStartedAtMs()).toBeUndefined();
-    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
-    expect(coordinator.getPlaybackStartedAtMs()).toBe(1000);
-    // A speed change while playing is not a new start.
-    clock = 2500;
-    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 4 });
-    expect(coordinator.getPlaybackStartedAtMs()).toBe(1000);
-    coordinator.onPlaybackStateChange({ isPlaying: false, speed: 4, pausedAtTimeNs: 0n });
-    expect(coordinator.getPlaybackStartedAtMs()).toBeUndefined();
-    clock = 3000;
-    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
-    expect(coordinator.getPlaybackStartedAtMs()).toBe(3000);
-    coordinator.setAttachedToPlayer("detached");
-    expect(coordinator.getPlaybackStartedAtMs()).toBeUndefined();
-    clock = 4000;
-    coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
-    expect(coordinator.getPlaybackStartedAtMs()).toBe(4000);
-    coordinator.dispose();
-    expect(coordinator.getPlaybackStartedAtMs()).toBeUndefined();
-  });
-});

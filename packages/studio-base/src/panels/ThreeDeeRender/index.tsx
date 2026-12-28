@@ -334,10 +334,6 @@ function ImagePanelContent(
     getHasActiveMaskOverlay,
     () => false,
   );
-  // The first masks of a window can land just as the user presses Play. Switching renderers
-  // then (the fast renderer leaves, the 3D one joins and rebuilds the camera's video track)
-  // holds the start of playback; wait out the first second instead.
-  const drawMasksNow = useSwitchOutsidePlaybackStart({ masksWanted: hasActiveMaskOverlay });
 
   const [forceThreeDeeOverlay, setForceThreeDeeOverlay] = useState(false);
   const requestThreeDeeEscalation = useCallback(() => {
@@ -355,7 +351,7 @@ function ImagePanelContent(
   const escalateToThreeDee = shouldUseThreeDeeRenderer({
     config: props.config,
     customSceneExtensions,
-    hasActiveSegmentationMaskOverlay: drawMasksNow,
+    hasActiveSegmentationMaskOverlay: hasActiveMaskOverlay,
     forceThreeDeeOverlay,
     debugPicking: props.debugPicking,
   });
@@ -374,50 +370,6 @@ function ImagePanelContent(
       onRequestThreeDeeEscalation={requestThreeDeeEscalation}
     />
   );
-}
-
-/** No switch to the renderer that draws masks starts this soon after playback starts. */
-const PLAYBACK_START_SWITCH_HOLD_MS = 1000;
-
-/**
- * Whether the panel may switch to the 3D renderer for `masksWanted` now. Paused, before playback
- * starts, later in playback, or once switched, the answer is `masksWanted` itself. A switch due in
- * the first second after playback starts waits until that second is over: the coordinator's
- * `getPlaybackStartedAtMs()` is set as the player starts, before `isPlaying` reaches the panels.
- */
-function useSwitchOutsidePlaybackStart({ masksWanted }: { masksWanted: boolean }): boolean {
-  const syncCoordinator = useContext(SyncPresentationContext);
-  const [switched, setSwitched] = useState(false);
-  const [recheckCount, recheck] = useState(0);
-  const startedAt = syncCoordinator?.getPlaybackStartedAtMs();
-  const holdMs =
-    startedAt == undefined ? 0 : startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
-  const switchNow = masksWanted && (switched || holdMs <= 0);
-  useEffect(() => {
-    if (!masksWanted) {
-      setSwitched(false);
-      return;
-    }
-    if (switchNow) {
-      setSwitched(true);
-      return;
-    }
-    if (startedAt == undefined) {
-      return;
-    }
-    // Render again once the first second is over (or at once if it passed since this render).
-    const remainingMs = startedAt + PLAYBACK_START_SWITCH_HOLD_MS - performance.now();
-    const timer = setTimeout(
-      () => {
-        recheck((count) => count + 1);
-      },
-      Math.max(1, Math.ceil(remainingMs)),
-    );
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [masksWanted, recheckCount, startedAt, switchNow]);
-  return switchNow;
 }
 
 function ImagePanelAdapter(props: Props) {

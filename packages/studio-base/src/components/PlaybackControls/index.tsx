@@ -162,6 +162,7 @@ const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackCont
 const selectTimelineHeight = (store: WorkspaceContextStore) =>
   store.playbackControls.timelineHeight;
 const selectUrlState = (ctx: MessagePipelineContext) => ctx.playerState.urlState;
+const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
 const selectRealtimeHistory = (ctx: MessagePipelineContext) => ctx.playerState.realtimeHistory;
 const selectDataSource = (store: CoreDataStore) => store.dataSource;
 
@@ -306,12 +307,17 @@ export default function PlaybackControls(props: {
     }
   }, [repeat, repeatEnabled, enableRepeatPlayback]);
 
+  // A Play pressed while a keyframe search holds playback (a seek backfill, an Image panel
+  // rebuilding its video track) is not dropped: it starts playback once the search ends. Pressing
+  // again before then takes it back.
+  const pendingPlayRef = useRef(false);
   const seekGeneration = useRef(0);
   const seekIfAllowed = useCallback(
     (seekTo: Time) => {
       if (isKeyframeSearchActive) {
         return;
       }
+      pendingPlayRef.current = false;
       seekGeneration.current++;
       seek(seekTo);
     },
@@ -343,10 +349,6 @@ export default function PlaybackControls(props: {
     play();
   }, [getTimeInfo, seekIfAllowed, play]);
 
-  // A Play pressed while a keyframe search holds playback (a seek backfill, an Image panel
-  // rebuilding its video track) is not dropped: it starts playback once the search ends. Pressing
-  // again before then takes it back.
-  const pendingPlayRef = useRef(false);
   const togglePlayPause = useCallback(() => {
     if (isKeyframeSearchActive) {
       if (!isPlaying) {
@@ -372,6 +374,16 @@ export default function PlaybackControls(props: {
       startPlayback();
     }
   }, [isKeyframeSearchActive, isPlaying, startPlayback]);
+  // Another player (a different record) in the meantime makes the queued Play stale. A seek made
+  // here clears it too (see seekIfAllowed); the seek that started the search itself does not.
+  const playerId = useMessagePipeline(selectPlayerId);
+  const queuedOnPlayerRef = useRef(playerId);
+  useEffect(() => {
+    if (queuedOnPlayerRef.current !== playerId) {
+      queuedOnPlayerRef.current = playerId;
+      pendingPlayRef.current = false;
+    }
+  }, [playerId]);
 
   // Track SeekStep editing state for KeyListener management
   const [seekStepEditing, setSeekStepEditing] = useState(false);

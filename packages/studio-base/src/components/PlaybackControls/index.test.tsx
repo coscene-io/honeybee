@@ -118,9 +118,11 @@ function Wrapper({
   children,
   realtimeHistory,
   timelineHeight = 200,
+  playerId,
 }: React.PropsWithChildren<{
   realtimeHistory?: RealtimeHistoryState;
   timelineHeight?: number;
+  playerId?: string;
 }>): React.JSX.Element {
   return (
     <ThemeProvider isDark>
@@ -141,7 +143,10 @@ function Wrapper({
             >
               <WorkspaceSlotsProvider store={slots}>
                 <PlaybackInteractionStateProvider>
-                  <MockMessagePipelineProvider realtimeHistory={realtimeHistory}>
+                  <MockMessagePipelineProvider
+                    realtimeHistory={realtimeHistory}
+                    playerId={playerId}
+                  >
                     {children}
                     <SpeedObserver />
                     <TimelineHeightObserver />
@@ -334,6 +339,31 @@ describe("<PlaybackControls />", () => {
     fireEvent.click(container.querySelector("#play-pause-button")!);
     fireEvent.click(container.querySelector("#play-pause-button")!);
     rerender(renderControls({ active: false }));
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("drops a queued Play when the player changes before the search ends", () => {
+    const play = jest.fn();
+    const renderControls = ({ active, playerId }: { active: boolean; playerId: string }) => (
+      <Wrapper playerId={playerId}>
+        <KeyframeSearchLock active={active} />
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={jest.fn()}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>
+    );
+    const { container, rerender } = render(renderControls({ active: true, playerId: "a" }));
+    jest.mocked(console.warn).mockClear();
+
+    fireEvent.click(container.querySelector("#play-pause-button")!);
+    rerender(renderControls({ active: true, playerId: "b" }));
+    rerender(renderControls({ active: false, playerId: "b" }));
     expect(play).not.toHaveBeenCalled();
   });
 
