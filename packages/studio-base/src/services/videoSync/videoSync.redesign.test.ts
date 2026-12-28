@@ -3800,5 +3800,359 @@ describe("Track 2 100x Video Sync Redesign", () => {
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
+
+    it("avoids mid-stream decoder resets on 5x monotonic-PTS disposable-B playback (S1 5x), full-res sampled L2 playback (S4), and dense L2 loop replay", async () => {
+      (globalThis as unknown as { VideoFrame: unknown }).VideoFrame = TestReconstructableVideoFrame;
+
+      // 1. 5x playback on monotonic-PTS stream with disposable B-frames (mcapGop30 pattern):
+      // effectiveMaxSubmitNs MUST NOT extend past maxPlannedTargetNs when ptsReorderDetected===false,
+      // yielding 0 mid-stream decoder resets!
+      {
+        const pool = new MockDecodeWorkerPool();
+        const rafQueue: Array<() => void> = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          isDocumentHidden: () => false,
+        });
+        coordinator.setAttachedToPlayer("attached");
+        coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+        const session = pool.sessionsByTopic.get("/cam0")!;
+
+        const stream = Array.from({ length: 90 }, (_, i) =>
+          makePacket("/cam0", i * 33, i % 30 === 0 ? "key" : i % 2 === 1 ? "disp-b" : "ref-p"),
+        );
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+        const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+        const resetsAtStart = session.resetEpochs.length;
+        coordinator.pushLookaheadMessages({
+          epoch: ep,
+          videoMessages: stream,
+          sourceWatermarkNs: 3000n * MS,
+          sourceExhausted: true,
+        });
+
+        for (let targetMs = 0; targetMs <= 2500; targetMs += 83) {
+          const prep = await coordinator.preparePresentation({
+            epoch: ep,
+            fromTimeNs: BigInt(Math.max(0, targetMs - 83)) * MS,
+            proposedTargetTimeNs: BigInt(targetMs) * MS,
+            untilTimeNs: 3000n * MS,
+            targetSpeed: 5,
+            signal: new AbortController().signal,
+          });
+          expect(prep.action).toBe("commit");
+          if (prep.action === "commit") {
+            coordinator.onPlayerStateDispatched(prep.commitId);
+          }
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+        }
+        expect(session.resetEpochs.length).toBe(resetsAtStart);
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      }
+
+      // 2. Full-res S4 playback with isolated 2Hz sampled frames in L2:
+      // Warm HW DPB MUST NOT break on isolated sampled frames (at most 1 initial warmup after
+      // tryInstantSeek(), then 0 resets for the rest of the GOP!).
+      {
+        const pool = new MockDecodeWorkerPool();
+        const rafQueue: Array<() => void> = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          isDocumentHidden: () => false,
+        });
+        coordinator.setAttachedToPlayer("attached");
+        coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+        const session = pool.sessionsByTopic.get("/cam0")!;
+
+        const gop = Array.from({ length: 60 }, (_, i) =>
+          makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
+        );
+        // Cold seek to frame 10 (330ms), seeding VideoGopCache with [0..330ms].
+        const seedEp = coordinator.onDiscontinuity("seek", 330n * MS);
+        coordinator.onSeekBackfill(seedEp, 330n * MS, gop.slice(0, 11));
+        await flushMicrotasks(12);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+
+        // Populate L2 with full-res-sized (> 64 KiB) sparse 2Hz samples at frames 10, 25, 40, 55!
+        const cache = coordinator.getDecodedFrameCache();
+        for (const idx of [10, 25, 40, 55]) {
+          const recvNs = BigInt(idx * 33) * MS;
+          cache.putPlanes({
+            topic: "/cam0",
+            receiveTimeNs: recvNs,
+            publishTimeNs: recvNs,
+            isKeyframe: false,
+            priority: idx === 10 ? "anchor" : "normal",
+            event: gop[idx]!,
+            planes: {
+              format: "NV12",
+              codedWidth: 256,
+              codedHeight: 256,
+              displayWidth: 256,
+              displayHeight: 256,
+              timestamp: idx * 33_000,
+              layout: [
+                { offset: 0, stride: 256 },
+                { offset: 65_536, stride: 256 },
+              ],
+              buffer: new Uint8Array(98_304).fill(idx),
+            },
+          });
+        }
+
+        // Instant rewind to frame 10 (330ms) + play 3x through frames 11..59 (passing sparse samples 25, 40, 55!)
+        expect(coordinator.tryInstantSeek(fromSec(0.33))).toBe(true);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        const resetsBeforePlay = session.resetEpochs.length;
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 3 });
+        const playEp = coordinator.getEpoch();
+        coordinator.pushLookaheadMessages({
+          epoch: playEp,
+          videoMessages: gop.slice(11),
+          sourceWatermarkNs: 2000n * MS,
+          sourceExhausted: true,
+        });
+
+        for (let targetMs = 363; targetMs <= 1900; targetMs += 50) {
+          const prep = await coordinator.preparePresentation({
+            epoch: playEp,
+            fromTimeNs: BigInt(targetMs - 50) * MS,
+            proposedTargetTimeNs: BigInt(targetMs) * MS,
+            untilTimeNs: 2000n * MS,
+            targetSpeed: 3,
+            signal: new AbortController().signal,
+          });
+          expect(prep.action).toBe("commit");
+          if (prep.action === "commit") {
+            coordinator.onPlayerStateDispatched(prep.commitId);
+          }
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+        }
+        // At most 1 single initial DPB warmup reset right after tryInstantSeek(330ms); ZERO resets at 25/40/55!
+        expect(session.resetEpochs.length - resetsBeforePlay).toBeLessThanOrEqual(1);
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      }
+
+      // 3. Dense L2 loop replay (Tier-1 S4 small frames) with bounded ring (maxSlots=3):
+      // Even when ring fills to 3/3 slots, MUST NOT trigger phantom decoder resets or chunk submissions!
+      {
+        const pool = new MockDecodeWorkerPool();
+        const rafQueue: Array<() => void> = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          isDocumentHidden: () => false,
+        });
+        coordinator.setAttachedToPlayer("attached");
+        coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+        const session = pool.sessionsByTopic.get("/cam0")!;
+
+        const gop = Array.from({ length: 40 }, (_, i) =>
+          makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
+        );
+        const seedEp = coordinator.onDiscontinuity("seek", 330n * MS);
+        coordinator.onSeekBackfill(seedEp, 330n * MS, gop.slice(0, 11));
+        await flushMicrotasks(12);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        const cache = coordinator.getDecodedFrameCache();
+        for (let i = 10; i < gop.length; i++) {
+          const recvNs = BigInt(i * 33) * MS;
+          cache.putPlanes({
+            topic: "/cam0",
+            receiveTimeNs: recvNs,
+            publishTimeNs: recvNs,
+            isKeyframe: false,
+            event: gop[i]!,
+            planes: {
+              format: "NV12",
+              codedWidth: 16,
+              codedHeight: 16,
+              displayWidth: 16,
+              displayHeight: 16,
+              timestamp: i * 33_000,
+              layout: [
+                { offset: 0, stride: 16 },
+                { offset: 256, stride: 16 },
+              ],
+              buffer: new Uint8Array(384).fill(i),
+            },
+          });
+        }
+
+        expect(coordinator.tryInstantSeek(fromSec(0.33))).toBe(true);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        const resetsBeforeDense = session.resetEpochs.length;
+        const batchesBeforeDense = session.submittedBatches.length;
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 3 });
+        const playEp = coordinator.getEpoch();
+        coordinator.pushLookaheadMessages({
+          epoch: playEp,
+          videoMessages: gop.slice(11),
+          sourceWatermarkNs: 1320n * MS,
+          sourceExhausted: true,
+        });
+
+        for (let targetMs = 363; targetMs <= 1250; targetMs += 50) {
+          const prep = await coordinator.preparePresentation({
+            epoch: playEp,
+            fromTimeNs: BigInt(targetMs - 50) * MS,
+            proposedTargetTimeNs: BigInt(targetMs) * MS,
+            untilTimeNs: 1320n * MS,
+            targetSpeed: 3,
+            signal: new AbortController().signal,
+          });
+          expect(prep.action).toBe("commit");
+          if (prep.action === "commit") {
+            coordinator.onPlayerStateDispatched(prep.commitId);
+          }
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+        }
+        expect(session.resetEpochs.length).toBe(resetsBeforeDense);
+        expect(session.submittedBatches.length).toBe(batchesBeforeDense);
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      }
+    });
+
+    it("hits tryInstantSeek() on mid-slot warm re-seeks (target = frameTime + 16ms) and avoids Phase-1 scrub preview on cached targets", async () => {
+      (globalThis as unknown as { VideoFrame: unknown }).VideoFrame = TestReconstructableVideoFrame;
+
+      let nowMs = 1_000;
+      const pool = new MockDecodeWorkerPool(() => nowMs);
+      const rafQueue: Array<() => void> = [];
+      const paintedMs: number[] = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        now: () => nowMs,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        isDocumentHidden: () => false,
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0", {
+        mode: "imperative",
+        onImperativeCommit: (payload) => {
+          const s = payload.slots.get("/cam0");
+          if (s?.status === "ready" && s.frame != undefined) {
+            paintedMs.push(Number(s.receiveTimeNs / MS));
+          }
+        },
+      });
+      const session = pool.sessionsByTopic.get("/cam0")!;
+
+      // Cold seek to mid-slot 616ms (latest frame is 600ms inside GOP [0..600ms]):
+      // records verifiedSeekCoverage(600ms -> 616ms)!
+      const gop = Array.from({ length: 21 }, (_, i) =>
+        makePacket("/cam0", i * 30, i === 0 ? "key" : "ref-p"),
+      );
+      const ep1 = coordinator.onDiscontinuity("seek", 616n * MS);
+      coordinator.onSeekBackfill(ep1, 616n * MS, gop);
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(paintedMs.at(-1)).toBe(600);
+
+      // Populate L2 for frame 600ms (simulating worker cached-frame-planes delivery).
+      coordinator.getDecodedFrameCache().putPlanes({
+        topic: "/cam0",
+        receiveTimeNs: 600n * MS,
+        publishTimeNs: 600n * MS,
+        isKeyframe: false,
+        priority: "anchor",
+        event: gop[20]!,
+        planes: {
+          format: "NV12",
+          codedWidth: 32,
+          codedHeight: 32,
+          displayWidth: 32,
+          displayHeight: 32,
+          timestamp: 600_000,
+          layout: [
+            { offset: 0, stride: 32 },
+            { offset: 1024, stride: 32 },
+          ],
+          buffer: new Uint8Array(1536).fill(0x42),
+        },
+      });
+
+      // Seek away to another GOP (2000ms), then warm re-seek back to mid-slot 616ms:
+      // tryInstantSeek(616ms) MUST return true (0 decodes!) even though 616ms > VideoGopCache tail 600ms!
+      nowMs += 200;
+      const ep2 = coordinator.onDiscontinuity("seek", 2000n * MS);
+      coordinator.onSeekBackfill(ep2, 2000n * MS, [makePacket("/cam0", 2000, "key")]);
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      const batchesBeforeWarm = session.submittedBatches.length;
+      expect(coordinator.tryInstantSeek(fromNanoSec(616n * MS))).toBe(true);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(session.submittedBatches.length).toBe(batchesBeforeWarm);
+      expect(paintedMs.at(-1)).toBe(600);
+
+      // Rapid scrub (<80ms) via onDiscontinuity("seek") + onSeekBackfill onto a cached target whose
+      // GOP is not yet in VideoGopCache (3600ms): MUST hit recoverSeek's direct L2 check with 0 decodes
+      // instead of flashing a Phase-1 IDR preview!
+      const gop3 = Array.from({ length: 21 }, (_, i) =>
+        makePacket("/cam0", 3000 + i * 30, i === 0 ? "key" : "ref-p"),
+      );
+      coordinator.getDecodedFrameCache().putPlanes({
+        topic: "/cam0",
+        receiveTimeNs: 3600n * MS,
+        publishTimeNs: 3600n * MS,
+        isKeyframe: false,
+        priority: "anchor",
+        event: gop3[20]!,
+        planes: {
+          format: "NV12",
+          codedWidth: 32,
+          codedHeight: 32,
+          displayWidth: 32,
+          displayHeight: 32,
+          timestamp: 3_600_000,
+          layout: [
+            { offset: 0, stride: 32 },
+            { offset: 1024, stride: 32 },
+          ],
+          buffer: new Uint8Array(1536).fill(0x55),
+        },
+      });
+      nowMs += 20;
+      const epRapid = coordinator.onDiscontinuity("seek", 3616n * MS);
+      coordinator.onSeekBackfill(epRapid, 3616n * MS, gop3);
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(session.submittedBatches.length).toBe(batchesBeforeWarm);
+      expect(paintedMs.at(-1)).toBe(3600);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
   });
 });
