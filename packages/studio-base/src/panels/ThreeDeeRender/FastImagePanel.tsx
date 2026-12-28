@@ -962,24 +962,41 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     }
   }, []);
 
+  const stagedPinKey = `${panelId}\0staged`;
+
   const clearStagedNonVideo = useCallback(() => {
     const prev = stagedNonVideoRef.current;
+    stagedNonVideoRef.current = undefined;
+    getSharedDecodedImageBitmapCache().unpin(stagedPinKey);
     if (prev != undefined) {
-      stagedNonVideoRef.current = undefined;
       closeStagedNonVideo(prev);
     }
-  }, [closeStagedNonVideo]);
+  }, [closeStagedNonVideo, stagedPinKey]);
 
   const presentCommittedNonVideo = useCallback(
     (staged: StagedNonVideoFrame) => {
       const viewport = viewportRef.current;
+      const cache = getSharedDecodedImageBitmapCache();
       if (!viewport) {
+        cache.unpin(stagedPinKey);
         closeStagedNonVideo(staged);
         return;
       }
-      if (staged.cacheKeyToPin != undefined) {
-        getSharedDecodedImageBitmapCache().pin(panelId, staged.cacheKeyToPin);
+      if (
+        staged.input.kind === "bitmap" &&
+        (staged.input.bitmap.width <= 0 || staged.input.bitmap.height <= 0)
+      ) {
+        cache.unpin(stagedPinKey);
+        if (viewport instanceof FastImageViewport) {
+          viewport.flushStagedAnnotations();
+        }
+        return;
       }
+      // Pin under display key BEFORE unpinning staged key so there is zero unpinned eviction gap.
+      if (staged.cacheKeyToPin != undefined) {
+        cache.pin(panelId, staged.cacheKeyToPin);
+      }
+      cache.unpin(stagedPinKey);
       layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
       clearRemoveImageTimeout();
       lastRawImageEventRef.current = staged.rawEvent;
@@ -1002,7 +1019,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         diagnosticsOwnerRef.current,
       );
     },
-    [checkCameraFrameIdMatch, clearRemoveImageTimeout, closeStagedNonVideo, panelId],
+    [checkCameraFrameIdMatch, clearRemoveImageTimeout, closeStagedNonVideo, panelId, stagedPinKey],
   );
 
   const commitOrStageNonVideo = useCallback(
@@ -1015,6 +1032,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         const presented = getPresentedTime();
         if (presented != undefined && candidate.receiveTimeNs > toNanoSec(presented)) {
           clearStagedNonVideo();
+          if (candidate.cacheKeyToPin != undefined) {
+            getSharedDecodedImageBitmapCache().pin(stagedPinKey, candidate.cacheKeyToPin);
+          }
           stagedNonVideoRef.current = candidate;
           return;
         }
@@ -1022,7 +1042,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       clearStagedNonVideo();
       presentCommittedNonVideo(candidate);
     },
-    [clearStagedNonVideo, getPresentedTime, presentCommittedNonVideo],
+    [clearStagedNonVideo, getPresentedTime, presentCommittedNonVideo, stagedPinKey],
   );
 
   const flushStagedNonVideo = useCallback(
@@ -1287,12 +1307,25 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             timestamp: getTimestampFromImage(event.message),
             event,
           };
-          const logicalWidth = wasScaled
+          let logicalWidth = wasScaled
             ? (plan.logicalWidth ?? canonicalBitmap.width)
             : canonicalBitmap.width;
-          const logicalHeight = wasScaled
+          let logicalHeight = wasScaled
             ? (plan.logicalHeight ?? canonicalBitmap.height)
             : canonicalBitmap.height;
+          if (
+            wasScaled &&
+            plan.logicalWidth != undefined &&
+            plan.logicalHeight != undefined &&
+            plan.logicalWidth !== plan.logicalHeight &&
+            canonicalBitmap.width !== canonicalBitmap.height &&
+            plan.logicalWidth > plan.logicalHeight !==
+              canonicalBitmap.width > canonicalBitmap.height
+          ) {
+            // createImageBitmap applies EXIF orientations 5-8 (swapping W/H); match logical axes.
+            logicalWidth = plan.logicalHeight;
+            logicalHeight = plan.logicalWidth;
+          }
           commitOrStageNonVideo({
             input: {
               kind: "bitmap",
@@ -1309,6 +1342,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             compressedWasScaled: wasScaled,
             cacheKeyToPin: cacheKey,
           });
+          // If playback paused or the user zoomed while this scaled decode was in flight,
+          // immediately upgrade THIS frame (never an older frame!) to full native resolution.
+          if (
+            wasScaled &&
+            (!isPlayingRef.current || viewportRef.current?.hasModifiedView() === true) &&
+            pendingNonVideoRef.current == undefined
+          ) {
+            latestEnqueueNonVideoRef.current?.(event, undefined, "full");
+          }
         } catch (error: unknown) {
           log.warn("Failed to decode compressed image:", error);
           if (isStillCurrent()) {
@@ -2052,18 +2094,19 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     const viewport = factory({
       onViewModifiedChange: (modified) => {
         setHasModifiedView(modified);
-        if (
-          modified &&
-          lastCompressedImageScaledRef.current &&
-          lastCompressedImageEventRef.current != undefined &&
-          lastCompressedImageEventRef.current.topic === latestSettingsRef.current.imageTopic
-        ) {
-          // Immediately upgrade playback-downscaled CompressedImage to full native resolution on zoom.
-          latestEnqueueNonVideoRef.current?.(
-            lastCompressedImageEventRef.current,
-            undefined,
-            "full",
-          );
+        if (modified) {
+          const lastCompressed = lastCompressedImageEventRef.current;
+          if (pendingNonVideoRef.current != undefined) {
+            pendingNonVideoRef.current.resolution = "full";
+          } else if (
+            activeNonVideoGenRef.current == undefined &&
+            lastCompressedImageScaledRef.current &&
+            lastCompressed != undefined &&
+            lastCompressed.topic === latestSettingsRef.current.imageTopic
+          ) {
+            // Immediately upgrade playback-downscaled CompressedImage to full native resolution on zoom.
+            latestEnqueueNonVideoRef.current?.(lastCompressed, undefined, "full");
+          }
         }
         latestSegmentationRef.current?.notifyFrame();
       },
@@ -2121,7 +2164,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       clearDeferredSyncCandidate();
       invalidateNonVideoDecodes();
       disposeUnmanagedVideoFallback();
-      getSharedDecodedImageBitmapCache().unpin(panelId);
+      const bitmapCache = getSharedDecodedImageBitmapCache();
+      bitmapCache.unpin(panelId);
+      bitmapCache.unpin(stagedPinKey);
       viewport.dispose();
       if (viewportRef.current === viewport) {
         viewportRef.current = undefined;
@@ -2457,14 +2502,19 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         );
         if (wasPlaying && !nextIsPlaying) {
           // Immediately flush any staged mixed-codec non-video frame on pause and upgrade
-          // playback-downscaled CompressedImage frames to full native resolution.
+          // playback-downscaled CompressedImage frames to full native resolution without
+          // reverting an already-in-flight newer frame to an older displayed frame.
           flushStagedNonVideo();
-          if (
+          const lastCompressed = lastCompressedImageEventRef.current;
+          if (pendingNonVideoRef.current != undefined) {
+            pendingNonVideoRef.current.resolution = "full";
+          } else if (
+            activeNonVideoGenRef.current == undefined &&
             lastCompressedImageScaledRef.current &&
-            lastCompressedImageEventRef.current != undefined &&
-            lastCompressedImageEventRef.current.topic === latestSettingsRef.current.imageTopic
+            lastCompressed != undefined &&
+            lastCompressed.topic === latestSettingsRef.current.imageTopic
           ) {
-            enqueueNonVideoImage(lastCompressedImageEventRef.current, undefined, "full");
+            enqueueNonVideoImage(lastCompressed, undefined, "full");
           }
         }
       }
@@ -2608,11 +2658,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         handler.handleCameraInfo(lastCameraInfoEvent as MessageEvent<CameraInfo>);
       }
 
-      // 2. Annotations — stage atomically with pending managed video commits OR non-video image
-      // decodes in the same tick to eliminate 1-frame overlay lead/lag.
+      // 2. Annotations — stage atomically with pending managed video commits OR unsynchronized
+      // non-video image decodes in the same tick to eliminate 1-frame overlay lead/lag.
+      const stagedForNonVideo = !synchronize && nonVideoImageEvents.length > 0;
       if (annotationEvents.length > 0) {
         const hasPendingImagePaint =
-          nonVideoImageEvents.length > 0 ||
+          stagedForNonVideo ||
           (activeData.presentationCommitId != undefined &&
             activeData.presentationCommitId > 0 &&
             isTopicManagedNow(imgTopic, ctx));
@@ -2673,6 +2724,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
       // 4. Non-CompressedVideo images (RawImage, CompressedImage, RemoteVideoFrameReference)
       if (nonVideoImageEvents.length > 0) {
+        const seqBeforeNonVideo = nonVideoSeqRef.current;
         const toProcess = synchronize
           ? nonVideoImageEvents
           : [nonVideoImageEvents[nonVideoImageEvents.length - 1]!];
@@ -2688,6 +2740,13 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           } else if (REMOTE_VIDEO_FRAME_REFERENCE_DATATYPES.has(ev.schemaName)) {
             handler.handleRemoteVideoFrameReference(ev as MessageEvent<RemoteVideoFrameReference>);
           }
+        }
+        if (
+          stagedForNonVideo &&
+          nonVideoSeqRef.current === seqBeforeNonVideo &&
+          viewportRef.current instanceof FastImageViewport
+        ) {
+          viewportRef.current.flushStagedAnnotations();
         }
       }
     };

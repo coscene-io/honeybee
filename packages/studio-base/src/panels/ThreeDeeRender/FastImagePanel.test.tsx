@@ -88,6 +88,7 @@ import type {
 import type { CompressedVideo } from "./renderables/Images/ImageTypes";
 import {
   decodeCompressedImageToBitmap,
+  getSharedDecodedImageBitmapCache,
   resetSharedDecodedImageBitmapCache,
 } from "./renderables/Images/decodeImage";
 
@@ -2496,11 +2497,14 @@ describe("FastImagePanel", () => {
     const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
       typeof decodeCompressedImageToBitmap
     >;
+    const createdCloseSpies: jest.Mock[] = [];
     decodeMock.mockReset();
     decodeMock.mockImplementation(async (_img, resizeWidth) => {
       const width = resizeWidth ?? 1920;
       const height = Math.round((width * 1080) / 1920);
-      return { width, height, close: jest.fn() };
+      const close = jest.fn();
+      createdCloseSpies.push(close);
+      return { width, height, close };
     });
 
     const make1080pJpeg = (tag: number): Uint8Array =>
@@ -2577,14 +2581,19 @@ describe("FastImagePanel", () => {
       // early ahead of CompressedVideo peers -> 0 causal violations!).
       expect(viewport.presentFrame).not.toHaveBeenCalled();
 
+      // Staged cached bitmap MUST be pinned against shared cache eviction while awaiting vsync!
+      getSharedDecodedImageBitmapCache().evictUnpinned();
+      expect(getSharedDecodedImageBitmapCache().getStats().size).toBe(1);
+
       // The exact instant SyncPresentationCoordinator commits sec=9 to presentedTimeStore,
-      // /cam4/image blits synchronously with exact logical 1920x1080 dimensions!
+      // /cam4/image blits synchronously with exact logical 1920x1080 dimensions and non-closed bitmap!
       act(() => {
         harness.store
           .getState()
           .presentedTimeStore?.setState({ presentedTime: { sec: 9, nsec: 0 } });
       });
       expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+      expect(createdCloseSpies[0]).not.toHaveBeenCalled();
       expect(viewport.presentFrame).toHaveBeenLastCalledWith(
         expect.objectContaining({ kind: "bitmap", width: 1920, height: 1080 }),
         expect.objectContaining({ receiveTime: { sec: 9, nsec: 0 } }),
@@ -2612,6 +2621,143 @@ describe("FastImagePanel", () => {
       );
       expect(viewport.presentFrame).toHaveBeenCalledTimes(2);
       storeSyncActiveSpy.mockRestore();
+    } finally {
+      const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+        "./renderables/Images/decodeImage",
+      );
+      decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
+    }
+  });
+
+  it("upgrades in-flight scaled frame N on pause without reverting backward to older frame N-1", async () => {
+    const resolvers: Array<{
+      sec: number;
+      resizeWidth: number | undefined;
+      resolve: (bmp: ImageBitmap) => void;
+    }> = [];
+    const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
+      typeof decodeCompressedImageToBitmap
+    >;
+    decodeMock.mockReset();
+    decodeMock.mockImplementation(
+      async (img, resizeWidth) =>
+        await new Promise<ImageBitmap>((resolve) => {
+          const sec = "timestamp" in img ? img.timestamp.sec : img.header.stamp.sec;
+          resolvers.push({ sec, resizeWidth, resolve });
+        }),
+    );
+
+    const make1080pJpeg = (tag: number): Uint8Array =>
+      new Uint8Array([
+        0xff,
+        0xd8,
+        0xff,
+        0xc0,
+        0x00,
+        0x0b,
+        0x08,
+        (1080 >>> 8) & 0xff,
+        1080 & 0xff,
+        (1920 >>> 8) & 0xff,
+        1920 & 0xff,
+        0x03,
+        0x01,
+        0x11,
+        tag & 0xff,
+        0xff,
+        0xda,
+      ]);
+
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/cam4/image" } },
+        topics: [{ name: "/cam4/image", schemaName: "foxglove.CompressedImage" }],
+      });
+      const viewport = harness.getViewport();
+
+      const emitPlayingFrame = (sec: number) => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: sec,
+            isPlaying: true,
+            speed: 5,
+            topics: [{ name: "/cam4/image", schemaName: "foxglove.CompressedImage" }],
+            messages: [
+              {
+                topic: "/cam4/image",
+                schemaName: "foxglove.CompressedImage",
+                receiveTime: { sec, nsec: 0 },
+                sizeInBytes: 17,
+                message: {
+                  timestamp: { sec, nsec: 0 },
+                  frame_id: "cam4",
+                  data: make1080pJpeg(sec),
+                  format: "jpeg",
+                },
+              },
+            ],
+          }),
+        });
+      };
+
+      // Frame N-1 (sec=1) completes at playback-scaled 640px.
+      await act(async () => {
+        emitPlayingFrame(1);
+        resolvers[0]!.resolve({ width: 640, height: 360, close: jest.fn() });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(resolvers[0]!.resizeWidth).toBe(640);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", width: 1920, height: 1080 }),
+        expect.objectContaining({ receiveTime: { sec: 1, nsec: 0 } }),
+      );
+
+      // Frame N (sec=2) starts decoding at 640px and is STILL IN FLIGHT when user pauses!
+      await act(async () => {
+        emitPlayingFrame(2);
+        await Promise.resolve();
+      });
+      expect(resolvers).toHaveLength(2);
+      expect(resolvers[1]!.sec).toBe(2);
+      expect(resolvers[1]!.resizeWidth).toBe(640);
+
+      // Pause while Frame N (sec=2) is in flight: MUST NOT enqueue stale Frame N-1 (sec=1)!
+      await act(async () => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: 2,
+            isPlaying: false,
+            speed: 5,
+            topics: [{ name: "/cam4/image", schemaName: "foxglove.CompressedImage" }],
+            messages: [],
+          }),
+        });
+        await Promise.resolve();
+      });
+      expect(resolvers).toHaveLength(2);
+
+      // Frame N (sec=2) finishes scaled decode -> immediately triggers full-res upgrade of sec=2!
+      await act(async () => {
+        resolvers[1]!.resolve({ width: 640, height: 360, close: jest.fn() });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(resolvers).toHaveLength(3);
+      expect(resolvers[2]!.sec).toBe(2);
+      expect(resolvers[2]!.resizeWidth).toBeUndefined();
+
+      await act(async () => {
+        resolvers[2]!.resolve({ width: 1920, height: 1080, close: jest.fn() });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", width: 1920, height: 1080 }),
+        expect.objectContaining({ receiveTime: { sec: 2, nsec: 0 } }),
+      );
     } finally {
       const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
         "./renderables/Images/decodeImage",
