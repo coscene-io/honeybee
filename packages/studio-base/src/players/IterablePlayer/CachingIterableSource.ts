@@ -461,12 +461,26 @@ class CachingIterableSource<MessageType = unknown>
     return this.#totalSizeBytes + this.#preservedSizeBytes;
   }
 
-  #drainSourceOmittedTopicRanges(): boolean {
-    const omitted = (
+  #drainSourceOmittedTopicRanges(
+    iterator?: AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    },
+  ): boolean {
+    const iterOmitted =
+      typeof iterator?.consumeOmittedTopicRanges === "function"
+        ? iterator.consumeOmittedTopicRanges()
+        : undefined;
+    const sourceOmitted = (
       this.#source as {
         consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
       }
     ).consumeOmittedTopicRanges?.();
+    const omitted =
+      iterOmitted != undefined && iterOmitted.length > 0
+        ? sourceOmitted != undefined && sourceOmitted.length > 0
+          ? [...iterOmitted, ...sourceOmitted]
+          : iterOmitted
+        : sourceOmitted;
     if (omitted == undefined || omitted.length === 0) {
       return false;
     }
@@ -1919,7 +1933,9 @@ class CachingIterableSource<MessageType = unknown>
     consumptionType: MessageIteratorArgs["consumptionType"];
     fetchCompleteTopicState: MessageIteratorArgs["fetchCompleteTopicState"];
     abortSignal?: AbortSignal;
-  }): AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> {
+  }): AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+    consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+  } {
     if (this.#preservedTopicCache.size === 0) {
       return this.#source.messageIterator({
         topics: args.topics,
@@ -1928,12 +1944,31 @@ class CachingIterableSource<MessageType = unknown>
         consumptionType: args.consumptionType,
         fetchCompleteTopicState: args.fetchCompleteTopicState,
         abortSignal: args.abortSignal,
-      });
+      }) as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+        consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+      };
     }
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    return (async function* preservedMergedStream(): AsyncIterableIterator<
+    const pendingOmitted: Array<{ topic: string; startNs: bigint; endNs: bigint }> = [];
+    let activeSegmentIter:
+      | (AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        })
+      | undefined;
+    const drainActiveSegment = () => {
+      const drained = activeSegmentIter?.consumeOmittedTopicRanges?.();
+      if (drained != undefined && drained.length > 0) {
+        pendingOmitted.push(...drained);
+      }
+    };
+
+    const gen = (async function* preservedMergedStream(): AsyncIterableIterator<
       Readonly<IteratorResult<MessageType>>
     > {
       let cursorStart = args.start;
@@ -1962,14 +1997,27 @@ class CachingIterableSource<MessageType = unknown>
         }
 
         if (preservedTopics.size === 0) {
-          yield* self.#source.messageIterator({
+          const fallbackIter = self.#source.messageIterator({
             topics: args.topics,
             start: cursorStart,
             end: args.end,
             consumptionType: args.consumptionType,
             fetchCompleteTopicState: args.fetchCompleteTopicState,
             abortSignal: args.abortSignal,
-          });
+          }) as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+            consumeOmittedTopicRanges?: () => Array<{
+              topic: string;
+              startNs: bigint;
+              endNs: bigint;
+            }>;
+          };
+          activeSegmentIter = fallbackIter;
+          try {
+            yield* fallbackIter;
+          } finally {
+            drainActiveSegment();
+            activeSegmentIter = undefined;
+          }
           return;
         }
 
@@ -1994,10 +2042,18 @@ class CachingIterableSource<MessageType = unknown>
             consumptionType: args.consumptionType,
             fetchCompleteTopicState: args.fetchCompleteTopicState,
             abortSignal: args.abortSignal,
-          });
+          }) as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+            consumeOmittedTopicRanges?: () => Array<{
+              topic: string;
+              startNs: bigint;
+              endNs: bigint;
+            }>;
+          };
+          activeSegmentIter = sourceIter;
           let preservedIdx = 0;
           try {
             for await (const sourceResult of sourceIter) {
+              drainActiveSegment();
               if (isAborted(args.abortSignal)) {
                 return;
               }
@@ -2034,12 +2090,25 @@ class CachingIterableSource<MessageType = unknown>
             }
           } finally {
             await sourceIter.return?.();
+            drainActiveSegment();
+            activeSegmentIter = undefined;
           }
         }
 
         cursorStart = add(segmentEnd, { sec: 0, nsec: 1 });
       }
-    })();
+    })() as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+
+    gen.consumeOmittedTopicRanges = () => {
+      drainActiveSegment();
+      if (pendingOmitted.length === 0) {
+        return [];
+      }
+      return pendingOmitted.splice(0, pendingOmitted.length);
+    };
+    return gen;
   }
 
   async *#yieldSourceRange(args: {
@@ -2120,7 +2189,9 @@ class CachingIterableSource<MessageType = unknown>
     try {
       for await (const iterResult of sourceMessageIterator) {
         if (isAborted(args.abortSignal)) {
-          this.#drainSourceOmittedTopicRanges();
+          if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+            this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+          }
           discardPendingIterResults();
           discardPendingSpillMessages();
           return false;
@@ -2140,7 +2211,7 @@ class CachingIterableSource<MessageType = unknown>
         if (iterResult.type === "problem") {
           sourceHadProblemInRange = true;
         }
-        if (this.#drainSourceOmittedTopicRanges()) {
+        if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
           sourceHadOmittedRange = true;
           sourceHadProblemInRange = true;
           this.#recomputeLoadedRangeCache();
@@ -2288,7 +2359,9 @@ class CachingIterableSource<MessageType = unknown>
       }
     } catch (error) {
       if (isAborted(args.abortSignal) && isAbortError(error)) {
-        this.#drainSourceOmittedTopicRanges();
+        if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+          this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+        }
         discardPendingIterResults();
         discardPendingSpillMessages();
         return false;
@@ -2297,7 +2370,9 @@ class CachingIterableSource<MessageType = unknown>
     }
 
     if (isAborted(args.abortSignal)) {
-      this.#drainSourceOmittedTopicRanges();
+      if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+        this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+      }
       discardPendingIterResults();
       discardPendingSpillMessages();
       return false;
@@ -2309,7 +2384,7 @@ class CachingIterableSource<MessageType = unknown>
       return true;
     }
 
-    if (this.#drainSourceOmittedTopicRanges()) {
+    if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
       sourceHadOmittedRange = true;
       sourceHadProblemInRange = true;
     }

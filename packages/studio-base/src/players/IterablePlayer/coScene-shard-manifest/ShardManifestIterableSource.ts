@@ -125,6 +125,66 @@ export type OmittedTopicRange = {
   endNs: bigint;
 };
 
+export type OmittedRangeAwareIterator<MessageType = Uint8Array> = AsyncIterableIterator<
+  Readonly<IteratorResult<MessageType>>
+> & {
+  consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+};
+
+class OmittedRangeAccumulator {
+  #byTopic = new Map<string, Array<{ startNs: bigint; endNs: bigint }>>();
+
+  public record(topic: string, startNs: bigint, endNs: bigint): void {
+    if (endNs < startNs) {
+      return;
+    }
+    let list = this.#byTopic.get(topic);
+    if (!list) {
+      this.#byTopic.set(topic, [{ startNs, endNs }]);
+      return;
+    }
+    const last = list[list.length - 1]!;
+    if (startNs <= last.endNs + 1n && endNs >= last.startNs - 1n) {
+      if (startNs < last.startNs) {
+        last.startNs = startNs;
+      }
+      if (endNs > last.endNs) {
+        last.endNs = endNs;
+      }
+      return;
+    }
+    list.push({ startNs, endNs });
+    list.sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0));
+    const merged: Array<{ startNs: bigint; endNs: bigint }> = [];
+    for (const range of list) {
+      const prev = merged[merged.length - 1];
+      if (prev != undefined && range.startNs <= prev.endNs + 1n) {
+        if (range.endNs > prev.endNs) {
+          prev.endNs = range.endNs;
+        }
+      } else {
+        merged.push(range);
+      }
+    }
+    list = merged;
+    this.#byTopic.set(topic, list);
+  }
+
+  public consume(): OmittedTopicRange[] {
+    if (this.#byTopic.size === 0) {
+      return [];
+    }
+    const out: OmittedTopicRange[] = [];
+    for (const [topic, ranges] of this.#byTopic) {
+      for (const range of ranges) {
+        out.push({ topic, startNs: range.startNs, endNs: range.endNs });
+      }
+    }
+    this.#byTopic.clear();
+    return out;
+  }
+}
+
 // Pick a read-ahead window for a shard. Two regimes:
 //   1. Small shards (sizeBytes ≤ WHOLE_FILE_THRESHOLD): fetch the entire
 //      shard in one HTTP request. Avoids the chunking overhead for tiny
@@ -222,7 +282,6 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
   #openPromises = new Map<string, PendingShardOpen>();
   #openChildren = new Map<string, ShardChild>();
   #terminateAbortController = new AbortController();
-  #pendingOmittedByTopic = new Map<string, Array<{ startNs: bigint; endNs: bigint }>>();
 
   public constructor(args: {
     manifestUrl: string;
@@ -239,57 +298,6 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
 
   public setPlaybackSpeed(speed: number): void {
     this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
-  }
-
-  public consumeOmittedTopicRanges(): OmittedTopicRange[] {
-    if (this.#pendingOmittedByTopic.size === 0) {
-      return [];
-    }
-    const out: OmittedTopicRange[] = [];
-    for (const [topic, ranges] of this.#pendingOmittedByTopic) {
-      for (const range of ranges) {
-        out.push({ topic, startNs: range.startNs, endNs: range.endNs });
-      }
-    }
-    this.#pendingOmittedByTopic.clear();
-    return out;
-  }
-
-  #recordOmittedTopicRange(topic: string, startNs: bigint, endNs: bigint): void {
-    if (endNs < startNs) {
-      return;
-    }
-    let list = this.#pendingOmittedByTopic.get(topic);
-    if (!list) {
-      list = [{ startNs, endNs }];
-      this.#pendingOmittedByTopic.set(topic, list);
-      return;
-    }
-    // Fast path: extend the most recent interval in place (0 allocations during sustained stall).
-    const last = list[list.length - 1]!;
-    if (startNs <= last.endNs + 1n && endNs >= last.startNs - 1n) {
-      if (startNs < last.startNs) {
-        last.startNs = startNs;
-      }
-      if (endNs > last.endNs) {
-        last.endNs = endNs;
-      }
-      return;
-    }
-    list.push({ startNs, endNs });
-    list.sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0));
-    const merged: Array<{ startNs: bigint; endNs: bigint }> = [];
-    for (const range of list) {
-      const prev = merged[merged.length - 1];
-      if (prev != undefined && range.startNs <= prev.endNs + 1n) {
-        if (range.endNs > prev.endNs) {
-          prev.endNs = range.endNs;
-        }
-      } else {
-        merged.push(range);
-      }
-    }
-    this.#pendingOmittedByTopic.set(topic, merged);
   }
 
   public async initialize(): Promise<Initalization> {
@@ -640,11 +648,18 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
       (child.readable as Partial<CoalescingRemoteReadable>).clearCache?.();
     }
     this.#openChildren.clear();
-    this.#pendingOmittedByTopic.clear();
   }
 
-  public async *messageIterator(
+  public messageIterator(args: Immutable<MessageIteratorArgs>): OmittedRangeAwareIterator {
+    const iteratorOmitted = new OmittedRangeAccumulator();
+    const iter = this.#messageIteratorImpl(args, iteratorOmitted) as OmittedRangeAwareIterator;
+    iter.consumeOmittedTopicRanges = () => iteratorOmitted.consume();
+    return iter;
+  }
+
+  async *#messageIteratorImpl(
     args: Immutable<MessageIteratorArgs>,
+    iteratorOmitted: OmittedRangeAccumulator,
   ): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
     if (this.#activeShards.length === 0) {
       return;
@@ -903,10 +918,11 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
         return;
       }
 
+      const requestStartNs = args.start != undefined ? toNanoSec(args.start) : undefined;
       const requestEndNs = args.end != undefined ? toNanoSec(args.end) : undefined;
       const recordSlotOmitted = (slot: ShardSlot, startNs: bigint, endNs: bigint) => {
         for (const topic of slot.topicNames) {
-          this.#recordOmittedTopicRange(topic, startNs, endNs);
+          iteratorOmitted.record(topic, startNs, endNs);
         }
       };
 
@@ -915,6 +931,7 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
         args.abortSignal,
         {
           maxShardStallMs: this.#maxShardStallMs,
+          startTimeNs: requestStartNs,
           onAbortShard: (shardIndex) => {
             slots[shardIndex]?.abortController.abort();
           },

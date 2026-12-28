@@ -393,4 +393,96 @@ describe("WorkerSerializedIterableSourceWorker", () => {
     await expect(cursor.nextBatchWithOmittedRanges(200)).resolves.toBeUndefined();
     await cursor.end();
   });
+
+  it("delivers EOF trailing omittedTopicRanges and isolates aborted cursor omitted ranges from new iterators", async () => {
+    let iteratorCount = 0;
+    const source: ISerializedIterableSource = {
+      sourceType: "serialized",
+      initialize: async () => ({
+        start: { sec: 0, nsec: 0 },
+        end: { sec: 10, nsec: 0 },
+        topics: [],
+        topicStats: new Map(),
+        datatypes: new Map(),
+        profile: undefined,
+        problems: [],
+        publishersByTopic: new Map(),
+      }),
+      messageIterator() {
+        const id = ++iteratorCount;
+        const omitted: Array<{ topic: string; startNs: bigint; endNs: bigint }> = [];
+        const gen = (async function* () {
+          try {
+            yield {
+              type: "message-event" as const,
+              msgEvent: {
+                topic: "/cam0",
+                receiveTime: { sec: 1, nsec: 0 },
+                message: new Uint8Array([id]),
+                sizeInBytes: 1,
+                schemaName: "foxglove.CompressedVideo",
+              },
+            };
+            if (id === 1) {
+              // Emit a trailing omitted range right before EOF (e.g. isShardExhaustedPast).
+              omitted.push({ topic: "/cam4", startNs: 1_000_000_000n, endNs: 10_000_000_000n });
+            } else if (id === 2) {
+              // Second iterator will be ended early and emit omitted range in finally.
+              yield {
+                type: "message-event" as const,
+                msgEvent: {
+                  topic: "/cam0",
+                  receiveTime: { sec: 5, nsec: 0 },
+                  message: new Uint8Array([id]),
+                  sizeInBytes: 1,
+                  schemaName: "foxglove.CompressedVideo",
+                },
+              };
+            }
+          } finally {
+            if (id === 2) {
+              omitted.push({ topic: "/cam4", startNs: 1_000_000_000n, endNs: 4_000_000_000n });
+            }
+          }
+        })() as AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> & {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        };
+        gen.consumeOmittedTopicRanges = () => omitted.splice(0, omitted.length);
+        return gen;
+      },
+      getBackfillMessages: async () => [],
+    };
+
+    const worker = new WorkerSerializedIterableSourceWorker(source);
+
+    // Cursor 1: single message arrives in batch 1, EOF flush delivers trailing omitted range on batch 2!
+    const cursor1 = worker.getMessageCursor({ topics: new Map() });
+    const first = await cursor1.nextWithOmittedRanges();
+    expect(first?.result?.type).toBe("message-event");
+    expect(first?.omittedTopicRanges).toBeUndefined();
+    const eof = await cursor1.nextBatchWithOmittedRanges(100);
+    expect(eof).toEqual({
+      results: [],
+      omittedTopicRanges: [{ topic: "/cam4", startNs: 1_000_000_000n, endNs: 10_000_000_000n }],
+      done: true,
+    });
+    await cursor1.end();
+
+    // Cursor 2: read one message then end() early -> cleanup omitted range is discarded, NOT leaked!
+    const cursor2 = worker.getMessageCursor({ topics: new Map() });
+    await cursor2.nextWithOmittedRanges();
+    await cursor2.end();
+
+    // Cursor 3: fresh healthy iterator must see ZERO omitted ranges from cursor 2!
+    const cursor3 = worker.getMessageCursor({ topics: new Map() });
+    const c3Batch = await cursor3.nextBatchWithOmittedRanges(100);
+    expect(c3Batch?.results).toHaveLength(1);
+    expect(c3Batch?.omittedTopicRanges).toBeUndefined();
+    await expect(cursor3.nextBatchWithOmittedRanges(100)).resolves.toBeUndefined();
+    await cursor3.end();
+  });
 });

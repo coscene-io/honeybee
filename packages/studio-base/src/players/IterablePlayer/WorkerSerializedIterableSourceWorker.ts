@@ -64,16 +64,28 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
     args: Omit<Immutable<MessageIteratorArgs>, "abortSignal">,
     abort?: AbortSignal,
   ): ComlinkTransferIteratorCursor & Comlink.ProxyMarked {
-    const iter = this.#source.messageIterator({ ...args, abortSignal: abort });
+    const iter = this.#source.messageIterator({
+      ...args,
+      abortSignal: abort,
+    }) as AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> & {
+      consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+    };
+    const iterConsumeOmitted =
+      typeof iter.consumeOmittedTopicRanges === "function"
+        ? () => iter.consumeOmittedTopicRanges!()
+        : undefined;
     const sourceWithOmitted = this.#source as {
       consumeOmittedTopicRanges?: () => OmittedTopicRange[];
     };
+    const consumeOmitted =
+      iterConsumeOmitted ??
+      (typeof sourceWithOmitted.consumeOmittedTopicRanges === "function"
+        ? () => sourceWithOmitted.consumeOmittedTopicRanges!()
+        : undefined);
     const cursor = new ComlinkTransferIteratorCursor(
       new IteratorCursor<Uint8Array>(iter, abort),
       undefined,
-      sourceWithOmitted.consumeOmittedTopicRanges != undefined
-        ? () => sourceWithOmitted.consumeOmittedTopicRanges!()
-        : undefined,
+      consumeOmitted,
     );
     return Comlink.proxy(cursor);
   }

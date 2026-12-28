@@ -24,6 +24,13 @@ export type OmittedTopicRange = {
 export type ComlinkBatchWithOmittedRanges<MessageType = Uint8Array> = {
   results: IteratorResult<MessageType>[];
   omittedTopicRanges?: OmittedTopicRange[];
+  done?: boolean;
+};
+
+export type ComlinkNextWithOmittedRanges<MessageType = Uint8Array> = {
+  result: IteratorResult<MessageType> | undefined;
+  omittedTopicRanges?: OmittedTopicRange[];
+  done?: boolean;
 };
 
 /**
@@ -81,6 +88,29 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
     });
   }
 
+  public async nextWithOmittedRanges(): Promise<ComlinkNextWithOmittedRanges | undefined> {
+    return await this.#enqueueRead(async () => {
+      const next = await this.#cursor.next();
+      const omitted = this.#consumeOmittedTopicRanges?.();
+      if (next == undefined) {
+        if (omitted != undefined && omitted.length > 0) {
+          return { result: undefined, omittedTopicRanges: omitted, done: true };
+        }
+        return undefined;
+      }
+
+      const prepared = prepareTransferableResults([next]);
+      const item = prepared.results[0]!;
+      const envelope: ComlinkNextWithOmittedRanges =
+        omitted != undefined && omitted.length > 0
+          ? { result: item, omittedTopicRanges: omitted }
+          : { result: item };
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(envelope, prepared.transferables)
+        : envelope;
+    });
+  }
+
   public async nextBatch(durationMs: number): Promise<IteratorResult<Uint8Array>[] | undefined> {
     return await this.#enqueueRead(async () => {
       const batch =
@@ -106,12 +136,15 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
         this.#maxBatchBytes > 0
           ? await this.#collectByteBoundedBatch(durationMs)
           : await this.#cursor.nextBatch(durationMs);
+      const omitted = this.#consumeOmittedTopicRanges?.();
       if (batch == undefined) {
+        if (omitted != undefined && omitted.length > 0) {
+          return { results: [], omittedTopicRanges: omitted, done: true };
+        }
         return undefined;
       }
 
       const prepared = prepareTransferableResults(batch);
-      const omitted = this.#consumeOmittedTopicRanges?.();
       const envelope: ComlinkBatchWithOmittedRanges =
         omitted != undefined && omitted.length > 0
           ? { results: prepared.results, omittedTopicRanges: omitted }
@@ -139,6 +172,8 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
   public async end(): ReturnType<IMessageCursor<Uint8Array>["end"]> {
     this.#ended = true;
     await this.#cursor.end();
+    // Drain and discard any trailing omitted ranges emitted during abort/cleanup so nothing leaks.
+    this.#consumeOmittedTopicRanges?.();
   }
 
   #isEnded(): boolean {

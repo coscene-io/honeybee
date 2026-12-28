@@ -1660,4 +1660,67 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("recovers from isSlowLink() and restores full read-ahead once chunk downloads become fast again", async () => {
+    const fileData = new Uint8Array(1024 * 1024); // 1 MiB
+    const requestedRanges: string[] = [];
+    const originalFetch = global.fetch;
+
+    let fakeNowMs = 1000;
+    let simulatedBytesPerSec = 150 * 1024; // starts throttled at 150 KiB/s (< 512 KiB/s)
+    const nowSpy = jest.spyOn(performance, "now").mockImplementation(() => fakeNowMs);
+
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () => {
+          fakeNowMs += (slice.byteLength / simulatedBytesPerSec) * 1000;
+          return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+        },
+      } as unknown as Response;
+    });
+
+    const readable = new CoalescingRemoteReadable(
+      "https://slow-recovery-test.invalid/cam4.mcap",
+      256 * 1024, // 256 KiB normal read-ahead
+      fileData.byteLength,
+      undefined,
+      {
+        maxCachedBytes: 256 * 1024,
+        enablePipelinedPrefetch: false,
+        slowThroughputBytesPerSec: 512 * 1024,
+      },
+    );
+
+    try {
+      // 1. Slow transfer (150 KiB/s) enables slow-link clamping.
+      await readable.read(0n, 64n * 1024n);
+      expect(readable.isSlowLink()).toBe(true);
+
+      // 2. Link recovers to 20 MiB/s: next clamped single-chunk 64 KiB read completes in ~3.1ms
+      // (< 100ms!) and MUST still update throughput EWMA so isSlowLink() clears back to false.
+      simulatedBytesPerSec = 20 * 1024 * 1024;
+      await readable.read(256n * 1024n, 64n * 1024n);
+      expect(requestedRanges[1]).toBe(`bytes=${256 * 1024}-${320 * 1024 - 1}`);
+      expect(readable.isSlowLink()).toBe(false);
+
+      // 3. Subsequent miss restores full 256 KiB read-ahead!
+      await readable.read(512n * 1024n, 64n * 1024n);
+      expect(requestedRanges[2]).toBe(`bytes=${512 * 1024}-${768 * 1024 - 1}`);
+    } finally {
+      readable.clearCache();
+      nowSpy.mockRestore();
+      global.fetch = originalFetch;
+    }
+  });
 });

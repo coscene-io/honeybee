@@ -1448,11 +1448,8 @@ async function runFetch({
         );
       }
       const bodyElapsedMs = performance.now() - headersReceivedMs;
-      if (
-        buf.byteLength >= THROUGHPUT_MIN_SAMPLE_BYTES &&
-        bodyElapsedMs >= THROUGHPUT_MIN_SAMPLE_MS
-      ) {
-        onThroughputSample((buf.byteLength * 1000) / bodyElapsedMs);
+      if (buf.byteLength >= THROUGHPUT_MIN_SAMPLE_BYTES) {
+        onThroughputSample((buf.byteLength * 1000) / Math.max(bodyElapsedMs, 1));
       }
       state.buffer.set(buf, 0);
       state.bytesDownloaded = sizeNum;
@@ -1483,16 +1480,17 @@ async function runFetch({
       }
       state.buffer.set(value, state.bytesDownloaded);
       state.bytesDownloaded += value.byteLength;
+      const isTransferComplete = state.bytesDownloaded === sizeNum;
       if (
-        state.bytesDownloaded - lastThroughputSampleBytes >= THROUGHPUT_MIN_SAMPLE_BYTES ||
-        state.bytesDownloaded === sizeNum
+        isTransferComplete ||
+        state.bytesDownloaded - lastThroughputSampleBytes >= THROUGHPUT_MIN_SAMPLE_BYTES
       ) {
         const bodyElapsedMs = performance.now() - headersReceivedMs;
         if (
           state.bytesDownloaded >= THROUGHPUT_MIN_SAMPLE_BYTES &&
-          bodyElapsedMs >= THROUGHPUT_MIN_SAMPLE_MS
+          (isTransferComplete || bodyElapsedMs >= THROUGHPUT_MIN_SAMPLE_MS)
         ) {
-          onThroughputSample((state.bytesDownloaded * 1000) / bodyElapsedMs);
+          onThroughputSample((state.bytesDownloaded * 1000) / Math.max(bodyElapsedMs, 1));
           lastThroughputSampleBytes = state.bytesDownloaded;
         }
       }

@@ -359,4 +359,108 @@ describe("mergeShards", () => {
       { topic: "/cam0", sec: 7 },
     ]);
   });
+
+  it("covers pre-winTimeNs stall gaps from startTimeNs and from lastYieldedNs + 1ns", async () => {
+    // Case A: request starts at 0s, healthy shard starts at 0.5s, slow shard stalls before yielding.
+    const slowGateA = deferred<void>();
+    async function* slowA(): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
+      await slowGateA.promise;
+      yield msg(t(0, 100_000_000), "/slow");
+    }
+    const omittedA: Array<{ shardIndex: number; startNs: bigint; endNs: bigint }> = [];
+    const mergedA = mergeShards(
+      [fromArray([msg(t(0, 500_000_000), "/fast"), msg(t(5, 0), "/fast")]), slowA()],
+      undefined,
+      {
+        maxShardStallMs: 20,
+        startTimeNs: 0n,
+        onShardOmittedRange: (r) => omittedA.push(r),
+        isShardExhaustedPast: (idx, frontier) => idx === 1 && frontier.sec >= 5,
+      },
+    );
+    await collect(mergedA);
+    expect(omittedA.some((r) => r.shardIndex === 1 && r.startNs === 0n)).toBe(true);
+    slowGateA.resolve();
+
+    // Case B: slow shard yields 1.0s then stalls while healthy shard's next message is 1.5s.
+    const slowGateB = deferred<void>();
+    async function* slowB(): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
+      yield msg(t(1, 0), "/slow");
+      await slowGateB.promise;
+      yield msg(t(1, 200_000_000), "/slow");
+    }
+    const omittedB: Array<{ shardIndex: number; startNs: bigint; endNs: bigint }> = [];
+    const mergedB = mergeShards(
+      [fromArray([msg(t(1, 0), "/fast"), msg(t(1, 500_000_000), "/fast")]), slowB()],
+      undefined,
+      {
+        maxShardStallMs: 20,
+        startTimeNs: 0n,
+        onShardOmittedRange: (r) => omittedB.push(r),
+        isShardExhaustedPast: (idx, frontier) =>
+          idx === 1 && frontier.sec === 1 && frontier.nsec >= 500_000_000,
+      },
+    );
+    await collect(mergedB);
+    // Must cover [1.000000001s .. 1.5s] so backfill at 1.4s hits source instead of stale 1.0s!
+    expect(
+      omittedB.some(
+        (r) => r.shardIndex === 1 && r.startNs === 1_000_000_001n && r.endNs >= 1_500_000_000n,
+      ),
+    ).toBe(true);
+    slowGateB.resolve();
+  });
+
+  it("catches up in-chunk RAM skips in one turn without lock-stepping behind healthy yields", async () => {
+    const healthyGate = deferred<void>();
+    async function* healthyShard(): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
+      for (let sec = 0; sec <= 5; sec++) {
+        yield msg(t(sec), "/cam0");
+      }
+      await healthyGate.promise;
+      yield msg(t(6), "/cam0");
+      yield msg(t(7), "/cam0");
+    }
+
+    const slowGate = deferred<void>();
+    async function* slowInRamChunk(): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
+      yield msg(t(0), "/cam4");
+      await slowGate.promise;
+      // Entire chunk [1..6] is now in RAM and resolves synchronously on next().
+      for (let sec = 1; sec <= 6; sec++) {
+        yield msg(t(sec), "/cam4");
+      }
+    }
+
+    const merged = mergeShards([healthyShard(), slowInRamChunk()], undefined, {
+      maxShardStallMs: 20,
+      // Returning undefined requests in-place RAM skip on the existing iterator.
+      onShardBehind: () => undefined,
+    });
+
+    // Drain t=0 (/cam0, /cam4) and t=1..5 (/cam0) while /cam4 is stalled.
+    for (let i = 0; i < 7; i++) {
+      await merged.next();
+    }
+
+    // Unblock both shards simultaneously: /cam4 must skip 1..4 in RAM in a single turn and yield
+    // t=5 BEFORE /cam0 advances to t=6 and t=7!
+    slowGate.resolve();
+    healthyGate.resolve();
+
+    const rest = await collect(merged);
+    const restEvents = rest
+      .filter(
+        (r): r is IteratorResult<Uint8Array> & { type: "message-event" } =>
+          r.type === "message-event",
+      )
+      .map((e) => ({ topic: e.msgEvent.topic, sec: e.msgEvent.receiveTime.sec }));
+
+    expect(restEvents).toEqual([
+      { topic: "/cam4", sec: 5 },
+      { topic: "/cam0", sec: 6 },
+      { topic: "/cam4", sec: 6 },
+      { topic: "/cam0", sec: 7 },
+    ]);
+  });
 });

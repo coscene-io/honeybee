@@ -26,6 +26,7 @@ import { IteratorResult } from "@foxglove/studio-base/players/IterablePlayer/IIt
 
 const EXHAUSTED = Symbol("exhausted");
 const MICROTASK_SPIN_LIMIT = 4;
+const MAX_IN_PLACE_SKIP_BURST = 512;
 
 type IteratorEntry<T> = {
   index: number;
@@ -35,6 +36,7 @@ type IteratorEntry<T> = {
   pending?: Promise<void>;
   pendingSinceMs?: number;
   error?: Error | DOMException;
+  lastYieldedNs?: bigint;
   stalled: boolean;
   stalledFromNs?: bigint;
   stalledToNs?: bigint;
@@ -52,6 +54,11 @@ export type MergeShardsOptions<T> = {
    * performs a strict blocking k-way merge.
    */
   maxShardStallMs?: number;
+  /**
+   * Optional inclusive stream start timestamp (ns) used as the lower bound when a shard stalls
+   * before yielding its first message, ensuring pre-healthy-message gaps are marked omitted.
+   */
+  startTimeNs?: bigint;
   /**
    * Called when a shard resolves with a timestamp strictly behind the already-yielded frontier.
    * - Return `{ action: "replace", iterator }` to fast-forward the lagging shard directly to a
@@ -348,8 +355,17 @@ export async function* mergeShards<T>(
     entry.stalledToNs = undefined;
   };
 
+  const computeStallStartNs = (entry: IteratorEntry<T>, fallbackNs: bigint): bigint => {
+    const candidate =
+      entry.lastYieldedNs != undefined
+        ? entry.lastYieldedNs + 1n
+        : (options?.startTimeNs ?? fallbackNs);
+    return candidate <= fallbackNs ? candidate : fallbackNs;
+  };
+
   let lastYieldedTime: Time | undefined;
   let lastYieldedTimeNs: bigint | undefined;
+  let consecutiveInPlaceSkips = 0;
 
   try {
     if (isSignalAborted(abortSignal)) {
@@ -398,6 +414,7 @@ export async function* mergeShards<T>(
 
       // Reconcile recovered stalled entries and guarantee strict monotonic non-decreasing output.
       let reconciledBehind = false;
+      const inPlaceSkippedEntries: IteratorEntry<T>[] = [];
       for (const entry of entries) {
         if (entry.buffered === EXHAUSTED) {
           if (entry.stalled) {
@@ -415,10 +432,11 @@ export async function* mergeShards<T>(
         if (t != undefined && lastYieldedTime != undefined && compare(t, lastYieldedTime) < 0) {
           const resolvedNs = toNanoSec(t);
           const frontierNs = lastYieldedTimeNs!;
+          const stallFloorNs = computeStallStartNs(entry, resolvedNs);
           const omittedStartNs =
-            entry.stalledFromNs != undefined && entry.stalledFromNs < resolvedNs
+            entry.stalledFromNs != undefined && entry.stalledFromNs < stallFloorNs
               ? entry.stalledFromNs
-              : resolvedNs;
+              : stallFloorNs;
           options?.onShardOmittedRange?.({
             shardIndex: entry.index,
             startNs: omittedStartNs,
@@ -448,7 +466,7 @@ export async function* mergeShards<T>(
             entry.buffered = undefined;
             // Stay marked stalled while fetching the catch-up chunk so healthy shards never pause.
             entry.stalled = true;
-            entry.stalledFromNs = frontierNs;
+            entry.stalledFromNs = omittedStartNs;
             entry.stalledToNs = frontierNs;
             entry.stalledAtMs = Date.now();
             startAdvance(entry);
@@ -458,6 +476,7 @@ export async function* mergeShards<T>(
             entry.stalledFromNs = omittedStartNs;
             entry.stalledToNs = frontierNs;
             startAdvance(entry);
+            inPlaceSkippedEntries.push(entry);
           }
           reconciledBehind = true;
           continue;
@@ -472,6 +491,27 @@ export async function* mergeShards<T>(
           flushStalledRange(entry, omitEndNs);
           entry.stalled = false;
           entry.stalledAtMs = undefined;
+        }
+      }
+      if (inPlaceSkippedEntries.length > 0 && consecutiveInPlaceSkips < MAX_IN_PLACE_SKIP_BURST) {
+        consecutiveInPlaceSkips++;
+        // Spin a few microtasks so synchronously-resolving in-RAM chunk messages catch up to
+        // `frontierTime` in one turn instead of lock-stepping 1 skipped message per healthy yield.
+        for (let spin = 0; spin < MICROTASK_SPIN_LIMIT; spin++) {
+          await Promise.resolve();
+          if (isSignalAborted(abortSignal)) {
+            return;
+          }
+          let anyStillPending = false;
+          for (const skipped of inPlaceSkippedEntries) {
+            if (skipped.pending != undefined) {
+              anyStillPending = true;
+              break;
+            }
+          }
+          if (!anyStillPending) {
+            break;
+          }
         }
       }
       if (reconciledBehind) {
@@ -610,6 +650,7 @@ export async function* mergeShards<T>(
       }
 
       // Case 3: Yield the minimum-timestamp ready message from healthy shards immediately.
+      consecutiveInPlaceSkips = 0;
       const winner = entries[bestIdx]!;
       const value = winner.buffered!;
       if (value === EXHAUSTED) {
@@ -620,9 +661,10 @@ export async function* mergeShards<T>(
       if (winTime != undefined && winTimeNs != undefined) {
         lastYieldedTime = winTime;
         lastYieldedTimeNs = winTimeNs;
+        winner.lastYieldedNs = winTimeNs;
         for (const e of entries) {
           if (e.stalled && e.pending != undefined) {
-            e.stalledFromNs ??= winTimeNs;
+            e.stalledFromNs ??= computeStallStartNs(e, winTimeNs);
             e.stalledToNs = winTimeNs;
             options?.onShardOmittedRange?.({
               shardIndex: e.index,
