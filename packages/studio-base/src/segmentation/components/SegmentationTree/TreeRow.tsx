@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import PushPinIcon from "@mui/icons-material/PushPin";
 import {
   Box,
   Button,
@@ -67,6 +68,7 @@ const useStyles = makeStyles()((theme) => ({
     justifyContent: "flex-start",
     overflow: "hidden",
   },
+  pinMark: { flex: "none", fontSize: 14, color: theme.palette.text.secondary },
   labelStack: { minWidth: 0, alignItems: "flex-start" },
   label: { maxWidth: 160 },
   addButton: {
@@ -93,12 +95,14 @@ const useStyles = makeStyles()((theme) => ({
   },
 }));
 
-export type TreeRowProps = {
+type RowContentProps = {
   node: SegmentationNodeRef;
   label: string;
   color: string;
   detail: string;
   level: number;
+  /** Temporarily pinned to the top of its list (display order only). */
+  pinned: boolean;
   selected: boolean;
   indeterminate: boolean;
   focused: boolean;
@@ -122,7 +126,7 @@ export type TreeRowProps = {
   actions: TreeRowActions;
 };
 
-type RowLabelProps = Pick<TreeRowProps, "node" | "label" | "presence">;
+type RowLabelProps = Pick<RowContentProps, "node" | "label" | "presence">;
 
 function RowLabel({ node, label, presence }: RowLabelProps): React.JSX.Element {
   const { classes } = useStyles();
@@ -145,7 +149,7 @@ function RowLabel({ node, label, presence }: RowLabelProps): React.JSX.Element {
 }
 
 type RowButtonsProps = Pick<
-  TreeRowProps,
+  RowContentProps,
   "node" | "label" | "hardLocked" | "editLocked" | "actions"
 >;
 
@@ -222,13 +226,14 @@ function RowButtons({
 }
 
 type RowBodyProps = Pick<
-  TreeRowProps,
+  RowContentProps,
   | "node"
   | "label"
   | "labelTitle"
   | "color"
   | "detail"
   | "presence"
+  | "pinned"
   | "strip"
   | "stripName"
   | "hintId"
@@ -243,6 +248,7 @@ function RowBody({
   color,
   detail,
   presence,
+  pinned,
   strip,
   stripName,
   hintId,
@@ -258,6 +264,13 @@ function RowBody({
   return (
     <>
       <Box className={classes.dot} style={{ backgroundColor: color }} />
+      {pinned && (
+        <PushPinIcon
+          className={classes.pinMark}
+          titleAccess={t("pinnedMark")}
+          data-testid={`pin-${node.id}`}
+        />
+      )}
       <Button
         size="small"
         color="inherit"
@@ -292,9 +305,15 @@ function RowBody({
   );
 }
 
+export type TreeRowProps = Omit<RowContentProps, "node"> & {
+  nodeType: SegmentationNodeRef["type"];
+  nodeId: string;
+};
+
 /** One class, instance or polygon row. All props are primitives, so unchanged rows skip renders. */
 export const TreeRow = memo(function TreeRow({
-  node,
+  nodeType,
+  nodeId,
   label,
   labelTitle,
   color,
@@ -312,11 +331,13 @@ export const TreeRow = memo(function TreeRow({
   editLocked,
   disabled,
   presence,
+  pinned,
   strip,
   stripName,
   hintId,
   actions,
 }: TreeRowProps): React.JSX.Element {
+  const node = { type: nodeType, id: nodeId };
   const { classes, cx } = useStyles();
   const { t } = useTranslation("segmentation");
   const key = `${node.type}:${node.id}`;
@@ -400,6 +421,7 @@ export const TreeRow = memo(function TreeRow({
             color={color}
             detail={detail}
             presence={presence}
+            pinned={pinned}
             strip={strip}
             stripName={stripName}
             hintId={hintId}

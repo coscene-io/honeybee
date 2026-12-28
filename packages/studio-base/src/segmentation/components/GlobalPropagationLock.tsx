@@ -7,7 +7,7 @@
 
 import StopIcon from "@mui/icons-material/Stop";
 import { Button, LinearProgress, Paper, Typography } from "@mui/material";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -42,6 +42,24 @@ const useStyles = makeStyles()((theme) => ({
   stop: { flexShrink: 0, whiteSpace: "nowrap" },
 }));
 
+/** Whole seconds since `startedAt` (a `Date.now()`), ticking once a second while it is set. */
+function useWaitedSeconds(startedAt: number | undefined): number | undefined {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAt == undefined) {
+      return;
+    }
+    setNow(Date.now());
+    const timer = setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [startedAt]);
+  return startedAt == undefined ? undefined : Math.max(0, Math.floor((now - startedAt) / 1000));
+}
+
 function ActiveLock({
   store,
 }: {
@@ -55,6 +73,8 @@ function ActiveLock({
   const locked = ["running", "stopping"].includes(propagation.status);
   const stopping = propagation.status === "stopping";
   const stopDisabled = stopping && propagation.cancellationPending !== false;
+  const waitedSeconds = useWaitedSeconds(locked ? propagation.startedAt : undefined);
+  const segment = propagation.segment;
   useEffect(() => {
     if (!locked) {
       return;
@@ -115,11 +135,27 @@ function ActiveLock({
                   count: propagation.processedFrames,
                 })}
               </Typography>
+              {segment && segment.count > 1 && (
+                <Typography variant="caption" color="text.secondary">
+                  {t("lockSegment", {
+                    index: segment.index,
+                    total: segment.count,
+                    direction: t(
+                      segment.direction === "forward" ? "directionForward" : "directionBackward",
+                    ),
+                  })}
+                </Typography>
+              )}
               <Typography variant="caption" color="text.secondary">
                 {!stopping && propagation.processedFrames === 0
                   ? t("lockPreparing")
                   : t("lockHoldsStart")}
               </Typography>
+              {waitedSeconds != undefined && (
+                <Typography variant="caption" color="text.secondary">
+                  {t("lockWaited", { seconds: waitedSeconds })}
+                </Typography>
+              )}
               {stopping && propagation.error && (
                 <Typography variant="caption" color="error" role="alert">
                   {propagation.error}

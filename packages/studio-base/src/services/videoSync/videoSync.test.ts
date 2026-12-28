@@ -951,9 +951,11 @@ describe("videoSync pipeline", () => {
         });
         coordinator.setAttachedToPlayer("attached");
         const frames: string[] = [];
+        const commitIds: number[] = [];
         for (const topic of ["/healthy", "/silent"]) {
           coordinator.registerParticipant(topic, topic, {
             onDirectCommit: ({ commitId }) => {
+              commitIds.push(commitId);
               const slot = coordinator.claimCommitSlot(commitId, topic, topic);
               if (slot?.status === "ready" && slot.frame != undefined) {
                 frames.push(topic);
@@ -980,6 +982,11 @@ describe("videoSync pipeline", () => {
         if (action !== "resume") {
           expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("hard decoder hang"));
           (console.warn as jest.Mock).mockClear();
+          // The recovered frame can only commit once the degraded commit has flushed on its rAF.
+          // Under load the wait above can end before that flush, so wait for it explicitly.
+          for (const id of commitIds) {
+            await coordinator.awaitCommitSettled(id);
+          }
           silent.holdOutput = false;
           silent.flushHeld();
           await flushMicrotasks();

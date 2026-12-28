@@ -39,6 +39,18 @@ export function SegmentationPropagateButton({
   ) : undefined;
 }
 
+/** The annotation viewport laid over the image panel with this id. */
+function focusPanelViewport(panelId: string): void {
+  const overlay = Array.from(
+    globalThis.document.querySelectorAll<HTMLElement>(
+      '[data-testid="segmentation-native-overlay"]',
+    ),
+  ).find((element) => element.dataset.panelId === panelId);
+  overlay
+    ?.querySelector<HTMLElement>('[data-testid="segmentation-viewport"]')
+    ?.focus({ preventScroll: true });
+}
+
 function CanvasPropagate({
   runtime,
   panelId,
@@ -112,12 +124,21 @@ function CanvasPropagate({
       <Popover
         open={open}
         anchorEl={anchor}
+        // Focus goes back to the canvas this button belongs to, so brush keys keep working.
+        disableRestoreFocus
+        slotProps={{
+          paper: { sx: { width: 320, maxWidth: "calc(100vw - 24px)", p: 2 } },
+          transition: {
+            onExited: () => {
+              focusPanelViewport(panelId);
+            },
+          },
+        }}
         onClose={() => {
           setAnchor(undefined);
         }}
         anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
         transformOrigin={{ vertical: "top", horizontal: "right" }}
-        slotProps={{ paper: { sx: { width: 320, maxWidth: "calc(100vw - 24px)", p: 2 } } }}
       >
         <div role="dialog" aria-label={t("propagate")}>
           <PropagationForm

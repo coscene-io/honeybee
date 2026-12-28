@@ -30,6 +30,15 @@ import type {
 export const PUBLISH_INTERVAL_MS = 300;
 
 /**
+ * How long a run may wait for the server's `ready` or its first result before it fails. The
+ * server sends nothing at all while it prepares the media and the model: on dev that took 10–39 s
+ * per run (2026-12-25), so 120 s leaves three times the slowest seen, while a run that is queued
+ * or stuck no longer shows "preparing" forever. Once ready or a result has arrived, the run is no
+ * longer timed: a long range streams for minutes.
+ */
+export const PROPAGATION_PREPARATION_TIMEOUT_MS = 120_000;
+
+/**
  * Propagation runs for the store: streams inferred frames into staging (one undo step per run)
  * in batches, while the current frame stays on the seed, and stops on request or when the
  * context changes.
@@ -49,6 +58,8 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
     iteratorDone: boolean;
     stopRequested: boolean;
     cancelPending: boolean;
+    /** The server neither got ready nor sent a result in time; the run fails, it is not a STOP. */
+    timedOut: boolean;
     /** Writes the results received so far; they are kept when the run stops. */
     publish?: () => void;
   };
@@ -130,7 +141,7 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
       });
   }
   return {
-    async startPropagation(request) {
+    async startPropagation(request, options) {
       assertEditable();
       if (get().propagationCapabilitiesLoading === true) {
         throw new SegmentationError("errorCapabilitiesPending");
@@ -200,6 +211,7 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
         iteratorDone: false,
         stopRequested: false,
         cancelPending: false,
+        timedOut: false,
       };
       propagationSession = session;
       const currentContext = () => {
@@ -268,7 +280,12 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
         }, PUBLISH_INTERVAL_MS);
       };
       set({
-        propagation: { status: "running", processedFrames: 0 },
+        propagation: {
+          status: "running",
+          processedFrames: 0,
+          startedAt: Date.now(),
+          ...(options?.segment ? { segment: { ...options.segment } } : {}),
+        },
         editing: false,
         drawing: undefined,
         error: undefined,
@@ -280,8 +297,60 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
       });
       let chunkStarted = performance.now();
       let chunkResults = 0;
+      // Until the server is ready or sends a result, the run is timed (see the constant).
+      let preparationTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+        preparationTimer = undefined;
+        if (isDisposed() || propagationSession !== session || controller.signal.aborted) {
+          return;
+        }
+        // Not a STOP: the context subscription must not turn the abort into "stopping".
+        session.timedOut = true;
+        session.stopRequested = true;
+        controller.abort();
+        // Show it now: the aborted stream ends on its own time.
+        failTimedOut();
+        // Free the server's slot where the service can be told; aborting the stream is the rest.
+        if (service.cancelPropagation) {
+          session.cancelPending = true;
+          void service.cancelPropagation(cloneSegmentation(context)).catch(() => undefined);
+        }
+      }, PROPAGATION_PREPARATION_TIMEOUT_MS);
+      const prepared = () => {
+        if (preparationTimer != undefined) {
+          clearTimeout(preparationTimer);
+          preparationTimer = undefined;
+        }
+      };
+      /** A run that timed out fails with the reason, whatever the aborted stream did after. */
+      const failTimedOut = () => {
+        if (isDisposed() || propagationController !== controller) {
+          return;
+        }
+        const reason = segmentationText("errorPropagationPreparationTimeout", {
+          seconds: Math.round(PROPAGATION_PREPARATION_TIMEOUT_MS / 1000),
+        });
+        const failure = segmentationText(
+          get().propagation.processedFrames > 0
+            ? "errorPropagationRequestFailed"
+            : "errorPropagationNoFrames",
+          { requestId: context.requestId, error: reason },
+        );
+        set({
+          propagation: {
+            ...get().propagation,
+            status: "failed",
+            cancellationPending: false,
+            error: failure,
+            failure: { requestId: context.requestId, reason },
+          },
+          error: failure,
+        });
+      };
       try {
-        for await (const result of service.propagate(snapshot, controller.signal)) {
+        for await (const result of service.propagate(snapshot, controller.signal, {
+          onReady: prepared,
+        })) {
+          prepared();
           // Async iterators can stay entirely in microtasks. Give STOP and rendering a turn,
           // including during a flood of rejected results, then revalidate before any write.
           if (currentContext() && (++chunkResults >= 8 || performance.now() - chunkStarted >= 4)) {
@@ -345,7 +414,9 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
         }
         // Results received before the run ended, was stopped or its frame was left are kept.
         publish();
-        if (!isDisposed() && propagationController === controller) {
+        if (session.timedOut) {
+          failTimedOut();
+        } else if (!isDisposed() && propagationController === controller) {
           if (!currentContext()) {
             if (!session.stopRequested) {
               requestStop(session);
@@ -366,7 +437,13 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
       } catch (error) {
         // What arrived before the failure stays staged, under the failure notice.
         publish();
-        if (!isDisposed() && propagationController === controller && !controller.signal.aborted) {
+        if (session.timedOut) {
+          failTimedOut();
+        } else if (
+          !isDisposed() &&
+          propagationController === controller &&
+          !controller.signal.aborted
+        ) {
           const failure = segmentationText(
             get().propagation.processedFrames > 0
               ? "errorPropagationRequestFailed"
@@ -387,10 +464,11 @@ export function createPropagationRunner(shared: StoreInternals): Pick<
           });
         }
       } finally {
+        prepared();
         publish();
         detachContext();
         session.iteratorDone = true;
-        if (session.stopRequested && !service.cancelPropagation) {
+        if (session.stopRequested && !session.timedOut && !service.cancelPropagation) {
           acknowledgeStop(session);
         }
       }

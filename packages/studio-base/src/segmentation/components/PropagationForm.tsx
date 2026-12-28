@@ -291,6 +291,8 @@ export function PropagationForm({
     });
     setLocalError(undefined);
     setBusy("preparing");
+    /** Once the first run starts the popover closes, and this form with it. */
+    let launched = false;
     void (async () => {
       // The document lists only the frames read so far: read the whole range first, so every
       // propagated frame has a local frame to land on.
@@ -330,15 +332,14 @@ export function PropagationForm({
       let completed = 0;
       /** Why each failed direction failed: starting the next run clears the store's error. */
       const failures: { side: "forward" | "backward"; requestId: string; reason: string }[] = [];
+      /** A run that did not start at all (refused before it ran): the runner wrote no error. */
+      let refused = false;
       for (const [index, run] of runs.entries()) {
         // Only a direction that ended on its own leads to the next: a failed one does not cancel
         // the other side (e.g. only one side crosses into another source file), but a STOP does,
         // also while its acknowledgement is pending or failed ("stopping"). Received frames stay
         // as drafts.
-        if (
-          isCancelled() ||
-          (index > 0 && !["completed", "failed"].includes(store.getState().propagation.status))
-        ) {
+        if (isCancelled()) {
           break;
         }
         const request: PropagationRequest = {
@@ -348,13 +349,25 @@ export function PropagationForm({
           model,
           seeds,
         };
-        const running = store.getState().startPropagation(request);
+        const running = store.getState().startPropagation(request, {
+          segment: { index: index + 1, count: runs.length, direction: run.side },
+        });
         if (index === 0) {
           // The popover can close after launch while a second direction is still scheduled.
           preparation.current = undefined;
+          launched = true;
           onStarted?.();
         }
-        await running;
+        try {
+          await running;
+        } catch (error) {
+          // Refused before it ran (e.g. the seed changed): no request went out and the store's
+          // state is still the previous run's. The popover has closed, so the reason goes to the
+          // store's notice with the other direction's, not to this form.
+          refused = true;
+          failures.push({ side: run.side, requestId: "", reason: segmentationErrorText(error) });
+          continue;
+        }
         const { propagation } = store.getState();
         processedFrames += propagation.processedFrames;
         if (propagation.status === "completed") {
@@ -365,9 +378,14 @@ export function PropagationForm({
             requestId: propagation.failure?.requestId ?? "",
             reason: propagation.failure?.reason ?? propagation.error ?? "",
           });
+        } else {
+          // Stopped by the user (or the context changed): the other direction does not start.
+          break;
         }
       }
-      if (failures.length > 0 && runs.length > 1 && !isCancelled()) {
+      if (failures.length > 0 && runs.length === 1 && refused && !isCancelled()) {
+        store.setState({ error: failures[0]!.reason });
+      } else if (failures.length > 0 && runs.length > 1 && !isCancelled()) {
         // One notice for the request: each failed direction's reason, then what happened to the
         // received frames once. The runner reported only the last run, and starting a run clears
         // the store's error, so the form writes it (as SegmentationImageEntry does for its state).
@@ -383,11 +401,16 @@ export function PropagationForm({
             {
               failures: failures
                 .map((failure) =>
-                  t("propagationDirectionFailed", {
-                    direction: t(DIRECTION_KEYS[failure.side]),
-                    requestId: failure.requestId,
-                    reason: failure.reason,
-                  }),
+                  t(
+                    failure.requestId === ""
+                      ? "propagationDirectionRefused"
+                      : "propagationDirectionFailed",
+                    {
+                      direction: t(DIRECTION_KEYS[failure.side]),
+                      requestId: failure.requestId,
+                      reason: failure.reason,
+                    },
+                  ),
                 )
                 .join(" "),
             },
@@ -397,7 +420,13 @@ export function PropagationForm({
       autoplay.finish(!isCancelled() && completed === runs.length ? "completed" : "ended");
     })()
       .catch((error: unknown) => {
-        if (!isCancelled()) {
+        if (isCancelled()) {
+          return;
+        }
+        if (launched) {
+          // The form is gone: the store's notice is what the user still sees.
+          store.setState({ error: segmentationErrorText(error) });
+        } else {
           setLocalError(segmentationErrorText(error));
         }
       })

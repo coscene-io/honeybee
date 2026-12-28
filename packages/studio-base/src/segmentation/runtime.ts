@@ -158,7 +158,7 @@ export function createSegmentationRuntime(
     segmentFrame: service.segmentFrame?.bind(service),
     loadFrameWindow: async (videoId, startSec, endSec, signal) =>
       await service.loadFrameWindow(videoId, startSec, endSec, signal),
-    propagate: (request, signal) => service.propagate(request, signal),
+    propagate: (request, signal, hooks) => service.propagate(request, signal, hooks),
     loadDocument: async (signal?: AbortSignal) => {
       const loaded = await service.loadDocument(signal);
       if (!metadata) {

@@ -14,12 +14,12 @@ const SEGMENTATION_VIEWPORT_ATTRIBUTE = "data-segmentation-input";
 const SEGMENTATION_VIEWPORT_SELECTOR = `[${SEGMENTATION_VIEWPORT_ATTRIBUTE}="canvas"]`;
 
 /**
- * Props for the annotation viewport. It owns keyboard and context-menu input; ←/→ still reach
- * global shortcuts (stepping camera frames) unless the canvas consumed them.
+ * Props for the annotation viewport. It owns keyboard and context-menu input; ←/→ and Alt+1 still reach
+ * global shortcuts (stepping camera frames and marking moments) unless the canvas consumed them.
  */
 export const segmentationViewportProps = {
   [SEGMENTATION_VIEWPORT_ATTRIBUTE]: "canvas",
-  ...inputOwnerProps(["ArrowLeft", "ArrowRight"]),
+  ...inputOwnerProps(["ArrowLeft", "ArrowRight", "Alt+Digit1"]),
 } as const;
 
 /** Props for popups the viewport opens (menus), which own every key. */
