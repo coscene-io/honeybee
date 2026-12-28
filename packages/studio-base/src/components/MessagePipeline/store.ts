@@ -118,6 +118,8 @@ type UpdatePlayerStateAction = {
   renderDone?: () => void;
 };
 
+const EMPTY_MESSAGES_BY_SUBSCRIBER_ID = new Map<string, MessageEvent[]>();
+
 export type MessagePipelineStateAction =
   | UpdateSubscriberAction
   | UpdatePlayerStateAction
@@ -573,8 +575,9 @@ function updatePlayerStateAction(
   const messages = action.playerState.activeData?.messages;
 
   // We need a new set of message arrays for each subscriber since downstream users rely
-  // on object instance reference checks to determine if there are new messages
-  const messagesBySubscriberId = new Map<string, MessageEvent[]>();
+  // on object instance reference checks to determine if there are new messages.
+  // Avoid allocating a fresh empty Map on zero-message ticks (0-React fast path).
+  let messagesBySubscriberId: Map<string, MessageEvent[]> | undefined;
 
   const subscriberIdsByTopic = prevState.subscriberIdsByTopic;
 
@@ -601,6 +604,7 @@ function updatePlayerStateAction(
         continue;
       }
 
+      messagesBySubscriberId ??= new Map<string, MessageEvent[]>();
       for (const id of ids) {
         const subscriberMessageEvents = messagesBySubscriberId.get(id);
         if (!subscriberMessageEvents) {
@@ -615,7 +619,7 @@ function updatePlayerStateAction(
   const newPublicState = {
     ...prevState.public,
     playerState: action.playerState,
-    messageEventsBySubscriberId: messagesBySubscriberId,
+    messageEventsBySubscriberId: messagesBySubscriberId ?? EMPTY_MESSAGES_BY_SUBSCRIBER_ID,
   };
   const topics = action.playerState.activeData?.topics;
   if (topics !== prevState.public.playerState.activeData?.topics) {

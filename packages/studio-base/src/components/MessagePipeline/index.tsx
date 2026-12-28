@@ -142,7 +142,10 @@ export function usePresentedTimeSubscribe(): (fn: (time: Time | undefined) => vo
       let lastTime = readPresentedTime(store.getState());
       const notifyIfChanged = () => {
         const nextTime = readPresentedTime(store.getState());
-        if (nextTime !== lastTime) {
+        if (
+          nextTime !== lastTime &&
+          !(nextTime?.sec === lastTime?.sec && nextTime?.nsec === lastTime?.nsec)
+        ) {
           lastTime = nextTime;
           fn(nextTime);
         }

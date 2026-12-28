@@ -525,7 +525,8 @@ export default function Scrubber(props: Props): React.JSX.Element {
     presence === PlayerPresence.INITIALIZING ||
     presence === PlayerPresence.BUFFERING ||
     isKeyframeSearchActive;
-  const disableControls = presence === PlayerPresence.ERROR || isKeyframeSearchActive;
+  // Keep timeline controls preemptible during routine keyframe seeks (only disable on fatal error).
+  const disableControls = presence === PlayerPresence.ERROR;
 
   const defaultViewport = useMemo<TimelineViewport | undefined>(() => {
     if (startTime == undefined || endTime == undefined) {
@@ -1440,7 +1441,6 @@ export default function Scrubber(props: Props): React.JSX.Element {
                   disabled={
                     presence === PlayerPresence.ERROR || min == undefined || max == undefined
                   }
-                  seekBlocked={isKeyframeSearchActive}
                   onContextMenu={onContextMenu}
                   onHoverOver={onHoverOver}
                   onHoverOut={onHoverOut}

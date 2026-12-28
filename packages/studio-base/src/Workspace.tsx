@@ -39,6 +39,7 @@ import {
   MessagePipelineContext,
   useMessagePipeline,
   useMessagePipelineGetter,
+  usePresentedTimeGetter,
 } from "@foxglove/studio-base/components/MessagePipeline";
 import PanelLayout from "@foxglove/studio-base/components/PanelLayout";
 import PanelSettings from "@foxglove/studio-base/components/PanelSettings";
@@ -450,10 +451,21 @@ function WorkspaceContent(props: WorkspaceProps): React.JSX.Element {
   const repeatEnabled = useMessagePipeline(selectRepeatEnabled);
   const isPlaying = useMessagePipeline(selectIsPlaying);
   const getMessagePipeline = useMessagePipelineGetter();
-  const getTimeInfo = useCallback(
-    () => getMessagePipeline().playerState.activeData ?? {},
-    [getMessagePipeline],
-  );
+  const getPresentedTime = usePresentedTimeGetter();
+  const getTimeInfo = useCallback(() => {
+    const activeData = getMessagePipeline().playerState.activeData;
+    if (activeData == undefined) {
+      return {};
+    }
+    const presentedTime = getPresentedTime();
+    if (presentedTime == undefined || presentedTime === activeData.currentTime) {
+      return activeData;
+    }
+    return {
+      ...activeData,
+      currentTime: presentedTime,
+    };
+  }, [getMessagePipeline, getPresentedTime]);
 
   const appBar = useMemo(
     () => (
