@@ -205,4 +205,95 @@ describe("Mp4MediabunnyController", () => {
 
     await controller.dispose();
   });
+
+  it("seeks once via samples() without double-decoding via getSample() and serves backward steps and re-watches from its multi-frame cache", async () => {
+    async function* multiPackets(): AsyncGenerator<EncodedPacket> {
+      for (let i = 0; i < 6; i++) {
+        yield {
+          duration: 0.25,
+          sequenceNumber: i,
+          timestamp: i * 0.25,
+        } as EncodedPacket;
+      }
+    }
+
+    const createdCloseSpies: jest.Mock[] = [];
+    const trackedSampleAt = (timestampSeconds: number): VideoSample => {
+      const close = jest.fn();
+      createdCloseSpies.push(close);
+      const frame = {
+        close,
+        clone: jest.fn(() => videoFrameAt(timestampSeconds)),
+        timestampSeconds,
+      } as unknown as VideoFrame;
+      return {
+        close: jest.fn(),
+        duration: 0.25,
+        timestamp: timestampSeconds,
+        toVideoFrame: jest.fn(() => frame),
+      } as unknown as VideoSample;
+    };
+
+    const getSample = jest.fn(async (ts: number) => trackedSampleAt(ts));
+    const samples = jest.fn((startSec?: number) => {
+      const fromSec = startSec ?? 0;
+      const matching: VideoSample[] = [];
+      for (let i = 0; i < 6; i++) {
+        const ts = i * 0.25;
+        if (ts + 0.25 > fromSec) {
+          matching.push(trackedSampleAt(ts));
+        }
+      }
+      return noSamples(matching);
+    });
+
+    const track = {
+      canDecode: jest.fn(async () => true),
+      getCodec: jest.fn(async () => "avc"),
+      getDecoderConfig: jest.fn(async () => ({ codec: "avc1.640028" })),
+      getDisplayHeight: jest.fn(async () => 1080),
+      getDisplayWidth: jest.fn(async () => 1920),
+      getDurationFromMetadata: jest.fn(async () => 1.5),
+      getFirstTimestamp: jest.fn(async () => 0),
+      getRotation: jest.fn(async () => 0),
+    };
+
+    (Input as jest.Mock).mockImplementation(() => ({
+      dispose: jest.fn(),
+      getPrimaryVideoTrack: jest.fn(async () => track),
+    }));
+    (EncodedPacketSink as jest.Mock).mockImplementation(() => ({ packets: multiPackets }));
+    (VideoSampleSink as jest.Mock).mockImplementation(() => ({
+      getSample,
+      samples,
+    }));
+
+    const controller = new Mp4MediabunnyController("https://example.com/video.mp4");
+
+    // Step forward through frames 0 -> 0.25 -> 0.5: single samples() iterator, ZERO getSample()!
+    const f0 = await controller.getFrame(fromNanoSec(0n));
+    const f1 = await controller.getFrame(fromNanoSec(250_000_000n));
+    const f2 = await controller.getFrame(fromNanoSec(500_000_000n));
+    expect([frameTimestamp(f0), frameTimestamp(f1), frameTimestamp(f2)]).toEqual([0, 0.25, 0.5]);
+    expect(getSample).not.toHaveBeenCalled();
+    expect(samples).toHaveBeenCalledTimes(1);
+    expect(controller.getCachedFrameCount()).toBeGreaterThanOrEqual(3);
+
+    // Step backward (0.25 -> 0) and re-watch (0.5): 100% O(1) cache hits, 0 additional seeks/decodes!
+    const back1 = await controller.getFrame(fromNanoSec(250_000_000n));
+    const back0 = await controller.getFrame(fromNanoSec(0n));
+    const rewatch2 = await controller.getFrame(fromNanoSec(500_000_000n));
+    expect([frameTimestamp(back1), frameTimestamp(back0), frameTimestamp(rewatch2)]).toEqual([
+      0.25, 0, 0.5,
+    ]);
+    expect(getSample).not.toHaveBeenCalled();
+    expect(samples).toHaveBeenCalledTimes(1);
+
+    await controller.dispose();
+    expect(controller.getCachedFrameCount()).toBe(0);
+    // Every cached base VideoFrame produced by toVideoFrame() must be closed on dispose.
+    for (const closeSpy of createdCloseSpies) {
+      expect(closeSpy).toHaveBeenCalled();
+    }
+  });
 });

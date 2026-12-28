@@ -11,7 +11,9 @@ import { H264 } from "@foxglove/den/video";
 
 import { CompressedImageTypes, CompressedVideo } from "./ImageTypes";
 import {
+  DecodedImageBitmapCache,
   decodeCompressedImageToBitmap,
+  isCachedImageBitmap,
   isVideoKeyframe,
   getVideoDecoderConfig,
   decodeRawImage,
@@ -42,6 +44,52 @@ describe("decodeCompressedImageToBitmap", () => {
     };
     const bitmap = await decodeCompressedImageToBitmap(mockImage);
     expect(bitmap).toBeInstanceOf(ImageBitmap);
+  });
+});
+
+describe("DecodedImageBitmapCache", () => {
+  const makeBitmap = (width: number, height: number) => {
+    const close = jest.fn();
+    return {
+      bitmap: { width, height, close } as unknown as ImageBitmap,
+      close,
+    };
+  };
+
+  it("serves O(1) LRU hits, evicts unpinned bitmaps under byte budget, protects pinned entries, and closes all on dispose", () => {
+    // Budget fits exactly 2 bitmaps of 10x10 RGBA (400 bytes each = 800 bytes).
+    const cache = new DecodedImageBitmapCache({ maxBytes: 800, maxEntries: 10 });
+    const b1 = makeBitmap(10, 10);
+    const b2 = makeBitmap(10, 10);
+    const b3 = makeBitmap(10, 10);
+    const k1 = DecodedImageBitmapCache.makeKey("/cam0", 1n, "p1");
+    const k2 = DecodedImageBitmapCache.makeKey("/cam0", 2n, "p1");
+    const k3 = DecodedImageBitmapCache.makeKey("/cam0", 3n, "p1");
+
+    expect(cache.get(k1)).toBeUndefined();
+    cache.set(k1, "/cam0", b1.bitmap);
+    cache.set(k2, "/cam0", b2.bitmap);
+    expect(isCachedImageBitmap(b1.bitmap)).toBe(true);
+    expect(isCachedImageBitmap(b2.bitmap)).toBe(true);
+
+    // Pin k1 so inserting k3 MUST evict k2 instead of pinned k1!
+    cache.pin("panel-1", k1);
+    cache.set(k3, "/cam0", b3.bitmap);
+    expect(cache.get(k1)).toBe(b1.bitmap);
+    expect(cache.get(k2)).toBeUndefined();
+    expect(cache.get(k3)).toBe(b3.bitmap);
+    expect(b1.close).not.toHaveBeenCalled();
+    expect(b2.close).toHaveBeenCalledTimes(1);
+    expect(isCachedImageBitmap(b2.bitmap)).toBe(false);
+
+    // Unpin + evictUnpinned closes remaining entries cleanly.
+    cache.unpin("panel-1");
+    cache.evictUnpinned();
+    expect(b1.close).toHaveBeenCalledTimes(1);
+    expect(b3.close).toHaveBeenCalledTimes(1);
+    expect(cache.getStats().size).toBe(0);
+
+    cache.dispose();
   });
 });
 

@@ -256,4 +256,54 @@ describe("mask plane cache budget and failures", () => {
       (globalThis as { Worker?: unknown }).Worker = OriginalWorker;
     }
   });
+
+  it("dispatches concurrent mask requests across a bounded parallel worker pool and terminates all workers on dispose", () => {
+    const spawnedWorkers: Array<{
+      postMessage: jest.Mock;
+      terminate: jest.Mock;
+      addEventListener: jest.Mock;
+      removeEventListener: jest.Mock;
+      onerror: unknown;
+      onmessageerror: unknown;
+    }> = [];
+    const OriginalWorker = (globalThis as { Worker?: unknown }).Worker;
+    (globalThis as { Worker?: unknown }).Worker = function Worker() {};
+    try {
+      const cache = new MaskPlaneCache(
+        () => {
+          const worker = {
+            postMessage: jest.fn(),
+            terminate: jest.fn(),
+            addEventListener: jest.fn(),
+            removeEventListener: jest.fn(),
+            onerror: undefined as unknown,
+            onmessageerror: undefined as unknown,
+          };
+          spawnedWorkers.push(worker);
+          return worker as unknown as Worker;
+        },
+        96 * 1024 * 1024,
+        () => 0,
+        3,
+      );
+
+      // Issue 5 concurrent mask builds -> pool scales lazily to maxWorkers=3 and balances load!
+      for (let id = 1; id <= 5; id++) {
+        cache.request(geometryOf(id, counts));
+      }
+      expect(cache.getWorkerPoolSize()).toBe(3);
+      expect(spawnedWorkers).toHaveLength(3);
+      expect(spawnedWorkers[0]!.postMessage).toHaveBeenCalledTimes(2);
+      expect(spawnedWorkers[1]!.postMessage).toHaveBeenCalledTimes(2);
+      expect(spawnedWorkers[2]!.postMessage).toHaveBeenCalledTimes(1);
+
+      cache.dispose();
+      for (const worker of spawnedWorkers) {
+        expect(worker.terminate).toHaveBeenCalledTimes(1);
+      }
+      expect(cache.getWorkerPoolSize()).toBe(0);
+    } finally {
+      (globalThis as { Worker?: unknown }).Worker = OriginalWorker;
+    }
+  });
 });

@@ -86,7 +86,10 @@ import type {
   PickedAnnotation2D,
 } from "./fastImage";
 import type { CompressedVideo } from "./renderables/Images/ImageTypes";
-import { decodeCompressedImageToBitmap } from "./renderables/Images/decodeImage";
+import {
+  decodeCompressedImageToBitmap,
+  resetSharedDecodedImageBitmapCache,
+} from "./renderables/Images/decodeImage";
 
 jest.mock("./renderables/Images/decodeImage", () => {
   const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
@@ -519,6 +522,10 @@ function setupHarness(options?: {
 describe("FastImagePanel", () => {
   beforeEach(() => {
     latestContextMenuGetItems = undefined;
+  });
+
+  afterEach(() => {
+    resetSharedDecodedImageBitmapCache();
   });
 
   it("passes 20 borrowed frames to the viewport without React re-renders and updates FPS and diagnostics", () => {
@@ -2279,5 +2286,183 @@ describe("FastImagePanel", () => {
     });
     expect(createdViewport!.presentFrame).toHaveBeenCalledTimes(2);
     store.getState().syncCoordinator?.dispose();
+  });
+
+  it("hits DecodedImageBitmapCache in O(1) on CompressedImage rewind/re-watch without re-decoding", async () => {
+    const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
+      typeof decodeCompressedImageToBitmap
+    >;
+    decodeMock.mockReset();
+    const bitmaps = new Map<number, ImageBitmap>();
+    decodeMock.mockImplementation(async (img) => {
+      const id = img.data[3] ?? 0;
+      const bmp = { width: 320, height: 240, close: jest.fn() } as unknown as ImageBitmap;
+      bitmaps.set(id, bmp);
+      return bmp;
+    });
+
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/jpeg_cam" } },
+        topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+      });
+      const viewport = harness.getViewport();
+
+      const emitJpeg = (sec: number) => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: sec,
+            topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+            messages: [
+              {
+                topic: "/jpeg_cam",
+                schemaName: "foxglove.CompressedImage",
+                receiveTime: { sec, nsec: 0 },
+                sizeInBytes: 4,
+                message: {
+                  timestamp: { sec, nsec: 0 },
+                  frame_id: "cam0",
+                  data: new Uint8Array([0xff, 0xd8, 0xff, sec]),
+                  format: "jpeg",
+                },
+              },
+            ],
+          }),
+        });
+      };
+
+      await act(async () => {
+        emitJpeg(1);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        emitJpeg(2);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(decodeMock).toHaveBeenCalledTimes(2);
+
+      // Rewind back to t=1 -> MUST hit DecodedImageBitmapCache with 0 additional decodes!
+      await act(async () => {
+        emitJpeg(1);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(decodeMock).toHaveBeenCalledTimes(2);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", bitmap: bitmaps.get(1) }),
+        expect.objectContaining({ receiveTime: { sec: 1, nsec: 0 } }),
+      );
+    } finally {
+      const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+        "./renderables/Images/decodeImage",
+      );
+      decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
+    }
+  });
+
+  it("never blanks a managed video panel after 500ms during slow seeks or slow-camera catch-up, and shows non-blocking catching-up indicator", () => {
+    jest.useFakeTimers();
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/cam0" } },
+      });
+      const viewport = harness.getViewport();
+
+      // Paint initial frame at t=10s.
+      act(() => {
+        harness.syncCoordinator.emitCommit({
+          commitId: 1,
+          epoch: 1,
+          targetTimeNs: 10_000_000_000n,
+          isPlaying: true,
+          borrowedFrames: true,
+          slots: new Map([
+            [
+              "/cam0",
+              {
+                status: "ready",
+                frame: createMockVideoFrame(),
+                frameSeq: 1,
+                event: makeCompressedVideoEvent("/cam0", 10),
+                receiveTimeNs: 10_000_000_000n,
+                mediaTimeNs: 10_000_000_000n,
+                skewMs: 0,
+              },
+            ],
+          ]),
+        });
+      });
+      viewport.clearDisplay.mockClear();
+
+      // Seek fires on managed topic; even after 1500ms while waiting for a slow GOP seek,
+      // the panel MUST NOT blank via REMOVE_IMAGE_TIMEOUT_MS!
+      act(() => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({ currentTimeSec: 50, isPlaying: false, lastSeekTime: 99 }),
+        });
+        jest.advanceTimersByTime(1500);
+      });
+      expect(viewport.clearDisplay).not.toHaveBeenCalled();
+
+      // Slow-camera optional isCatchingUp/lagMs metadata displays non-blocking notice chip
+      // without clearing the last causally valid frame.
+      act(() => {
+        harness.syncCoordinator.emitCommit({
+          commitId: 2,
+          epoch: 2,
+          targetTimeNs: 51_000_000_000n,
+          isPlaying: true,
+          borrowedFrames: true,
+          slots: new Map([
+            [
+              "/cam0",
+              {
+                status: "waiting_keyframe",
+                isCatchingUp: true,
+                lagMs: 240,
+              } as unknown as Parameters<
+                typeof harness.syncCoordinator.emitCommit
+              >[0]["slots"] extends ReadonlyMap<string, infer V>
+                ? V
+                : never,
+            ],
+          ]),
+        });
+      });
+      expect(screen.getByText("Catching up (240 ms behind)")).toBeTruthy();
+      expect(viewport.clearDisplay).not.toHaveBeenCalled();
+
+      // Once caught up, the indicator clears cleanly.
+      act(() => {
+        harness.syncCoordinator.emitCommit({
+          commitId: 3,
+          epoch: 2,
+          targetTimeNs: 52_000_000_000n,
+          isPlaying: true,
+          borrowedFrames: true,
+          slots: new Map([
+            [
+              "/cam0",
+              {
+                status: "ready",
+                frame: createMockVideoFrame(),
+                frameSeq: 2,
+                event: makeCompressedVideoEvent("/cam0", 52),
+                receiveTimeNs: 52_000_000_000n,
+                mediaTimeNs: 52_000_000_000n,
+                skewMs: 0,
+              },
+            ],
+          ]),
+        });
+      });
+      expect(screen.queryByText("Catching up (240 ms behind)")).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

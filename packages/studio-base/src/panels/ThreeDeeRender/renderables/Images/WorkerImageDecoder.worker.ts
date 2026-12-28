@@ -16,10 +16,65 @@ import {
 } from "@foxglove/den/video";
 import Logger from "@foxglove/log";
 import { isLessThan, Time, toMicroSec, toNanoSec } from "@foxglove/rostime";
+import type { RawImage } from "@foxglove/schemas";
 
 import type { CompressedVideo } from "./ImageTypes";
+import { decodeCompressedImageToBitmap, decodeRawImage, type RawImageOptions } from "./decodeImage";
+import type { Image as RosImage } from "../../ros";
 
 const log = Logger.getLogger(__filename);
+
+let reusableRawPixels: Uint8ClampedArray<ArrayBuffer> | undefined;
+
+function getScratchRawPixels(byteLength: number): Uint8ClampedArray<ArrayBuffer> {
+  if (reusableRawPixels == undefined || reusableRawPixels.byteLength < byteLength) {
+    reusableRawPixels = new Uint8ClampedArray(new ArrayBuffer(byteLength));
+  }
+  return reusableRawPixels;
+}
+
+async function decodeCompressedImageWorker(
+  data: Uint8Array,
+  format: string,
+  resizeWidth?: number,
+): Promise<ImageBitmap> {
+  const bitmap = await decodeCompressedImageToBitmap(
+    {
+      data,
+      format,
+      timestamp: { sec: 0, nsec: 0 },
+      frame_id: "",
+    },
+    resizeWidth,
+  );
+  return Comlink.transfer(bitmap, [bitmap]);
+}
+
+async function decodeRawImageWorker(
+  image: RosImage | RawImage,
+  options: Partial<RawImageOptions>,
+): Promise<ImageData> {
+  const result = new ImageData(image.width, image.height);
+  decodeRawImage(image, options, result.data);
+  return Comlink.transfer(result, [result.data.buffer]);
+}
+
+async function decodeRawImageToBitmapWorker(
+  image: RosImage | RawImage,
+  options: Partial<RawImageOptions>,
+): Promise<ImageBitmap | ImageData> {
+  const { width, height } = image;
+  const byteLength = width * height * 4;
+  if (typeof createImageBitmap === "function" && typeof ImageData === "function") {
+    const scratch = getScratchRawPixels(byteLength);
+    const view = scratch.byteLength === byteLength ? scratch : scratch.subarray(0, byteLength);
+    decodeRawImage(image, options, view);
+    const imageData = new ImageData(view, width, height);
+    const bitmap = await createImageBitmap(imageData);
+    return Comlink.transfer(bitmap, [bitmap]);
+  }
+  return await decodeRawImageWorker(image, options);
+}
 
 let videoPlayer: VideoPlayer | undefined;
 let initPromise: Promise<void> | undefined;
@@ -1002,6 +1057,9 @@ function closeDecodeResultFrame(result: DecodeVideoFramesResult): void {
 }
 
 export const service = {
+  decodeCompressedImage: decodeCompressedImageWorker,
+  decodeRawImage: decodeRawImageWorker,
+  decodeRawImageToBitmap: decodeRawImageToBitmapWorker,
   decodeVideoFrames,
   awaitTargetFrame,
   cancelTargetFrame: (requestId: number): void => {

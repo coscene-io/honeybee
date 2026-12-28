@@ -170,6 +170,7 @@ export class AnnotationOverlay2D {
     canvas.style.height = "100%";
     canvas.style.pointerEvents = "none";
     canvas.style.display = "block";
+    canvas.style.zIndex = "2";
     container.appendChild(canvas);
 
     this.canvas = canvas;
