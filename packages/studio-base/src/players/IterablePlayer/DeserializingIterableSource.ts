@@ -200,6 +200,20 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
     (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
   }
 
+  public consumeOmittedTopicRanges(): Array<{ topic: string; startNs: bigint; endNs: bigint }> {
+    return (
+      (
+        this.#source as {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        }
+      ).consumeOmittedTopicRanges?.() ?? []
+    );
+  }
+
   public async terminate(): Promise<void> {
     await this.#source.terminate?.();
   }

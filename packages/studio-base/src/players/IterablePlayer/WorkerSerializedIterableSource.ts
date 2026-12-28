@@ -11,6 +11,7 @@ import { abortSignalTransferHandler } from "@foxglove/comlink-transfer-handlers"
 import { ComlinkWrap } from "@foxglove/den/worker";
 import { Immutable, MessageEvent, Time } from "@foxglove/studio";
 
+import type { OmittedTopicRange } from "./ComlinkTransferIteratorCursor";
 import type {
   GetBackfillMessagesArgs,
   IMessageCursor,
@@ -37,6 +38,7 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
   #sourceWorkerRemote?: Comlink.Remote<WorkerSerializedIterableSourceWorker>;
   #disposeRemote?: () => void;
   #playbackSpeed = 1.0;
+  #pendingOmittedTopicRanges: OmittedTopicRange[] = [];
   public readonly sourceType = "serialized";
 
   public constructor(args: ConstructorArgs) {
@@ -45,6 +47,20 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
 
   public setPlaybackSpeed(speed: number): void {
     this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
+    const remote: Partial<Comlink.Remote<WorkerSerializedIterableSourceWorker>> | undefined =
+      this.#sourceWorkerRemote;
+    if (typeof remote?.setPlaybackSpeed === "function") {
+      void Promise.resolve(remote.setPlaybackSpeed(this.#playbackSpeed)).catch(() => {});
+    }
+  }
+
+  public consumeOmittedTopicRanges(): OmittedTopicRange[] {
+    if (this.#pendingOmittedTopicRanges.length === 0) {
+      return [];
+    }
+    const drained = this.#pendingOmittedTopicRanges;
+    this.#pendingOmittedTopicRanges = [];
+    return drained;
   }
 
   public async initialize(): Promise<Initalization> {
@@ -60,7 +76,13 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
 
     this.#disposeRemote = dispose;
     this.#sourceWorkerRemote = await initializeWorker(this.#args.initArgs);
-    return await this.#sourceWorkerRemote.initialize();
+    const initResult = await this.#sourceWorkerRemote.initialize();
+    const remoteWithSpeed: Partial<Comlink.Remote<WorkerSerializedIterableSourceWorker>> =
+      this.#sourceWorkerRemote;
+    if (this.#playbackSpeed !== 1.0 && typeof remoteWithSpeed.setPlaybackSpeed === "function") {
+      void Promise.resolve(remoteWithSpeed.setPlaybackSpeed(this.#playbackSpeed)).catch(() => {});
+    }
+    return initResult;
   }
 
   public async *messageIterator(
@@ -130,6 +152,12 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
       abort ?? abortSignal,
     );
 
+    const recordOmittedRanges = (ranges: readonly OmittedTopicRange[]) => {
+      for (const range of ranges) {
+        this.#pendingOmittedTopicRanges.push(range);
+      }
+    };
+
     const cursor: IMessageCursor<Uint8Array> = {
       async next() {
         const messageCursor = await messageCursorPromise;
@@ -138,6 +166,17 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
 
       async nextBatch(durationMs: number) {
         const messageCursor = await messageCursorPromise;
+        const maybeEnvelopeCursor: Partial<typeof messageCursor> = messageCursor;
+        if (typeof maybeEnvelopeCursor.nextBatchWithOmittedRanges === "function") {
+          const envelope = await maybeEnvelopeCursor.nextBatchWithOmittedRanges(durationMs);
+          if (envelope == undefined) {
+            return undefined;
+          }
+          if (envelope.omittedTopicRanges != undefined && envelope.omittedTopicRanges.length > 0) {
+            recordOmittedRanges(envelope.omittedTopicRanges);
+          }
+          return envelope.results;
+        }
         return await messageCursor.nextBatch(durationMs);
       },
 
@@ -165,5 +204,6 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
     // to reuse the old remote
     this.#disposeRemote = undefined;
     this.#sourceWorkerRemote = undefined;
+    this.#pendingOmittedTopicRanges = [];
   }
 }

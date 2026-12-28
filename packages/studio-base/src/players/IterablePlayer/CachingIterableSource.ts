@@ -341,6 +341,13 @@ class CachingIterableSource<MessageType = unknown>
   #preservedTopicCache = new Map<string, PreservedTopicEntry<MessageType>>();
   #preservedSizeBytes = 0;
 
+  // Coalesced per-topic time intervals [startNs, endNs] where a slow/throttled shard was bypassed
+  // during non-blocking multi-shard playback. Cache reads (messageIterator, getBackfillMessages,
+  // readCachedRange, preserved-topic extraction, loadedRanges, and spill writes) treat these
+  // intervals as incomplete for the omitted topic so pause/rewind/backfill/step always fetch exact
+  // authentic frames from the underlying source.
+  #incompleteTopicRanges = new Map<string, Array<{ startNs: bigint; endNs: bigint }>>();
+
   // Cache of loaded ranges. Ranges correspond to the cache blocks and are normalized in [0, 1];
   #loadedRangesCache: Range[] = [{ start: 0, end: 0 }];
   #loadedRangesDirty = false;
@@ -420,6 +427,7 @@ class CachingIterableSource<MessageType = unknown>
     this.#cache.length = 0;
     this.#preservedTopicCache.clear();
     this.#preservedSizeBytes = 0;
+    this.#incompleteTopicRanges.clear();
     this.#cachedTopics.clear();
     this.#totalSizeBytes = 0;
 
@@ -453,6 +461,122 @@ class CachingIterableSource<MessageType = unknown>
     return this.#totalSizeBytes + this.#preservedSizeBytes;
   }
 
+  #drainSourceOmittedTopicRanges(): boolean {
+    const omitted = (
+      this.#source as {
+        consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+      }
+    ).consumeOmittedTopicRanges?.();
+    if (omitted == undefined || omitted.length === 0) {
+      return false;
+    }
+    for (const range of omitted) {
+      if (range.endNs < range.startNs) {
+        continue;
+      }
+      let list = this.#incompleteTopicRanges.get(range.topic);
+      if (!list) {
+        this.#incompleteTopicRanges.set(range.topic, [
+          { startNs: range.startNs, endNs: range.endNs },
+        ]);
+        continue;
+      }
+      const last = list[list.length - 1]!;
+      if (range.startNs <= last.endNs + 1n && range.endNs >= last.startNs - 1n) {
+        if (range.startNs < last.startNs) {
+          last.startNs = range.startNs;
+        }
+        if (range.endNs > last.endNs) {
+          last.endNs = range.endNs;
+        }
+        continue;
+      }
+      list.push({ startNs: range.startNs, endNs: range.endNs });
+      list.sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0));
+      const merged: Array<{ startNs: bigint; endNs: bigint }> = [];
+      for (const item of list) {
+        const prev = merged[merged.length - 1];
+        if (prev != undefined && item.startNs <= prev.endNs + 1n) {
+          if (item.endNs > prev.endNs) {
+            prev.endNs = item.endNs;
+          }
+        } else {
+          merged.push(item);
+        }
+      }
+      list = merged;
+      this.#incompleteTopicRanges.set(range.topic, list);
+    }
+    return true;
+  }
+
+  #hasIncompleteRange(topic: string, startNs: bigint, endNs: bigint): boolean {
+    if (this.#incompleteTopicRanges.size === 0 || endNs < startNs) {
+      return false;
+    }
+    const ranges = this.#incompleteTopicRanges.get(topic);
+    if (!ranges || ranges.length === 0) {
+      return false;
+    }
+    for (const range of ranges) {
+      if (range.startNs <= endNs && range.endNs >= startNs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #blockHasIncompleteTopic(
+    block: CacheBlock<MessageType>,
+    topics: ReadonlyMap<string, unknown>,
+  ): boolean {
+    if (this.#incompleteTopicRanges.size === 0) {
+      return false;
+    }
+    const startNs = toNanoSec(block.start);
+    const endNs = toNanoSec(block.end);
+    for (const topic of topics.keys()) {
+      if (this.#hasIncompleteRange(topic, startNs, endNs)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #clearIncompleteRange(
+    topics: ReadonlyMap<string, unknown>,
+    startNs: bigint,
+    endNs: bigint,
+  ): void {
+    if (this.#incompleteTopicRanges.size === 0 || endNs < startNs) {
+      return;
+    }
+    for (const topic of topics.keys()) {
+      const ranges = this.#incompleteTopicRanges.get(topic);
+      if (!ranges || ranges.length === 0) {
+        continue;
+      }
+      const next: Array<{ startNs: bigint; endNs: bigint }> = [];
+      for (const range of ranges) {
+        if (range.endNs < startNs || range.startNs > endNs) {
+          next.push(range);
+          continue;
+        }
+        if (range.startNs < startNs) {
+          next.push({ startNs: range.startNs, endNs: startNs - 1n });
+        }
+        if (range.endNs > endNs) {
+          next.push({ startNs: endNs + 1n, endNs: range.endNs });
+        }
+      }
+      if (next.length === 0) {
+        this.#incompleteTopicRanges.delete(topic);
+      } else {
+        this.#incompleteTopicRanges.set(topic, next);
+      }
+    }
+  }
+
   /**
    * Synchronously serve a time-range query directly from in-memory cache blocks when all requested
    * topics are cached (without field slicing) and contiguous blocks cover `[start, end]`.
@@ -464,6 +588,17 @@ class CachingIterableSource<MessageType = unknown>
   } {
     if (!this.#initResult || args.topics.size === 0 || compare(args.start, args.end) > 0) {
       return { complete: false, messages: [] };
+    }
+
+    this.#drainSourceOmittedTopicRanges();
+    if (this.#incompleteTopicRanges.size > 0) {
+      const startNs = toNanoSec(args.start);
+      const endNs = toNanoSec(args.end);
+      for (const topic of args.topics) {
+        if (this.#hasIncompleteRange(topic, startNs, endNs)) {
+          return { complete: false, messages: [] };
+        }
+      }
     }
 
     const fromPrimary = this.#readCachedRangeFromPrimaryCache(args);
@@ -661,6 +796,9 @@ class CachingIterableSource<MessageType = unknown>
         const blockStartNs = toNanoSec(block.start);
         const blockEndNs = toNanoSec(block.end);
         for (const topic of extractFromCacheTopics.keys()) {
+          if (this.#hasIncompleteRange(topic, blockStartNs, blockEndNs)) {
+            continue;
+          }
           const entry = nextPreserved.get(topic);
           if (!entry) {
             continue;
@@ -826,11 +964,13 @@ class CachingIterableSource<MessageType = unknown>
     }
 
     log.debug("topics changed - preserving unaffected topics and resetting active cache");
+    this.#drainSourceOmittedTopicRanges();
     this.#preserveUnaffectedTopics(topics);
     this.#cachedTopics = new Map(topics);
     const topicGeneration = ++this.#topicGeneration;
     this.#cache.length = 0;
     this.#totalSizeBytes = 0;
+    this.#incompleteTopicRanges.clear();
     this.#recomputeLoadedRangeCache({ immediate: true });
     const resetPromise = this.#resetSpillForTopics(this.#cachedTopics);
     this.#topicResetPromise = resetPromise;
@@ -1932,6 +2072,7 @@ class CachingIterableSource<MessageType = unknown>
     let readHead = args.start;
     let lastTime = toNanoSec(args.start);
     let sourceHadProblemInRange = false;
+    let sourceHadOmittedRange = false;
     let spillRangeStart = args.start;
     let spillRangeStore = this.#spillStore;
     if (
@@ -1979,6 +2120,7 @@ class CachingIterableSource<MessageType = unknown>
     try {
       for await (const iterResult of sourceMessageIterator) {
         if (isAborted(args.abortSignal)) {
+          this.#drainSourceOmittedTopicRanges();
           discardPendingIterResults();
           discardPendingSpillMessages();
           return false;
@@ -1997,6 +2139,11 @@ class CachingIterableSource<MessageType = unknown>
 
         if (iterResult.type === "problem") {
           sourceHadProblemInRange = true;
+        }
+        if (this.#drainSourceOmittedTopicRanges()) {
+          sourceHadOmittedRange = true;
+          sourceHadProblemInRange = true;
+          this.#recomputeLoadedRangeCache();
         }
 
         // if there is no block, we make a new block
@@ -2141,6 +2288,7 @@ class CachingIterableSource<MessageType = unknown>
       }
     } catch (error) {
       if (isAborted(args.abortSignal) && isAbortError(error)) {
+        this.#drainSourceOmittedTopicRanges();
         discardPendingIterResults();
         discardPendingSpillMessages();
         return false;
@@ -2149,6 +2297,7 @@ class CachingIterableSource<MessageType = unknown>
     }
 
     if (isAborted(args.abortSignal)) {
+      this.#drainSourceOmittedTopicRanges();
       discardPendingIterResults();
       discardPendingSpillMessages();
       return false;
@@ -2158,6 +2307,15 @@ class CachingIterableSource<MessageType = unknown>
       pendingIterResults.length = 0;
       discardPendingSpillMessages();
       return true;
+    }
+
+    if (this.#drainSourceOmittedTopicRanges()) {
+      sourceHadOmittedRange = true;
+      sourceHadProblemInRange = true;
+    }
+
+    if (!sourceHadOmittedRange) {
+      this.#clearIncompleteRange(args.topics, toNanoSec(args.start), toNanoSec(args.end));
     }
 
     // We've finished reading our source to the end, close out the block
@@ -2311,6 +2469,20 @@ class CachingIterableSource<MessageType = unknown>
         block = undefined;
         this.#cache.splice(cacheBlockIndex, 1);
         continue;
+      }
+
+      if (block) {
+        this.#drainSourceOmittedTopicRanges();
+        if (this.#blockHasIncompleteTopic(block, iteratorTopics)) {
+          // A slow shard was bypassed when this block was originally streamed. Evict the
+          // incomplete block cleanly so the iterator re-reads this range from the source without
+          // violating #cache's non-overlapping sorted-block invariant.
+          this.#cache.splice(cacheBlockIndex, 1);
+          this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - block.size);
+          this.#recomputeLoadedRangeCache({ immediate: true });
+          block = undefined;
+          continue;
+        }
       }
 
       // We've found a block containing our readHead, try reading items from the block
@@ -2502,6 +2674,7 @@ class CachingIterableSource<MessageType = unknown>
     const backfillTopics = new Map(args.topics);
     const backfillTopicFingerprint = topicFingerprint(backfillTopics);
     const backfillTopicGeneration = await this.#resetForTopicsIfNeeded(backfillTopics);
+    this.#drainSourceOmittedTopicRanges();
 
     // Find a block that contains args.time. We must find a block that contains args.time rather
     // than one that occurs anytime before args.time to correctly get the last message before
@@ -2512,6 +2685,7 @@ class CachingIterableSource<MessageType = unknown>
 
     const out: MessageEvent<MessageType>[] = [];
     const needsTopics = new Map(backfillTopics);
+    const incompleteForSource = new Map<string, SubscribePayload>();
 
     // Starting at the block we found for args.time, work backwards through blocks until:
     // * we've loaded all the topics
@@ -2519,13 +2693,28 @@ class CachingIterableSource<MessageType = unknown>
     //
     // We must stop going backwards when we have a gap because we can no longer know if the source
     // actually does have messages in the gap.
+    const targetTime = toNanoSec(args.time);
     for (let idx = cacheBlockIndex; idx >= 0 && needsTopics.size > 0; --idx) {
       const cacheBlock = this.#cache[idx];
       if (!cacheBlock) {
         break;
       }
 
-      const targetTime = toNanoSec(args.time);
+      if (this.#incompleteTopicRanges.size > 0) {
+        const blockStartNs = toNanoSec(cacheBlock.start);
+        const blockEndNs = toNanoSec(cacheBlock.end);
+        const checkEndNs = targetTime < blockEndNs ? targetTime : blockEndNs;
+        for (const [topic, payload] of Array.from(needsTopics.entries())) {
+          if (this.#hasIncompleteRange(topic, blockStartNs, checkEndNs)) {
+            incompleteForSource.set(topic, payload);
+            needsTopics.delete(topic);
+          }
+        }
+        if (needsTopics.size === 0) {
+          break;
+        }
+      }
+
       let readIdx = sortedIndexByTuple(cacheBlock.items, targetTime);
 
       // If readIdx is negative then we don't have an exact match, but readIdx does tell us what that is
@@ -2571,14 +2760,14 @@ class CachingIterableSource<MessageType = unknown>
     }
 
     // If we found all our topics from our cache then we don't need to fallback to the source
-    if (needsTopics.size === 0) {
+    if (needsTopics.size === 0 && incompleteForSource.size === 0) {
       return out;
     }
 
     // Serve any remaining unaffected topics from the per-topic preserved cache before touching
     // spill storage or the underlying source.
-    if (this.#preservedTopicCache.size > 0) {
-      const targetTime = toNanoSec(args.time);
+    if (needsTopics.size > 0 && this.#preservedTopicCache.size > 0) {
+      const targetTimePreserved = toNanoSec(args.time);
       for (const [topic, payload] of Array.from(needsTopics.entries())) {
         const entry = this.#preservedTopicCache.get(topic);
         if (entry?.payloadKey !== topicPayloadKey(payload)) {
@@ -2592,12 +2781,12 @@ class CachingIterableSource<MessageType = unknown>
         }
         for (let idx = rangeIdx; idx >= 0; --idx) {
           const range = entry.ranges[idx]!;
-          let readIdx = sortedIndexByTuple(range.items, targetTime);
+          let readIdx = sortedIndexByTuple(range.items, targetTimePreserved);
           if (readIdx < 0) {
             readIdx = ~readIdx - 1;
           } else {
             for (let i = readIdx + 1; i < range.items.length; ++i) {
-              if (range.items[i]?.[0] !== targetTime) {
+              if (range.items[i]?.[0] !== targetTimePreserved) {
                 break;
               }
               readIdx = i;
@@ -2617,26 +2806,32 @@ class CachingIterableSource<MessageType = unknown>
           }
         }
       }
-      if (needsTopics.size === 0) {
+      if (needsTopics.size === 0 && incompleteForSource.size === 0) {
         out.sort((a, b) => compare(a.receiveTime, b.receiveTime));
         return out;
       }
     }
 
-    const spillBackfill = await this.#readSpillBackfillMessages(
-      {
-        ...args,
-        topics: needsTopics,
-      },
-      backfillTopicGeneration,
-      backfillTopicFingerprint,
-    );
-    for (const message of spillBackfill) {
-      if (!needsTopics.has(message.topic)) {
-        continue;
+    if (needsTopics.size > 0) {
+      const spillBackfill = await this.#readSpillBackfillMessages(
+        {
+          ...args,
+          topics: needsTopics,
+        },
+        backfillTopicGeneration,
+        backfillTopicFingerprint,
+      );
+      for (const message of spillBackfill) {
+        if (!needsTopics.has(message.topic)) {
+          continue;
+        }
+        needsTopics.delete(message.topic);
+        out.push(message as MessageEvent<MessageType>);
       }
-      needsTopics.delete(message.topic);
-      out.push(message as MessageEvent<MessageType>);
+    }
+
+    for (const [topic, payload] of incompleteForSource) {
+      needsTopics.set(topic, payload);
     }
 
     if (needsTopics.size === 0) {
@@ -2679,10 +2874,12 @@ class CachingIterableSource<MessageType = unknown>
     const ranges: Range[] = [];
     let prevRange: { start: bigint; end: bigint } | undefined;
     const rangesNs = [
-      ...this.#cache.map((block) => ({
-        start: toNanoSec(block.start),
-        end: toNanoSec(block.end),
-      })),
+      ...this.#cache
+        .filter((block) => !this.#blockHasIncompleteTopic(block, this.#cachedTopics))
+        .map((block) => ({
+          start: toNanoSec(block.start),
+          end: toNanoSec(block.end),
+        })),
       ...this.#spillLoadedRanges.map((range) => ({
         start: toNanoSec(range.start),
         end: toNanoSec(range.end),
@@ -2717,7 +2914,7 @@ class CachingIterableSource<MessageType = unknown>
       });
     }
 
-    return ranges;
+    return ranges.length > 0 ? ranges : [{ start: 0, end: 0 }];
   }
 
   #recomputeLoadedRangeCache(options?: { immediate?: boolean }): void {

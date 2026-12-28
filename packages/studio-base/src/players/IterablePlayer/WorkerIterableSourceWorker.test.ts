@@ -338,4 +338,59 @@ describe("WorkerSerializedIterableSourceWorker", () => {
       expect(observedTimesNs[i]!).toBeGreaterThan(observedTimesNs[i - 1]!);
     }
   });
+
+  it("piggybacks omittedTopicRanges onto ComlinkTransferIteratorCursor.nextBatchWithOmittedRanges and forwards setPlaybackSpeed", async () => {
+    const speeds: number[] = [];
+    let pendingOmitted = [{ topic: "/cam4", startNs: 2_000_000_000n, endNs: 5_000_000_000n }];
+    const source: ISerializedIterableSource & {
+      setPlaybackSpeed: (speed: number) => void;
+      consumeOmittedTopicRanges: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    } = {
+      sourceType: "serialized",
+      initialize: async () => ({
+        start: { sec: 0, nsec: 0 },
+        end: { sec: 10, nsec: 0 },
+        topics: [],
+        topicStats: new Map(),
+        datatypes: new Map(),
+        profile: undefined,
+        problems: [],
+        publishersByTopic: new Map(),
+      }),
+      setPlaybackSpeed: (speed: number) => {
+        speeds.push(speed);
+      },
+      consumeOmittedTopicRanges: () => {
+        const out = pendingOmitted;
+        pendingOmitted = [];
+        return out;
+      },
+      async *messageIterator() {
+        yield {
+          type: "message-event" as const,
+          msgEvent: {
+            topic: "/cam0",
+            receiveTime: { sec: 3, nsec: 0 },
+            message: new Uint8Array([1, 2, 3, 4]),
+            sizeInBytes: 4,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+      },
+      getBackfillMessages: async () => [],
+    };
+
+    const worker = new WorkerSerializedIterableSourceWorker(source);
+    worker.setPlaybackSpeed(3);
+    expect(speeds).toEqual([3]);
+
+    const cursor = worker.getMessageCursor({ topics: new Map() });
+    const envelope = await cursor.nextBatchWithOmittedRanges(200);
+    expect(envelope?.results).toHaveLength(1);
+    expect(envelope?.omittedTopicRanges).toEqual([
+      { topic: "/cam4", startNs: 2_000_000_000n, endNs: 5_000_000_000n },
+    ]);
+    await expect(cursor.nextBatchWithOmittedRanges(200)).resolves.toBeUndefined();
+    await cursor.end();
+  });
 });

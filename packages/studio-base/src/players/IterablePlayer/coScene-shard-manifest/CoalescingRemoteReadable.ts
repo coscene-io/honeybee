@@ -92,6 +92,9 @@ const MAX_EXACT_RANGE_EXPAND_BYTES = 1024n * 1024n; // 1 MiB
 const DEFAULT_PREFETCH_MIN_WINDOW_BYTES = 64 * 1024; // 64 KiB
 const DEFAULT_MAX_CONCURRENT_PER_ORIGIN = 6;
 const MAX_PREFETCH_CONCURRENT_PER_ORIGIN = 4;
+const DEFAULT_SLOW_THROUGHPUT_BYTES_PER_SEC = 512 * 1024; // 512 KiB/s
+const THROUGHPUT_MIN_SAMPLE_BYTES = 64 * 1024; // 64 KiB
+const THROUGHPUT_MIN_SAMPLE_MS = 100;
 
 type SlotPriority = "demand" | "prefetch";
 
@@ -359,6 +362,14 @@ export type CoalescingRemoteReadableOptions = {
    * (avoids speculative fetches on tiny init probes). Defaults to 64 KiB.
    */
   prefetchMinWindowBytes?: number;
+  /**
+   * Body transfer throughput threshold (bytes/sec, excluding RTT) below which this readable is
+   * treated as bandwidth-starved: speculative multi-MiB read-ahead is clamped to exact requested
+   * chunk reads and background pipelined prefetch is disabled so a throttled shard does not hold
+   * long-running Range streams or waste bandwidth on stale data. Defaults to 512 KiB/s (`0`
+   * disables adaptive slow-link clamping).
+   */
+  slowThroughputBytesPerSec?: number;
 };
 
 export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingReadOptions> {
@@ -373,6 +384,8 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
   #maxCachedBytes: number;
   #enablePipelinedPrefetch: boolean;
   #prefetchMinWindowBytes: number;
+  #slowThroughputBytesPerSec: number;
+  #observedBytesPerSec?: number;
   #cachedBytes = 0;
   #completedWindows: CompletedWindow[] = [];
   #exactReadRanges: ExactByteRange[] = [];
@@ -410,6 +423,29 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       Number.isFinite(options.prefetchMinWindowBytes)
         ? Math.max(1, Math.floor(options.prefetchMinWindowBytes))
         : DEFAULT_PREFETCH_MIN_WINDOW_BYTES;
+    this.#slowThroughputBytesPerSec =
+      options?.slowThroughputBytesPerSec != undefined &&
+      Number.isFinite(options.slowThroughputBytesPerSec)
+        ? Math.max(0, Math.floor(options.slowThroughputBytesPerSec))
+        : DEFAULT_SLOW_THROUGHPUT_BYTES_PER_SEC;
+  }
+
+  public isSlowLink(): boolean {
+    return (
+      this.#slowThroughputBytesPerSec > 0 &&
+      this.#observedBytesPerSec != undefined &&
+      this.#observedBytesPerSec < this.#slowThroughputBytesPerSec
+    );
+  }
+
+  #recordThroughputSample(bytesPerSec: number): void {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+      return;
+    }
+    this.#observedBytesPerSec =
+      this.#observedBytesPerSec == undefined
+        ? bytesPerSec
+        : this.#observedBytesPerSec * 0.5 + bytesPerSec * 0.5;
   }
 
   /**
@@ -493,6 +529,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
   ): void {
     if (
       !this.#enablePipelinedPrefetch ||
+      this.isSlowLink() ||
       this.#readAhead <= 0n ||
       options?.maxReadAheadBytes === 0 ||
       options?.readAheadEndOffset != undefined ||
@@ -737,7 +774,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       return { fetchOffset: offset, fetchSize: size };
     }
 
-    let effectiveReadAhead = this.#readAhead;
+    let effectiveReadAhead = this.isSlowLink() ? 0n : this.#readAhead;
     if (options?.maxReadAheadBytes != undefined && Number.isFinite(options.maxReadAheadBytes)) {
       const cap = BigInt(Math.max(0, Math.floor(options.maxReadAheadBytes)));
       if (cap < effectiveReadAhead) {
@@ -987,6 +1024,9 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
         if (this.#prefetch === state) {
           this.#prefetch = undefined;
         }
+      },
+      onThroughputSample: (bytesPerSec: number) => {
+        this.#recordThroughputSample(bytesPerSec);
       },
     });
     return state;
@@ -1252,6 +1292,7 @@ type RunFetchArgs = {
   onWaitersChanged: () => void;
   onComplete: () => void;
   onFailure: () => void;
+  onThroughputSample: (bytesPerSec: number) => void;
 };
 
 function cancelBodyBestEffort(body: Response["body"] | undefined): void {
@@ -1288,6 +1329,7 @@ async function runFetch({
   onWaitersChanged,
   onComplete,
   onFailure,
+  onThroughputSample,
 }: RunFetchArgs): Promise<void> {
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let grantedSlot: GrantedSlot | undefined;
@@ -1390,6 +1432,7 @@ async function runFetch({
         throw err;
       }
     }
+    const headersReceivedMs = performance.now();
     const body = resp.body;
     if (body == undefined) {
       // Some environments don't expose a body stream; fall back to
@@ -1404,6 +1447,13 @@ async function runFetch({
           `Range ${offset}-${end} returned ${buf.byteLength} bytes, expected ${sizeNum}`,
         );
       }
+      const bodyElapsedMs = performance.now() - headersReceivedMs;
+      if (
+        buf.byteLength >= THROUGHPUT_MIN_SAMPLE_BYTES &&
+        bodyElapsedMs >= THROUGHPUT_MIN_SAMPLE_MS
+      ) {
+        onThroughputSample((buf.byteLength * 1000) / bodyElapsedMs);
+      }
       state.buffer.set(buf, 0);
       state.bytesDownloaded = sizeNum;
       state.done = true;
@@ -1413,6 +1463,7 @@ async function runFetch({
     }
     const reader = body.getReader();
     activeReader = reader;
+    let lastThroughputSampleBytes = 0;
     for (;;) {
       const { value, done } = await reader.read();
       if (isAborted(signal) || state.error != undefined) {
@@ -1432,6 +1483,19 @@ async function runFetch({
       }
       state.buffer.set(value, state.bytesDownloaded);
       state.bytesDownloaded += value.byteLength;
+      if (
+        state.bytesDownloaded - lastThroughputSampleBytes >= THROUGHPUT_MIN_SAMPLE_BYTES ||
+        state.bytesDownloaded === sizeNum
+      ) {
+        const bodyElapsedMs = performance.now() - headersReceivedMs;
+        if (
+          state.bytesDownloaded >= THROUGHPUT_MIN_SAMPLE_BYTES &&
+          bodyElapsedMs >= THROUGHPUT_MIN_SAMPLE_MS
+        ) {
+          onThroughputSample((state.bytesDownloaded * 1000) / bodyElapsedMs);
+          lastThroughputSampleBytes = state.bytesDownloaded;
+        }
+      }
       if (state.bytesDownloaded === sizeNum) {
         // All requested bytes for this Range window have arrived; mark done and unbind external
         // abort listeners before waking waiters so an immediately-following miss caches this

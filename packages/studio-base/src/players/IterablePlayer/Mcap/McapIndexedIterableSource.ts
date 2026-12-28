@@ -454,6 +454,48 @@ export class McapIndexedIterableSource implements ISerializedIterableSource {
     return byChannel;
   }
 
+  /**
+   * Returns the inclusive `[startNs, endNs]` message time range of the MCAP chunk covering
+   * `timeNs` for any of the given topics, or `undefined` when chunks are unindexed or no matching
+   * chunk spans `timeNs`. O(log C) via the lazily-built per-channel chunk index.
+   */
+  public getChunkTimeRangeAt(
+    topics: ReadonlySet<string>,
+    timeNs: bigint,
+  ): { startNs: bigint; endNs: bigint } | undefined {
+    const byChannel = this.#ensureChunkIndexByChannel();
+    if (this.#hasUnindexedChunks) {
+      return undefined;
+    }
+    let minStart: bigint | undefined;
+    let maxEnd: bigint | undefined;
+    for (const topic of topics) {
+      const channelIds = this.#channelIdsByTopic.get(topic);
+      if (!channelIds) {
+        continue;
+      }
+      for (const channelId of channelIds) {
+        const chunks = byChannel.get(channelId);
+        if (!chunks || chunks.length === 0) {
+          continue;
+        }
+        const chunk = findLastChunkStartingAtOrBefore(chunks, timeNs);
+        if (chunk != undefined && chunk.messageEndTime >= timeNs) {
+          if (minStart == undefined || chunk.messageStartTime < minStart) {
+            minStart = chunk.messageStartTime;
+          }
+          if (maxEnd == undefined || chunk.messageEndTime > maxEnd) {
+            maxEnd = chunk.messageEndTime;
+          }
+        }
+      }
+    }
+    if (minStart == undefined || maxEnd == undefined) {
+      return undefined;
+    }
+    return { startNs: minStart, endNs: maxEnd };
+  }
+
   #findLatestChunkForTopic(topic: string, targetTimeNs: bigint): ChunkIndex | undefined {
     const channelIds = this.#channelIdsByTopic.get(topic);
     if (!channelIds || channelIds.length === 0) {

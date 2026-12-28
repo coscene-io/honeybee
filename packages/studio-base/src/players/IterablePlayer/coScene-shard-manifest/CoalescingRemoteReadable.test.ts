@@ -1595,4 +1595,69 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("clamps read-ahead to exact chunk size and disables speculative prefetch on bandwidth-starved slow links", async () => {
+    const fileData = new Uint8Array(1024 * 1024); // 1 MiB
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+    const requestedRanges: string[] = [];
+    const originalFetch = global.fetch;
+
+    // Simulate a slow link (~320 KiB/s: 64 KiB body takes ~200ms) while configured read-ahead is
+    // 512 KiB and slowThroughputBytesPerSec is 512 KiB/s.
+    let fakeNowMs = 1000;
+    const nowSpy = jest.spyOn(performance, "now").mockImplementation(() => fakeNowMs);
+
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () => {
+          // Simulate 250ms body download for 64 KiB (~262 KiB/s < 512 KiB/s threshold).
+          fakeNowMs += 250;
+          return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+        },
+      } as unknown as Response;
+    });
+
+    const readable = new CoalescingRemoteReadable(
+      "https://slow-shard-test.invalid/cam4-heavy.mcap",
+      512 * 1024, // 512 KiB normal read-ahead
+      fileData.byteLength,
+      undefined,
+      {
+        maxCachedBytes: 256 * 1024,
+        enablePipelinedPrefetch: true,
+        slowThroughputBytesPerSec: 512 * 1024,
+      },
+    );
+
+    try {
+      // First exact read (e.g. backfill chunk of 64 KiB) measures slow throughput (~262 KiB/s).
+      const first = await readable.read(0n, 64n * 1024n, { maxReadAheadBytes: 0 });
+      expect(first.byteLength).toBe(64 * 1024);
+      expect(readable.isSlowLink()).toBe(true);
+      expect(requestedRanges).toEqual(["bytes=0-65535"]);
+
+      // Second read WITHOUT maxReadAheadBytes cap must clamp to exact requested 64 KiB (NOT 512 KiB!)
+      // and must NOT trigger speculative pipelined prefetch.
+      const second = await readable.read(128n * 1024n, 64n * 1024n);
+      expect(second.byteLength).toBe(64 * 1024);
+      expect(requestedRanges).toEqual(["bytes=0-65535", "bytes=131072-196607"]);
+    } finally {
+      readable.clearCache();
+      nowSpy.mockRestore();
+      global.fetch = originalFetch;
+    }
+  });
 });
