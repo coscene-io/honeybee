@@ -228,4 +228,53 @@ describe("DecodedFrameCache", () => {
     expect(lowMem).toBeLessThan(highMem);
     expect(highMem).toBeLessThanOrEqual(512 * 1024 * 1024);
   });
+
+  it("protects anchor frames (seek targets / keyframes) ahead of normal streaming frames during L2 LRU eviction", () => {
+    const tracker = new LiveVideoFrameTracker();
+    const cache = new DecodedFrameCache({
+      tracker,
+      maxL2Bytes: 10_000, // fits 2 entries of 4608 bytes
+      maxL1Bytes: 0,
+    });
+
+    // Insert 1 anchor frame (e.g. cold seek / loop-start target) + 1 normal streaming frame.
+    cache.putPlanes({
+      topic: "/cam0",
+      receiveTimeNs: 1_000_000_000n,
+      publishTimeNs: 1_000_000_000n,
+      isKeyframe: false,
+      priority: "anchor",
+      event: makeEvent("/cam0", 1000),
+      planes: makePlanes(4608, 0xaa),
+    });
+    expect(cache.getEstimatedFrameBytes("/cam0")).toBe(4608);
+
+    cache.putPlanes({
+      topic: "/cam0",
+      receiveTimeNs: 1_033_000_000n,
+      publishTimeNs: 1_033_000_000n,
+      isKeyframe: false,
+      priority: "normal",
+      event: makeEvent("/cam0", 1033),
+      planes: makePlanes(4608, 0xbb),
+    });
+
+    // Inserting a 3rd normal streaming frame MUST evict the older normal frame (1033ms), NOT the anchor (1000ms)!
+    cache.putPlanes({
+      topic: "/cam0",
+      receiveTimeNs: 1_066_000_000n,
+      publishTimeNs: 1_066_000_000n,
+      isKeyframe: false,
+      priority: "normal",
+      event: makeEvent("/cam0", 1066),
+      planes: makePlanes(4608, 0xcc),
+    });
+
+    expect(cache.has("/cam0", 1_000_000_000n)).toBe(true);
+    expect(cache.has("/cam0", 1_033_000_000n)).toBe(false);
+    expect(cache.has("/cam0", 1_066_000_000n)).toBe(true);
+
+    cache.dispose();
+    expect(tracker.getCurrent()).toBe(0);
+  });
 });

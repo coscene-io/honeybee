@@ -239,6 +239,15 @@ export interface PlaybackSyncBridge {
    * to bypass destructive iterator teardown.
    */
   tryInstantSeek?(targetTime: Time): boolean;
+  /**
+   * Attempt a 1-delta warm intra-GOP forward step directly from main-thread cached compressed
+   * messages in `(prevCurrentTime, targetTime]` (0 decoder resets, 0 backfill worker RPCs).
+   * Returns `true` iff every visible track accepted the step atomically; `false` with zero mutation.
+   */
+  tryWarmForwardStep?(
+    targetTime: Time,
+    deltaVideoMessages: readonly MessageEvent<CompressedVideo>[],
+  ): boolean;
   /** Toggle paused interactive caching mode (enables GOP burst caching; purges L1 on resume). */
   setPausedMode?(paused: boolean): void;
   /** Flush any pending rapid-scrub delta refinement or B-frame drain to exact target frame. */

@@ -157,6 +157,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
         this.broker.markSubmitted(record.topic);
         this.postBatchSlab(record, args.epoch, args.items, args.hwAccel, {
           cacheAllInGop: args.cacheAllInGop,
+          cacheCopyMinReceiveTimeNs: args.cacheCopyMinReceiveTimeNs,
           cacheRetainedFrames: args.cacheRetainedFrames,
           flushBFrames: args.flushBFrames,
         });
@@ -215,6 +216,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
           hwAccel: args.hwAccel,
           targetFrameSeq: args.targetFrameSeq,
           retainAllInGop: args.retainAllInGop,
+          cacheCopyMinReceiveTimeNs: args.cacheCopyMinReceiveTimeNs,
           burstEndReceiveTimeNs: args.burstEndReceiveTimeNs,
           expectedPrefixCount: args.expectedPrefixCount,
           flushBFrames: args.flushBFrames,
@@ -378,6 +380,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
     hwAccel: HardwareAcceleration,
     options?: {
       cacheAllInGop?: boolean;
+      cacheCopyMinReceiveTimeNs?: bigint;
       cacheRetainedFrames?: boolean;
       flushBFrames?: boolean;
     },
@@ -442,6 +445,7 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
       retainMask,
       formatMask,
       cacheAllInGop: options?.cacheAllInGop,
+      cacheCopyMinReceiveTimeNs: options?.cacheCopyMinReceiveTimeNs,
       cacheRetainedFrames: options?.cacheRetainedFrames,
       flushBFrames: options?.flushBFrames,
     };

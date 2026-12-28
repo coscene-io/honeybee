@@ -103,6 +103,10 @@ class MockPoolSession implements TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
+    cacheAllInGop?: boolean;
+    cacheCopyMinReceiveTimeNs?: bigint;
+    cacheRetainedFrames?: boolean;
+    flushBFrames?: boolean;
   }> = [];
   public readonly resetEpochs: number[] = [];
   public readonly recreateEpochs: number[] = [];
@@ -135,6 +139,10 @@ class MockPoolSession implements TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
+    cacheAllInGop?: boolean;
+    cacheCopyMinReceiveTimeNs?: bigint;
+    cacheRetainedFrames?: boolean;
+    flushBFrames?: boolean;
   }): void {
     this.submittedBatches.push(args);
     for (const item of args.items) {
@@ -2353,8 +2361,12 @@ describe("Track 2 100x Video Sync Redesign", () => {
       }
       const lastSlot = draws.at(-1)?.slots.get("/cam0");
       expect(lastSlot?.status).toBe("ready");
+      expect(coordinator.isSaturatedFastForwardActive()).toBe(false);
       if (lastSlot?.status === "ready") {
-        expect(lastSlot.receiveTimeNs).toBe(528_000_000n);
+        // Monotonic presentation order: k=13 (recv=429ms, PTS=495ms <= 528ms) — NOT IDR@0ms and
+        // NOT future-PTS k=16 (PTS=594ms > 528ms)!
+        expect(lastSlot.receiveTimeNs).toBe(429_000_000n);
+        expect(lastSlot.mediaTimeNs).toBe(495_000_000n);
       }
       coordinator.dispose();
     });
@@ -3262,6 +3274,231 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(diagnostics.getSyncMetricsSnapshot().totalChunksSubmitted).toBe(
         submittedAfterFirst + 2,
       );
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("uses target-only copy on cold seeks (preserving warm-seek anchors) and bounded trailing window on local backward steps", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        decodedFrameCacheOptions: {
+          maxL2Bytes: 512 * 1024 * 1024, // 512 MiB
+        },
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        isDocumentHidden: () => false,
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+      const session = pool.sessionsByTopic.get("/cam0")!;
+
+      // Build a 40-frame GOP [0, 33, ..., 1287ms].
+      const gop = Array.from({ length: 40 }, (_, i) =>
+        makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
+      );
+
+      // 1. Cold seek to frame 30 (990ms): MUST use cacheAllInGop=false, cacheRetainedFrames=true
+      // (copies ONLY the 1 target frame, avoiding the 31-frame GPU readback storm!).
+      const ep1 = coordinator.onDiscontinuity("seek", 990n * MS);
+      coordinator.onSeekBackfill(ep1, 990n * MS, gop.slice(0, 31));
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      const coldBatch = session.submittedBatches.at(-1)!;
+      expect(coldBatch.cacheAllInGop).toBe(false);
+      expect(coldBatch.cacheRetainedFrames).toBe(true);
+
+      // 2. Local backward step -1 to frame 29 (957ms) on L2 miss: triggers bounded trailing window
+      // (`retainAllInGop: true` with `cacheCopyMinReceiveTimeNs > 0n` so early prefix frames skip copyTo()!).
+      session.forceReplayGopMiss = true;
+      const ep2 = coordinator.onDiscontinuity("seek", 957n * MS);
+      coordinator.onSeekBackfill(ep2, 957n * MS, gop.slice(0, 30));
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      const backwardBatch = session.submittedBatches.at(-1)!;
+      expect(backwardBatch.cacheAllInGop).toBe(true);
+      expect(backwardBatch.cacheCopyMinReceiveTimeNs).toBeDefined();
+      expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeGreaterThan(0n);
+      expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeLessThanOrEqual(957n * MS);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("executes 1-delta warm intra-GOP forward steps via both tryWarmForwardStep() and optimistic onDiscontinuity() with 0 decoder resets", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const paintedMs: number[] = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        isDocumentHidden: () => false,
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0", {
+        mode: "imperative",
+        onImperativeCommit: (payload) => {
+          const s = payload.slots.get("/cam0");
+          if (s?.status === "ready" && s.frame != undefined) {
+            paintedMs.push(Number(s.receiveTimeNs / MS));
+          }
+        },
+      });
+      const session = pool.sessionsByTopic.get("/cam0")!;
+
+      // Cold seek to frame 10 (330ms) inside a GOP.
+      const gop = Array.from({ length: 16 }, (_, i) =>
+        makePacket("/cam0", i * 33, i === 0 || i === 13 ? "key" : "ref-p"),
+      );
+      const ep0 = coordinator.onDiscontinuity("seek", 330n * MS);
+      coordinator.onSeekBackfill(ep0, 330n * MS, gop.slice(0, 11));
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(paintedMs.at(-1)).toBe(330);
+
+      const resetsBefore = session.resetEpochs.length;
+
+      // 1. tryWarmForwardStep() for +1 delta (363ms), +1 delta (396ms), and GOP-crossing IDR (429ms):
+      // ZERO decoder resets, 1 chunk submitted per step!
+      for (const idx of [11, 12, 13]) {
+        const batchesBefore = session.submittedBatches.length;
+        const ok = coordinator.tryWarmForwardStep(fromSec((idx * 33) / 1000), [gop[idx]!]);
+        expect(ok).toBe(true);
+        await flushMicrotasks(8);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        const added = session.submittedBatches.slice(batchesBefore).flatMap((b) => b.items);
+        expect(added).toHaveLength(1);
+        expect(Number(added[0]!.receiveTimeNs / MS)).toBe(idx * 33);
+        expect(paintedMs.at(-1)).toBe(idx * 33);
+      }
+      expect(session.resetEpochs.length).toBe(resetsBefore);
+
+      // 2. Optimistic warm forward step via onDiscontinuity("seek") + single-frame onSeekBackfill (462ms):
+      // ZERO decoder resets, ZERO lookback reads, 1 chunk submitted!
+      const lookbackReader = jest.fn(async () => []);
+      coordinator.setMultiTopicRangeReader(lookbackReader);
+      const batchesBeforeOpt = session.submittedBatches.length;
+      const epOpt = coordinator.onDiscontinuity("seek", 462n * MS);
+      coordinator.onSeekBackfill(epOpt, 462n * MS, [gop[14]!]);
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(lookbackReader).not.toHaveBeenCalled();
+      expect(session.resetEpochs.length).toBe(resetsBefore);
+      const optAdded = session.submittedBatches.slice(batchesBeforeOpt).flatMap((b) => b.items);
+      expect(optAdded).toHaveLength(1);
+      expect(Number(optAdded[0]!.receiveTimeNs / MS)).toBe(462);
+      expect(paintedMs.at(-1)).toBe(462);
+
+      // 3. Atomic failure rollback: backward target returns false with 0 epoch mutation!
+      const epochBeforeReject = coordinator.getEpoch();
+      expect(coordinator.tryWarmForwardStep(fromSec(0.1), [])).toBe(false);
+      expect(coordinator.getEpoch()).toBe(epochBeforeReject);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("presents bf=2 B-frame streams in strictly monotonic PTS order with 0 backward jumps and 0 causal violations", async () => {
+      const diagnostics = new PlaybackDiagnostics();
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const presentedPtsMs: number[] = [];
+      const presentedRecvMs: number[] = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        diagnostics,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        isDocumentHidden: () => false,
+      });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam2", {
+        mode: "imperative",
+        onImperativeCommit: (payload) => {
+          const s = payload.slots.get("/cam2");
+          if (s?.status === "ready" && s.frame != undefined) {
+            presentedPtsMs.push(Number(s.mediaTimeNs / MS));
+            presentedRecvMs.push(Number(s.receiveTimeNs / MS));
+          }
+        },
+      });
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: SPEED_4X });
+
+      // Exact bf=2 decode-order pattern matching generateFixtures.ts (/cam2/video):
+      // I0(dts=0,pts=0), P3(dts=33,pts=100), B1(dts=66,pts=33), B2(dts=100,pts=66),
+      // P6(dts=133,pts=200), B4(dts=166,pts=133), B5(dts=200,pts=166), ...
+      const bfStream: MessageEvent<CompressedVideo>[] = [makePacket("/cam2", 0, "key", 0)];
+      for (let grp = 0; grp < 10; grp++) {
+        const baseFrame = grp * 3;
+        const pDts = (baseFrame + 1) * 33;
+        const pPts = (baseFrame + 3) * 33;
+        const b1Dts = (baseFrame + 2) * 33;
+        const b1Pts = (baseFrame + 1) * 33;
+        const b2Dts = (baseFrame + 3) * 33;
+        const b2Pts = (baseFrame + 2) * 33;
+        bfStream.push(
+          makePacket("/cam2", pDts, "ref-p", pPts),
+          makePacket("/cam2", b1Dts, "disp-b", b1Pts),
+          makePacket("/cam2", b2Dts, "disp-b", b2Pts),
+        );
+      }
+
+      // Step through targets at both 1x (33ms) and 5x (83ms) cadences across two clean runs!
+      for (const stepMs of [33, 83]) {
+        presentedPtsMs.length = 0;
+        presentedRecvMs.length = 0;
+        const runEp = coordinator.onDiscontinuity("reset-iterator", 0n);
+        coordinator.pushLookaheadMessages({
+          epoch: runEp,
+          videoMessages: bfStream,
+          sourceWatermarkNs: 1050n * MS,
+          sourceExhausted: true,
+        });
+
+        for (let targetMs = 0; targetMs <= 920; targetMs += stepMs) {
+          const prep = await coordinator.preparePresentation({
+            epoch: runEp,
+            fromTimeNs: BigInt(Math.max(0, targetMs - stepMs)) * MS,
+            proposedTargetTimeNs: BigInt(targetMs) * MS,
+            untilTimeNs: 1050n * MS,
+            targetSpeed: stepMs === 83 ? 5 : SPEED_4X,
+            signal: new AbortController().signal,
+          });
+          expect(prep.action).toBe("commit");
+          if (prep.action === "commit") {
+            coordinator.onPlayerStateDispatched(prep.commitId);
+          }
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          // Strict causality: displayed receiveTimeNs <= targetMs!
+          expect(presentedRecvMs.at(-1)!).toBeLessThanOrEqual(targetMs);
+        }
+
+        // Strictly monotonic presentation order: ZERO backward jumps and no false stale_source stalls!
+        let backwardJumps = 0;
+        for (let i = 1; i < presentedPtsMs.length; i++) {
+          if (presentedPtsMs[i]! < presentedPtsMs[i - 1]!) {
+            backwardJumps++;
+          }
+        }
+        expect(backwardJumps).toBe(0);
+        expect(presentedPtsMs.at(-1)!).toBeGreaterThanOrEqual(850);
+      }
+      expect(diagnostics.causalViolationCount).toBe(0);
 
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);

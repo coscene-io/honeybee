@@ -1296,4 +1296,83 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
 
     pool.dispose();
   });
+
+  it("skips off-surface copyTo() on early GOP prefix frames below cacheCopyMinReceiveTimeNs", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_bounded_copy", (ev) => events.push(ev));
+
+    // Submit 4-frame GOP [100, 133, 166, 200ms] with cacheAllInGop:true and cacheCopyMinReceiveTimeNs = 166ms.
+    // Frames 100ms & 133ms MUST close immediately in HW (non-retained progress) without copyTo();
+    // only 166ms (cache-only) and 200ms (present-and-cache) retain output!
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      cacheAllInGop: true,
+      cacheCopyMinReceiveTimeNs: 166_000_000n,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 2,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 133_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 166_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 4,
+          receiveTimeNs: 200_000_000n,
+          publishTimeNs: 200_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    const decoder = MockVideoDecoder.instances[0]!;
+    const f1 = decoder.emitOutput(1);
+    const f2 = decoder.emitOutput(2);
+    const f3 = decoder.emitOutput(3);
+    const f4 = decoder.emitOutput(4);
+    // Early prefix frames 1 & 2 closed immediately by VideoPlayer without copyTo()!
+    expect(f1.close).toHaveBeenCalledTimes(1);
+    expect(f2.close).toHaveBeenCalledTimes(1);
+    // Frame 3 was cache-only (closed immediately since MockVideoFrame has no copyTo) and frame 4 was presented!
+    expect(f3.close).toHaveBeenCalledTimes(1);
+    expect(f4.close).not.toHaveBeenCalled();
+    const decoded = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(decoded).toHaveLength(1);
+    expect(decoded[0]!.frameSeq).toBe(4);
+    decoded[0]!.frame.close();
+
+    pool.dispose();
+  });
 });

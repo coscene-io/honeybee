@@ -40,6 +40,7 @@ export type PoolWorkerInMessage =
       retainMask: Uint8Array;
       formatMask: Uint8Array;
       cacheAllInGop?: boolean;
+      cacheCopyMinReceiveTimeNs?: bigint;
       cacheRetainedFrames?: boolean;
       flushBFrames?: boolean;
     }
@@ -70,6 +71,7 @@ export type PoolWorkerInMessage =
       hwAccel: HardwareAcceleration;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
+      cacheCopyMinReceiveTimeNs?: bigint;
       burstEndReceiveTimeNs?: bigint;
       expectedPrefixCount?: number;
       flushBFrames?: boolean;

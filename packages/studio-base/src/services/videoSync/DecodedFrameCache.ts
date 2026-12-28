@@ -42,11 +42,14 @@ type PerformanceWithMemory = Partial<Performance> & {
   };
 };
 
+const DEFAULT_ESTIMATED_FRAME_BYTES = 1920 * 1080 * 1.5; // 1080p NV12 (~3.11 MB)
+
 export type DecodedFrameCacheEntry = Readonly<{
   topic: string;
   receiveTimeNs: bigint;
   publishTimeNs: bigint;
   isKeyframe: boolean;
+  priority: "anchor" | "normal";
   event: MessageEvent<CompressedVideo>;
   planes: RawDecodedFramePlanes;
   byteSize: number;
@@ -265,6 +268,7 @@ export class DecodedFrameCache {
   private readonly l2Entries = new Map<string, DecodedFrameCacheEntry>();
   /** Per-topic index for O(1) topic eviction and nearest-frame queries. */
   private readonly l2ByTopic = new Map<string, Map<bigint, DecodedFrameCacheEntry>>();
+  private readonly estimatedFrameBytesByTopic = new Map<string, number>();
   private l2Bytes = 0;
 
   /** Paused-only L1 hot reconstructed VideoFrames (never HW surfaces!), ordered oldest -> newest. */
@@ -339,6 +343,14 @@ export class DecodedFrameCache {
     };
   }
 
+  public getActiveCameraCount(): number {
+    return this.activeCameraCount;
+  }
+
+  public getEstimatedFrameBytes(topic: string): number {
+    return this.estimatedFrameBytesByTopic.get(topic) ?? DEFAULT_ESTIMATED_FRAME_BYTES;
+  }
+
   public setActiveCameraCount(count: number): void {
     this.activeCameraCount = Math.max(1, Math.trunc(count));
     this.evictL1ToBudget();
@@ -372,6 +384,7 @@ export class DecodedFrameCache {
     receiveTimeNs: bigint;
     publishTimeNs: bigint;
     isKeyframe: boolean;
+    priority?: "anchor" | "normal";
     event: MessageEvent<CompressedVideo>;
     planes: RawDecodedFramePlanes;
   }): boolean {
@@ -382,9 +395,12 @@ export class DecodedFrameCache {
     if (byteSize <= 0 || byteSize > this.maxL2Bytes) {
       return false;
     }
+    this.estimatedFrameBytesByTopic.set(args.topic, byteSize);
 
     const key = cacheKey(args.topic, args.receiveTimeNs);
     const existing = this.l2Entries.get(key);
+    const priority: "anchor" | "normal" =
+      args.priority === "anchor" || existing?.priority === "anchor" ? "anchor" : "normal";
     if (existing != undefined) {
       this.l2Bytes = Math.max(0, this.l2Bytes - existing.byteSize);
       this.l2Entries.delete(key);
@@ -395,6 +411,7 @@ export class DecodedFrameCache {
       receiveTimeNs: args.receiveTimeNs,
       publishTimeNs: args.publishTimeNs,
       isKeyframe: args.isKeyframe,
+      priority,
       event: args.event,
       planes: args.planes,
       byteSize,
@@ -504,6 +521,7 @@ export class DecodedFrameCache {
       }
       this.l2ByTopic.delete(topic);
     }
+    this.estimatedFrameBytesByTopic.delete(topic);
   }
 
   /** Immediately close and release every L1 VideoFrame (called on resume, hidden tab, dispose). */
@@ -546,23 +564,30 @@ export class DecodedFrameCache {
     if (this.l2Bytes <= this.maxL2Bytes) {
       return;
     }
-    for (const [key, entry] of this.l2Entries) {
+    // Two-pass LRU eviction: evict "normal" streaming/tail frames BEFORE "anchor" frames
+    // (seek targets, loop-start rewind anchors, IDR keyframes) so streaming never wipes warm seeks!
+    for (const targetPriority of ["normal", "anchor"] as const) {
       if (this.l2Bytes <= this.maxL2Bytes) {
         break;
       }
-      if (key === protectedKey) {
-        continue;
-      }
-      this.l2Entries.delete(key);
-      this.l2Bytes = Math.max(0, this.l2Bytes - entry.byteSize);
-      const topicMap = this.l2ByTopic.get(entry.topic);
-      if (topicMap != undefined) {
-        topicMap.delete(entry.receiveTimeNs);
-        if (topicMap.size === 0) {
-          this.l2ByTopic.delete(entry.topic);
+      for (const [key, entry] of this.l2Entries) {
+        if (this.l2Bytes <= this.maxL2Bytes) {
+          break;
         }
+        if (key === protectedKey || entry.priority !== targetPriority) {
+          continue;
+        }
+        this.l2Entries.delete(key);
+        this.l2Bytes = Math.max(0, this.l2Bytes - entry.byteSize);
+        const topicMap = this.l2ByTopic.get(entry.topic);
+        if (topicMap != undefined) {
+          topicMap.delete(entry.receiveTimeNs);
+          if (topicMap.size === 0) {
+            this.l2ByTopic.delete(entry.topic);
+          }
+        }
+        this.deleteL1Key(key);
       }
-      this.deleteL1Key(key);
     }
   }
 
