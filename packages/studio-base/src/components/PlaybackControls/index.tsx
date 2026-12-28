@@ -162,6 +162,9 @@ const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackCont
 const selectTimelineHeight = (store: WorkspaceContextStore) =>
   store.playbackControls.timelineHeight;
 const selectUrlState = (ctx: MessagePipelineContext) => ctx.playerState.urlState;
+const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
+const selectSeekSequence = (ctx: MessagePipelineContext) =>
+  ctx.playerState.activeData?.acceptedSeek?.sequence;
 const selectRealtimeHistory = (ctx: MessagePipelineContext) => ctx.playerState.realtimeHistory;
 const selectDataSource = (store: CoreDataStore) => store.dataSource;
 
@@ -306,12 +309,22 @@ export default function PlaybackControls(props: {
     }
   }, [repeat, repeatEnabled, enableRepeatPlayback]);
 
+  // A Play pressed while a keyframe search holds playback (a seek backfill, an Image panel
+  // rebuilding its video track) is not dropped: it starts playback once the search ends. Pressing
+  // again before then takes it back.
+  const playerId = useMessagePipeline(selectPlayerId);
+  // A backfill can change lastSeekTime while completing the very seek we are waiting for.
+  const seekSequence = useMessagePipeline(selectSeekSequence);
+  const pendingPlayRef = useRef<{ playerId: string; seekSequence: number | undefined } | undefined>(
+    undefined,
+  );
   const seekGeneration = useRef(0);
   const seekIfAllowed = useCallback(
     (seekTo: Time) => {
       if (isKeyframeSearchActive) {
         return;
       }
+      pendingPlayRef.current = undefined;
       seekGeneration.current++;
       seek(seekTo);
     },
@@ -334,22 +347,53 @@ export default function PlaybackControls(props: {
     [pauseOnScrub, isKeyframeSearchActive, pause, seekIfAllowed],
   );
 
+  const startPlayback = useCallback(() => {
+    const { startTime: start, endTime: end, currentTime: current } = getTimeInfo();
+    // if we are at the end, we need to go back to start
+    if (current && end && start && compare(current, end) >= 0) {
+      seekIfAllowed(start);
+    }
+    play();
+  }, [getTimeInfo, seekIfAllowed, play]);
+
   const togglePlayPause = useCallback(() => {
-    if (isKeyframeSearchActive) {
+    if (presence === PlayerPresence.ERROR) {
       return;
     }
+    if (isKeyframeSearchActive) {
+      if (!isPlaying) {
+        pendingPlayRef.current = pendingPlayRef.current ? undefined : { playerId, seekSequence };
+      }
+      return;
+    }
+    pendingPlayRef.current = undefined;
 
     if (isPlaying) {
       pause();
     } else {
-      const { startTime: start, endTime: end, currentTime: current } = getTimeInfo();
-      // if we are at the end, we need to go back to start
-      if (current && end && start && compare(current, end) >= 0) {
-        seekIfAllowed(start);
-      }
-      play();
+      startPlayback();
     }
-  }, [isKeyframeSearchActive, isPlaying, pause, getTimeInfo, seekIfAllowed, play]);
+  }, [isKeyframeSearchActive, isPlaying, pause, startPlayback, presence, playerId, seekSequence]);
+  useEffect(() => {
+    const pending = pendingPlayRef.current;
+    if (!pending) {
+      return;
+    }
+    // Validate before consuming even if the player change and unlock render together.
+    if (
+      pending.playerId !== playerId ||
+      pending.seekSequence !== seekSequence ||
+      presence === PlayerPresence.ERROR ||
+      isPlaying
+    ) {
+      pendingPlayRef.current = undefined;
+      return;
+    }
+    if (!isKeyframeSearchActive) {
+      pendingPlayRef.current = undefined;
+      startPlayback();
+    }
+  }, [isKeyframeSearchActive, isPlaying, startPlayback, presence, playerId, seekSequence]);
 
   // Track SeekStep editing state for KeyListener management
   const [seekStepEditing, setSeekStepEditing] = useState(false);
@@ -496,7 +540,9 @@ export default function PlaybackControls(props: {
         ) {
           return false;
         }
-        togglePlayPause();
+        if (!event.repeat) {
+          togglePlayPause();
+        }
         return true;
       },
       ArrowLeft: (ev: KeyboardEvent) => {
@@ -615,7 +661,9 @@ export default function PlaybackControls(props: {
                 }}
               />
               <HoverableIconButton
-                disabled={disableControls}
+                disabled={
+                  presence === PlayerPresence.ERROR || (isKeyframeSearchActive && isPlaying)
+                }
                 size="small"
                 id="play-pause-button"
                 aria-label={

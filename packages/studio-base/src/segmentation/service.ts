@@ -82,6 +82,19 @@ export interface SegmentationService {
     startSec: number,
     endSec: number,
   ): Promise<boolean>;
+  /**
+   * Starts listing a window's observations before its frames are registered, so the listing and
+   * the frame-time read run together. The next loadFrameWindow of exactly that window uses it and
+   * matches its observations to the frames registered by then; an unclaimed one expires.
+   * `signal` drops it while nobody has claimed it. Resolves to `false` when the listing succeeded
+   * with zero observations so callers can stop reading frame times for an empty preview window.
+   */
+  prefetchWindowWires?(
+    videoId: string,
+    startSec: number,
+    endSec: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> | void;
   loadFrameWindow(
     videoId: string,
     startSec: number,
