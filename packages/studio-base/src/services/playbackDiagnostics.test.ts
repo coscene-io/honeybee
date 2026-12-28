@@ -247,6 +247,13 @@ it("aggregates sync commit metrics, percentiles, live VideoFrame counts, and win
   session.recordBufferUnderrun("/cam0");
   session.recordDecodeFromSubmit("/cam0", 12, 3);
   session.recordBarrierTimeoutDrop();
+  session.recordChunksSubmitted(12);
+  session.recordFramesDecoded(10);
+  for (let i = 0; i < 4; i++) {
+    session.recordGopCacheLookup("hit");
+  }
+  session.recordGopCacheLookup("miss");
+  session.recordDecodedFrameCacheHit(7);
   session.updateLiveVideoFrames(4);
   session.updateLiveVideoFrames(2);
 
@@ -261,6 +268,11 @@ it("aggregates sync commit metrics, percentiles, live VideoFrame counts, and win
   expect(snapshot.bufferUnderrunCount).toBe(1);
   expect(snapshot.staleSourceCount).toBe(1);
   expect(snapshot.barrierTimeoutDrops).toBe(1);
+  expect(snapshot.totalChunksSubmitted).toBe(12);
+  expect(snapshot.totalFramesDecoded).toBe(10);
+  expect(snapshot.gopCacheHits).toBe(4);
+  expect(snapshot.gopCacheMisses).toBe(1);
+  expect(snapshot.decodedFrameCacheHits).toBe(7);
   expect(snapshot.liveVideoFramesCurrent).toBe(2);
   expect(snapshot.liveVideoFramesMax).toBe(4);
   expect(snapshot.cameraSkewMaxMs).toBe(140);

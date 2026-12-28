@@ -1204,15 +1204,15 @@ describe("videoSync pipeline", () => {
       });
       await flushMicrotasks();
 
-      // Paused seek with keyframe in backfill -> fires direct commit + releases seek lock!
+      // Paused seek with keyframe in backfill -> fires direct commit WITHOUT locking UI controls!
       const seekEpoch = coordinator.onDiscontinuity("seek", 100n * MS);
-      expect(lockAcquireCount).toBe(1);
+      expect(lockAcquireCount).toBe(0);
       coordinator.onSeekBackfill(seekEpoch, 100n * MS, [
         makeH264Event("/cam0", 66, "key"),
         makeH264Event("/cam0", 99, "delta"),
       ]);
       await flushMicrotasks(16);
-      expect(lockReleaseCount).toBe(1);
+      expect(lockReleaseCount).toBe(0);
       expect(directCommits.length).toBe(1);
 
       // Wait for hidden-tab 10ms fallback flush to settle commit.
@@ -1861,6 +1861,54 @@ describe("videoSync pipeline", () => {
       coordinator2.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
       expect(coordinator2.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("recovers speed and 60Hz cadence cleanly for 5-12 cameras (lookaheadSlots=2) and 13+ cameras (lookaheadSlots=1)", () => {
+      for (const lookaheadSlots of [2, 1]) {
+        const scheduler = new PresentationScheduler({ lookaheadSlots, lookaheadWallMs: 250 });
+        scheduler.setTargetSpeed(5);
+
+        // Stage 1: Simulate commit wall pressure widening cadence while decode throughput is fine.
+        scheduler.observeTick({
+          minReadySlots: lookaheadSlots,
+          minThroughputRatio: 6.0,
+          commitWallMs: 40,
+          hadGroupHold: false,
+          nowMs: 900,
+        });
+        expect(scheduler.getTargetCommitIntervalMs()).toBeGreaterThan(20);
+
+        // Stage 2: Simulate transient decode pressure dropping effective speed.
+        scheduler.observeTick({
+          minReadySlots: 0,
+          minThroughputRatio: 2.0,
+          commitWallMs: 80,
+          hadGroupHold: true,
+          nowMs: 1000,
+        });
+        scheduler.observeTick({
+          minReadySlots: 0,
+          minThroughputRatio: 2.0,
+          commitWallMs: 80,
+          hadGroupHold: true,
+          nowMs: 1100,
+        });
+        expect(scheduler.getEffectiveSpeed()).toBeLessThan(4.5);
+
+        // Once pressure clears, ring fills to its actual capacity (`lookaheadSlots` = 1 or 2).
+        for (let t = 1200; t <= 4500; t += 100) {
+          scheduler.observeTick({
+            minReadySlots: lookaheadSlots,
+            minThroughputRatio: 8.0,
+            commitWallMs: 0,
+            hadGroupHold: false,
+            nowMs: t,
+          });
+        }
+        expect(scheduler.getEffectiveSpeed()).toBe(5);
+        expect(scheduler.getDegradedReason()).toBeUndefined();
+        expect(scheduler.getTargetCommitIntervalMs()).toBeLessThan(20);
+      }
     });
   });
 });

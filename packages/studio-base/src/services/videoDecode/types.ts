@@ -56,6 +56,24 @@ export type TopicDiagnosticsDelta = {
   longestGap?: { duration: number; clock: "imageClock" | "recordClock" };
 };
 
+/**
+ * Off-surface CPU RAM pixel buffer captured via `VideoFrame.copyTo()` inside a worker or
+ * cache layer so decoded frames can be reconstructed pixel-identically without pinning
+ * scarce WebCodecs hardware decoder surfaces.
+ */
+export type RawDecodedFramePlanes = Readonly<{
+  buffer: Uint8Array;
+  format: VideoPixelFormat;
+  codedWidth: number;
+  codedHeight: number;
+  displayWidth: number;
+  displayHeight: number;
+  timestamp: number;
+  duration?: number;
+  layout: readonly PlaneLayout[];
+  colorSpace?: VideoColorSpaceInit;
+}>;
+
 export type TopicDecoderEvent =
   | {
       type: "decoded-frame";
@@ -69,6 +87,24 @@ export type TopicDecoderEvent =
       decodeQueueSize: number;
       lastCompletedFrameSeq: number;
       droppedSinceLast: number;
+      /** Pure worker-side decoder busy time accumulated for this output batch in ms. */
+      workerBusyMs?: number;
+      /** Pure decoder wall latency for this frame from `decode()` to `output` in ms. */
+      pureDecodeMs?: number;
+    }
+  | {
+      type: "cached-frame-planes";
+      epoch: number;
+      frameSeq: number;
+      receiveTimeNs: bigint;
+      originalTimestampNs: bigint;
+      isKeyframe: boolean;
+      planes: RawDecodedFramePlanes;
+    }
+  | {
+      type: "replay-gop-miss";
+      epoch: number;
+      targetReceiveTimeNs: bigint;
     }
   | {
       type: "progress";
@@ -76,6 +112,8 @@ export type TopicDecoderEvent =
       lastCompletedFrameSeq: number;
       decodeQueueSize: number;
       droppedSinceLast: number;
+      /** Pure worker-side decoder busy time accumulated for this progress batch in ms. */
+      workerBusyMs?: number;
     }
   | {
       type: "diagnostics-delta";
@@ -106,6 +144,13 @@ export interface IHardwareDecoderBroker {
   markSubmitted(topic: string): void;
   /** Return a completion callback to invoke once the worker has actually closed the decoder. */
   beginClose(topic: string): () => void;
+  /**
+   * Attempt to promote a previously software-assigned H.264 topic back to hardware acceleration
+   * when an HW slot becomes available. Returns the promoted hint or undefined if unavailable.
+   */
+  tryPromoteToHardware?(topic: string): HardwareAcceleration | undefined;
+  /** Monotonic counter incremented whenever an HW slot is released (for O(1) GOP-boundary checks). */
+  getHwSlotReleaseGeneration?(): number;
   getStats(): { hwActive: number; hwCap: number; swActive: number };
 }
 
@@ -116,6 +161,12 @@ export interface TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
+    /** Copy every frame in this batch off-surface into `cached-frame-planes` events (paused/step GOP burst). */
+    cacheAllInGop?: boolean;
+    /** Non-blockingly capture retained outputs into `cached-frame-planes` for re-watch loops. */
+    cacheRetainedFrames?: boolean;
+    /** Immediately flush B-frame reorder DPB at end of batch (paused exact seek; skips 60ms idle wait). */
+    flushBFrames?: boolean;
   }): void;
   resetStream(epoch: number): void;
   recreateDecoder(epoch: number, hwAccel: HardwareAcceleration): void;
@@ -129,12 +180,20 @@ export interface TopicDecoderSession {
     match?: "exact",
   ): Promise<VideoFrame | undefined>;
   /**
-   * Optional worker-local GOP replay (e.g. after codec reclamation) without re-transferring bytes.
+   * Worker-local GOP replay from the worker's compressed GOP ring without re-transferring bytes.
    */
   replayGop?(args: {
     epoch: number;
     targetReceiveTimeNs: bigint;
     hwAccel: HardwareAcceleration;
+    /** Frame sequence number expected by caller for the target frame output. */
+    targetFrameSeq?: number;
+    /** When true, materialize off-surface `cached-frame-planes` for all decoded frames in the GOP. */
+    retainAllInGop?: boolean;
+    /** Optional upper bound timestamp when burst-caching beyond `targetReceiveTimeNs` inside the GOP. */
+    burstEndReceiveTimeNs?: bigint;
+    /** Immediately flush B-frame DPB on paused seek instead of waiting 60ms. */
+    flushBFrames?: boolean;
   }): void;
   flushDiagnostics(): void;
   close(): void;

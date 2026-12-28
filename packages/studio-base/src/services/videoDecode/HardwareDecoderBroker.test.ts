@@ -83,4 +83,24 @@ describe("HardwareDecoderBroker", () => {
     expect(broker.reportQuotaExceeded("/hevc0")).toBe("no-preference");
     expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 2 });
   });
+
+  it("dynamically promotes a software-fallback H.264 track back to hardware when a HW slot is released", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 1 });
+    const gen0 = broker.getHwSlotReleaseGeneration();
+
+    expect(broker.acquireHint("/cam0", "h264", "visible")).toBe("prefer-hardware");
+    broker.markSubmitted("/cam0");
+    expect(broker.acquireHint("/cam1", "h264", "visible")).toBe("prefer-software");
+    broker.markSubmitted("/cam1");
+
+    // While /cam0 holds the sole HW slot, /cam1 cannot promote.
+    expect(broker.tryPromoteToHardware("/cam1")).toBeUndefined();
+    expect(broker.getHwSlotReleaseGeneration()).toBe(gen0);
+
+    // Releasing /cam0 bumps release generation and allows /cam1 to promote back to HW!
+    broker.beginClose("/cam0")();
+    expect(broker.getHwSlotReleaseGeneration()).toBeGreaterThan(gen0);
+    expect(broker.tryPromoteToHardware("/cam1")).toBe("prefer-hardware");
+    expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 0 });
+  });
 });

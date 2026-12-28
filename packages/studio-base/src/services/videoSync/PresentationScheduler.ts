@@ -16,8 +16,8 @@ const MIN_LOOKAHEAD_MEDIA_MS = 150;
 const BASE_MAX_LOOKAHEAD_MEDIA_MS = 1500;
 const ABSOLUTE_MAX_LOOKAHEAD_MEDIA_MS = 6000;
 const EWMA_ALPHA_DOWN = 0.25;
-const EWMA_ALPHA_UP = 0.08;
-const RECOVERY_HYSTERESIS_MS = 500;
+const EWMA_ALPHA_UP = 0.14;
+const RECOVERY_HYSTERESIS_MS = 300;
 const CADENCE_RECOVERY_HYSTERESIS_MS = 1000;
 
 export function computeEffectiveMaxSkewMs(
@@ -60,7 +60,7 @@ export class PresentationScheduler {
 
   public constructor(options: { lookaheadWallMs?: number; lookaheadSlots?: number } = {}) {
     this.lookaheadWallMs = options.lookaheadWallMs ?? 250;
-    this.lookaheadSlots = Math.max(1, Math.min(4, Math.trunc(options.lookaheadSlots ?? 3)));
+    this.lookaheadSlots = Math.max(1, Math.min(6, Math.trunc(options.lookaheadSlots ?? 3)));
   }
 
   public getTargetSpeed(): number {
@@ -87,7 +87,7 @@ export class PresentationScheduler {
     if (!Number.isFinite(slots)) {
       return;
     }
-    this.lookaheadSlots = Math.max(1, Math.min(4, Math.trunc(slots)));
+    this.lookaheadSlots = Math.max(1, Math.min(6, Math.trunc(slots)));
   }
 
   public setTargetSpeed(speed: number): void {
@@ -168,6 +168,12 @@ export class PresentationScheduler {
   public observeTick(obs: SchedulerTickObservation): void {
     const { minReadySlots, minThroughputRatio, commitWallMs, hadGroupHold, nowMs } = obs;
 
+    // Fill-ratio-aware readiness threshold:
+    // - lookaheadSlots >= 3 (1-4 cams) -> >= 2 ready future slots
+    // - lookaheadSlots == 2 (5-12 cams) -> >= 1 ready future slot (eliminates 5+ cam recovery deadlock!)
+    // - lookaheadSlots == 1 (13+ cams) -> >= 1 ready future slot (eliminates 13+ cam impossible >= 2!)
+    const healthySlotThreshold = Math.min(2, Math.max(1, this.lookaheadSlots - 1));
+
     // Stage 1: Cadence widening at high speed when commit wall time exceeds budget.
     const currentInterval = this.getTargetCommitIntervalMs();
     if (
@@ -179,7 +185,12 @@ export class PresentationScheduler {
         this.cadenceIndex++;
       }
       this.fastCommitSinceMs = undefined;
-    } else if (this.cadenceIndex > 0 && commitWallMs < 14 && !hadGroupHold && minReadySlots >= 2) {
+    } else if (
+      this.cadenceIndex > 0 &&
+      commitWallMs < 14 &&
+      !hadGroupHold &&
+      minReadySlots >= healthySlotThreshold
+    ) {
       this.fastCommitSinceMs ??= nowMs;
       if (nowMs - this.fastCommitSinceMs >= CADENCE_RECOVERY_HYSTERESIS_MS) {
         this.cadenceIndex--;
@@ -192,7 +203,7 @@ export class PresentationScheduler {
     // Stage 2: Asymmetric EWMA speed adaptation.
     // The estimated decode rate includes time spent delivering worker callbacks. A thin
     // lookahead queue alone does not mean the current presentation missed its deadline.
-    if (minReadySlots <= 1 || hadGroupHold) {
+    if (minReadySlots < healthySlotThreshold || hadGroupHold) {
       this.healthyBufferSinceMs = undefined;
     }
 
@@ -217,7 +228,11 @@ export class PresentationScheduler {
       return;
     }
 
-    if (minReadySlots >= 2 && !hadGroupHold && this.effectiveSpeed < this.targetSpeed) {
+    if (
+      minReadySlots >= healthySlotThreshold &&
+      !hadGroupHold &&
+      this.effectiveSpeed < this.targetSpeed
+    ) {
       this.healthyBufferSinceMs ??= nowMs;
       if (nowMs - this.healthyBufferSinceMs >= RECOVERY_HYSTERESIS_MS) {
         const cap =

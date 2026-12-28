@@ -81,8 +81,10 @@ function defaultMaxWorkers(): number {
     typeof navigator.hardwareConcurrency === "number" &&
     navigator.hardwareConcurrency > 0
       ? navigator.hardwareConcurrency
-      : 4;
-  return Math.min(4, Math.max(2, Math.ceil(cores / 2)));
+      : 8;
+  // Give 5-8 simultaneous camera panels dedicated workers & MessagePorts to eliminate
+  // cross-camera worker event-loop / IPC head-of-line blocking.
+  return Math.min(8, Math.max(4, cores - 2));
 }
 
 /**
@@ -153,7 +155,11 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
           record.lastEpoch = args.epoch;
         }
         this.broker.markSubmitted(record.topic);
-        this.postBatchSlab(record, args.epoch, args.items, args.hwAccel);
+        this.postBatchSlab(record, args.epoch, args.items, args.hwAccel, {
+          cacheAllInGop: args.cacheAllInGop,
+          cacheRetainedFrames: args.cacheRetainedFrames,
+          flushBFrames: args.flushBFrames,
+        });
       },
       resetStream: (epoch) => {
         if (record.closed || this.disposed) {
@@ -207,6 +213,10 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
           epoch: args.epoch,
           targetReceiveTimeNs: args.targetReceiveTimeNs,
           hwAccel: args.hwAccel,
+          targetFrameSeq: args.targetFrameSeq,
+          retainAllInGop: args.retainAllInGop,
+          burstEndReceiveTimeNs: args.burstEndReceiveTimeNs,
+          flushBFrames: args.flushBFrames,
         };
         slot.port.postMessage(msg);
       },
@@ -365,6 +375,11 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
     epoch: number,
     items: readonly SubmitSlabItem[],
     hwAccel: HardwareAcceleration,
+    options?: {
+      cacheAllInGop?: boolean;
+      cacheRetainedFrames?: boolean;
+      flushBFrames?: boolean;
+    },
   ): void {
     const count = items.length;
     let totalBytes = 0;
@@ -425,6 +440,9 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
       flags,
       retainMask,
       formatMask,
+      cacheAllInGop: options?.cacheAllInGop,
+      cacheRetainedFrames: options?.cacheRetainedFrames,
+      flushBFrames: options?.flushBFrames,
     };
 
     record.slot.port.postMessage(msg, [slab.buffer, metaBuffer]);
