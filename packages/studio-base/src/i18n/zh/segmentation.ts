@@ -39,7 +39,7 @@ export const segmentation: Partial<TypeOptions["resources"]["segmentation"]> = {
   batchSucceeded: "已提交",
   blockedQueue_other: "后面还有 {{count}} 项在等待，需先处理失败的提交",
   brush: "画笔",
-  brushModeHint: "{{mode}} · 小键盘 0 或 ` 切换画笔 / 橡皮",
+  brushModeHint: "{{mode}} · 小键盘 0 或 Tab 切换画笔 / 橡皮",
   brushSize: "画笔大小",
   brushSizeHint: "↑ / ↓ 或 [ / ] 调整大小",
   cameraPolygonLabel: "{{camera}} · 多边形 {{positionNumber}}",

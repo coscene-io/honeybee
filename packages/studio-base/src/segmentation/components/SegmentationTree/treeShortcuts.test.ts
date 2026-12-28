@@ -74,7 +74,7 @@ describe("forwarding canvas shortcuts from the tree", () => {
       { key: "ArrowUp" },
       { key: "ArrowDown" },
       { key: "Insert", code: "Numpad0" },
-      { key: "`", code: "Backquote" },
+      { key: "Tab", code: "Tab" },
       { key: "f", ctrlKey: true },
       { key: "p", metaKey: true },
       { key: "z", ctrlKey: true, altKey: true },

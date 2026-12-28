@@ -12,7 +12,7 @@ import { activeCanvasViewport } from "./components/SegmentationTree/treeShortcut
 
 const BRUSH_KEYS = new Set(["b", "B", "e", "E", "[", "]", "ArrowUp", "ArrowDown"]);
 
-/** Whether a key press is a brush shortcut (B, E, numpad 0, `, [ ], up/down) without app modifiers. */
+/** Whether a key press is a brush shortcut (B, E, numpad 0, Tab, [ ], up/down) without app modifiers. */
 export function isBrushKey(
   event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
 ): boolean {
@@ -53,13 +53,7 @@ export function forwardBodyBrushKey(event: KeyboardEvent): boolean {
   return false;
 }
 
-/**
- * While annotating, brush keys pressed on the empty page reach the edited canvas.
- *
- * Backquote is also the panel quick-actions key (Panel.tsx), whose global listener runs on the
- * document before this one, marks the event handled and shows the panel toolbars. So the toggle is
- * taken in the capture phase, and when the canvas consumes it the panels never see it.
- */
+/** While annotating, brush keys pressed on the empty page reach the edited canvas. */
 export function useBodyBrushKeys({ active }: { active: boolean }): void {
   useEffect(() => {
     if (!active) {
@@ -68,16 +62,9 @@ export function useBodyBrushKeys({ active }: { active: boolean }): void {
     const listener = (event: KeyboardEvent) => {
       forwardBodyBrushKey(event);
     };
-    const captureListener = (event: KeyboardEvent) => {
-      if (event.code === "Backquote" && forwardBodyBrushKey(event)) {
-        event.stopImmediatePropagation();
-      }
-    };
     window.addEventListener("keydown", listener);
-    window.addEventListener("keydown", captureListener, true);
     return () => {
       window.removeEventListener("keydown", listener);
-      window.removeEventListener("keydown", captureListener, true);
     };
   }, [active]);
 }

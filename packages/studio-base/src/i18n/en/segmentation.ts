@@ -40,7 +40,7 @@ export const segmentation = {
   blockedQueue_one: "{{count}} more change is waiting. Resolve the failed submission first.",
   blockedQueue_other: "{{count}} more changes are waiting. Resolve the failed submission first.",
   brush: "Brush",
-  brushModeHint: "{{mode}} · Numpad 0 or ` switches brush and eraser",
+  brushModeHint: "{{mode}} · Numpad 0 or Tab switches brush and eraser",
   brushSize: "Brush size",
   brushSizeHint: "↑ / ↓ or [ / ] change the size",
   cameraPolygonLabel: "{{camera}} · Polygon {{positionNumber}}",

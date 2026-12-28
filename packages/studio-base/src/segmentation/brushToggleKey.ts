@@ -9,10 +9,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Whether a key press switches between brush and eraser: numpad 0 or backquote. They are matched by
+ * Whether a key press switches between brush and eraser: numpad 0 or Tab. They are matched by
  * the physical `code`, so NumLock (Numpad 0 reports Insert) and keyboard layouts do not matter.
- * Shift+backquote (~) is not a toggle.
+ * Shift+Tab is not a toggle (it keeps moving focus backwards). Callers only consume the event while
+ * brush editing, so Tab keeps its normal focus movement everywhere else.
  */
 export function isBrushToggleKey(event: Pick<KeyboardEvent, "code" | "shiftKey">): boolean {
-  return (event.code === "Numpad0" || event.code === "Backquote") && !event.shiftKey;
+  return (event.code === "Numpad0" || event.code === "Tab") && !event.shiftKey;
 }
