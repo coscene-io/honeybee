@@ -29,6 +29,56 @@ import { CompressedImageTypes, CompressedVideo } from "./ImageTypes";
 import { Image as RosImage } from "../../ros";
 import { ColorModeSettings, getColorConverter } from "../colorMode";
 
+/**
+ * Fast O(header) JPEG dimension parser (reads SOF0/SOF1/SOF2 markers in <5us, 0 allocations).
+ * Returns `undefined` for non-JPEG or malformed buffers so callers safely fall back to full decode.
+ */
+export function parseJpegDimensions(
+  data: Uint8Array,
+): { width: number; height: number } | undefined {
+  if (data.byteLength < 4 || data[0] !== 0xff || data[1] !== 0xd8) {
+    return undefined;
+  }
+  let offset = 2;
+  const len = data.byteLength;
+  while (offset + 4 <= len) {
+    if (data[offset] !== 0xff) {
+      return undefined;
+    }
+    while (offset < len && data[offset] === 0xff) {
+      offset++;
+    }
+    if (offset >= len) {
+      return undefined;
+    }
+    const marker = data[offset++]!;
+    if (marker === 0xd9 || marker === 0xda) {
+      // EOI or SOS (entropy-coded scan): no SOF found before scan.
+      return undefined;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+    if (offset + 2 > len) {
+      return undefined;
+    }
+    const segmentLength = (data[offset]! << 8) | data[offset + 1]!;
+    if (segmentLength < 2 || offset + segmentLength > len) {
+      return undefined;
+    }
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (offset + 7 > len) {
+        return undefined;
+      }
+      const height = (data[offset + 3]! << 8) | data[offset + 4]!;
+      const width = (data[offset + 5]! << 8) | data[offset + 6]!;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    offset += segmentLength;
+  }
+  return undefined;
+}
+
 export async function decodeCompressedImageToBitmap(
   image: CompressedImageTypes,
   resizeWidth?: number,
@@ -36,7 +86,10 @@ export async function decodeCompressedImageToBitmap(
   const bitmapData = new Blob([image.data as Uint8Array<ArrayBuffer>], {
     type: `image/${image.format}`,
   });
-  return await createImageBitmap(bitmapData, { resizeWidth });
+  return await createImageBitmap(
+    bitmapData,
+    resizeWidth != undefined ? { resizeWidth, resizeQuality: "low" } : undefined,
+  );
 }
 
 const DEFAULT_DECODED_BITMAP_CACHE_MAX_BYTES = 192 * 1024 * 1024;

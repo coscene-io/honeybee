@@ -40,6 +40,9 @@ export type CompositeRenderRequest = Readonly<{
   textureKey?: string;
   /** Active Image panel count so the texture pool scales to >= max(16, activePanels * 2). */
   activePanelCount?: number;
+  /** Actual pixel dimensions of `source` when playback-downscaled below logical `sourceWidth`/`sourceHeight`. */
+  uploadWidth?: number;
+  uploadHeight?: number;
 }>;
 
 export type MaskCompositeRenderRequest = Readonly<{
@@ -1238,8 +1241,8 @@ export class SharedImageCompositor {
 
     const texEntry = this.acquireTexture(
       gl,
-      req.sourceWidth,
-      req.sourceHeight,
+      req.uploadWidth ?? req.sourceWidth,
+      req.uploadHeight ?? req.sourceHeight,
       req.textureKey,
       req.activePanelCount,
     );

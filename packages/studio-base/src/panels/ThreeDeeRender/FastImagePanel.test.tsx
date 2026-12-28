@@ -2491,4 +2491,132 @@ describe("FastImagePanel", () => {
       jest.useRealTimers();
     }
   });
+
+  it("coalesces 5x MJPEG bursts to the latest frame, aligns paint to presentedTimeStore (0 skew), and upgrades to full resolution on pause", async () => {
+    const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
+      typeof decodeCompressedImageToBitmap
+    >;
+    decodeMock.mockReset();
+    decodeMock.mockImplementation(async (_img, resizeWidth) => {
+      const width = resizeWidth ?? 1920;
+      const height = Math.round((width * 1080) / 1920);
+      return { width, height, close: jest.fn() };
+    });
+
+    const make1080pJpeg = (tag: number): Uint8Array =>
+      new Uint8Array([
+        0xff,
+        0xd8, // SOI
+        0xff,
+        0xc0,
+        0x00,
+        0x0b,
+        0x08,
+        (1080 >>> 8) & 0xff,
+        1080 & 0xff,
+        (1920 >>> 8) & 0xff,
+        1920 & 0xff,
+        0x03,
+        0x01,
+        0x11,
+        tag & 0xff,
+        0xff,
+        0xda,
+      ]);
+
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/cam4/image" } },
+        topics: [{ name: "/cam4/image", schemaName: "foxglove.CompressedImage" }],
+      });
+      const viewport = harness.getViewport();
+
+      // Simulate active mixed-codec playback where SyncPresentationCoordinator's visible clock
+      // is currently at t=4s while tick k emits a 5-frame 5x MJPEG burst [t=5..9s].
+      const storeSyncActiveSpy = jest
+        .spyOn(harness.store.getState().syncCoordinator!, "isActive")
+        .mockReturnValue(true);
+      harness.store.getState().presentedTimeStore?.setState({ presentedTime: { sec: 4, nsec: 0 } });
+
+      const burstMessages: MessageEvent[] = [5, 6, 7, 8, 9].map((sec) => ({
+        topic: "/cam4/image",
+        schemaName: "foxglove.CompressedImage",
+        receiveTime: { sec, nsec: 0 },
+        sizeInBytes: 17,
+        message: {
+          timestamp: { sec, nsec: 0 },
+          frame_id: "cam4",
+          data: make1080pJpeg(sec),
+          format: "jpeg",
+        },
+      }));
+
+      await act(async () => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: 9,
+            isPlaying: true,
+            speed: 5,
+            topics: [{ name: "/cam4/image", schemaName: "foxglove.CompressedImage" }],
+            messages: burstMessages,
+          }),
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Strictly ONLY the latest frame (sec=9) was decoded, using display-sized resizeWidth=640!
+      expect(decodeMock).toHaveBeenCalledTimes(1);
+      expect(decodeMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ timestamp: { sec: 9, nsec: 0 } }),
+        640,
+      );
+
+      // Because presentedTimeStore is still at sec=4 (< sec=9), sec=9 MUST be staged (NOT painted
+      // early ahead of CompressedVideo peers -> 0 causal violations!).
+      expect(viewport.presentFrame).not.toHaveBeenCalled();
+
+      // The exact instant SyncPresentationCoordinator commits sec=9 to presentedTimeStore,
+      // /cam4/image blits synchronously with exact logical 1920x1080 dimensions!
+      act(() => {
+        harness.store
+          .getState()
+          .presentedTimeStore?.setState({ presentedTime: { sec: 9, nsec: 0 } });
+      });
+      expect(viewport.presentFrame).toHaveBeenCalledTimes(1);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", width: 1920, height: 1080 }),
+        expect.objectContaining({ receiveTime: { sec: 9, nsec: 0 } }),
+      );
+
+      // Transitioning to pause upgrades the playback-scaled 640px frame to full native 1920x1080!
+      await act(async () => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: 9,
+            isPlaying: false,
+            speed: 5,
+            topics: [{ name: "/cam4/image", schemaName: "foxglove.CompressedImage" }],
+            messages: [],
+          }),
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(decodeMock).toHaveBeenCalledTimes(2);
+      expect(decodeMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ timestamp: { sec: 9, nsec: 0 } }),
+        undefined,
+      );
+      expect(viewport.presentFrame).toHaveBeenCalledTimes(2);
+      storeSyncActiveSpy.mockRestore();
+    } finally {
+      const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+        "./renderables/Images/decodeImage",
+      );
+      decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
+    }
+  });
 });
