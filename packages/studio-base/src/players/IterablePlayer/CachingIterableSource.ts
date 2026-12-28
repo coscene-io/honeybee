@@ -202,10 +202,12 @@ function topicFingerprint(topics: TopicSelection): string {
 }
 
 function topicPayloadKey(payload: SubscribePayload): string {
-  return JSON.stringify({
-    fields: payload.fields ?? "__undefined__",
-    preloadType: payload.preloadType ?? "__undefined__",
-  });
+  return (
+    JSON.stringify({
+      fields: payload.fields ?? "__undefined__",
+      preloadType: payload.preloadType ?? "__undefined__",
+    }) ?? ""
+  );
 }
 
 function rangesEqual(a: readonly Range[], b: readonly Range[]): boolean {

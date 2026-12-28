@@ -38,6 +38,10 @@ function timeOf<T>(result: IteratorResult<T>): Time | undefined {
   return undefined;
 }
 
+function isSignalAborted(abortSignal?: AbortSignal): boolean {
+  return abortSignal?.aborted === true;
+}
+
 function isAbortError(error: unknown): boolean {
   return (
     (error instanceof DOMException && error.name === "AbortError") ||
@@ -68,7 +72,7 @@ export async function* mergeShards<T>(
     try {
       next = await entry.iterator.next();
     } catch (error) {
-      if (abortSignal?.aborted === true && isAbortError(error)) {
+      if (isSignalAborted(abortSignal) && isAbortError(error)) {
         entry.buffered = EXHAUSTED;
         return;
       }
@@ -84,7 +88,7 @@ export async function* mergeShards<T>(
 
   try {
     // Prime all shard iterators in parallel so multi-camera seeks pay max(RTT) instead of sum(RTT).
-    if (abortSignal?.aborted === true) {
+    if (isSignalAborted(abortSignal)) {
       return;
     }
     await Promise.all(
@@ -94,7 +98,7 @@ export async function* mergeShards<T>(
     );
 
     for (;;) {
-      if (abortSignal?.aborted === true) {
+      if (isSignalAborted(abortSignal)) {
         return;
       }
 
