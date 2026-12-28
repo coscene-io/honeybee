@@ -147,12 +147,6 @@ function BrushControls({
               actions.setBrushRadius(Number(event.target.value));
             }}
             onPointerUp={actions.refocusViewport}
-            onKeyDown={(event) => {
-              // Numpad 1 with NumLock off reports End, which would drag the slider to its maximum.
-              if (event.code === "Numpad1") {
-                event.preventDefault();
-              }
-            }}
           />
           <span className={classes.toolKey}>{brush.radius}px</span>
         </label>

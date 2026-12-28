@@ -163,7 +163,8 @@ export function initialBrushRadius({
 
 /**
  * Brush key bindings: B paints, E erases, [ / ↓ shrink and ] / ↑ grow the radius (1-200 px).
- * The numpad 1 key (matched by `code`, see `brushToggled`) switches between brush and eraser.
+ * The numpad 0 and backquote keys (matched by `code`, see `isBrushToggleKey` in brushToggleKey.ts) switch between brush
+ * and eraser.
  */
 export function brushAfterKey(current: Brush, rawKey: string): Brush {
   const key = rawKey.toLowerCase();
@@ -183,7 +184,7 @@ export function brushAfterKey(current: Brush, rawKey: string): Brush {
   };
 }
 
-/** Numpad 1: the brush becomes the eraser and the eraser the brush. */
+/** The brush becomes the eraser and the eraser the brush. */
 export function brushToggled(current: Brush): Brush {
   return { ...current, mode: current.mode === "paint" ? "erase" : "paint" };
 }

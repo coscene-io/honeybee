@@ -125,7 +125,7 @@ export function SegmentationWorkspaceSlots(): React.JSX.Element {
     const { sections } = getSegmentationShortcuts(navigator.userAgent, {
       drag: t("shortcutDrag"),
       click: t("shortcutClick"),
-      numpadOne: t("shortcutNumpadOne"),
+      numpadZero: t("shortcutNumpadZero"),
     });
     return {
       title: t("shortcutColumnTitle"),

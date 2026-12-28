@@ -10,7 +10,7 @@ import { act, cleanup, fireEvent, screen, within } from "@testing-library/react"
 
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 
-import { forwardBodyBrushKey } from "../bodyBrushKeys";
+import { forwardBodyBrushKey, useBodyBrushKeys } from "../bodyBrushKeys";
 import { SegmentationCanvas } from "../components/SegmentationCanvas/SegmentationCanvas";
 import type { DecodedSegmentationFrame } from "../runtime";
 import { render } from "../testing/host";
@@ -139,23 +139,34 @@ describe("brush keyboard shortcuts", () => {
       .querySelector("[data-brush-mode][aria-pressed=true]")
       ?.getAttribute("data-brush-mode");
 
-  it("toggles the brush and the eraser with numpad 1, not with the main row's 1", async () => {
+  it("toggles the brush and the eraser with numpad 0 or backquote, not with numpad 1", async () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     expect(mode()).toBe("paint");
-    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" });
+    fireEvent.keyDown(canvas(), { key: "0", code: "Numpad0" });
     expect(mode()).toBe("erase");
-    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" });
+    fireEvent.keyDown(canvas(), { key: "0", code: "Numpad0" });
     expect(mode()).toBe("paint");
-    // NumLock off: the key is "End", the code is still Numpad1.
+    // NumLock off: the key is "Insert", the code is still Numpad0.
+    fireEvent.keyDown(canvas(), { key: "Insert", code: "Numpad0" });
+    expect(mode()).toBe("erase");
+    // Backquote, whatever character the layout types for it.
+    fireEvent.keyDown(canvas(), { key: "`", code: "Backquote" });
+    expect(mode()).toBe("paint");
+    fireEvent.keyDown(canvas(), { key: "·", code: "Backquote" });
+    expect(mode()).toBe("erase");
+    // Numpad 1 (also End with NumLock off), the main row's 0 and 1 and Shift+` (~) do nothing.
+    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" });
     fireEvent.keyDown(canvas(), { key: "End", code: "Numpad1" });
-    expect(mode()).toBe("erase");
+    fireEvent.keyDown(canvas(), { key: "0", code: "Digit0" });
     fireEvent.keyDown(canvas(), { key: "1", code: "Digit1" });
+    fireEvent.keyDown(canvas(), { key: "~", code: "Backquote", shiftKey: true });
     expect(mode()).toBe("erase");
-    // A held key toggles once; Alt+numpad 1 belongs to the app.
-    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", repeat: true });
-    expect(mode()).toBe("erase");
-    fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", altKey: true });
+    // A held key toggles once; Alt, Ctrl and Meta chords belong to the app.
+    fireEvent.keyDown(canvas(), { key: "0", code: "Numpad0", repeat: true });
+    fireEvent.keyDown(canvas(), { key: "`", code: "Backquote", repeat: true });
+    fireEvent.keyDown(canvas(), { key: "0", code: "Numpad0", altKey: true });
+    fireEvent.keyDown(canvas(), { key: "`", code: "Backquote", metaKey: true });
     expect(mode()).toBe("erase");
   });
 
@@ -167,15 +178,16 @@ describe("brush keyboard shortcuts", () => {
       slider.focus();
     });
     expect(fireEvent.keyDown(slider, { key: "ArrowUp" })).toBe(true);
-    // Numpad 1 (End with NumLock off) is not a slider key here.
-    expect(fireEvent.keyDown(slider, { key: "End", code: "Numpad1" })).toBe(false);
+    // The slider keeps its native keys; the toggle keys are not forwarded from it.
+    expect(fireEvent.keyDown(slider, { key: "0", code: "Numpad0" })).toBe(true);
+    expect(mode()).toBe("paint");
     expect(radius()).toBe(11);
     expect(mode()).toBe("paint");
     expect(document.activeElement).toBe(slider);
     fireEvent.click(screen.getByRole("button", { name: /Eraser/ }));
     expect(mode()).toBe("erase");
     expect(document.activeElement).toBe(screen.getByTestId("segmentation-viewport"));
-    fireEvent.keyDown(document.activeElement!, { key: "End", code: "Numpad1" });
+    fireEvent.keyDown(document.activeElement!, { key: "Insert", code: "Numpad0" });
     expect(mode()).toBe("paint");
   });
 
@@ -183,11 +195,11 @@ describe("brush keyboard shortcuts", () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
     const mark = jest.fn();
-    render(<KeyListener global keyDownHandlers={{ Digit1: mark, Numpad1: mark }} />);
+    render(<KeyListener global keyDownHandlers={{ Digit1: mark, Numpad0: mark }} />);
     const digit = { key: "1", code: "Digit1" };
     fireEvent.keyDown(canvas(), digit);
     fireEvent.keyDown(canvas(), { ...digit, altKey: true, shiftKey: true });
-    fireEvent.keyDown(canvas(), { ...digit, altKey: true, code: "Numpad1" });
+    fireEvent.keyDown(canvas(), { ...digit, altKey: true, code: "Numpad0" });
     fireEvent.keyDown(screen.getByRole("slider"), { ...digit, altKey: true });
     expect(mark).not.toHaveBeenCalled();
     fireEvent.keyDown(canvas(), { ...digit, altKey: true });
@@ -202,7 +214,8 @@ describe("brush keyboard shortcuts", () => {
     for (const key of [" ", "o", "h"]) {
       fireEvent.keyDown(canvas(), { key });
       fireEvent.keyDown(canvas(), { key: "ArrowUp" });
-      fireEvent.keyDown(canvas(), { key: "End", code: "Numpad1" });
+      fireEvent.keyDown(canvas(), { key: "0", code: "Numpad0" });
+      fireEvent.keyDown(canvas(), { key: "`", code: "Backquote" });
       expect(radius()).toBe(11);
       expect(mode()).toBe("paint");
       if (key === "h") {
@@ -214,9 +227,12 @@ describe("brush keyboard shortcuts", () => {
     }
     for (const modifier of ["shiftKey", "altKey", "ctrlKey", "metaKey"]) {
       expect(fireEvent.keyDown(canvas(), { key: "ArrowUp", [modifier]: true })).toBe(true);
-      expect(fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1", [modifier]: true })).toBe(
-        true,
-      );
+      for (const key of [
+        { key: "Insert", code: "Numpad0" },
+        { key: "`", code: "Backquote" },
+      ]) {
+        expect(fireEvent.keyDown(canvas(), { ...key, [modifier]: true })).toBe(true);
+      }
     }
     expect(mode()).toBe("paint");
     expect(radius()).toBe(11);
@@ -259,12 +275,15 @@ describe("brush keyboard shortcuts", () => {
     enterBrush();
     leaveBrush();
     expect(fireEvent.keyDown(canvas(), { key: "ArrowUp" })).toBe(true);
-    expect(fireEvent.keyDown(canvas(), { key: "1", code: "Numpad1" })).toBe(true);
+    expect(fireEvent.keyDown(canvas(), { key: "Insert", code: "Numpad0" })).toBe(true);
+    expect(fireEvent.keyDown(canvas(), { key: "`", code: "Backquote" })).toBe(true);
     enterBrush();
     const input = document.createElement("input");
     canvas().parentElement?.appendChild(input);
     expect(fireEvent.keyDown(input, { key: "ArrowUp" })).toBe(true);
-    expect(fireEvent.keyDown(input, { key: "1", code: "Numpad1" })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "0", code: "Numpad0" })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Insert", code: "Numpad0" })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "`", code: "Backquote" })).toBe(true);
     expect(radius()).toBe(11);
     expect(mode()).toBe("paint");
   });
@@ -288,15 +307,6 @@ describe("brush keys and focus", () => {
     expect(document.activeElement).toBe(screen.getByTestId("segmentation-viewport"));
   });
 
-  it("does not let numpad 1 with NumLock off (End) drag the slider to its maximum", async () => {
-    const { enterBrush } = await brushEditor();
-    enterBrush();
-    const slider = within(screen.getByTestId("edit-tools")).getByRole("slider");
-    const notPrevented = fireEvent.keyDown(slider, { key: "End", code: "Numpad1" });
-    expect(notPrevented).toBe(false);
-    expect(fireEvent.keyDown(slider, { key: "End", code: "End" })).toBe(true);
-  });
-
   it("sends brush keys pressed on the empty page to the edited canvas, and nothing else", async () => {
     const { enterBrush } = await brushEditor();
     enterBrush();
@@ -310,7 +320,14 @@ describe("brush keys and focus", () => {
     expect(mode()).toBe("paint");
     press({ key: "e", code: "KeyE" });
     expect(mode()).toBe("erase");
+    press({ key: "0", code: "Numpad0" });
+    expect(mode()).toBe("paint");
+    press({ key: "`", code: "Backquote" });
+    expect(mode()).toBe("erase");
     press({ key: "1", code: "Numpad1" });
+    press({ key: "~", code: "Backquote", shiftKey: true });
+    expect(mode()).toBe("erase");
+    press({ key: "`", code: "Backquote" });
     expect(mode()).toBe("paint");
     const before = radius();
     press({ key: "ArrowUp", code: "ArrowUp" });
@@ -323,5 +340,50 @@ describe("brush keys and focus", () => {
     press({ key: "e", code: "KeyE", metaKey: true });
     press({ key: "x", code: "KeyX" });
     expect(mode()).toBe("paint");
+  });
+});
+
+describe("backquote on the empty page", () => {
+  function BodyKeys() {
+    useBodyBrushKeys({ active: true });
+    return undefined;
+  }
+
+  it("toggles the brush without showing the panel quick actions, and leaves ~ to them", async () => {
+    const { enterBrush } = await brushEditor();
+    enterBrush();
+    const mode = () =>
+      screen
+        .getByTestId("edit-tools")
+        .querySelector("[data-brush-mode][aria-pressed=true]")
+        ?.getAttribute("data-brush-mode");
+    const quickActions = jest.fn();
+    render(<BodyKeys />);
+    render(<KeyListener global keyDownHandlers={{ Backquote: quickActions, "~": quickActions }} />);
+    act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "`",
+          code: "Backquote",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(mode()).toBe("erase");
+    expect(quickActions).not.toHaveBeenCalled();
+    act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "~",
+          code: "Backquote",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(mode()).toBe("erase");
+    expect(quickActions).toHaveBeenCalledTimes(1);
   });
 });

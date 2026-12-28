@@ -22,6 +22,7 @@ import type { CanvasContext } from "./canvasUi";
 import { requestQuickMask } from "./quickMask";
 import { removeVertices, nudge } from "./vertexEditing";
 import { fit, fitSelection, panelView, zoomAt } from "./viewControls";
+import { isBrushToggleKey } from "../../brushToggleKey";
 import { deleteSelectedInCurrentFrame } from "../../deleteSelection";
 import { redoSegmentationEdit, undoSegmentationEdit } from "../../editHistory";
 import { isSegmentationCanvasTarget } from "../../segmentationInput";
@@ -176,8 +177,9 @@ function canUseBrush(c: CanvasContext): boolean {
 }
 
 const brushKey: KeyHandler = (c, event) => {
-  // NumLock off reports End. The physical code distinguishes both cases from the top row.
-  const toggle = event.code === "Numpad1" && !event.shiftKey;
+  // With NumLock on, numpad 0 types "0" (actual size, see viewKey). While the brush is being edited
+  // it toggles brush and eraser instead; otherwise it falls through to actual size.
+  const toggle = isBrushToggleKey(event);
   if (!toggle && !["b", "B", "e", "E", "[", "]"].includes(event.key)) {
     return false;
   }
