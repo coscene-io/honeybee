@@ -3428,4 +3428,53 @@ describe("CachingIterableSource", () => {
     }
     expect(bufferedSource.loadedRanges()).toBe(firstRef);
   });
+
+  it("enforces maxTotalSize jointly across primary cache and preserved topic partitions after topic changes", async () => {
+    const source = new TestSource();
+    const maxTotalSize = 300;
+    const bufferedSource = new CachingIterableSource(source, {
+      maxBlockSize: 100,
+      maxTotalSize,
+    });
+    await bufferedSource.initialize();
+
+    source.messageIterator = async function* (args: MessageIteratorArgs) {
+      for (let sec = 0; sec < 6; sec++) {
+        for (const topic of args.topics.keys()) {
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic,
+              receiveTime: { sec, nsec: topic === "/cam1" ? 0 : 1 },
+              message: { topic, sec },
+              sizeInBytes: 100,
+              schemaName: "foo",
+            },
+          };
+        }
+      }
+    };
+
+    // 1. Populate /cam1 up to maxTotalSize (300B).
+    for await (const res of bufferedSource.messageIterator({
+      topics: mockTopicSelection("/cam1"),
+    })) {
+      if (res.type === "message-event") {
+        bufferedSource.setCurrentReadHead(res.msgEvent.receiveTime);
+      }
+      expect(bufferedSource.getCacheSize()).toBeLessThanOrEqual(maxTotalSize);
+    }
+
+    // 2. Add /ann (moving /cam1 into #preservedTopicCache) and stream heavy combined reads.
+    // Combined primary + preserved retained bytes must NEVER exceed maxTotalSize (no 2x RAM leak).
+    for await (const res of bufferedSource.messageIterator({
+      topics: mockTopicSelection("/cam1", "/ann"),
+    })) {
+      if (res.type === "message-event") {
+        bufferedSource.setCurrentReadHead(res.msgEvent.receiveTime);
+      }
+      expect(bufferedSource.getCacheSize()).toBeLessThanOrEqual(maxTotalSize);
+    }
+    expect(bufferedSource.getCacheSize()).toBeLessThanOrEqual(maxTotalSize);
+  });
 });

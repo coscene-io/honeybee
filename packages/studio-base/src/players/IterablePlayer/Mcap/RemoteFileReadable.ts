@@ -11,11 +11,18 @@ import BrowserHttpReader from "@foxglove/studio-base/util/BrowserHttpReader";
 import { FileReader } from "@foxglove/studio-base/util/CachedFilelike";
 
 import type { McapIndexedReadOptions } from "./McapIndexedIterableSource";
-import { getOriginConcurrencyLimiter } from "../coScene-shard-manifest/CoalescingRemoteReadable";
+import {
+  type GrantedSlot,
+  getOriginConcurrencyLimiter,
+} from "../coScene-shard-manifest/CoalescingRemoteReadable";
 
 const MAX_CACHE_ENTRIES = 2048;
 const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
 const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
 
 export class RemoteRangeReadError extends Error {}
 class RetryableRangeReadError extends RemoteRangeReadError {}
@@ -32,6 +39,7 @@ type PendingRead = {
   isPrefetch: boolean;
   controller: AbortController;
   waiters: Set<(result: Uint8Array | Error) => void>;
+  promoteSlot?: () => void;
 };
 
 export type RemoteFileReadableOptions = {
@@ -126,6 +134,7 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
       this.cancelPrefetches();
     } else if (existing.isPrefetch) {
       existing.isPrefetch = false;
+      existing.promoteSlot?.();
     }
     const pending: PendingRead = existing ?? {
       start: numberOffset,
@@ -213,17 +222,41 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
     let result: Uint8Array | Error;
     const limiter = getOriginConcurrencyLimiter(this.#url);
     const priority = pending.isPrefetch ? "prefetch" : "demand";
-    let releaseSlot: (() => void) | undefined;
+    let grantedSlot: GrantedSlot | undefined;
     try {
       const { start, end, controller } = pending;
-      releaseSlot =
-        limiter.tryAcquireSync(priority) ?? (await limiter.acquire(priority, controller.signal));
+      if (this.#isDisposed()) {
+        throw new Error(DISPOSED_ERROR_MESSAGE);
+      }
+      if (isSignalAborted(controller.signal)) {
+        throw new DOMException("MCAP range cancelled", "AbortError");
+      }
+      const syncSlot = limiter.tryAcquireSync(priority);
+      if (syncSlot != undefined) {
+        grantedSlot = syncSlot;
+        pending.promoteSlot = () => {
+          syncSlot.promoteToDemand();
+        };
+      } else {
+        const acquisition = limiter.acquireHandle(priority, controller.signal);
+        pending.promoteSlot = acquisition.promoteToDemand;
+        grantedSlot = await acquisition.promise;
+      }
+      this.#throwIfDisposed();
+      if (isSignalAborted(controller.signal)) {
+        throw new DOMException("MCAP range cancelled", "AbortError");
+      }
       result = await this.#fetchRange(start, end - start, controller.signal);
       this.#throwIfDisposed();
     } catch (error) {
-      result = error instanceof Error ? error : new Error(String(error));
+      if (this.#isDisposed()) {
+        result = new Error(DISPOSED_ERROR_MESSAGE);
+      } else {
+        result = error instanceof Error ? error : new Error(String(error));
+      }
     } finally {
-      releaseSlot?.();
+      pending.promoteSlot = undefined;
+      grantedSlot?.release();
     }
     this.#pendingReads.delete(pending);
     for (const finish of pending.waiters) {
@@ -236,6 +269,11 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
       return;
     }
     this.#disposed = true;
+    // Abort every pending read/prefetch (including those queued in the global per-origin limiter
+    // before #fetchRangeOnce registers in #cancelPendingOps) so no limiter waiters or promises leak.
+    for (const pending of Array.from(this.#pendingReads)) {
+      pending.controller.abort();
+    }
     for (const cancelOp of [...this.#cancelPendingOps]) {
       cancelOp();
     }
@@ -303,6 +341,9 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
 
   async #fetchRangeOnce(offset: number, size: number, signal: AbortSignal): Promise<Uint8Array> {
     this.#throwIfDisposed();
+    if (signal.aborted) {
+      throw new DOMException("MCAP range cancelled", "AbortError");
+    }
     return await new Promise((resolve, reject) => {
       // Large chunk lengths come from remote metadata. Grow only as bytes arrive,
       // without rejecting valid chunks that exceed the normal cache budget.
@@ -439,6 +480,10 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
       throw new Error("Remote MCAP reader is not open");
     }
     return this.#fileSize;
+  }
+
+  #isDisposed(): boolean {
+    return this.#disposed;
   }
 
   #throwIfDisposed(): void {

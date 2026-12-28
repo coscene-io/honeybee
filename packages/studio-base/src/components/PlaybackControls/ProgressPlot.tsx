@@ -302,6 +302,12 @@ function UnmemoizedProgressPlot(props: ProgressProps): React.JSX.Element {
 
     const handleRanges = (next: readonly Range[] | undefined) => {
       if (rangesVisuallyEqual(lastCommittedRef.current, next)) {
+        if (timer != undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        hasPending = false;
+        pendingRanges = undefined;
         return;
       }
       const now = performance.now();

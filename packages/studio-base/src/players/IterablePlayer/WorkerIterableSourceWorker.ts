@@ -217,56 +217,87 @@ function estimateResultPayloadBytes(result: IteratorResult): number {
 export class SafeComlinkTransferCursor implements IMessageCursor {
   readonly #cursor: IMessageCursor;
   readonly #maxBatchBytes: number;
+  #readQueue: Promise<unknown> = Promise.resolve();
+  #ended = false;
 
   public constructor(cursor: IMessageCursor, maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES) {
     this.#cursor = cursor;
     this.#maxBatchBytes = maxBatchBytes;
   }
 
+  async #enqueueRead<T>(operation: () => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      if (this.#ended) {
+        return undefined as T;
+      }
+      return await operation();
+    };
+    const next = this.#readQueue.then(run, run);
+    this.#readQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await next;
+  }
+
   public async next(): ReturnType<IMessageCursor["next"]> {
-    const next = await this.#cursor.next();
-    if (next == undefined) {
-      return next;
-    }
-    const prepared = prepareTransferableResults([next]);
-    const item = prepared.results[0]!;
-    return prepared.transferables.length > 0
-      ? Comlink.transfer(item, prepared.transferables)
-      : item;
+    return await this.#enqueueRead(async () => {
+      const next = await this.#cursor.next();
+      if (next == undefined) {
+        return next;
+      }
+      const prepared = prepareTransferableResults([next]);
+      const item = prepared.results[0]!;
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(item, prepared.transferables)
+        : item;
+    });
   }
 
   public async nextBatch(durationMs: number): Promise<IteratorResult[] | undefined> {
-    const batch =
-      this.#maxBatchBytes > 0
-        ? await this.#collectByteBoundedBatch(durationMs)
-        : await this.#cursor.nextBatch(durationMs);
-    if (batch == undefined) {
-      return batch;
-    }
-    const prepared = prepareTransferableResults(batch);
-    return prepared.transferables.length > 0
-      ? Comlink.transfer(prepared.results, prepared.transferables)
-      : prepared.results;
+    return await this.#enqueueRead(async () => {
+      const batch =
+        this.#maxBatchBytes > 0
+          ? await this.#collectByteBoundedBatch(durationMs)
+          : await this.#cursor.nextBatch(durationMs);
+      if (batch == undefined) {
+        return batch;
+      }
+      const prepared = prepareTransferableResults(batch);
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(prepared.results, prepared.transferables)
+        : prepared.results;
+    });
   }
 
   public async readUntil(end: Time): ReturnType<IMessageCursor["readUntil"]> {
-    const results = await this.#cursor.readUntil(end);
-    if (results == undefined) {
-      return results;
-    }
-    const prepared = prepareTransferableResults(results);
-    return prepared.transferables.length > 0
-      ? Comlink.transfer(prepared.results, prepared.transferables)
-      : prepared.results;
+    return await this.#enqueueRead(async () => {
+      const results = await this.#cursor.readUntil(end);
+      if (results == undefined) {
+        return results;
+      }
+      const prepared = prepareTransferableResults(results);
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(prepared.results, prepared.transferables)
+        : prepared.results;
+    });
   }
 
   public async end(): ReturnType<IMessageCursor["end"]> {
+    this.#ended = true;
     await this.#cursor.end();
   }
 
+  #isEnded(): boolean {
+    return this.#ended;
+  }
+
   async #collectByteBoundedBatch(durationMs: number): Promise<IteratorResult[] | undefined> {
+    if (this.#isEnded()) {
+      return undefined;
+    }
     const firstResult = await this.#cursor.next();
-    if (!firstResult) {
+    if (!firstResult || this.#isEnded()) {
       return undefined;
     }
     if (firstResult.type === "problem") {
@@ -285,9 +316,9 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
         break;
     }
 
-    while (batchBytes < this.#maxBatchBytes) {
+    while (batchBytes < this.#maxBatchBytes && !this.#isEnded()) {
       const result = await this.#cursor.next();
-      if (!result) {
+      if (!result || this.#isEnded()) {
         return results;
       }
 

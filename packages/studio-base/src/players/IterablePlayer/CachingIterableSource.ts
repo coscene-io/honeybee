@@ -334,7 +334,10 @@ class CachingIterableSource<MessageType = unknown>
 
   // Per-topic preserved cache retained across subscription changes (e.g. adding/removing an
   // annotation or secondary panel topic) so already-cached camera streams are never re-fetched.
+  // Its byte footprint is tracked in #preservedSizeBytes and enforced jointly with #totalSizeBytes
+  // against #maxTotalSizeBytes so retained RAM never exceeds 1x budget.
   #preservedTopicCache = new Map<string, PreservedTopicEntry<MessageType>>();
+  #preservedSizeBytes = 0;
 
   // Cache of loaded ranges. Ranges correspond to the cache blocks and are normalized in [0, 1];
   #loadedRangesCache: Range[] = [{ start: 0, end: 0 }];
@@ -414,6 +417,7 @@ class CachingIterableSource<MessageType = unknown>
   async #terminateImpl(): Promise<void> {
     this.#cache.length = 0;
     this.#preservedTopicCache.clear();
+    this.#preservedSizeBytes = 0;
     this.#cachedTopics.clear();
     this.#totalSizeBytes = 0;
 
@@ -444,7 +448,7 @@ class CachingIterableSource<MessageType = unknown>
   }
 
   public getCacheSize(): number {
-    return this.#totalSizeBytes;
+    return this.#totalSizeBytes + this.#preservedSizeBytes;
   }
 
   /**
@@ -595,6 +599,7 @@ class CachingIterableSource<MessageType = unknown>
       (this.#cache.length === 0 && this.#preservedTopicCache.size === 0)
     ) {
       this.#preservedTopicCache.clear();
+      this.#preservedSizeBytes = 0;
       return;
     }
 
@@ -728,6 +733,86 @@ class CachingIterableSource<MessageType = unknown>
     }
 
     this.#preservedTopicCache = nextPreserved;
+    this.#preservedSizeBytes = preservedBytes;
+  }
+
+  /**
+   * Evicts preserved topic cache ranges furthest from `#currentReadHead` (preferring ranges
+   * already covered by primary `#cache` blocks first) until retained bytes fit within
+   * `#maxTotalSizeBytes` or no preserved ranges remain.
+   */
+  #evictPreservedRangesToFit(incomingSizeBytes: number): boolean {
+    if (this.#preservedTopicCache.size === 0 || this.#preservedSizeBytes <= 0) {
+      return false;
+    }
+    const readHeadNs = toNanoSec(this.#currentReadHead);
+    const candidates: Array<{
+      topic: string;
+      range: PreservedTopicRange<MessageType>;
+      alreadyInPrimary: boolean;
+      outsideHotWindow: boolean;
+      distNs: bigint;
+    }> = [];
+
+    for (const [topic, entry] of this.#preservedTopicCache) {
+      for (const range of entry.ranges) {
+        const startNs = toNanoSec(range.start);
+        const endNs = toNanoSec(range.end);
+        const distNs =
+          endNs < readHeadNs
+            ? readHeadNs - endNs
+            : startNs > readHeadNs
+              ? startNs - readHeadNs
+              : 0n;
+        const alreadyInPrimary = this.#cache.some(
+          (block) => toNanoSec(block.start) <= startNs && toNanoSec(block.end) >= endNs,
+        );
+        candidates.push({
+          topic,
+          range,
+          alreadyInPrimary,
+          outsideHotWindow: distNs > PLAYHEAD_HOT_WINDOW_NS,
+          distNs,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.alreadyInPrimary !== b.alreadyInPrimary) {
+        return a.alreadyInPrimary ? -1 : 1;
+      }
+      if (a.outsideHotWindow !== b.outsideHotWindow) {
+        return a.outsideHotWindow ? -1 : 1;
+      }
+      return b.distNs > a.distNs ? 1 : b.distNs < a.distNs ? -1 : 0;
+    });
+
+    let evictedAny = false;
+    for (const candidate of candidates) {
+      if (
+        this.#totalSizeBytes + this.#preservedSizeBytes + incomingSizeBytes <=
+        this.#maxTotalSizeBytes
+      ) {
+        break;
+      }
+      const entry = this.#preservedTopicCache.get(candidate.topic);
+      if (!entry) {
+        continue;
+      }
+      const idx = entry.ranges.indexOf(candidate.range);
+      if (idx >= 0) {
+        entry.ranges.splice(idx, 1);
+        this.#preservedSizeBytes = Math.max(
+          0,
+          this.#preservedSizeBytes - candidate.range.sizeBytes,
+        );
+        evictedAny = true;
+        if (entry.ranges.length === 0) {
+          this.#preservedTopicCache.delete(candidate.topic);
+        }
+      }
+    }
+    return evictedAny;
   }
 
   async #resetForTopicsIfNeeded(topics: TopicSelection): Promise<number> {
@@ -2684,12 +2769,12 @@ class CachingIterableSource<MessageType = unknown>
    * @returns True if more messages can be read, false otherwise.
    */
   public canReadMore(): boolean {
-    if (this.#totalSizeBytes < this.#maxTotalSizeBytes) {
+    if (this.#totalSizeBytes + this.#preservedSizeBytes < this.#maxTotalSizeBytes) {
       // Still room for reading new messages from the source.
       return true;
     }
 
-    return this.#evictableBlockCandidates.length > 0;
+    return this.#preservedSizeBytes > 0 || this.#evictableBlockCandidates.length > 0;
   }
 
   /**
@@ -2789,17 +2874,25 @@ class CachingIterableSource<MessageType = unknown>
     return [...outsideHotWindow.map((item) => item.id), ...insideHotWindow.map((item) => item.id)];
   }
 
-  // Attempt to purge cache blocks if adding sizeInBytes to the cache would exceed maxTotalSizeBytes.
-  // @return true if at least one block was purged
+  // Attempt to purge cache blocks (and any preserved topic partitions) if adding sizeInBytes to
+  // the cache would exceed maxTotalSizeBytes.
+  // @return true if at least one primary cache block was purged
   #maybePurgeCache(opt: { activeBlock?: CacheBlock<MessageType>; sizeInBytes: number }): boolean {
     const { activeBlock, sizeInBytes } = opt;
 
-    // Determine if our total size would exceed max and purge the furthest evictable block(s)
-    if (this.#totalSizeBytes + sizeInBytes <= this.#maxTotalSizeBytes) {
+    // Determine if combined primary + preserved size would exceed max.
+    if (this.#totalSizeBytes + this.#preservedSizeBytes + sizeInBytes <= this.#maxTotalSizeBytes) {
       return false;
     }
 
-    // Find evictable block candidates
+    // First evict preserved topic ranges (materialized or furthest from readHead) before evicting
+    // active combined cache blocks so total retained RAM never exceeds 1x maxTotalSizeBytes.
+    this.#evictPreservedRangesToFit(sizeInBytes);
+    if (this.#totalSizeBytes + this.#preservedSizeBytes + sizeInBytes <= this.#maxTotalSizeBytes) {
+      return false;
+    }
+
+    // Find evictable primary cache block candidates
     this.#evictableBlockCandidates = this.#findEvictableBlockCandidates(this.#currentReadHead);
     if (this.#evictableBlockCandidates.length === 0) {
       return false;
@@ -2807,7 +2900,7 @@ class CachingIterableSource<MessageType = unknown>
 
     let purgedAny = false;
     while (
-      this.#totalSizeBytes + sizeInBytes > this.#maxTotalSizeBytes &&
+      this.#totalSizeBytes + this.#preservedSizeBytes + sizeInBytes > this.#maxTotalSizeBytes &&
       this.#evictableBlockCandidates.length > 0
     ) {
       const blockId = this.#evictableBlockCandidates.splice(0, 1)[0];

@@ -68,6 +68,7 @@ type ActiveFetch = {
   waiters: FetchWaiter[];
   error?: unknown;
   done: boolean;
+  promoteSlot?: () => void;
 };
 
 type CompletedWindow = {
@@ -94,9 +95,19 @@ const MAX_PREFETCH_CONCURRENT_PER_ORIGIN = 4;
 
 type SlotPriority = "demand" | "prefetch";
 
+export type GrantedSlot = {
+  release: () => void;
+  promoteToDemand: () => void;
+};
+
+export type SlotAcquisition = {
+  promise: Promise<GrantedSlot>;
+  promoteToDemand: () => void;
+};
+
 type QueuedSlotWaiter = {
   priority: SlotPriority;
-  resolve: (release: () => void) => void;
+  resolve: (slot: GrantedSlot) => void;
   reject: (error: unknown) => void;
   cleanup: () => void;
 };
@@ -117,7 +128,7 @@ class OriginConcurrencyLimiter {
     this.#maxPrefetchConcurrent = Math.min(maxConcurrent, maxPrefetchConcurrent);
   }
 
-  public tryAcquireSync(priority: SlotPriority): (() => void) | undefined {
+  public tryAcquireSync(priority: SlotPriority): GrantedSlot | undefined {
     if (priority === "demand") {
       if (this.#activeTotal < this.#maxConcurrent) {
         return this.#grantSlot("demand");
@@ -134,15 +145,28 @@ class OriginConcurrencyLimiter {
     return undefined;
   }
 
-  public async acquire(priority: SlotPriority, signal?: AbortSignal): Promise<() => void> {
+  public acquireHandle(priority: SlotPriority, signal?: AbortSignal): SlotAcquisition {
     if (isAborted(signal)) {
-      throw abortError();
+      return {
+        promise: Promise.reject(abortError()),
+        promoteToDemand: () => {},
+      };
     }
-    const syncRelease = this.tryAcquireSync(priority);
-    if (syncRelease != undefined) {
-      return syncRelease;
+    const syncSlot = this.tryAcquireSync(priority);
+    if (syncSlot != undefined) {
+      return {
+        promise: Promise.resolve(syncSlot),
+        promoteToDemand: () => {
+          syncSlot.promoteToDemand();
+        },
+      };
     }
-    return await new Promise<() => void>((resolve, reject) => {
+
+    let settled = false;
+    let grantedSlot: GrantedSlot | undefined;
+    let waiterRef: QueuedSlotWaiter | undefined;
+
+    const promise = new Promise<GrantedSlot>((resolve, reject) => {
       const queue = priority === "demand" ? this.#demandQueue : this.#prefetchQueue;
       let onAbort: (() => void) | undefined;
       const cleanup = () => {
@@ -153,21 +177,27 @@ class OriginConcurrencyLimiter {
       };
       const waiter: QueuedSlotWaiter = {
         priority,
-        resolve: (release) => {
+        resolve: (slot) => {
+          settled = true;
+          grantedSlot = slot;
           cleanup();
-          resolve(release);
+          resolve(slot);
         },
         reject: (err) => {
+          settled = true;
           cleanup();
           reject(asError(err));
         },
         cleanup,
       };
+      waiterRef = waiter;
       if (signal != undefined) {
         onAbort = () => {
-          const idx = queue.indexOf(waiter);
+          const activeQueue =
+            waiter.priority === "demand" ? this.#demandQueue : this.#prefetchQueue;
+          const idx = activeQueue.indexOf(waiter);
           if (idx >= 0) {
-            queue.splice(idx, 1);
+            activeQueue.splice(idx, 1);
           }
           waiter.reject(abortError());
         };
@@ -175,24 +205,58 @@ class OriginConcurrencyLimiter {
       }
       queue.push(waiter);
     });
+
+    const promoteToDemand = () => {
+      if (grantedSlot != undefined) {
+        grantedSlot.promoteToDemand();
+        return;
+      }
+      if (settled || waiterRef == undefined || waiterRef.priority === "demand") {
+        return;
+      }
+      const idx = this.#prefetchQueue.indexOf(waiterRef);
+      if (idx >= 0) {
+        this.#prefetchQueue.splice(idx, 1);
+        waiterRef.priority = "demand";
+        this.#demandQueue.push(waiterRef);
+        this.#drainQueues();
+      }
+    };
+
+    return { promise, promoteToDemand };
   }
 
-  #grantSlot(priority: SlotPriority): () => void {
+  public async acquire(priority: SlotPriority, signal?: AbortSignal): Promise<GrantedSlot> {
+    return await this.acquireHandle(priority, signal).promise;
+  }
+
+  #grantSlot(initialPriority: SlotPriority): GrantedSlot {
     this.#activeTotal++;
-    if (priority === "prefetch") {
+    let currentPriority = initialPriority;
+    if (currentPriority === "prefetch") {
       this.#activePrefetch++;
     }
     let released = false;
-    return () => {
-      if (released) {
-        return;
-      }
-      released = true;
-      this.#activeTotal--;
-      if (priority === "prefetch") {
+    return {
+      release: () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        this.#activeTotal--;
+        if (currentPriority === "prefetch") {
+          this.#activePrefetch--;
+        }
+        this.#drainQueues();
+      },
+      promoteToDemand: () => {
+        if (released || currentPriority === "demand") {
+          return;
+        }
+        currentPriority = "demand";
         this.#activePrefetch--;
-      }
-      this.#drainQueues();
+        this.#drainQueues();
+      },
     };
   }
 
@@ -566,6 +630,9 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       this.#prefetch = undefined;
       this.#active = prefetch;
       this.#activeSequentialHits = 1;
+      // Promote any queued or active prefetch concurrency slot to demand priority immediately so
+      // 5+ cameras never stall behind MAX_PREFETCH_CONCURRENT_PER_ORIGIN while demand slots are free.
+      prefetch.promoteSlot?.();
       const localStart = Number(offset - prefetch.offset);
       const neededBytes = localStart + Number(size);
       if (!prefetch.done && prefetch.bytesDownloaded < neededBytes) {
@@ -1223,7 +1290,7 @@ async function runFetch({
   onFailure,
 }: RunFetchArgs): Promise<void> {
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let releaseSlot: (() => void) | undefined;
+  let grantedSlot: GrantedSlot | undefined;
   const onFetchAbort = () => {
     cleanupExternalAbortListener(state);
     if (state.error == undefined && !state.done) {
@@ -1232,8 +1299,8 @@ async function runFetch({
       notifyWaiters(state);
     }
     cancelReaderBestEffort(activeReader);
-    releaseSlot?.();
-    releaseSlot = undefined;
+    grantedSlot?.release();
+    grantedSlot = undefined;
   };
   if (isAborted(signal)) {
     onFetchAbort();
@@ -1245,7 +1312,17 @@ async function runFetch({
     const limiter = getOriginConcurrencyLimiter(getUrl());
     // Acquire synchronously when a slot is available so demand reads issue fetch() immediately
     // with zero extra microtask hop.
-    releaseSlot = limiter.tryAcquireSync(priority) ?? (await limiter.acquire(priority, signal));
+    const syncSlot = limiter.tryAcquireSync(priority);
+    if (syncSlot != undefined) {
+      grantedSlot = syncSlot;
+      state.promoteSlot = () => {
+        syncSlot.promoteToDemand();
+      };
+    } else {
+      const acquisition = limiter.acquireHandle(priority, signal);
+      state.promoteSlot = acquisition.promoteToDemand;
+      grantedSlot = await acquisition.promise;
+    }
     if (isAborted(signal)) {
       throw abortError();
     }
@@ -1388,8 +1465,9 @@ async function runFetch({
     notifyWaiters(state);
   } finally {
     activeReader = undefined;
-    releaseSlot?.();
-    releaseSlot = undefined;
+    state.promoteSlot = undefined;
+    grantedSlot?.release();
+    grantedSlot = undefined;
     signal.removeEventListener("abort", onFetchAbort);
     cleanupExternalAbortListener(state);
   }

@@ -38,6 +38,17 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError") ||
+    (typeof error === "object" &&
+      error != undefined &&
+      "name" in error &&
+      error.name === "AbortError")
+  );
+}
+
 /**
  * The console api methods used by DataPlatformIterableSource.
  *
@@ -343,6 +354,7 @@ export class DataPlatformIterableSource implements IIterableSource {
     };
 
     let prefetched: PrefetchedWindow | undefined;
+    let activePrefetch: PrefetchedWindow | undefined;
     const cancelPrefetched = () => {
       if (!prefetched) {
         return;
@@ -353,9 +365,19 @@ export class DataPlatformIterableSource implements IIterableSource {
       void target.firstNext.catch(() => {});
       void target.stream.return(undefined).catch(() => {});
     };
+    const cancelActivePrefetch = () => {
+      if (!activePrefetch) {
+        return;
+      }
+      const target = activePrefetch;
+      target.abortController.abort();
+      void target.firstNext.catch(() => {});
+      void target.stream.return(undefined).catch(() => {});
+    };
 
     const onExternalAbort = () => {
       cancelPrefetched();
+      cancelActivePrefetch();
     };
     args.abortSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -400,7 +422,7 @@ export class DataPlatformIterableSource implements IIterableSource {
         }
 
         const nextWindow = computeNextWindow(localEnd);
-        let activePrefetch: PrefetchedWindow | undefined;
+        activePrefetch = undefined;
         let stream: AsyncGenerator<Readonly<IteratorResult>[]>;
 
         if (
@@ -479,9 +501,15 @@ export class DataPlatformIterableSource implements IIterableSource {
               }
             }
           }
+        } catch (error) {
+          if (isAborted(args.abortSignal) && isAbortError(error)) {
+            return;
+          }
+          throw error;
         } finally {
           if (activePrefetch != undefined) {
             activePrefetch.abortController.abort();
+            activePrefetch = undefined;
           }
           void stream.return(undefined).catch(() => {});
         }

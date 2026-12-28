@@ -20,6 +20,7 @@ import {
   MessageIteratorArgs,
 } from "./IIterableSource";
 import { IteratorCursor } from "./IteratorCursor";
+import { PrefetchingMessageCursor } from "./PrefetchingMessageCursor";
 import {
   SafeComlinkTransferCursor,
   WorkerIterableSourceWorker,
@@ -188,6 +189,50 @@ describe("WorkerIterableSourceWorker", () => {
     const batch2 = await safeCursor.nextBatch(500);
     expect(batch2).toHaveLength(1);
   });
+
+  it("serializes concurrent nextBatch calls from PrefetchingMessageCursor(prefetchDepth=2) over SafeComlinkTransferCursor without interleaving or drops", async () => {
+    const totalFrames = 24;
+    async function* asyncVideoFrames(): AsyncIterableIterator<Readonly<IteratorResult>> {
+      for (let i = 0; i < totalFrames; i++) {
+        // Asynchronous delay per item to expose any race between concurrent nextBatch calls.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0",
+            receiveTime: { sec: 0, nsec: i * 10_000_000 },
+            message: { seq: i, data: new Uint8Array([i & 0xff, (i + 1) & 0xff]) },
+            sizeInBytes: 64,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+      }
+    }
+
+    const safeCursor = new SafeComlinkTransferCursor(new IteratorCursor(asyncVideoFrames()), 128);
+    const prefetching = new PrefetchingMessageCursor(safeCursor, { prefetchDepth: 2 });
+
+    const observedSeqs: number[] = [];
+    const observedTimesNs: number[] = [];
+    for (;;) {
+      const batch = await prefetching.nextBatch(25);
+      if (!batch || batch.length === 0) {
+        break;
+      }
+      for (const item of batch) {
+        if (item.type === "message-event") {
+          observedSeqs.push((item.msgEvent.message as { seq: number }).seq);
+          observedTimesNs.push(item.msgEvent.receiveTime.nsec);
+        }
+      }
+    }
+    await prefetching.end();
+
+    expect(observedSeqs).toEqual(Array.from({ length: totalFrames }, (_, i) => i));
+    for (let i = 1; i < observedTimesNs.length; i++) {
+      expect(observedTimesNs[i]!).toBeGreaterThan(observedTimesNs[i - 1]!);
+    }
+  });
 });
 
 describe("WorkerSerializedIterableSourceWorker", () => {
@@ -242,5 +287,55 @@ describe("WorkerSerializedIterableSourceWorker", () => {
     const transferables = transferMock.mock.calls[0]?.[1];
     expect(transferables).toHaveLength(1);
     expect(transferables).not.toContain(sharedSlab.buffer);
+  });
+
+  it("serializes concurrent nextBatch calls from PrefetchingMessageCursor(prefetchDepth=2) over ComlinkTransferIteratorCursor without interleaving or drops", async () => {
+    const totalFrames = 24;
+    async function* asyncSerializedFrames(): AsyncIterableIterator<
+      Readonly<IteratorResult<Uint8Array>>
+    > {
+      for (let i = 0; i < totalFrames; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0",
+            receiveTime: { sec: 0, nsec: i * 10_000_000 },
+            message: new Uint8Array([i, 0xaa, 0xbb, 0xcc]),
+            sizeInBytes: 4,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+      }
+    }
+
+    const transferCursor = new ComlinkTransferIteratorCursor(
+      new IteratorCursor<Uint8Array>(asyncSerializedFrames()),
+      8,
+    );
+    const prefetching = new PrefetchingMessageCursor<Uint8Array>(transferCursor, {
+      prefetchDepth: 2,
+    });
+
+    const observedBytes: number[] = [];
+    const observedTimesNs: number[] = [];
+    for (;;) {
+      const batch = await prefetching.nextBatch(25);
+      if (!batch || batch.length === 0) {
+        break;
+      }
+      for (const item of batch) {
+        if (item.type === "message-event") {
+          observedBytes.push(item.msgEvent.message[0]!);
+          observedTimesNs.push(item.msgEvent.receiveTime.nsec);
+        }
+      }
+    }
+    await prefetching.end();
+
+    expect(observedBytes).toEqual(Array.from({ length: totalFrames }, (_, i) => i));
+    for (let i = 1; i < observedTimesNs.length; i++) {
+      expect(observedTimesNs[i]!).toBeGreaterThan(observedTimesNs[i - 1]!);
+    }
   });
 });

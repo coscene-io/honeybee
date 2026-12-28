@@ -1494,4 +1494,105 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("promotes a queued 5th-camera prefetch immediately to a reserved demand slot when read() advances into it", async () => {
+    const originalFetch = global.fetch;
+    const origin = "https://five-cam-promote.example.com";
+    const fileData = new Uint8Array(64);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i;
+    }
+    const prefetchGates: Array<ReturnType<typeof deferred<Uint8Array>>> = [];
+    const startedUrls: string[] = [];
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const range = new Headers(init?.headers).get("range") ?? "";
+        startedUrls.push(`${url}#${range}`);
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const slice = fileData.subarray(start, end + 1);
+
+        // Hold the 4 cameras' Window 1 prefetches open; let cam5 Window 1 resolve immediately once started.
+        if (start === 16 && !url.includes("cam5")) {
+          const gate = deferred<Uint8Array>();
+          prefetchGates.push(gate);
+          return {
+            ok: true,
+            status: 206,
+            headers: new Headers({
+              "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+            }),
+            body: {
+              getReader: () => {
+                let sent = false;
+                return {
+                  cancel: jest.fn().mockResolvedValue(undefined),
+                  read: async () => {
+                    if (sent) {
+                      return { done: true, value: undefined };
+                    }
+                    sent = true;
+                    return { done: false, value: await gate.promise };
+                  },
+                };
+              },
+            },
+          };
+        }
+
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+          arrayBuffer: async () =>
+            slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    const readables = [1, 2, 3, 4, 5].map(
+      (idx) =>
+        new CoalescingRemoteReadable(
+          `${origin}/cam${idx}.mcap`,
+          16,
+          fileData.byteLength,
+          undefined,
+          {
+            maxCachedBytes: 64,
+            enablePipelinedPrefetch: true,
+            prefetchMinWindowBytes: 16,
+          },
+        ),
+    );
+
+    try {
+      // Trigger Window 1 prefetch on cams 1..4 (fills all 4 prefetch slots on the shared origin).
+      for (let i = 0; i < 4; i++) {
+        await readables[i]!.read(0n, 4n);
+        await readables[i]!.read(8n, 4n);
+      }
+      // Trigger Window 1 prefetch on cam 5 -> queued in #prefetchQueue (4/4 prefetch slots busy).
+      await readables[4]!.read(0n, 4n);
+      await readables[4]!.read(8n, 4n);
+      await Promise.resolve();
+      expect(startedUrls.some((entry) => entry.includes("cam5.mcap#bytes=16-31"))).toBe(false);
+
+      // Cam 5 advances into Window 1 -> promotes queued prefetch to a reserved demand slot (5/6)
+      // and completes immediately while cams 1..4 prefetches remain blocked!
+      await expect(readables[4]!.read(16n, 4n)).resolves.toEqual(fileData.subarray(16, 20));
+      expect(startedUrls.some((entry) => entry.includes("cam5.mcap#bytes=16-31"))).toBe(true);
+    } finally {
+      for (const gate of prefetchGates) {
+        gate.resolve(fileData.subarray(16, 32));
+      }
+      for (const readable of readables) {
+        readable.clearCache();
+      }
+      global.fetch = originalFetch;
+    }
+  });
 });

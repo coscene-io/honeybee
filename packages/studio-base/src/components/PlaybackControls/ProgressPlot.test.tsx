@@ -181,4 +181,48 @@ describe("ProgressPlot", () => {
     const updatedRange = screen.getByTestId("timeline-progress-range");
     expect(updatedRange.style.right).toBe("calc(0% - 1px)");
   });
+
+  it("cancels a pending throttled range commit when ranges revert back to the last committed value within 250ms", () => {
+    jest.useFakeTimers();
+    try {
+      const viewport = makeTimelineViewport(0, 100);
+      const renderWithRanges = (ranges: { start: number; end: number }[]) => (
+        <ThemeProvider isDark>
+          <MockMessagePipelineProvider
+            progress={{ fullyLoadedFractionRanges: ranges }}
+            startTime={{ sec: 0, nsec: 0 }}
+            currentTime={{ sec: 0, nsec: 0 }}
+            endTime={{ sec: 100, nsec: 0 }}
+          >
+            <ProgressPlot loading={false} viewport={viewport} />
+          </MockMessagePipelineProvider>
+        </ThemeProvider>
+      );
+
+      const { rerender } = render(renderWithRanges([{ start: 0, end: 0.25 }]));
+      expect(screen.getByTestId("timeline-progress-range").style.right).toBe("calc(75% - 1px)");
+
+      // First non-structural change establishes lastCommittedAtRef; advance >250ms to commit 0.30.
+      act(() => {
+        jest.advanceTimersByTime(300);
+        rerender(renderWithRanges([{ start: 0, end: 0.3 }]));
+      });
+      expect(screen.getByTestId("timeline-progress-range").style.right).toBe("calc(70% - 1px)");
+
+      // Within 250ms, change to 0.50 (queued on throttle timer) and immediately revert back to 0.30.
+      act(() => {
+        jest.advanceTimersByTime(50);
+        rerender(renderWithRanges([{ start: 0, end: 0.5 }]));
+        rerender(renderWithRanges([{ start: 0, end: 0.3 }]));
+      });
+
+      // After the throttle window elapses, stale 0.50 must NOT overwrite the reverted 0.30 range!
+      act(() => {
+        jest.advanceTimersByTime(500);
+      });
+      expect(screen.getByTestId("timeline-progress-range").style.right).toBe("calc(70% - 1px)");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
