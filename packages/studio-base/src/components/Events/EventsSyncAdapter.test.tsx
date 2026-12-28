@@ -1405,5 +1405,77 @@ describe("<EventsSyncAdapter />", () => {
     });
     expect(seekPlayback).toHaveBeenCalledTimes(1);
     expect(seekPlayback).toHaveBeenCalledWith(event.startTime);
+
+    // If the wrap seek's didSeek arrives before rAF paints presentedTimeStore (still 2.05s),
+    // intervening ticks MUST NOT emit a duplicate wrap seek until presentedTime enters the Moment.
+    await act(async () => {
+      dispatchMockPipelineProps(pipelineStore!, {
+        startTime: fromSec(0),
+        endTime: fromSec(10),
+        currentTime: fromSec(1.0),
+        activeData: { lastSeekTime: 3 },
+        seekPlayback,
+        isPlaying: true,
+      });
+      dispatchMockPipelineProps(pipelineStore!, {
+        startTime: fromSec(0),
+        endTime: fromSec(10),
+        currentTime: fromSec(1.05),
+        activeData: { lastSeekTime: 3 },
+        seekPlayback,
+        isPlaying: true,
+      });
+    });
+    expect(seekPlayback).toHaveBeenCalledTimes(1);
+    expect(timelineInteractionStore.getState().loopedEvent).toBe(event);
+  });
+
+  it("does not cancel Moment B when switching Loop Play from Moment A to Moment B with a synchronous seek", async () => {
+    const eventA = makeEvent("events/a", 1, 1);
+    const eventB = makeEvent("events/b", 5, 2);
+    const timelineInteractionStore = makeTimelineInteractionStore();
+    timelineInteractionStore.getState().setLoopedEvent(eventA);
+    let pipelineStore: MockPipelineStore | undefined;
+
+    const seekPlayback = jest.fn((target: Time) => {
+      // Synchronous instant seek emits PlayerState immediately before React unmounts
+      // the previous ActiveLoopedEventPlaybackSync(eventA) effect!
+      dispatchMockPipelineProps(pipelineStore!, {
+        startTime: fromSec(0),
+        endTime: fromSec(10),
+        currentTime: target,
+        activeData: { lastSeekTime: 2 },
+        seekPlayback,
+        isPlaying: true,
+      });
+    });
+
+    await act(async () => {
+      render(
+        <Wrapper
+          currentTime={fromSec(1.5)}
+          eventsStore={makeEventsStore({ events: [eventA, eventB], setEventMarks: jest.fn() })}
+          pipelineProps={{ seekPlayback, activeData: { lastSeekTime: 1 }, isPlaying: true }}
+          timelineInteractionStore={timelineInteractionStore}
+        >
+          <MessagePipelineStoreProbe
+            onStore={(store) => {
+              pipelineStore = store;
+            }}
+          />
+          <EventsSyncAdapter />
+        </Wrapper>,
+      );
+    });
+
+    // Mirrors EventsOverlay.toggleLoopEvent(eventB): sets loopedEvent to B, then invokes seek(B.startTime) synchronously.
+    await act(async () => {
+      timelineInteractionStore.getState().setLoopedEvent(eventB);
+      seekPlayback(eventB.startTime);
+    });
+
+    expect(timelineInteractionStore.getState().loopedEvent).toBe(eventB);
+    expect(seekPlayback).toHaveBeenCalledTimes(1);
+    expect(seekPlayback).toHaveBeenCalledWith(eventB.startTime);
   });
 });

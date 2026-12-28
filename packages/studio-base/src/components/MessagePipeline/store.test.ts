@@ -345,7 +345,7 @@ describe("MessagePipeline store", () => {
     store.getState().syncCoordinator?.dispose();
   });
 
-  it("updates presentedTimeStore immediately on didSeek and reuses empty subscriber map on empty ticks", () => {
+  it("preserves presentedTimeStore causality on didSeek until onPresented fires and reuses empty subscriber map on empty ticks", () => {
     const playbackPlayer = new FakePlayer();
     Object.assign(playbackPlayer, {
       setPlaybackSyncBridge: jest.fn(() => true),
@@ -389,9 +389,10 @@ describe("MessagePipeline store", () => {
     const firstEmptyMap = store.getState().public.messageEventsBySubscriberId;
     presentedStore.setState({ presentedTime: { sec: 10, nsec: 0 } });
 
-    // Seek changes lastSeekTime -> presentedTimeStore updates immediately to the seek target.
+    // Seek changes lastSeekTime before new video frame paints -> presentedTimeStore MUST NOT jump
+    // ahead/behind of displayed pixels until SyncPresentationCoordinator.onPresented updates it.
     store.getState().dispatch({ type: "update-player-state", playerState: makeState(2, 2) });
-    expect(presentedStore.getState().presentedTime).toEqual({ sec: 2, nsec: 0 });
+    expect(presentedStore.getState().presentedTime).toEqual({ sec: 10, nsec: 0 });
     expect(store.getState().public.messageEventsBySubscriberId).toBe(firstEmptyMap);
 
     isActiveSpy.mockRestore();

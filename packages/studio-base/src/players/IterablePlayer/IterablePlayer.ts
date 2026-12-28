@@ -264,6 +264,7 @@ export class IterablePlayer implements Player {
   #sourceExhausted = false;
   #tickAbort?: AbortController;
   #hasCompletedInitialBackfill = false;
+  #lastBackfillTopics?: TopicSelection;
   #iteratorNeedsReposition = false;
   #pendingCompleteTopicState = false;
   #localSeekGeneration = 0;
@@ -502,7 +503,7 @@ export class IterablePlayer implements Player {
       !this.#start ||
       !this.#end ||
       !this.#hasCompletedInitialBackfill ||
-      this.#playbackIteratorTopics !== this.#allTopics ||
+      this.#lastBackfillTopics !== this.#allTopics ||
       this.#problemManager.hasProblem("seek-snapshot-timeout")
     ) {
       return false;
@@ -544,7 +545,9 @@ export class IterablePlayer implements Player {
     this.#presentationCommitId = undefined;
     this.#currentTime = targetTime;
     this.#messages = nonVideoBackfill;
-    this.#lastSeekEmitTime = Date.now();
+    // Enforce strict monotonicity so consecutive same-millisecond instant seeks still trigger didSeek.
+    const now = Date.now();
+    this.#lastSeekEmitTime = now > this.#lastSeekEmitTime ? now : this.#lastSeekEmitTime + 1;
     this.#presence = PlayerPresence.PRESENT;
     this.#iteratorNeedsReposition = true;
     this.#pendingCompleteTopicState = false;
@@ -562,11 +565,12 @@ export class IterablePlayer implements Player {
     this.#seekTarget = undefined;
     this.#queueEmitState();
 
-    // If playing (e.g. tight Moment loop wrap inside cached window), abort any active wait so
-    // #statePlay repositions #playbackIterator inline from targetTime + 1ns on the next iteration.
+    // If playing (e.g. tight Moment loop wrap inside cached window), abort both any active wait
+    // AND any blocked iterator read so #statePlay repositions inline immediately on the next loop turn.
     if (this.#isPlaying) {
       this.#tickAbort?.abort();
       this.#tickAbort = undefined;
+      this.#abortPlaybackIterator();
     }
     return true;
   }
@@ -1348,6 +1352,7 @@ export class IterablePlayer implements Player {
     const playbackIteratorAbort = new AbortController();
     this.#playbackIteratorAbort = playbackIteratorAbort;
     this.#playbackIteratorTopics = this.#allTopics;
+    this.#lastBackfillTopics = this.#allTopics;
     this.#playbackIterator = this.#bufferedSource.messageIterator({
       topics: this.#playbackIteratorTopics,
       start: next,
@@ -1559,8 +1564,9 @@ export class IterablePlayer implements Player {
       const skipPausedIteratorRestart =
         !this.#isPlaying &&
         this.#hasCompletedInitialBackfill &&
-        this.#playbackIteratorTopics === this.#allTopics;
+        this.#lastBackfillTopics === this.#allTopics;
       this.#hasCompletedInitialBackfill = true;
+      this.#lastBackfillTopics = this.#allTopics;
 
       if (skipPausedIteratorRestart) {
         // Avoid spinning up a 20s background producer while paused on repeated steps/scrubs.
@@ -1731,11 +1737,11 @@ export class IterablePlayer implements Player {
     this.#pendingPlaybackResults = undefined;
     let nextResult: Readonly<IteratorResult> | undefined;
 
-    // If we take too long to read the tick data, we set the player into a BUFFERING presence. This
-    // indicates that the player is waiting to load more data. When the tick finally finishes, we
-    // clear this timeout.
     let stallStartTime: number | undefined;
     const tickTimeout = setTimeout(() => {
+      if (!this.#isPlaybackTickCurrent() || this.#localSeekGeneration !== tickLocalSeekGen) {
+        return;
+      }
       this.#presence = PlayerPresence.BUFFERING;
       stallStartTime = Date.now();
       this.#queueEmitState();
@@ -2074,6 +2080,9 @@ export class IterablePlayer implements Player {
     // Phase 1: Blocking read strictly <= end (if lookahead doesn't already cover `end`).
     let stallStartTime: number | undefined;
     const tickTimeout = setTimeout(() => {
+      if (!isStillSameTick()) {
+        return;
+      }
       this.#presence = PlayerPresence.BUFFERING;
       stallStartTime = Date.now();
       this.#queueEmitState();
@@ -2573,8 +2582,11 @@ export class IterablePlayer implements Player {
     // get new messages for new topics
     const allTopics = this.#allTopics;
     // A rapid resume can replace the playing state before its subscription-change check runs.
-    // Compare against the iterator's own topics before replaying any retained results.
-    if (this.#playbackIteratorTopics !== allTopics) {
+    // Compare against the active iterator's topics (or #lastBackfillTopics when a paused seek
+    // deferred iterator creation) before replaying any retained results.
+    const effectiveIteratorTopics =
+      this.#playbackIterator != undefined ? this.#playbackIteratorTopics : this.#lastBackfillTopics;
+    if (effectiveIteratorTopics !== allTopics) {
       this.#setState("reset-playback-iterator");
       return;
     }
@@ -2583,8 +2595,12 @@ export class IterablePlayer implements Player {
       while (this.#isPlaying && !this.#hasError && !this.#nextState) {
         // Lazily reposition #playbackIterator once playback starts (or after a playing instant local
         // seek / Moment loop wrap) without emitting an extra intermediate state.
+        // Only emit onDiscontinuity("reset-iterator") in the defensive missing-iterator fallback;
+        // when #iteratorNeedsReposition is true, syncBridge was already aligned via #tryInstantLocalSeek
+        // or #stateSeekBackfill, so resetting decoders would cancel unflushed commits and re-decode GOPs.
         if (this.#iteratorNeedsReposition || this.#playbackIterator == undefined) {
-          if (this.#syncBridge != undefined) {
+          const wasLazyReposition = this.#iteratorNeedsReposition;
+          if (!wasLazyReposition && this.#syncBridge != undefined) {
             this.#syncEpoch = this.#syncBridge.onDiscontinuity(
               "reset-iterator",
               toNanoSec(this.#currentTime),
@@ -2619,6 +2635,11 @@ export class IterablePlayer implements Player {
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, @typescript-eslint/strict-boolean-expressions
         if (this.#nextState) {
           return;
+        }
+        // If a playing instant local seek (e.g. Moment loop wrap) interrupted the tick,
+        // reposition the forward iterator immediately without sleeping in #waitNextTick.
+        if (this.#iteratorNeedsReposition) {
+          continue;
         }
 
         // Update loaded ranges at most <=4 Hz while playing so progress references stay stable
@@ -2719,30 +2740,42 @@ export class IterablePlayer implements Player {
           if (typeof document !== "undefined" && document.hidden && rafId != undefined) {
             cancelAnimationFrame(rafId);
             rafId = undefined;
+            if (fallbackTimer != undefined) {
+              clearTimeout(fallbackTimer);
+            }
             const remaining = Math.max(0, minLoopMs - (Date.now() - startMs));
             fallbackTimer = setTimeout(finish, remaining);
           }
         };
 
-        const targetFrames = Math.max(1, Math.round((minLoopMs - elapsed) / 16.67));
-        let framesWaited = 0;
+        // Gate vsync completion strictly on wall-clock elapsed time so 120Hz/144Hz displays never
+        // double-pace 60Hz or widened 30Hz/20Hz cadences; fall back to frame cap only if Date.now()
+        // is completely frozen (e.g. mocked constant clock in unit tests).
+        const frozenClockCapFrames = Math.max(1, Math.ceil((minLoopMs - elapsed) / 16));
+        let frozenClockFrames = 0;
 
         const onRaf = () => {
           rafId = undefined;
           if (settled) {
             return;
           }
-          framesWaited++;
-          if (
-            framesWaited >= targetFrames ||
-            Date.now() - startMs >= minLoopMs - VSYNC_CADENCE_TOLERANCE_MS
-          ) {
+          const nowMs = Date.now();
+          if (nowMs - startMs >= minLoopMs - VSYNC_CADENCE_TOLERANCE_MS) {
             finish();
-          } else {
-            rafId = requestAnimationFrame(onRaf);
+            return;
           }
+          if (nowMs === startMs) {
+            frozenClockFrames++;
+            if (frozenClockFrames >= frozenClockCapFrames) {
+              finish();
+              return;
+            }
+          }
+          rafId = requestAnimationFrame(onRaf);
         };
 
+        // Bounded safety timeout so rAF throttling in occluded-but-visible windows never stalls playback.
+        fallbackTimer = setTimeout(finish, Math.max(minLoopMs - elapsed + 34, 64));
         controller.signal.addEventListener("abort", finish, { once: true });
         if (typeof document !== "undefined") {
           document.addEventListener("visibilitychange", onVisibilityChange);

@@ -7,9 +7,10 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useEffect } from "react";
+import { useContext, useEffect } from "react";
 
 import type { Time } from "@foxglove/rostime";
+import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
@@ -802,6 +803,106 @@ describe("<RealtimeVizPlaybackControls />", () => {
         [{ sec: 1, nsec: 200_000_000 }],
       ]);
       expect(playUntil).not.toHaveBeenCalled();
+    });
+
+    it("keeps accumulating rapid steps when lastSeekTime increments before presentedTimeStore paints", () => {
+      let pipelineStore: React.ContextType<typeof ContextInternal>;
+      let lastSeekSeq = 1;
+
+      function Probe(): ReactNull {
+        const store = useContext(ContextInternal);
+        useEffect(() => {
+          pipelineStore = store;
+        }, [store]);
+        return ReactNull;
+      }
+
+      const seek = jest.fn((target: Time) => {
+        // Simulate synchronous instant seek updating lastSeekTime & activeData.currentTime
+        // BEFORE rAF paints presentedTimeStore (which still reports 1.0s).
+        const dispatch = pipelineStore!.getState().dispatch as unknown as (action: {
+          type: "set-mock-props";
+          mockProps: Record<string, unknown>;
+        }) => void;
+        dispatch({
+          type: "set-mock-props",
+          mockProps: {
+            playerId: "p1",
+            startTime: { sec: 0, nsec: 0 },
+            endTime: { sec: 10, nsec: 0 },
+            currentTime: target,
+            activeData: { lastSeekTime: ++lastSeekSeq },
+          },
+        });
+      });
+
+      render(
+        <Wrapper>
+          <Probe />
+          <PlaybackControls
+            isPlaying={false}
+            repeatEnabled={false}
+            getTimeInfo={() => ({
+              startTime: { sec: 0, nsec: 0 },
+              endTime: { sec: 10, nsec: 0 },
+              // presentedTimeStore has not painted the new frame yet: still at 1.0s!
+              currentTime: { sec: 1, nsec: 0 },
+            })}
+            play={jest.fn()}
+            pause={jest.fn()}
+            seek={seek}
+            enableRepeatPlayback={jest.fn()}
+          />
+        </Wrapper>,
+      );
+
+      // First step increments lastSeekTime synchronously; second step also triggers an async
+      // backfill increment on the store before the third keypress arrives.
+      press("ArrowRight");
+      press("ArrowRight");
+      act(() => {
+        const dispatch = pipelineStore!.getState().dispatch as unknown as (action: {
+          type: "set-mock-props";
+          mockProps: Record<string, unknown>;
+        }) => void;
+        dispatch({
+          type: "set-mock-props",
+          mockProps: {
+            playerId: "p1",
+            startTime: { sec: 0, nsec: 0 },
+            endTime: { sec: 10, nsec: 0 },
+            currentTime: { sec: 1, nsec: 200_000_000 },
+            activeData: { lastSeekTime: ++lastSeekSeq },
+          },
+        });
+      });
+      press("ArrowRight");
+
+      expect(seek.mock.calls).toEqual([
+        [{ sec: 1, nsec: 100_000_000 }],
+        [{ sec: 1, nsec: 200_000_000 }],
+        [{ sec: 1, nsec: 300_000_000 }],
+      ]);
+
+      // Switching playerId invalidates the pending step anchor.
+      act(() => {
+        const dispatch = pipelineStore!.getState().dispatch as unknown as (action: {
+          type: "set-mock-props";
+          mockProps: Record<string, unknown>;
+        }) => void;
+        dispatch({
+          type: "set-mock-props",
+          mockProps: {
+            playerId: "p2",
+            startTime: { sec: 0, nsec: 0 },
+            endTime: { sec: 10, nsec: 0 },
+            currentTime: { sec: 1, nsec: 0 },
+            activeData: { lastSeekTime: 1 },
+          },
+        });
+      });
+      press("ArrowRight");
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
     });
 
     it("jumps to the recording start with the button and the Home key", () => {

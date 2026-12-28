@@ -302,10 +302,11 @@ export default function PlaybackControls(props: {
   }, [repeat, repeatEnabled, enableRepeatPlayback]);
 
   const seekGeneration = useRef(0);
-  // Accumulate rapid consecutive ArrowLeft/ArrowRight steps before the player emits the
-  // updated currentTime so fast frame stepping never drops keypresses.
+  // Accumulate rapid consecutive ArrowLeft/ArrowRight steps before the player paints the
+  // updated presentedTime so fast frame stepping never drops keypresses.
   const pendingStepAnchorRef = useRef<
     | {
+        playerId: string;
         baseCurrentTime: Time;
         baseLastSeekTime: number | undefined;
         targetTime: Time;
@@ -326,11 +327,22 @@ export default function PlaybackControls(props: {
   const resolveStepBaseTime = useCallback(
     (currentTime: Time): Time => {
       const pending = pendingStepAnchorRef.current;
-      const liveLastSeekTime = getPipeline().playerState.activeData?.lastSeekTime;
+      if (pending == undefined) {
+        return currentTime;
+      }
+      const livePlayerState = getPipeline().playerState;
+      const liveActiveData = livePlayerState.activeData;
+      const liveLastSeekTime = liveActiveData?.lastSeekTime;
+      const isSameOrOwnSeek =
+        liveLastSeekTime === pending.baseLastSeekTime ||
+        (liveActiveData != undefined &&
+          (areEqual(liveActiveData.currentTime, pending.targetTime) ||
+            (liveActiveData.acceptedSeek != undefined &&
+              areEqual(liveActiveData.acceptedSeek.target, pending.targetTime))));
       if (
-        pending != undefined &&
+        pending.playerId === livePlayerState.playerId &&
         areEqual(pending.baseCurrentTime, currentTime) &&
-        pending.baseLastSeekTime === liveLastSeekTime &&
+        isSameOrOwnSeek &&
         performance.now() < pending.expiresAtMs
       ) {
         return pending.targetTime;
@@ -343,14 +355,19 @@ export default function PlaybackControls(props: {
 
   const seekStepTo = useCallback(
     (baseCurrentTime: Time, targetTime: Time) => {
+      const playerId = getPipeline().playerState.playerId;
+      seekGeneration.current++;
+      seek(targetTime);
+      // Capture lastSeekTime AFTER invoking seek() so synchronous instant seeks do not immediately
+      // invalidate our own pending step anchor before presentedTimeStore paints on the next rAF.
+      const postSeekPlayerState = getPipeline().playerState;
       pendingStepAnchorRef.current = {
+        playerId: postSeekPlayerState.playerId || playerId,
         baseCurrentTime,
-        baseLastSeekTime: getPipeline().playerState.activeData?.lastSeekTime,
+        baseLastSeekTime: postSeekPlayerState.activeData?.lastSeekTime,
         targetTime,
         expiresAtMs: performance.now() + 250,
       };
-      seekGeneration.current++;
-      seek(targetTime);
     },
     [getPipeline, seek],
   );

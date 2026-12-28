@@ -267,10 +267,100 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
       nsec: 200_000_001,
     });
     expect(source.messageIteratorCalls.length).toBe(initialIteratorCalls);
-    expect(discontinuities.at(-1)).toEqual({
-      reason: "reset-iterator",
-      targetTimeNs: toNanoSec(fromMillis(200)),
+    // Lazy reposition must NOT emit onDiscontinuity("reset-iterator") or reset warm decoders.
+    expect(discontinuities.length).toBe(initialDiscontinuities);
+
+    await player.close();
+  });
+
+  it("skips paused producer restart after a cold seek, keeps subsequent instant seeks active, and enforces monotonic lastSeekTime within the same ms", async () => {
+    const timeline: MessageEvent[] = [];
+    for (let ms = 0; ms <= 1000; ms += 100) {
+      timeline.push(videoFrame(ms), annotationMsg(ms, ms / 100));
+    }
+    const source = new MultiTopicTestSource(timeline);
+    const bufferedIteratorSpy = jest.spyOn(BufferedIterableSource.prototype, "messageIterator");
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "paused-cold-then-instant-test",
     });
+
+    let allowInstant = false;
+    const { bridge, discontinuities } = createMockSyncBridge();
+    bridge.tryInstantSeek.mockImplementation(() => allowInstant);
+    player.setPlaybackSyncBridge(bridge);
+
+    const states: PlayerState[] = [];
+    player.setListener(async (state) => {
+      states.push(state);
+    });
+    player.setSubscriptions([{ topic: VIDEO_TOPIC }, { topic: ANNOTATION_TOPIC }]);
+
+    await waitFor(
+      () =>
+        states.at(-1)?.presence === PlayerPresence.PRESENT &&
+        states.at(-1)?.activeData?.isPlaying === false &&
+        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+    );
+
+    const initialBufferedIterators = bufferedIteratorSpy.mock.calls.length;
+
+    // 1. Paused cold seek (tryInstantSeek returns false, topics unchanged): MUST NOT restart a
+    // background producer while paused!
+    player.seekPlayback(fromMillis(500));
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData != undefined &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(500)) === 0,
+    );
+    expect(bufferedIteratorSpy.mock.calls.length).toBe(initialBufferedIterators);
+
+    // 2. Subsequent paused steps with tryInstantSeek=true STILL hit the instant path (even though
+    // #playbackIterator was cleared on the cold seek) AND emit strictly monotonic lastSeekTime even
+    // when two seeks occur inside the same millisecond!
+    allowInstant = true;
+    const nowSpy = jest.spyOn(Date, "now").mockReturnValue(5_000);
+    const discontinuitiesBeforeInstant = discontinuities.length;
+    try {
+      player.seekPlayback(fromMillis(400));
+      await waitFor(
+        () =>
+          states.at(-1)?.activeData != undefined &&
+          compare(states.at(-1)!.activeData!.currentTime, fromMillis(400)) === 0,
+      );
+      const firstSeekEmitTime = states.at(-1)!.activeData!.lastSeekTime;
+
+      player.seekPlayback(fromMillis(300));
+      await waitFor(
+        () =>
+          states.at(-1)?.activeData != undefined &&
+          compare(states.at(-1)!.activeData!.currentTime, fromMillis(300)) === 0,
+      );
+      const secondSeekEmitTime = states.at(-1)!.activeData!.lastSeekTime;
+
+      expect(secondSeekEmitTime).toBeGreaterThan(firstSeekEmitTime);
+      expect(bufferedIteratorSpy.mock.calls.length).toBe(initialBufferedIterators);
+      expect(discontinuities.length).toBe(discontinuitiesBeforeInstant);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 3. Resuming playback lazily creates the iterator ONCE from 300ms + 1ns with 0 reset-iterator!
+    player.startPlayback();
+    await waitFor(
+      () =>
+        states.at(-1)?.activeData != undefined &&
+        compare(states.at(-1)!.activeData!.currentTime, fromMillis(350)) >= 0,
+    );
+    player.pausePlayback();
+
+    expect(bufferedIteratorSpy.mock.calls.length).toBe(initialBufferedIterators + 1);
+    expect(bufferedIteratorSpy.mock.calls.at(-1)?.[0].start).toEqual({
+      sec: 0,
+      nsec: 300_000_001,
+    });
+    expect(discontinuities.length).toBe(discontinuitiesBeforeInstant);
 
     await player.close();
   });
@@ -416,6 +506,62 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
     );
     expect(bridge.tryInstantSeek).toHaveBeenCalledWith(fromMillis(100));
     expect(source.getBackfillCalls.length).toBe(initialBackfillCalls);
+
+    await player.close();
+  });
+
+  it("gates vsync pacing on elapsed wall time so 120Hz displays do not double-pace 60Hz ticks", async () => {
+    const timeline: MessageEvent[] = [];
+    for (let ms = 0; ms <= 1500; ms += 33) {
+      timeline.push(videoFrame(ms));
+    }
+    const source = new MultiTopicTestSource(timeline);
+
+    // Simulate a 120Hz ProMotion display where rAF fires every 8ms.
+    let virtualNow = 10_000;
+    jest.spyOn(Date, "now").mockImplementation(() => virtualNow);
+    let rafCount = 0;
+    jest.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCount++;
+      return window.setTimeout(() => {
+        virtualNow += 8;
+        cb(virtualNow);
+      }, 1);
+    });
+    jest.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      window.clearTimeout(id);
+    });
+
+    const player = new IterablePlayer({
+      source,
+      enablePreload: false,
+      sourceId: "120hz-vsync-pacing-test",
+    });
+
+    const { bridge } = createMockSyncBridge({ tryInstantSeekResult: true });
+    const planSpy = jest.spyOn(bridge, "planNextTarget");
+    player.setPlaybackSyncBridge(bridge);
+
+    const states: PlayerState[] = [];
+    player.setListener(async (state) => {
+      states.push(state);
+    });
+    player.setSubscriptions([{ topic: VIDEO_TOPIC }]);
+
+    await waitFor(
+      () =>
+        states.at(-1)?.presence === PlayerPresence.PRESENT &&
+        states.at(-1)?.activeData?.isPlaying === false &&
+        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+    );
+
+    player.startPlayback();
+    await waitFor(() => planSpy.mock.calls.length >= 4);
+    player.pausePlayback();
+
+    // Between 4 ticks (3 wait intervals at ~16.7ms target cadence on 8ms/frame 120Hz display),
+    // each wait must span 2 rAF frames (16ms >= 14.7ms) rather than firing every single 8ms frame.
+    expect(rafCount).toBeGreaterThanOrEqual((planSpy.mock.calls.length - 1) * 2);
 
     await player.close();
   });

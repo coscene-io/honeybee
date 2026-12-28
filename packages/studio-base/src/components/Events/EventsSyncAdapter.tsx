@@ -14,6 +14,7 @@ import { useAsyncFn, useLatest } from "react-use";
 import { v4 as uuidv4 } from "uuid";
 
 import { scaleValue as scale } from "@foxglove/den/math";
+import { useGuaranteedContext } from "@foxglove/hooks";
 import Logger from "@foxglove/log";
 import {
   compare,
@@ -60,6 +61,7 @@ import {
   useEvents,
 } from "@foxglove/studio-base/context/EventsContext";
 import {
+  TimelineInteractionStateContext,
   TimelineInteractionStateStore,
   useHoverValue,
   useTimelineInteractionState,
@@ -201,6 +203,7 @@ function ActiveLoopedEventPlaybackSync({
 }: {
   loopedEvent: NonNullable<ReturnType<typeof selectLoopedEvent>>;
 }): ReactNull {
+  const timelineInteractionStore = useGuaranteedContext(TimelineInteractionStateContext);
   const getMessagePipeline = useMessagePipelineGetter();
   const subscribeMessagePipeline = useMessagePipelineSubscribe();
   const getPresentedTime = usePresentedTimeGetter();
@@ -216,7 +219,9 @@ function ActiveLoopedEventPlaybackSync({
     let exited = false;
 
     const handleSyncCheck = (ctx: MessagePipelineContext, source: "pipeline" | "presented") => {
-      if (exited) {
+      // Guard against stale closures firing synchronously during a Moment A -> B switch before React
+      // unmounts the previous ActiveLoopedEventPlaybackSync instance.
+      if (exited || timelineInteractionStore.getState().loopedEvent !== loopedEvent) {
         return;
       }
       // A slow seek can acknowledge its target before lastSeekTime changes.
@@ -233,17 +238,39 @@ function ActiveLoopedEventPlaybackSync({
         previousSeekTimeRef.current = lastSeekTime;
       }
 
-      // On explicit seek completion, inspect the seek's destination time directly; during steady
-      // playback, anchor strictly to the displayed presentedTime so wrapping matches video pixels.
-      const currentTime = hasSeeked
-        ? (activeData?.currentTime ?? getPresentedTime())
-        : getPresentedTime();
+      const presentedTime = getPresentedTime();
       const seek = ctx.seekPlayback;
-      if (currentTime == undefined || seek == undefined) {
+      if (seek == undefined) {
         return;
       }
 
-      if (isTimeInRangeInclusive(currentTime, loopedEvent.startTime, loopedEvent.endTime)) {
+      if (hasSeeked) {
+        const seekDestination = activeData?.currentTime ?? presentedTime;
+        if (seekDestination == undefined) {
+          return;
+        }
+        if (!isTimeInRangeInclusive(seekDestination, loopedEvent.startTime, loopedEvent.endTime)) {
+          exited = true;
+          pendingLoopSeekRef.current = false;
+          setLoopedEvent(undefined);
+          return;
+        }
+        // Only clear pendingLoopSeekRef once the displayed presentedTime itself lands inside
+        // the Moment, preventing duplicate wrap seeks before rAF paints the seeked frame.
+        if (
+          presentedTime != undefined &&
+          isTimeInRangeInclusive(presentedTime, loopedEvent.startTime, loopedEvent.endTime)
+        ) {
+          pendingLoopSeekRef.current = false;
+        }
+        return;
+      }
+
+      if (presentedTime == undefined) {
+        return;
+      }
+
+      if (isTimeInRangeInclusive(presentedTime, loopedEvent.startTime, loopedEvent.endTime)) {
         pendingLoopSeekRef.current = false;
         return;
       }
@@ -259,12 +286,8 @@ function ActiveLoopedEventPlaybackSync({
         return;
       }
 
-      // Playback can overshoot the boundary at high speed; only a seek exits the loop.
-      if (hasSeeked) {
-        exited = true;
-        pendingLoopSeekRef.current = false;
-        setLoopedEvent(undefined);
-      } else if (!pendingLoopSeekRef.current) {
+      // Playback can overshoot the boundary at high speed; wrap to start without duplicating.
+      if (!pendingLoopSeekRef.current) {
         pendingLoopSeekRef.current = true;
         seek(loopedEvent.startTime);
       }
@@ -289,6 +312,7 @@ function ActiveLoopedEventPlaybackSync({
     setLoopedEvent,
     subscribeMessagePipeline,
     subscribePresentedTime,
+    timelineInteractionStore,
   ]);
 
   return ReactNull;

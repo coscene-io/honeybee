@@ -197,35 +197,25 @@ export function createMessagePipelineStore({
       lastCapabilities: [],
 
       dispatch(action) {
-        const prevActiveData =
-          action.type === "update-player-state" ? get().public.playerState.activeData : undefined;
-        const prevCurrentTime = prevActiveData?.currentTime;
-        const prevLastSeekTime = prevActiveData?.lastSeekTime;
+        const prevCurrentTime =
+          action.type === "update-player-state"
+            ? get().public.playerState.activeData?.currentTime
+            : undefined;
         set((state) => reducer(state, action));
         if (action.type === "update-player-state") {
           const nextState = get();
-          const nextActiveData = nextState.public.playerState.activeData;
           const isSyncActive =
-            nextState.syncCoordinator?.isActive() === true && nextActiveData != undefined;
+            nextState.syncCoordinator?.isActive() === true &&
+            nextState.public.playerState.activeData != undefined;
           if (!isSyncActive) {
             if (presentedTimeStore.getState().presentedTime != undefined) {
               presentedTimeStore.setState({ presentedTime: undefined });
             }
-          } else {
-            const didSeek =
-              prevLastSeekTime != undefined && nextActiveData.lastSeekTime !== prevLastSeekTime;
-            const currentPresented = presentedTimeStore.getState().presentedTime;
-            if (didSeek) {
-              const nextTime = nextActiveData.currentTime;
-              if (
-                currentPresented?.sec !== nextTime.sec ||
-                currentPresented.nsec !== nextTime.nsec
-              ) {
-                presentedTimeStore.setState({ presentedTime: nextTime });
-              }
-            } else if (currentPresented == undefined && prevCurrentTime != undefined) {
-              presentedTimeStore.setState({ presentedTime: prevCurrentTime });
-            }
+          } else if (
+            presentedTimeStore.getState().presentedTime == undefined &&
+            prevCurrentTime != undefined
+          ) {
+            presentedTimeStore.setState({ presentedTime: prevCurrentTime });
           }
         }
       },
