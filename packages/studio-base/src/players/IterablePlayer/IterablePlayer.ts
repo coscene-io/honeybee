@@ -416,7 +416,7 @@ export class IterablePlayer implements Player {
   #notifyPausedModes(mode: "paused" | "playing"): void {
     const paused = mode === "paused";
     const extBuffer: ExtendedBufferedIterableSource = this.#bufferImpl;
-    extBuffer.setPausedPrefetchMode?.(paused);
+    extBuffer.setPausedPrefetchMode(paused);
     this.#syncBridge?.setPausedMode?.(paused);
   }
 

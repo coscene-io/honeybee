@@ -546,85 +546,79 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
       timeline.push(videoFrame(ms));
     }
     const source = new MultiTopicTestSource(timeline);
-    const pausedPrefetchCalls: boolean[] = [];
-    Object.defineProperty(BufferedIterableSource.prototype, "setPausedPrefetchMode", {
-      configurable: true,
-      writable: true,
-      // eslint-disable-next-line @coscene-io/no-boolean-parameters
-      value: (paused: boolean) => {
-        pausedPrefetchCalls.push(paused);
-      },
-    });
+    const pausedPrefetchSpy = jest.spyOn(BufferedIterableSource.prototype, "setPausedPrefetchMode");
 
-    const player = new IterablePlayer({
-      source,
-      enablePreload: false,
-      sourceId: "exact-pause-test",
-    });
+    try {
+      const player = new IterablePlayer({
+        source,
+        enablePreload: false,
+        sourceId: "exact-pause-test",
+      });
 
-    const { bridge, playbackStates } = createMockSyncBridge({ tryInstantSeekResult: false });
-    player.setPlaybackSyncBridge(bridge);
+      const { bridge, playbackStates } = createMockSyncBridge({ tryInstantSeekResult: false });
+      player.setPlaybackSyncBridge(bridge);
 
-    const states: PlayerState[] = [];
-    player.setListener(async (state) => {
-      states.push(state);
-    });
-    player.setSubscriptions([{ topic: VIDEO_TOPIC }]);
+      const states: PlayerState[] = [];
+      player.setListener(async (state) => {
+        states.push(state);
+      });
+      player.setSubscriptions([{ topic: VIDEO_TOPIC }]);
 
-    await waitFor(
-      () =>
-        states.at(-1)?.presence === PlayerPresence.PRESENT &&
-        states.at(-1)?.activeData?.isPlaying === false &&
-        (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
-    );
+      await waitFor(
+        () =>
+          states.at(-1)?.presence === PlayerPresence.PRESENT &&
+          states.at(-1)?.activeData?.isPlaying === false &&
+          (states.at(-1)?.progress.fullyLoadedFractionRanges?.length ?? 0) > 0,
+      );
 
-    expect(pausedPrefetchCalls.at(-1)).toBe(true);
-    expect(bridge.setPausedMode).toHaveBeenLastCalledWith(true);
+      expect(pausedPrefetchSpy).toHaveBeenLastCalledWith(true);
+      expect(bridge.setPausedMode).toHaveBeenLastCalledWith(true);
 
-    // Play forward, then pause.
-    player.startPlayback();
-    expect(pausedPrefetchCalls.at(-1)).toBe(false);
-    expect(bridge.setPausedMode).toHaveBeenLastCalledWith(false);
+      // Play forward, then pause.
+      player.startPlayback();
+      expect(pausedPrefetchSpy).toHaveBeenLastCalledWith(false);
+      expect(bridge.setPausedMode).toHaveBeenLastCalledWith(false);
 
-    await waitFor(
-      () =>
-        states.at(-1)?.activeData != undefined &&
-        compare(states.at(-1)!.activeData!.currentTime, fromMillis(100)) >= 0,
-    );
+      await waitFor(
+        () =>
+          states.at(-1)?.activeData != undefined &&
+          compare(states.at(-1)!.activeData!.currentTime, fromMillis(100)) >= 0,
+      );
 
-    player.pausePlayback();
-    await waitFor(() => states.at(-1)?.activeData?.isPlaying === false);
+      player.pausePlayback();
+      await waitFor(() => states.at(-1)?.activeData?.isPlaying === false);
 
-    const pausedTime = states.at(-1)!.activeData!.currentTime;
-    expect(pausedPrefetchCalls.at(-1)).toBe(true);
-    expect(bridge.setPausedMode).toHaveBeenLastCalledWith(true);
-    expect(bridge.flushExactPausedFrame).toHaveBeenCalledTimes(1);
-    expect(playbackStates.at(-1)).toEqual({
-      isPlaying: false,
-      pausedAtTimeNs: toNanoSec(pausedTime),
-    });
+      const pausedTime = states.at(-1)!.activeData!.currentTime;
+      expect(pausedPrefetchSpy).toHaveBeenLastCalledWith(true);
+      expect(bridge.setPausedMode).toHaveBeenLastCalledWith(true);
+      expect(bridge.flushExactPausedFrame).toHaveBeenCalledTimes(1);
+      expect(playbackStates.at(-1)).toEqual({
+        isPlaying: false,
+        pausedAtTimeNs: toNanoSec(pausedTime),
+      });
 
-    // Wait 60ms after pause -> zero post-pause drift!
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(states.at(-1)!.activeData!.currentTime).toEqual(pausedTime);
+      // Wait 60ms after pause -> zero post-pause drift!
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(states.at(-1)!.activeData!.currentTime).toEqual(pausedTime);
 
-    // Resume -> strictly forward from pausedTime with zero backward jump!
-    const stateCountAtResume = states.length;
-    player.startPlayback();
-    await waitFor(
-      () =>
-        states.length > stateCountAtResume &&
-        compare(states.at(-1)!.activeData!.currentTime, pausedTime) > 0,
-    );
-    for (const s of states.slice(stateCountAtResume)) {
-      if (s.activeData != undefined) {
-        expect(compare(s.activeData.currentTime, pausedTime)).toBeGreaterThanOrEqual(0);
+      // Resume -> strictly forward from pausedTime with zero backward jump!
+      const stateCountAtResume = states.length;
+      player.startPlayback();
+      await waitFor(
+        () =>
+          states.length > stateCountAtResume &&
+          compare(states.at(-1)!.activeData!.currentTime, pausedTime) > 0,
+      );
+      for (const s of states.slice(stateCountAtResume)) {
+        if (s.activeData != undefined) {
+          expect(compare(s.activeData.currentTime, pausedTime)).toBeGreaterThanOrEqual(0);
+        }
       }
-    }
 
-    await player.close();
-    delete (BufferedIterableSource.prototype as { setPausedPrefetchMode?: unknown })
-      .setPausedPrefetchMode;
+      await player.close();
+    } finally {
+      pausedPrefetchSpy.mockRestore();
+    }
   });
 
   it("uses requestAnimationFrame pacing, keeps progress reference-stable across playback ticks, and handles instant Moment loop wrap", async () => {
