@@ -24,7 +24,7 @@ class ReconstructableFakeVideoFrame {
   public readonly pixels: Uint8Array;
   public closed = false;
 
-  public constructor(data: BufferSource, init: VideoFrameBufferInit) {
+  public constructor(data: AllowSharedBufferSource, init: VideoFrameBufferInit) {
     this.format = init.format;
     this.codedWidth = init.codedWidth;
     this.codedHeight = init.codedHeight;
@@ -43,7 +43,9 @@ class ReconstructableFakeVideoFrame {
     const view =
       data instanceof ArrayBuffer
         ? new Uint8Array(data)
-        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : new Uint8Array(data);
     this.pixels = view.slice();
   }
 

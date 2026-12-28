@@ -34,7 +34,7 @@ import { CircularQueue, RollingNumberRing } from "./CircularQueue";
 import { KeyframeTimeIndex } from "./KeyframeTimeIndex";
 import { PresentationScheduler } from "./PresentationScheduler";
 import { SyncPresentationCoordinator } from "./SyncPresentationCoordinator";
-import type { ImperativeCommitPayload } from "./types";
+import type { ImperativeCommitPayload, TopicPresentationSlot } from "./types";
 
 const MS = 1_000_000n;
 
@@ -2423,7 +2423,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
       public readonly pixels: Uint8Array;
       public closed = false;
 
-      public constructor(data: BufferSource, init: VideoFrameBufferInit) {
+      public constructor(data: AllowSharedBufferSource, init: VideoFrameBufferInit) {
         this.format = init.format;
         this.codedWidth = init.codedWidth;
         this.codedHeight = init.codedHeight;
@@ -2433,7 +2433,9 @@ describe("Track 2 100x Video Sync Redesign", () => {
         const view =
           data instanceof ArrayBuffer
             ? new Uint8Array(data)
-            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+            : ArrayBuffer.isView(data)
+              ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+              : new Uint8Array(data);
         this.pixels = view.slice();
       }
 

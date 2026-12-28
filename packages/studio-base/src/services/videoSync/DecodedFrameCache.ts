@@ -31,11 +31,11 @@ const DIRECT_RECONSTRUCTIBLE_PIXEL_FORMATS = new Set<VideoPixelFormat>([
   "BGRX",
 ]);
 
-type NavigatorWithDeviceMemory = Navigator & {
+type NavigatorWithDeviceMemory = Partial<Navigator> & {
   deviceMemory?: number;
 };
 
-type PerformanceWithMemory = Performance & {
+type PerformanceWithMemory = Partial<Performance> & {
   memory?: {
     jsHeapSizeLimit?: number;
     usedJSHeapSize?: number;
