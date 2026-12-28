@@ -29,6 +29,7 @@ import {
   type CoalescedRangeRequestFn,
   type CoalescedRangeResult,
   type PreparedInstantSeek,
+  type PreparedWarmForwardStep,
 } from "./TopicVideoTrack";
 import {
   LOOKBACK_RANGE_READ_TIMEOUT_MS,
@@ -771,6 +772,86 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         this.dispatchImmediateCommit(commitId, targetTimeNs, "seek");
       }
     }
+    this.notifyWaiters();
+    return true;
+  }
+
+  /**
+   * Attempt a 1-delta warm intra-GOP forward step directly from main-thread RAM cached compressed
+   * messages in `(prevCurrentTime, targetTime]` (0 decoder resets, 0 backfill worker RPCs).
+   * Atomic all-or-nothing across all visible tracks: returns `false` with zero mutation if any
+   * visible track cannot satisfy warmly.
+   */
+  public tryWarmForwardStep(
+    targetTime: Time,
+    deltaVideoMessages: readonly MessageEvent<CompressedVideo>[],
+  ): boolean {
+    if (this.disposed || !this.isActive() || this.isPlaying) {
+      return false;
+    }
+    const targetTimeNs = toNanoSec(targetTime);
+
+    let byTopic: Map<string, MessageEvent<CompressedVideo>[]> | undefined;
+    if (deltaVideoMessages.length > 0) {
+      byTopic = new Map();
+      for (const msg of deltaVideoMessages) {
+        if (!this.tracks.has(msg.topic)) {
+          continue;
+        }
+        let bucket = byTopic.get(msg.topic);
+        if (bucket == undefined) {
+          bucket = [];
+          byTopic.set(msg.topic, bucket);
+        }
+        bucket.push(msg);
+      }
+    }
+
+    // Phase 1: Pure validation + atomic pre-checkout across ALL visible tracks (zero side effects on failure!).
+    const preparedByTrack = new Map<TopicVideoTrack, PreparedWarmForwardStep>();
+    for (const [topic, track] of this.tracks.entries()) {
+      const topicDeltas = byTopic?.get(topic) ?? EMPTY_VIDEO_MESSAGES;
+      const prepared = track.prepareWarmForwardStep(targetTimeNs, topicDeltas);
+      if (prepared == undefined) {
+        for (const prev of preparedByTrack.values()) {
+          prev.release();
+        }
+        return false;
+      }
+      preparedByTrack.set(track, prepared);
+    }
+
+    // Phase 2: All tracks validated & pre-checked-out -> advance epoch and commit atomically!
+    this.epoch++;
+    const epoch = this.epoch;
+    this.lastKnownTimeNs = targetTimeNs;
+    this.abortActiveCoalescedRanges();
+    this.clearPausedSeek();
+    this.plannedTargetsNs = [];
+    this.targetRemainderNs = 0n;
+    // Preserve panelLastFrameSeq for unchanged lower-Hz tracks so panels retain their displayed
+    // frame without redundant clones/repaints; clear it for tracks advancing via warm-delta or instant seek.
+    for (const [track, prepared] of preparedByTrack.entries()) {
+      if (prepared.mode === "unchanged" || prepared.mode === "hidden") {
+        continue;
+      }
+      const subscribers = this.topicSubscribers.get(track.topic);
+      if (subscribers != undefined) {
+        for (const panelId of subscribers) {
+          this.panelLastFrameSeq.delete(panelTopicKey(panelId, track.topic));
+        }
+      }
+    }
+    this.cancelAllPendingCommits();
+    this.diagnostics?.resetSyncCommitClock();
+    this.scheduler.resetAdaptation();
+    this.resetAllTrackDegradation();
+
+    this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
+    for (const [track, prepared] of preparedByTrack.entries()) {
+      track.commitPreparedWarmForwardStep(epoch, targetTimeNs, prepared);
+    }
+    this.tryCommitPausedSeek();
     this.notifyWaiters();
     return true;
   }

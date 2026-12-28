@@ -166,8 +166,10 @@ export interface TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
-    /** Copy every frame in this batch off-surface into `cached-frame-planes` events (paused/step GOP burst). */
+    /** Copy frames in this batch off-surface into `cached-frame-planes` (bounded by `cacheCopyMinReceiveTimeNs`). */
     cacheAllInGop?: boolean;
+    /** Lower bound timestamp for `cacheAllInGop` off-surface copies (skips `copyTo()` on early GOP prefix frames). */
+    cacheCopyMinReceiveTimeNs?: bigint;
     /** Non-blockingly capture retained outputs into `cached-frame-planes` for re-watch loops. */
     cacheRetainedFrames?: boolean;
     /** Immediately flush B-frame reorder DPB at end of batch (paused exact seek; skips 60ms idle wait). */
@@ -193,8 +195,10 @@ export interface TopicDecoderSession {
     hwAccel: HardwareAcceleration;
     /** Frame sequence number expected by caller for the target frame output. */
     targetFrameSeq?: number;
-    /** When true, materialize off-surface `cached-frame-planes` for all decoded frames in the GOP. */
+    /** When true, materialize off-surface `cached-frame-planes` for decoded frames >= `cacheCopyMinReceiveTimeNs`. */
     retainAllInGop?: boolean;
+    /** Lower bound timestamp for `retainAllInGop` off-surface copies (skips `copyTo()` on early GOP prefix frames). */
+    cacheCopyMinReceiveTimeNs?: bigint;
     /** Optional upper bound timestamp when burst-caching beyond `targetReceiveTimeNs` inside the GOP. */
     burstEndReceiveTimeNs?: bigint;
     /** Minimum expected prefix chunk count up to `targetReceiveTimeNs` (misses if worker GOP dropped disposable frames). */

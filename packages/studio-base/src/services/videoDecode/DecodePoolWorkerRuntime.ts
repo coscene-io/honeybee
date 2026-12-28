@@ -643,6 +643,7 @@ export class DecodePoolWorkerRuntime {
         this.enqueueReplayGop(msg.topicId, msg.epoch, msg.targetReceiveTimeNs, msg.hwAccel, {
           targetFrameSeq: msg.targetFrameSeq,
           retainAllInGop: msg.retainAllInGop,
+          cacheCopyMinReceiveTimeNs: msg.cacheCopyMinReceiveTimeNs,
           burstEndReceiveTimeNs: msg.burstEndReceiveTimeNs,
           expectedPrefixCount: msg.expectedPrefixCount,
           flushBFrames: msg.flushBFrames,
@@ -1380,6 +1381,7 @@ export class DecodePoolWorkerRuntime {
       retainMask,
       formatMask,
       cacheAllInGop = false,
+      cacheCopyMinReceiveTimeNs,
       cacheRetainedFrames = false,
       flushBFrames = false,
     } = msg;
@@ -1599,7 +1601,11 @@ export class DecodePoolWorkerRuntime {
       const frameData = rewritten ?? data;
       const transferable = rewritten != undefined;
 
-      if (cacheAllInGop) {
+      const shouldCopyNonTarget =
+        cacheAllInGop &&
+        (cacheCopyMinReceiveTimeNs == undefined || receiveTimeNs >= cacheCopyMinReceiveTimeNs);
+
+      if (shouldCopyNonTarget) {
         await this.waitForBurstCapacity(session, player, epoch, enqueuedResetGen);
         if (isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
           return;
@@ -1616,7 +1622,7 @@ export class DecodePoolWorkerRuntime {
         ? cacheAllInGop || cacheRetainedFrames
           ? "present-and-cache"
           : "none"
-        : cacheAllInGop
+        : shouldCopyNonTarget
           ? "cache-only"
           : "none";
       const effectiveRetainOutput = retainOutput || cacheMode === "cache-only";
@@ -2085,6 +2091,7 @@ export class DecodePoolWorkerRuntime {
     options?: {
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
+      cacheCopyMinReceiveTimeNs?: bigint;
       burstEndReceiveTimeNs?: bigint;
       expectedPrefixCount?: number;
       flushBFrames?: boolean;
@@ -2119,6 +2126,7 @@ export class DecodePoolWorkerRuntime {
     options?: {
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
+      cacheCopyMinReceiveTimeNs?: bigint;
       burstEndReceiveTimeNs?: bigint;
       expectedPrefixCount?: number;
       flushBFrames?: boolean;
@@ -2193,6 +2201,7 @@ export class DecodePoolWorkerRuntime {
     session.lastSubmittedReceiveTimeNs = undefined;
 
     const retainAllInGop = options?.retainAllInGop === true;
+    const cacheCopyMinReceiveTimeNs = options?.cacheCopyMinReceiveTimeNs;
     const flushBFrames = options?.flushBFrames === true;
     const endIdx = retainAllInGop ? prefix.length - 1 : targetIdx;
 
@@ -2217,7 +2226,11 @@ export class DecodePoolWorkerRuntime {
           return;
         }
       }
-      if (retainAllInGop) {
+      const shouldCopyNonTarget =
+        retainAllInGop &&
+        (cacheCopyMinReceiveTimeNs == undefined ||
+          chunk.receiveTimeNs >= cacheCopyMinReceiveTimeNs);
+      if (shouldCopyNonTarget) {
         await this.waitForBurstCapacity(session, player, epoch, enqueuedResetGen);
         if (isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
           return;
@@ -2233,11 +2246,10 @@ export class DecodePoolWorkerRuntime {
       // Only emit caller's current-epoch targetFrameSeq for the target chunk; non-target replay
       // chunks use sentinel -1 so stale old-epoch seqs can never evict current-epoch inflight items!
       const emittedFrameSeq = isTarget ? (options?.targetFrameSeq ?? chunk.frameSeq) : -1;
+      // Always capture the target frame off-surface on replayGop so repeated warm seeks hit L2!
       const cacheMode: StreamChunkCacheMode = isTarget
-        ? retainAllInGop
-          ? "present-and-cache"
-          : "none"
-        : retainAllInGop
+        ? "present-and-cache"
+        : shouldCopyNonTarget
           ? "cache-only"
           : "none";
       const effectiveRetainOutput = isTarget || cacheMode === "cache-only";
