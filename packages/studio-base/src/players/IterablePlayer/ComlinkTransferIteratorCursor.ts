@@ -15,6 +15,24 @@ import { WORKER_CURSOR_MAX_BATCH_BYTES } from "./workerCursorBatchDuration";
 
 const TIME_ZERO = Object.freeze({ sec: 0, nsec: 0 });
 
+export type OmittedTopicRange = {
+  topic: string;
+  startNs: bigint;
+  endNs: bigint;
+};
+
+export type ComlinkBatchWithOmittedRanges<MessageType = Uint8Array> = {
+  results: IteratorResult<MessageType>[];
+  omittedTopicRanges?: OmittedTopicRange[];
+  done?: boolean;
+};
+
+export type ComlinkNextWithOmittedRanges<MessageType = Uint8Array> = {
+  result: IteratorResult<MessageType> | undefined;
+  omittedTopicRanges?: OmittedTopicRange[];
+  done?: boolean;
+};
+
 /**
  * Wraps a IMessageCursor<Uint8Array> and returns message-events with calls to Comlink.transfer.
  * This allows ArrayBuffers to be transferred rather than being structuredClone'd which is significantly faster.
@@ -26,15 +44,18 @@ const TIME_ZERO = Object.freeze({ sec: 0, nsec: 0 });
 class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
   #cursor: IMessageCursor<Uint8Array>;
   readonly #maxBatchBytes: number;
+  readonly #consumeOmittedTopicRanges?: () => OmittedTopicRange[];
   #readQueue: Promise<unknown> = Promise.resolve();
   #ended = false;
 
   public constructor(
     cursor: IMessageCursor<Uint8Array>,
     maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES,
+    consumeOmittedTopicRanges?: () => OmittedTopicRange[],
   ) {
     this.#cursor = cursor;
     this.#maxBatchBytes = maxBatchBytes;
+    this.#consumeOmittedTopicRanges = consumeOmittedTopicRanges;
   }
 
   async #enqueueRead<T>(operation: () => Promise<T>): Promise<T> {
@@ -67,6 +88,29 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
     });
   }
 
+  public async nextWithOmittedRanges(): Promise<ComlinkNextWithOmittedRanges | undefined> {
+    return await this.#enqueueRead(async () => {
+      const next = await this.#cursor.next();
+      const omitted = this.#consumeOmittedTopicRanges?.();
+      if (next == undefined) {
+        if (omitted != undefined && omitted.length > 0) {
+          return { result: undefined, omittedTopicRanges: omitted, done: true };
+        }
+        return undefined;
+      }
+
+      const prepared = prepareTransferableResults([next]);
+      const item = prepared.results[0]!;
+      const envelope: ComlinkNextWithOmittedRanges =
+        omitted != undefined && omitted.length > 0
+          ? { result: item, omittedTopicRanges: omitted }
+          : { result: item };
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(envelope, prepared.transferables)
+        : envelope;
+    });
+  }
+
   public async nextBatch(durationMs: number): Promise<IteratorResult<Uint8Array>[] | undefined> {
     return await this.#enqueueRead(async () => {
       const batch =
@@ -81,6 +125,33 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
       return prepared.transferables.length > 0
         ? Comlink.transfer(prepared.results, prepared.transferables)
         : prepared.results;
+    });
+  }
+
+  public async nextBatchWithOmittedRanges(
+    durationMs: number,
+  ): Promise<ComlinkBatchWithOmittedRanges | undefined> {
+    return await this.#enqueueRead(async () => {
+      const batch =
+        this.#maxBatchBytes > 0
+          ? await this.#collectByteBoundedBatch(durationMs)
+          : await this.#cursor.nextBatch(durationMs);
+      const omitted = this.#consumeOmittedTopicRanges?.();
+      if (batch == undefined) {
+        if (omitted != undefined && omitted.length > 0) {
+          return { results: [], omittedTopicRanges: omitted, done: true };
+        }
+        return undefined;
+      }
+
+      const prepared = prepareTransferableResults(batch);
+      const envelope: ComlinkBatchWithOmittedRanges =
+        omitted != undefined && omitted.length > 0
+          ? { results: prepared.results, omittedTopicRanges: omitted }
+          : { results: prepared.results };
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(envelope, prepared.transferables)
+        : envelope;
     });
   }
 
@@ -101,6 +172,8 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
   public async end(): ReturnType<IMessageCursor<Uint8Array>["end"]> {
     this.#ended = true;
     await this.#cursor.end();
+    // Drain and discard any trailing omitted ranges emitted during abort/cleanup so nothing leaks.
+    this.#consumeOmittedTopicRanges?.();
   }
 
   #isEnded(): boolean {

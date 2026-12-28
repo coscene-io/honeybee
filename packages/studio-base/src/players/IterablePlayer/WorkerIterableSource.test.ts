@@ -434,4 +434,104 @@ describe("WorkerSerializedIterableSource", () => {
     third.resolve(undefined);
     await iterator.return?.();
   });
+
+  it("defers prefetched batch omittedTopicRanges until consumed, delivers EOF omitted ranges, and isolates aborted iterators", async () => {
+    const releaseProxy = jest.fn();
+    type Envelope = {
+      results: IteratorResult<Uint8Array>[];
+      omittedTopicRanges?: Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+      done?: boolean;
+    };
+    const makeRemoteCursor = (batches: Array<Envelope | undefined>) => {
+      let idx = 0;
+      return {
+        next: jest.fn(async () => undefined),
+        nextWithOmittedRanges: jest.fn(async () => undefined),
+        nextBatch: jest.fn(async () => undefined),
+        nextBatchWithOmittedRanges: jest.fn(async () => batches[idx++]),
+        readUntil: jest.fn(async () => []),
+        end: jest.fn(async () => {}),
+        [Comlink.releaseProxy]: releaseProxy,
+      };
+    };
+
+    const cursorA = makeRemoteCursor([
+      { results: [stamp(1) as IteratorResult<Uint8Array>] },
+      {
+        results: [stamp(2) as IteratorResult<Uint8Array>],
+        omittedTopicRanges: [{ topic: "/cam4", startNs: 2_000_000_000n, endNs: 3_000_000_000n }],
+      },
+      {
+        results: [],
+        omittedTopicRanges: [{ topic: "/cam4", startNs: 3_000_000_000n, endNs: 5_000_000_000n }],
+        done: true,
+      },
+    ]);
+    const cursorB = makeRemoteCursor([
+      { results: [stamp(1) as IteratorResult<Uint8Array>] },
+      {
+        results: [stamp(2) as IteratorResult<Uint8Array>],
+        omittedTopicRanges: [{ topic: "/cam4", startNs: 2_000_000_000n, endNs: 4_000_000_000n }],
+      },
+      undefined,
+    ]);
+    const cursorC = makeRemoteCursor([
+      { results: [stamp(1) as IteratorResult<Uint8Array>] },
+      undefined,
+    ]);
+
+    let cursorIdx = 0;
+    const cursors = [cursorA, cursorB, cursorC];
+    const sourceWorkerRemote = {
+      initialize: jest.fn(async () => initResult),
+      setPlaybackSpeed: jest.fn(async () => {}),
+      getBackfillMessages: jest.fn(async () => []),
+      getMessageCursor: jest.fn(async () => cursors[cursorIdx++]!),
+      terminate: jest.fn(async () => {}),
+    };
+    (ComlinkWrap as jest.Mock).mockReturnValue({
+      remote: jest.fn(async () => sourceWorkerRemote),
+      dispose: jest.fn(),
+    });
+
+    const source = new WorkerSerializedIterableSource({
+      initWorker: () => ({}) as Worker,
+      initArgs: {},
+    });
+    await source.initialize();
+    source.setPlaybackSpeed(3); // prefetchDepth = 2
+
+    // Pass A: Batch 2 and EOF are prefetched while Batch 1 is consumed, yet Batch 1 sees 0 omitted
+    // ranges until Batch 2 is actually yielded, and EOF omitted ranges arrive right on completion!
+    const iterA = source.messageIterator(iteratorArgs);
+    await expect(iterA.next()).resolves.toEqual({ done: false, value: stamp(1) });
+    await flushPromises();
+    expect(cursorA.nextBatchWithOmittedRanges).toHaveBeenCalledTimes(3);
+    expect(iterA.consumeOmittedTopicRanges?.()).toEqual([]);
+
+    await expect(iterA.next()).resolves.toEqual({ done: false, value: stamp(2) });
+    expect(iterA.consumeOmittedTopicRanges?.()).toEqual([
+      { topic: "/cam4", startNs: 2_000_000_000n, endNs: 3_000_000_000n },
+    ]);
+
+    await expect(iterA.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(iterA.consumeOmittedTopicRanges?.()).toEqual([
+      { topic: "/cam4", startNs: 3_000_000_000n, endNs: 5_000_000_000n },
+    ]);
+
+    // Pass B: Abort after Batch 1 (while Batch 2 with omitted ranges was prefetched) -> must NOT
+    // apply Batch 2's omitted ranges to Pass B or leak them into Pass C!
+    const iterB = source.messageIterator(iteratorArgs);
+    await expect(iterB.next()).resolves.toEqual({ done: false, value: stamp(1) });
+    await flushPromises();
+    expect(iterB.consumeOmittedTopicRanges?.()).toEqual([]);
+    await iterB.return?.();
+    expect(iterB.consumeOmittedTopicRanges?.()).toEqual([]);
+
+    // Pass C: Clean iterator sees zero leaked omitted ranges.
+    const iterC = source.messageIterator(iteratorArgs);
+    await expect(iterC.next()).resolves.toEqual({ done: false, value: stamp(1) });
+    await expect(iterC.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(iterC.consumeOmittedTopicRanges?.()).toEqual([]);
+  });
 });

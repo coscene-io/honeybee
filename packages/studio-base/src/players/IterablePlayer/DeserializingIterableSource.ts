@@ -117,8 +117,12 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    const rawIterator = self.#source.messageIterator(args);
-    return (async function* deserializedIterableGenerator() {
+    const rawIterator = self.#source.messageIterator(args) as AsyncIterableIterator<
+      Readonly<IteratorResult<Uint8Array>>
+    > & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+    const gen = (async function* deserializedIterableGenerator() {
       try {
         for await (const iterResult of rawIterator) {
           if (iterResult.type !== "message-event") {
@@ -160,7 +164,13 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       } finally {
         await rawIterator.return?.();
       }
-    })();
+    })() as AsyncIterableIterator<Readonly<IteratorResult>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+    if (typeof rawIterator.consumeOmittedTopicRanges === "function") {
+      gen.consumeOmittedTopicRanges = () => rawIterator.consumeOmittedTopicRanges!();
+    }
+    return gen;
   }
 
   public async getBackfillMessages(args: GetBackfillMessagesArgs): Promise<MessageEvent[]> {
@@ -198,6 +208,20 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
 
   public setPlaybackSpeed(speed: number): void {
     (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
+  public consumeOmittedTopicRanges(): Array<{ topic: string; startNs: bigint; endNs: bigint }> {
+    return (
+      (
+        this.#source as {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        }
+      ).consumeOmittedTopicRanges?.() ?? []
+    );
   }
 
   public async terminate(): Promise<void> {

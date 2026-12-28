@@ -3477,4 +3477,134 @@ describe("CachingIterableSource", () => {
     }
     expect(bufferedSource.getCacheSize()).toBeLessThanOrEqual(maxTotalSize);
   });
+
+  it("tracks omitted topic ranges so incomplete blocks never serve stale backfill or readCachedRange results", async () => {
+    const source = new TestSource();
+    let pendingOmitted: Array<{ topic: string; startNs: bigint; endNs: bigint }> = [];
+    (
+      source as TestSource & {
+        consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+      }
+    ).consumeOmittedTopicRanges = () => {
+      const drained = pendingOmitted;
+      pendingOmitted = [];
+      return drained;
+    };
+
+    let omitCamSlow = true;
+    source.messageIterator = async function* (args: MessageIteratorArgs) {
+      source.messageIteratorCalls++;
+      const startSec = args.start?.sec ?? 0;
+      const endSec = args.end?.sec ?? 5;
+      for (let sec = startSec; sec <= endSec; sec++) {
+        if (args.topics.has("/fast")) {
+          yield {
+            type: "message-event",
+            msgEvent: {
+              topic: "/fast",
+              receiveTime: { sec, nsec: 0 },
+              message: { topic: "/fast", sec },
+              sizeInBytes: 16,
+              schemaName: "foo",
+            },
+          };
+        }
+        if (args.topics.has("/slow")) {
+          if (omitCamSlow && sec >= 2) {
+            pendingOmitted.push({
+              topic: "/slow",
+              startNs: BigInt(sec) * 1_000_000_000n,
+              endNs: BigInt(sec) * 1_000_000_000n,
+            });
+          } else {
+            yield {
+              type: "message-event",
+              msgEvent: {
+                topic: "/slow",
+                receiveTime: { sec, nsec: 0 },
+                message: { topic: "/slow", sec },
+                sizeInBytes: 16,
+                schemaName: "foo",
+              },
+            };
+          }
+        }
+      }
+    };
+
+    const sourceBackfillTopics: string[][] = [];
+    source.getBackfillMessages = async (args) => {
+      sourceBackfillTopics.push(Array.from(args.topics.keys()));
+      return Array.from(args.topics.keys()).map((topic) => ({
+        topic,
+        receiveTime: args.time,
+        message: { topic, sec: args.time.sec, fromSource: true },
+        sizeInBytes: 16,
+        schemaName: "foo",
+      }));
+    };
+
+    const cachingSource = new CachingIterableSource(source);
+    await cachingSource.initialize();
+
+    const selection = mockTopicSelection("/fast", "/slow");
+    for await (const _ of cachingSource.messageIterator({
+      topics: selection,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 5, nsec: 0 },
+    })) {
+      void _;
+    }
+
+    // /fast is completely cached, /slow is incomplete on [2s..5s].
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["/fast"]),
+        start: { sec: 2, nsec: 0 },
+        end: { sec: 4, nsec: 0 },
+      }).complete,
+    ).toBe(true);
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["/slow"]),
+        start: { sec: 2, nsec: 0 },
+        end: { sec: 4, nsec: 0 },
+      }).complete,
+    ).toBe(false);
+
+    // Backfill at sec=3 hits RAM for /fast and falls back to source ONLY for /slow.
+    const backfill = await cachingSource.getBackfillMessages({
+      topics: selection,
+      time: { sec: 3, nsec: 0 },
+    });
+    expect(sourceBackfillTopics).toEqual([["/slow"]]);
+    expect(backfill.find((m) => m.topic === "/slow")?.message).toEqual({
+      topic: "/slow",
+      sec: 3,
+      fromSource: true,
+    });
+
+    // Re-iterating once /slow is healthy evicts the incomplete block and caches all topics cleanly.
+    omitCamSlow = false;
+    const secondPassSlowSecs: number[] = [];
+    for await (const res of cachingSource.messageIterator({
+      topics: selection,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 5, nsec: 0 },
+    })) {
+      if (res.type === "message-event" && res.msgEvent.topic === "/slow") {
+        secondPassSlowSecs.push(res.msgEvent.receiveTime.sec);
+      }
+    }
+    expect(secondPassSlowSecs).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["/slow"]),
+        start: { sec: 2, nsec: 0 },
+        end: { sec: 4, nsec: 0 },
+      }).complete,
+    ).toBe(true);
+
+    await cachingSource.terminate();
+  });
 });

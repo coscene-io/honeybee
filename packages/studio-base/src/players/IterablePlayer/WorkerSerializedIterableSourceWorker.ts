@@ -10,10 +10,9 @@ import * as Comlink from "@coscene-io/comlink";
 import { abortSignalTransferHandler } from "@foxglove/comlink-transfer-handlers";
 import { Immutable, MessageEvent } from "@foxglove/studio";
 
-import { ComlinkTransferIteratorCursor } from "./ComlinkTransferIteratorCursor";
+import { ComlinkTransferIteratorCursor, OmittedTopicRange } from "./ComlinkTransferIteratorCursor";
 import type {
   GetBackfillMessagesArgs,
-  IMessageCursor,
   IteratorResult,
   MessageIteratorArgs,
   ISerializedIterableSource,
@@ -33,6 +32,10 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
 
   public async initialize(): Promise<Initalization> {
     return await this.#source.initialize();
+  }
+
+  public setPlaybackSpeed(speed: number): void {
+    (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
   }
 
   public messageIterator(
@@ -60,9 +63,30 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
   public getMessageCursor(
     args: Omit<Immutable<MessageIteratorArgs>, "abortSignal">,
     abort?: AbortSignal,
-  ): IMessageCursor<Uint8Array> & Comlink.ProxyMarked {
-    const iter = this.#source.messageIterator({ ...args, abortSignal: abort });
-    const cursor = new ComlinkTransferIteratorCursor(new IteratorCursor<Uint8Array>(iter, abort));
+  ): ComlinkTransferIteratorCursor & Comlink.ProxyMarked {
+    const iter = this.#source.messageIterator({
+      ...args,
+      abortSignal: abort,
+    }) as AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> & {
+      consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+    };
+    const iterConsumeOmitted =
+      typeof iter.consumeOmittedTopicRanges === "function"
+        ? () => iter.consumeOmittedTopicRanges!()
+        : undefined;
+    const sourceWithOmitted = this.#source as {
+      consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+    };
+    const consumeOmitted =
+      iterConsumeOmitted ??
+      (typeof sourceWithOmitted.consumeOmittedTopicRanges === "function"
+        ? () => sourceWithOmitted.consumeOmittedTopicRanges!()
+        : undefined);
+    const cursor = new ComlinkTransferIteratorCursor(
+      new IteratorCursor<Uint8Array>(iter, abort),
+      undefined,
+      consumeOmitted,
+    );
     return Comlink.proxy(cursor);
   }
 }

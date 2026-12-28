@@ -75,9 +75,13 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    const rawIterator = self.#source.messageIterator(args);
+    const rawIterator = self.#source.messageIterator(args) as AsyncIterableIterator<
+      Readonly<IteratorResult>
+    > & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
 
-    return (async function* slicedIterableGenerator() {
+    const gen = (async function* slicedIterableGenerator() {
       try {
         for await (const iterResult of rawIterator) {
           if (iterResult.type !== "message-event") {
@@ -101,7 +105,13 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
       } finally {
         await rawIterator.return?.();
       }
-    })();
+    })() as AsyncIterableIterator<Readonly<IteratorResult>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+    if (typeof rawIterator.consumeOmittedTopicRanges === "function") {
+      gen.consumeOmittedTopicRanges = () => rawIterator.consumeOmittedTopicRanges!();
+    }
+    return gen;
   }
 
   public async getBackfillMessages(
@@ -139,6 +149,20 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
 
   public setPlaybackSpeed(speed: number): void {
     (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
+  public consumeOmittedTopicRanges(): Array<{ topic: string; startNs: bigint; endNs: bigint }> {
+    return (
+      (
+        this.#source as {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        }
+      ).consumeOmittedTopicRanges?.() ?? []
+    );
   }
 
   public async terminate(): Promise<void> {

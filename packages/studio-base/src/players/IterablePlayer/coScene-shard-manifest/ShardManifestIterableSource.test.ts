@@ -688,4 +688,197 @@ describe("ShardManifestIterableSource", () => {
     expect(init.problems).toHaveLength(1);
     expect(init.hasCompressedVideoTopic).toBe(true);
   });
+
+  it("streams 4 healthy camera shards without stalling when shard 5 blocks 500ms/call and preserves exact CachingIterableSource backfill/range semantics", async () => {
+    const { CachingIterableSource } = await import("../CachingIterableSource");
+    const NS_PER_SEC = 1_000_000_000n;
+    const topics = ["/cam0", "/cam1", "/cam2", "/cam3", "/cam4"];
+    const multiCamManifest: Manifest = {
+      version: 1,
+      sourceFiles: [
+        {
+          name: "multicam",
+          sha256: "0".repeat(64),
+          sizeBytes: 10240,
+          timeRange: { startNs: "0", endNs: (5n * NS_PER_SEC).toString() },
+        },
+      ],
+      profiles: [
+        { id: "native", modality: "video", label: "Native", params: { h: 1080, fps: 30 } },
+      ],
+      shards: topics.map((topic, idx) => ({
+        id: `cam-${idx}`,
+        kind: "topic",
+        topic,
+        schema: "CompressedVideo",
+        profile: "native",
+        filename: `cam-${idx}.mcap`,
+        sizeBytes: 2048,
+        sha256: "0".repeat(64),
+        timeRange: { startNs: "0", endNs: (5n * NS_PER_SEC).toString() },
+        topics: [{ name: topic, schema: "CompressedVideo", messageCount: 6 }],
+        messageCount: 6,
+      })),
+    };
+
+    global.fetch = jest.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        ({
+          ok: true,
+          json: async () => multiCamManifest,
+        }) as Response,
+    );
+
+    const cam4StallGate = mockDeferred<void>();
+    let cam4SlowEnabled = true;
+    const backfillCallsByTopic = new Map<string, number>();
+
+    mockInitializeReader.mockImplementation(
+      async ({ readable }) => readable as unknown as McapIndexedReader,
+    );
+
+    let shardAssignIdx = 0;
+    mockMcapIndexedIterableSource.mockImplementation(() => {
+      const idx = shardAssignIdx++;
+      const topic = topics[idx] ?? "/cam0";
+      return {
+        sourceType: "serialized",
+        initialize: jest.fn(async () => ({
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 5, nsec: 0 },
+          topics: [{ name: topic, schemaName: "CompressedVideo" }],
+          topicStats: new Map([[topic, { numMessages: 6 }]]),
+          datatypes: new Map(),
+          profile: undefined,
+          problems: [],
+          publishersByTopic: new Map(),
+        })),
+        messageIterator: jest.fn(async function* (args: {
+          start?: { sec: number; nsec: number };
+          end?: { sec: number; nsec: number };
+        }) {
+          const startSec = args.start?.sec ?? 0;
+          const endSec = args.end?.sec ?? 5;
+          for (let sec = startSec; sec <= endSec; sec++) {
+            if (topic === "/cam4" && cam4SlowEnabled && sec >= 1) {
+              await cam4StallGate.promise;
+            }
+            yield {
+              type: "message-event" as const,
+              msgEvent: {
+                topic,
+                receiveTime: { sec, nsec: 0 },
+                message: new Uint8Array([idx, sec]),
+                sizeInBytes: 2,
+                schemaName: "CompressedVideo",
+              },
+            };
+          }
+        }),
+        getBackfillMessages: jest.fn(async (args: { time: { sec: number; nsec: number } }) => {
+          backfillCallsByTopic.set(topic, (backfillCallsByTopic.get(topic) ?? 0) + 1);
+          const sec = Math.min(5, Math.max(0, args.time.sec));
+          return [
+            {
+              topic,
+              receiveTime: { sec, nsec: 0 },
+              message: new Uint8Array([idx, sec]),
+              sizeInBytes: 2,
+              schemaName: "CompressedVideo",
+            },
+          ];
+        }),
+      } as unknown as McapIndexedIterableSource;
+    });
+
+    const shardSource = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+      maxShardStallMs: 25,
+    });
+    const cachingSource = new CachingIterableSource<Uint8Array>(shardSource);
+    await cachingSource.initialize();
+
+    const allSelection = mockTopicSelection(...topics);
+    const t0 = Date.now();
+    const streamed: Array<{ topic: string; sec: number }> = [];
+    for await (const res of cachingSource.messageIterator({
+      topics: allSelection,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 5, nsec: 0 },
+      consumptionType: "partial",
+    })) {
+      if (res.type === "message-event") {
+        streamed.push({ topic: res.msgEvent.topic, sec: res.msgEvent.receiveTime.sec });
+      }
+    }
+    const elapsedMs = Date.now() - t0;
+
+    // 4 healthy cameras finish all 6 seconds immediately (< 250ms) even though /cam4 never unblocked.
+    expect(elapsedMs).toBeLessThan(250);
+    for (const healthyTopic of ["/cam0", "/cam1", "/cam2", "/cam3"]) {
+      expect(streamed.filter((m) => m.topic === healthyTopic).map((m) => m.sec)).toEqual([
+        0, 1, 2, 3, 4, 5,
+      ]);
+    }
+    // Strictly monotonic timestamps across the merged stream.
+    for (let i = 1; i < streamed.length; i++) {
+      expect(streamed[i]!.sec).toBeGreaterThanOrEqual(streamed[i - 1]!.sec);
+    }
+
+    // CachingIterableSource must keep healthy cams cached while refusing stale cached reads for /cam4!
+    const healthyRange = cachingSource.readCachedRange({
+      topics: new Set(["/cam0", "/cam1", "/cam2", "/cam3"]),
+      start: { sec: 2, nsec: 0 },
+      end: { sec: 4, nsec: 0 },
+    });
+    expect(healthyRange.complete).toBe(true);
+    expect(healthyRange.messages).toHaveLength(12);
+
+    const omittedCam4Range = cachingSource.readCachedRange({
+      topics: new Set(["/cam4"]),
+      start: { sec: 2, nsec: 0 },
+      end: { sec: 4, nsec: 0 },
+    });
+    expect(omittedCam4Range.complete).toBe(false);
+
+    // Backfill at sec=3 must serve healthy cams from RAM (0 source backfill calls) AND fetch exact
+    // authentic sec=3 frame for /cam4 from the underlying shard (never stale sec=0!).
+    backfillCallsByTopic.clear();
+    const backfill = await cachingSource.getBackfillMessages({
+      topics: allSelection,
+      time: { sec: 3, nsec: 0 },
+    });
+    expect(backfillCallsByTopic.get("/cam0")).toBeUndefined();
+    expect(backfillCallsByTopic.get("/cam4")).toBe(1);
+    const cam4Backfill = backfill.find((m) => m.topic === "/cam4");
+    expect(cam4Backfill?.receiveTime).toEqual({ sec: 3, nsec: 0 });
+    expect(cam4Backfill?.message).toEqual(new Uint8Array([4, 3]));
+
+    // Once /cam4 recovers, re-reading restores full 5-camera completeness in cache!
+    cam4SlowEnabled = false;
+    cam4StallGate.resolve();
+    const recovered: Array<{ topic: string; sec: number }> = [];
+    for await (const res of cachingSource.messageIterator({
+      topics: allSelection,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 5, nsec: 0 },
+      consumptionType: "partial",
+    })) {
+      if (res.type === "message-event") {
+        recovered.push({ topic: res.msgEvent.topic, sec: res.msgEvent.receiveTime.sec });
+      }
+    }
+    expect(recovered.filter((m) => m.topic === "/cam4").map((m) => m.sec)).toEqual([
+      0, 1, 2, 3, 4, 5,
+    ]);
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["/cam4"]),
+        start: { sec: 2, nsec: 0 },
+        end: { sec: 4, nsec: 0 },
+      }).complete,
+    ).toBe(true);
+
+    await cachingSource.terminate();
+  });
 });

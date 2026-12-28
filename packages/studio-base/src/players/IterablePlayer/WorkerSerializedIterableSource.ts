@@ -11,6 +11,7 @@ import { abortSignalTransferHandler } from "@foxglove/comlink-transfer-handlers"
 import { ComlinkWrap } from "@foxglove/den/worker";
 import { Immutable, MessageEvent, Time } from "@foxglove/studio";
 
+import type { OmittedTopicRange } from "./ComlinkTransferIteratorCursor";
 import type {
   GetBackfillMessagesArgs,
   IMessageCursor,
@@ -45,6 +46,11 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
 
   public setPlaybackSpeed(speed: number): void {
     this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
+    const remote: Partial<Comlink.Remote<WorkerSerializedIterableSourceWorker>> | undefined =
+      this.#sourceWorkerRemote;
+    if (typeof remote?.setPlaybackSpeed === "function") {
+      void Promise.resolve(remote.setPlaybackSpeed(this.#playbackSpeed)).catch(() => {});
+    }
   }
 
   public async initialize(): Promise<Initalization> {
@@ -60,15 +66,41 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
 
     this.#disposeRemote = dispose;
     this.#sourceWorkerRemote = await initializeWorker(this.#args.initArgs);
-    return await this.#sourceWorkerRemote.initialize();
+    const initResult = await this.#sourceWorkerRemote.initialize();
+    const remoteWithSpeed: Partial<Comlink.Remote<WorkerSerializedIterableSourceWorker>> =
+      this.#sourceWorkerRemote;
+    if (this.#playbackSpeed !== 1.0 && typeof remoteWithSpeed.setPlaybackSpeed === "function") {
+      void Promise.resolve(remoteWithSpeed.setPlaybackSpeed(this.#playbackSpeed)).catch(() => {});
+    }
+    return initResult;
   }
 
-  public async *messageIterator(
-    args: MessageIteratorArgs,
-  ): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
+  public messageIterator(args: MessageIteratorArgs): AsyncIterableIterator<
+    Readonly<IteratorResult<Uint8Array>>
+  > & {
+    consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+  } {
     if (this.#sourceWorkerRemote == undefined) {
       throw new Error(`WorkerIterableSource is not initialized`);
     }
+
+    // Scope omitted-range tracking strictly to this iterator instance and associate each batch's
+    // omitted ranges with its first yielded item (and EOF omitted ranges with actual EOF arrival)
+    // so prefetched batches never taint earlier batches or leak across aborted/new iterators.
+    const iteratorOmitted: OmittedTopicRange[] = [];
+    const omittedByItem = new WeakMap<Readonly<IteratorResult<Uint8Array>>, OmittedTopicRange[]>();
+    const eofOmitted: OmittedTopicRange[] = [];
+    const attachOmittedToItem = (
+      item: Readonly<IteratorResult<Uint8Array>>,
+      ranges: readonly OmittedTopicRange[],
+    ) => {
+      const existing = omittedByItem.get(item);
+      if (existing != undefined) {
+        existing.push(...ranges);
+      } else {
+        omittedByItem.set(item, [...ranges]);
+      }
+    };
 
     const { abortSignal, ...rest } = args;
     const cursorAbortController = new AbortController();
@@ -80,24 +112,65 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
     } else {
       abortSignal?.addEventListener("abort", abortCursor, { once: true });
     }
-    const cursor = new PrefetchingMessageCursor(
-      this.getMessageCursor({ ...rest, abort: cursorAbortController.signal }),
-      { prefetchDepth: () => (this.#playbackSpeed > 1 ? 2 : 1) },
+
+    const baseCursor = this.#createMessageCursor(
+      { ...rest, abort: cursorAbortController.signal },
+      {
+        onBatchOmittedRanges: ({ firstItem, ranges, done }) => {
+          if (done || firstItem == undefined) {
+            eofOmitted.push(...ranges);
+          } else {
+            attachOmittedToItem(firstItem, ranges);
+          }
+        },
+      },
     );
-    try {
-      for (;;) {
-        const batchDurationMs = computeWorkerCursorBatchDurationMs(this.#playbackSpeed);
-        const results = await cursor.nextBatch(batchDurationMs);
-        if (!results || results.length === 0) {
-          break;
+    const cursor = new PrefetchingMessageCursor(baseCursor, {
+      prefetchDepth: () => (this.#playbackSpeed > 1 ? 2 : 1),
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const self = this;
+    const iter = (async function* serializedWorkerIterator(): AsyncIterableIterator<
+      Readonly<IteratorResult<Uint8Array>>
+    > {
+      try {
+        for (;;) {
+          const batchDurationMs = computeWorkerCursorBatchDurationMs(self.#playbackSpeed);
+          const results = await cursor.nextBatch(batchDurationMs);
+          if (!results || results.length === 0) {
+            if (eofOmitted.length > 0) {
+              iteratorOmitted.push(...eofOmitted);
+              eofOmitted.length = 0;
+            }
+            break;
+          }
+          for (const item of results) {
+            const itemOmitted = omittedByItem.get(item);
+            if (itemOmitted != undefined) {
+              omittedByItem.delete(item);
+              iteratorOmitted.push(...itemOmitted);
+            }
+            yield item;
+          }
         }
-        yield* results;
+      } finally {
+        abortSignal?.removeEventListener("abort", abortCursor);
+        abortCursor();
+        eofOmitted.length = 0;
+        await cursor.end();
       }
-    } finally {
-      abortSignal?.removeEventListener("abort", abortCursor);
-      abortCursor();
-      await cursor.end();
-    }
+    })() as AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> & {
+      consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+    };
+
+    iter.consumeOmittedTopicRanges = () => {
+      if (iteratorOmitted.length === 0) {
+        return [];
+      }
+      return iteratorOmitted.splice(0, iteratorOmitted.length);
+    };
+    return iter;
   }
 
   public async getBackfillMessages(
@@ -117,6 +190,19 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
   public getMessageCursor(
     args: Immutable<MessageIteratorArgs & { abort?: AbortSignal }>,
   ): IMessageCursor<Uint8Array> {
+    return this.#createMessageCursor(args);
+  }
+
+  #createMessageCursor(
+    args: Immutable<MessageIteratorArgs & { abort?: AbortSignal }>,
+    options?: {
+      onBatchOmittedRanges?: (event: {
+        firstItem: Readonly<IteratorResult<Uint8Array>> | undefined;
+        ranges: readonly OmittedTopicRange[];
+        done: boolean;
+      }) => void;
+    },
+  ): IMessageCursor<Uint8Array> {
     if (this.#sourceWorkerRemote == undefined) {
       throw new Error(`WorkerIterableSource is not initialized`);
     }
@@ -129,15 +215,56 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
       rest,
       abort ?? abortSignal,
     );
+    const onBatchOmittedRanges = options?.onBatchOmittedRanges;
 
     const cursor: IMessageCursor<Uint8Array> = {
       async next() {
         const messageCursor = await messageCursorPromise;
+        if (onBatchOmittedRanges != undefined) {
+          const maybeEnvelopeCursor: Partial<typeof messageCursor> = messageCursor;
+          if (typeof maybeEnvelopeCursor.nextWithOmittedRanges === "function") {
+            const envelope = await maybeEnvelopeCursor.nextWithOmittedRanges();
+            if (envelope == undefined) {
+              return undefined;
+            }
+            if (
+              envelope.omittedTopicRanges != undefined &&
+              envelope.omittedTopicRanges.length > 0
+            ) {
+              onBatchOmittedRanges({
+                firstItem: envelope.result,
+                ranges: envelope.omittedTopicRanges,
+                done: envelope.done === true,
+              });
+            }
+            return envelope.done === true ? undefined : envelope.result;
+          }
+        }
         return await messageCursor.next();
       },
 
       async nextBatch(durationMs: number) {
         const messageCursor = await messageCursorPromise;
+        if (onBatchOmittedRanges != undefined) {
+          const maybeEnvelopeCursor: Partial<typeof messageCursor> = messageCursor;
+          if (typeof maybeEnvelopeCursor.nextBatchWithOmittedRanges === "function") {
+            const envelope = await maybeEnvelopeCursor.nextBatchWithOmittedRanges(durationMs);
+            if (envelope == undefined) {
+              return undefined;
+            }
+            if (
+              envelope.omittedTopicRanges != undefined &&
+              envelope.omittedTopicRanges.length > 0
+            ) {
+              onBatchOmittedRanges({
+                firstItem: envelope.results[0],
+                ranges: envelope.omittedTopicRanges,
+                done: envelope.done === true,
+              });
+            }
+            return envelope.done === true ? undefined : envelope.results;
+          }
+        }
         return await messageCursor.nextBatch(durationMs);
       },
 
