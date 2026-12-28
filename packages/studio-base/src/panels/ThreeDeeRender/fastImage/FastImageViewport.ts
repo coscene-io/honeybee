@@ -7,7 +7,14 @@
 
 /* eslint-disable @coscene-io/prefer-hash-private -- SWC lowers JS #private to WeakMap lookups; TS private compiles to direct V8 hidden-class slots on hot render paths. */
 
-import type { SegmentationImageMetadata } from "@foxglove/studio-base/segmentation/imageSource";
+import { toNanoSec } from "@foxglove/rostime";
+import type {
+  SegmentationImageMetadata,
+  SegmentationMaskStyle,
+  SegmentationPanelBridge,
+} from "@foxglove/studio-base/segmentation/imageSource";
+import type { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlaneCache";
+import type { MaskPlanes } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlanes";
 import type { NativeImageView } from "@foxglove/studio-base/segmentation/nativeImageTransform";
 import { palette } from "@foxglove/theme";
 
@@ -26,6 +33,7 @@ import type {
 import { stringToRgba } from "../color";
 import { INITIAL_BRIGHTNESS, INITIAL_CONTRAST } from "../renderables/ImageMode/constants";
 import { clampBrightness, clampContrast } from "../renderables/ImageMode/utils";
+import { isCachedImageBitmap } from "../renderables/Images/decodeImage";
 import type { CameraInfo } from "../ros";
 
 const DEFAULT_SETTINGS: FastImageViewSettings = {
@@ -46,6 +54,161 @@ const ADAPTIVE_DPR_PANEL_THRESHOLD = 4;
 const ADAPTIVE_DPR_SPEED_THRESHOLD = 1.05;
 const ADAPTIVE_DPR_ZOOM_THRESHOLD = 1.5;
 const HERO_AREA_THRESHOLD = 640 * 480;
+
+const MASK_PREFETCH_MIN_FRAMES = 8;
+const MASK_PREFETCH_MAX_FRAMES = 24;
+const MASK_PREFETCH_MIN_HORIZON_NS = 300_000_000n;
+const MASK_PREFETCH_MAX_HORIZON_NS = 1_000_000_000n;
+const MASK_SELECTED_FILL_GAIN = 1.5;
+const MASK_OUTLINE_SCREEN_PX = 1.5;
+const MASK_FALLBACK_COLOR: readonly [number, number, number] = [0, 0.54, 0.48];
+
+/** Pure byte-size calculation matching segmentation/maskOverlay/maskPlanes.ts without value-importing the lazy segmentation chunk. */
+function maskPlaneBytes(width: number, height: number, slots: number): number {
+  const bpp = slots <= 8 ? 1 : slots <= 16 ? 2 : 4;
+  return width * height * bpp * (slots > 32 ? 2 : 1);
+}
+
+export type PausedFrameProviderResult = {
+  frame: VideoFrame;
+  onFrameClosed?: () => void;
+};
+
+export type PausedFrameProvider = () => PausedFrameProviderResult | undefined;
+
+let nextViewportTextureId = 0;
+
+function packMaskBitmask32(flags: readonly boolean[], from: number): number {
+  let mask = 0;
+  const end = Math.min(flags.length, from + 32);
+  for (let slot = from; slot < end; slot++) {
+    if (flags[slot] === true) {
+      mask |= 1 << (slot - from);
+    }
+  }
+  return mask >>> 0;
+}
+
+function highestMaskBit32(value: number): number {
+  return 31 - Math.clz32(value >>> 0);
+}
+
+function hashMaskStyleColors(
+  colors: readonly (readonly [number, number, number])[],
+  slots: number,
+): number {
+  let h = 2166136261;
+  for (let slot = 0; slot < slots; slot++) {
+    const c = colors[slot] ?? MASK_FALLBACK_COLOR;
+    h = Math.imul(h ^ Math.round(c[0] * 255), 16777619);
+    h = Math.imul(h ^ Math.round(c[1] * 255), 16777619);
+    h = Math.imul(h ^ Math.round(c[2] * 255), 16777619);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Rasterizes transposed MaskPlanes into an RGBA Uint8ClampedArray with exact parity to
+ * SegmentationMaskLayer.ts (overlapping priority, selected fill gain, zoom-aware outline).
+ */
+function rasterizeMaskPlanesToRgba(
+  planes: MaskPlanes,
+  style: SegmentationMaskStyle,
+  visLo: number,
+  visHi: number,
+  selLo: number,
+  selHi: number,
+  outlineStepPx: number,
+  outRgba: Uint8ClampedArray,
+): void {
+  const width = planes.width;
+  const height = planes.height;
+  const plane0 = planes.planes[0]!;
+  const plane1 = planes.planes.length > 1 ? planes.planes[1] : undefined;
+  const twoPlanes = plane1 != undefined;
+  const slots = planes.slots;
+  const opacityByte = Math.round(clamp(style.opacity, 0, 1) * 255);
+  const selectedOpacityByte = Math.round(
+    clamp(style.opacity * MASK_SELECTED_FILL_GAIN, 0, 1) * 255,
+  );
+
+  // Pre-convert slot sRGB colors to 0..255 bytes to avoid floating-point math in inner loop.
+  const colorR = new Uint8Array(slots);
+  const colorG = new Uint8Array(slots);
+  const colorB = new Uint8Array(slots);
+  for (let slot = 0; slot < slots; slot++) {
+    const c = style.colors[slot] ?? MASK_FALLBACK_COLOR;
+    colorR[slot] = Math.round(clamp(c[0], 0, 1) * 255);
+    colorG[slot] = Math.round(clamp(c[1], 0, 1) * 255);
+    colorB[slot] = Math.round(clamp(c[2], 0, 1) * 255);
+  }
+
+  outRgba.fill(0);
+  const maxX = width - 1;
+  const maxY = height - 1;
+  const step = Math.max(1, outlineStepPx);
+
+  for (let x = 0; x < width; x++) {
+    const colBase = x * height;
+    const xLeftBase = (x >= step ? x - step : 0) * height;
+    const xRightBase = (x + step <= maxX ? x + step : maxX) * height;
+
+    for (let y = 0; y < height; y++) {
+      const idx = colBase + y;
+      const hereLo = (plane0[idx]! & visLo) >>> 0;
+      const hereHi = twoPlanes ? (plane1[idx]! & visHi) >>> 0 : 0;
+      if ((hereLo | hereHi) === 0) {
+        continue;
+      }
+
+      const yUp = y >= step ? y - step : 0;
+      const yDown = y + step <= maxY ? y + step : maxY;
+      const innerLo =
+        (plane0[xLeftBase + y]! &
+          plane0[xRightBase + y]! &
+          plane0[colBase + yUp]! &
+          plane0[colBase + yDown]! &
+          visLo) >>>
+        0;
+      const innerHi = twoPlanes
+        ? (plane1[xLeftBase + y]! &
+            plane1[xRightBase + y]! &
+            plane1[colBase + yUp]! &
+            plane1[colBase + yDown]! &
+            visHi) >>>
+          0
+        : 0;
+
+      const edgeLo = (hereLo & ~innerLo) >>> 0;
+      const edgeHi = (hereHi & ~innerHi) >>> 0;
+
+      let slot: number;
+      let alphaByte: number;
+      if ((edgeLo | edgeHi) !== 0) {
+        const edgeSelLo = (edgeLo & selLo) >>> 0;
+        const edgeSelHi = (edgeHi & selHi) >>> 0;
+        const pickLo = (edgeSelLo | edgeSelHi) !== 0 ? edgeSelLo : edgeLo;
+        const pickHi = (edgeSelLo | edgeSelHi) !== 0 ? edgeSelHi : edgeHi;
+        slot = pickHi !== 0 ? 32 + highestMaskBit32(pickHi) : highestMaskBit32(pickLo);
+        alphaByte = 255;
+      } else {
+        const hereSelLo = (hereLo & selLo) >>> 0;
+        const hereSelHi = (hereHi & selHi) >>> 0;
+        const isSelected = (hereSelLo | hereSelHi) !== 0;
+        const pickLo = isSelected ? hereSelLo : hereLo;
+        const pickHi = isSelected ? hereSelHi : hereHi;
+        slot = pickHi !== 0 ? 32 + highestMaskBit32(pickHi) : highestMaskBit32(pickLo);
+        alphaByte = isSelected ? selectedOpacityByte : opacityByte;
+      }
+
+      const dst = (y * width + x) * 4;
+      outRgba[dst] = colorR[slot]!;
+      outRgba[dst + 1] = colorG[slot]!;
+      outRgba[dst + 2] = colorB[slot]!;
+      outRgba[dst + 3] = alphaByte;
+    }
+  }
+}
 
 const LIGHT_DEFAULT_BG = palette.light.background?.default ?? "#f5f5f7";
 const DARK_DEFAULT_BG = palette.dark.background?.default ?? "#121217";
@@ -175,10 +338,26 @@ export class FastImageViewport implements IFastImageViewport {
   private readonly callbacks: FastImageViewportCallbacks;
   private readonly transform = new ImageViewTransform();
   private readonly overlay = new AnnotationOverlay2D();
+  private readonly panelTextureKey = `vp-${++nextViewportTextureId}`;
 
   private wrapper: HTMLDivElement | undefined;
   private canvas: HTMLCanvasElement | undefined;
   private ctx: CanvasRenderingContext2D | undefined;
+  private maskCanvas: HTMLCanvasElement | undefined;
+  private maskCtx: CanvasRenderingContext2D | undefined;
+  private maskHasDrawnContent = false;
+  private maskRasterCanvas: HTMLCanvasElement | undefined;
+  private maskRasterCtx: CanvasRenderingContext2D | undefined;
+  private maskRasterImageData: ImageData | undefined;
+  private maskRasterKey: string | undefined;
+  private maskBridge: SegmentationPanelBridge | undefined;
+  private maskCache: MaskPlaneCache | undefined;
+  private readonly maskConsumerToken = {};
+  private maskUnsubscribers: Array<() => void> = [];
+  private maskLastLogTimeNs: bigint | undefined;
+  private maskLastTopic: string | undefined;
+  private maskDisplayStepNs = 0;
+
   private imageDataStagingCanvas: HTMLCanvasElement | undefined;
   private imageDataStagingCtx: CanvasRenderingContext2D | undefined;
 
@@ -199,6 +378,9 @@ export class FastImageViewport implements IFastImageViewport {
   private pickingEnabled = false;
 
   private retainedFrame: FastImageInputFrame | undefined;
+  private retainedFromBorrowed = false;
+  private retainedOnClose: (() => void) | undefined;
+  private pausedFrameProvider: PausedFrameProvider | undefined;
   private displayedMeta: FastImageFrameMeta | undefined;
   private frameCounter = 0;
   private decodedIdentityFrame = -1;
@@ -270,6 +452,7 @@ export class FastImageViewport implements IFastImageViewport {
     canvas.style.width = "100%";
     canvas.style.height = "100%";
     canvas.style.display = "block";
+    canvas.style.zIndex = "0";
     wrapper.appendChild(canvas);
 
     this.overlay.mount(wrapper);
@@ -332,6 +515,23 @@ export class FastImageViewport implements IFastImageViewport {
     }
 
     this.releaseRetainedFrame();
+    this.pausedFrameProvider = undefined;
+    this.detachSegmentationMaskBridge();
+    if (this.maskCanvas) {
+      this.maskCanvas.remove();
+      this.maskCanvas.width = 0;
+      this.maskCanvas.height = 0;
+      this.maskCanvas = undefined;
+      this.maskCtx = undefined;
+    }
+    if (this.maskRasterCanvas) {
+      this.maskRasterCanvas.width = 0;
+      this.maskRasterCanvas.height = 0;
+      this.maskRasterCanvas = undefined;
+      this.maskRasterCtx = undefined;
+      this.maskRasterImageData = undefined;
+      this.maskRasterKey = undefined;
+    }
     this.overlay.dispose();
 
     if (this.imageDataStagingCanvas) {
@@ -405,6 +605,66 @@ export class FastImageViewport implements IFastImageViewport {
     }
   }
 
+  /**
+   * Registers a lazy paused-frame provider (e.g. `SyncPresentationCoordinator.clonePausedFrame`)
+   * so active playback retains ZERO cloned `VideoFrame` surfaces while paused pan/zoom/export
+   * still acquires full-resolution pixels on demand.
+   */
+  public setPausedFrameProvider(provider: PausedFrameProvider | undefined): void {
+    this.pausedFrameProvider = provider;
+  }
+
+  /** Whether the viewport currently holds a retained source frame in memory. */
+  public hasRetainedFrame(): boolean {
+    return this.retainedFrame != undefined;
+  }
+
+  /**
+   * Connects the segmentation bridge so 2D mask bitplanes render natively inside this viewport
+   * (Tier-1 cached RGBA blit for undistorted views, Tier-2 shared GPU shader for distorted views)
+   * without escalating the panel to Tier-3 ThreeDeeRender.
+   */
+  public setSegmentationMaskBridge(bridge: SegmentationPanelBridge | undefined): void {
+    if (this.maskBridge === bridge) {
+      return;
+    }
+    this.detachSegmentationMaskBridge();
+    if (!bridge || this.disposed) {
+      this.clearMaskCanvas();
+      return;
+    }
+    this.maskBridge = bridge;
+    const cache = bridge.maskPlanes.get();
+    this.maskCache = cache;
+    const onMaskChange = () => {
+      if (!this.disposed) {
+        this.renderMaskOverlay();
+      }
+    };
+    this.maskUnsubscribers = [
+      bridge.maskOverlay.subscribe(onMaskChange),
+      cache.onReady(onMaskChange),
+      cache.addConsumer(this.maskConsumerToken),
+    ];
+    if (bridge.maskOverlayControls) {
+      this.maskUnsubscribers.push(bridge.maskOverlayControls.subscribe(onMaskChange));
+    }
+    this.renderMaskOverlay();
+  }
+
+  /**
+   * Stages updated annotations without immediately repainting Layer 1. The staged overlay paints
+   * atomically on the next `presentFrame()` (or `flushStagedAnnotations()` for unchanged commits).
+   */
+  public stageAnnotations(annotationsByTopic: ReadonlyMap<string, NormalizedAnnotations>): void {
+    this.overlay.setAnnotations(annotationsByTopic);
+  }
+
+  /** Flushes any staged annotation updates when a synchronized commit does not replace the frame. */
+  public flushStagedAnnotations(): void {
+    this.renderOverlayIfDirty();
+  }
+
   // eslint-disable-next-line @coscene-io/no-boolean-parameters
   public setPlaybackActive(isPlaying: boolean, activePanelCount: number, speed: number): void {
     const prevDpr = this.cachedEffectiveDpr;
@@ -412,6 +672,12 @@ export class FastImageViewport implements IFastImageViewport {
     this.isPlaying = isPlaying;
     this.activePanelCount = Math.max(1, activePanelCount);
     this.playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+
+    // Immediately release any borrowed-cloned VideoFrame surface when playback starts so
+    // active playback holds 0 pinned hardware decoder surfaces outside coordinator tracking.
+    if (isPlaying && this.retainedFromBorrowed) {
+      this.releaseRetainedFrame();
+    }
 
     const nextDpr = this.computeEffectiveDpr();
     this.cachedEffectiveDpr = nextDpr;
@@ -425,14 +691,14 @@ export class FastImageViewport implements IFastImageViewport {
     if (this.disposed) {
       if (input.kind === "video-frame" && !input.borrowed) {
         closeSafe(input.frame);
-      } else if (input.kind === "bitmap") {
+      } else if (input.kind === "bitmap" && !isCachedImageBitmap(input.bitmap)) {
         closeSafe(input.bitmap);
       }
       return;
     }
 
     // Steady-state Tier-1 borrowed VideoFrame path: cached geometry,
-    // 0 DOM reads, and 2 native Canvas2D calls (setTransform + drawImage) when full-bleed.
+    // 0 DOM reads, 0 VideoFrame.clone() during playback, and 2 native Canvas2D calls when full-bleed.
     if (
       input.kind === "video-frame" &&
       input.borrowed &&
@@ -468,6 +734,9 @@ export class FastImageViewport implements IFastImageViewport {
         this.cachedMatF,
       );
       ctx.drawImage(input.frame, 0, 0);
+      if (this.maskBridge != undefined || this.maskHasDrawnContent) {
+        this.renderMaskOverlay();
+      }
       if (this.overlay.hasActiveContent()) {
         this.overlay.renderIfDirty(
           this.transform,
@@ -491,6 +760,9 @@ export class FastImageViewport implements IFastImageViewport {
 
     // Draw synchronously while borrowed VideoFrame is valid.
     this.drawInputFrame(input);
+    if (this.maskBridge != undefined || this.maskHasDrawnContent) {
+      this.renderMaskOverlay();
+    }
     this.renderOverlayIfDirty();
 
     this.replaceRetainedFrame(input);
@@ -508,12 +780,14 @@ export class FastImageViewport implements IFastImageViewport {
     this.captureBlocked = false;
     this.invalidateDrawPlan();
     this.paintBackground();
+    this.clearMaskCanvas();
     this.renderOverlayIfDirty();
   }
 
   public invalidateForSeek(): void {
     this.captureBlocked = true;
     this.releaseRetainedFrame();
+    this.clearMaskCanvas();
   }
 
   public setAnnotations(annotationsByTopic: ReadonlyMap<string, NormalizedAnnotations>): void {
@@ -604,6 +878,9 @@ export class FastImageViewport implements IFastImageViewport {
   }
 
   public async exportPngBlob(frameOverride?: VideoFrame | ImageBitmap | ImageData): Promise<Blob> {
+    if (!frameOverride && !this.retainedFrame) {
+      this.ensurePausedFrameIfNeeded();
+    }
     const rawSource = frameOverride ?? this.getRetainedCompositeSource();
     if (rawSource) {
       const { width: imageWidth, height: imageHeight } = getSourceDimensions(rawSource);
@@ -637,10 +914,23 @@ export class FastImageViewport implements IFastImageViewport {
       return await canvasToPngBlob(outCanvas, width, height);
     }
 
+    if (
+      !this.captureBlocked &&
+      this.displayedMeta != undefined &&
+      this.canvas != undefined &&
+      this.canvas.width > 0 &&
+      this.canvas.height > 0
+    ) {
+      return await canvasToPngBlob(this.canvas, this.canvas.width, this.canvas.height);
+    }
+
     throw new Error("No displayed image frame available for export");
   }
 
   public encodeDataUrlSync(frameOverride?: VideoFrame | ImageBitmap | ImageData): string {
+    if (!frameOverride && !this.retainedFrame) {
+      this.ensurePausedFrameIfNeeded();
+    }
     const rawSource = frameOverride ?? this.getRetainedCompositeSource();
     if (rawSource) {
       const { width, height } = getSourceDimensions(rawSource);
@@ -660,6 +950,16 @@ export class FastImageViewport implements IFastImageViewport {
         ctx.drawImage(rawSource, 0, 0);
       }
       return canvas.toDataURL("image/png");
+    }
+
+    if (
+      !this.captureBlocked &&
+      this.displayedMeta != undefined &&
+      this.canvas != undefined &&
+      this.canvas.width > 0 &&
+      this.canvas.height > 0
+    ) {
+      return this.canvas.toDataURL("image/png");
     }
 
     return "";
@@ -855,6 +1155,8 @@ export class FastImageViewport implements IFastImageViewport {
           brightnessOffset: clampBrightness(this.settings.brightness),
           contrastGain: clampContrast(this.settings.contrast),
           backgroundRgba: this.bgRgba,
+          textureKey: this.panelTextureKey,
+          activePanelCount: this.activePanelCount,
         },
         ctx,
       );
@@ -940,13 +1242,309 @@ export class FastImageViewport implements IFastImageViewport {
     ctx.fillRect(0, 0, backingW, backingH);
   }
 
+  private ensurePausedFrameIfNeeded(): void {
+    if (
+      this.retainedFrame != undefined ||
+      this.isPlaying ||
+      this.captureBlocked ||
+      this.displayedMeta == undefined ||
+      this.pausedFrameProvider == undefined
+    ) {
+      return;
+    }
+    const acquired = this.pausedFrameProvider();
+    if (!acquired) {
+      return;
+    }
+    const { width, height } = getSourceDimensions(acquired.frame);
+    if (width <= 0 || height <= 0) {
+      closeSafe(acquired.frame);
+      acquired.onFrameClosed?.();
+      return;
+    }
+    this.retainedFrame = {
+      kind: "video-frame",
+      frame: acquired.frame,
+      borrowed: false,
+      width,
+      height,
+    };
+    this.retainedFromBorrowed = true;
+    this.retainedOnClose = acquired.onFrameClosed;
+  }
+
   private redrawRetainedOrBackground(): void {
+    if (!this.retainedFrame) {
+      this.ensurePausedFrameIfNeeded();
+    }
     if (this.retainedFrame) {
       this.drawInputFrame(this.retainedFrame);
     } else if (this.displayedMeta == undefined) {
       this.paintBackground();
     }
+    if (this.maskBridge != undefined || this.maskHasDrawnContent) {
+      this.renderMaskOverlay();
+    }
     this.renderOverlayIfDirty();
+  }
+
+  private detachSegmentationMaskBridge(): void {
+    for (const unsub of this.maskUnsubscribers) {
+      unsub();
+    }
+    this.maskUnsubscribers = [];
+    this.maskBridge = undefined;
+    this.maskCache = undefined;
+    this.maskLastLogTimeNs = undefined;
+    this.maskLastTopic = undefined;
+    this.maskDisplayStepNs = 0;
+  }
+
+  private ensureMaskCanvasMounted(): CanvasRenderingContext2D | undefined {
+    if (this.maskCtx) {
+      return this.maskCtx;
+    }
+    if (!this.wrapper) {
+      return undefined;
+    }
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.style.position = "absolute";
+    maskCanvas.style.inset = "0";
+    maskCanvas.style.width = "100%";
+    maskCanvas.style.height = "100%";
+    maskCanvas.style.pointerEvents = "none";
+    maskCanvas.style.display = "block";
+    // Visual order: canvas[0] video (zIndex 0) < maskCanvas (zIndex 1) < AnnotationOverlay2D (zIndex 2).
+    // Appended AFTER AnnotationOverlay2D so DOM canvas[0]=video & canvas[1]=annotations stay intact!
+    maskCanvas.style.zIndex = "1";
+    maskCanvas.dataset.testid = "fast-image-mask-canvas";
+    this.wrapper.appendChild(maskCanvas);
+
+    this.maskCanvas = maskCanvas;
+    this.maskCtx = maskCanvas.getContext("2d") ?? undefined;
+    return this.maskCtx;
+  }
+
+  private clearMaskCanvas(): void {
+    if (!this.maskHasDrawnContent) {
+      return;
+    }
+    this.maskHasDrawnContent = false;
+    if (
+      this.maskCtx &&
+      this.maskCanvas &&
+      this.maskCanvas.width > 0 &&
+      this.maskCanvas.height > 0
+    ) {
+      this.maskCtx.setTransform(1, 0, 0, 1, 0, 0);
+      this.maskCtx.clearRect(0, 0, this.maskCanvas.width, this.maskCanvas.height);
+    }
+  }
+
+  private computeMaskPrefetchWindow(
+    topic: string,
+    receiveTimeNs: bigint,
+  ): { minFrames: number; maxFrames: number; horizonNs: bigint } {
+    const last = this.maskLastLogTimeNs;
+    if (
+      last != undefined &&
+      topic === this.maskLastTopic &&
+      receiveTimeNs > last &&
+      receiveTimeNs - last < 2_000_000_000n
+    ) {
+      const step = Number(receiveTimeNs - last);
+      this.maskDisplayStepNs =
+        this.maskDisplayStepNs === 0 ? step : this.maskDisplayStepNs * 0.7 + step * 0.3;
+    } else if (topic !== this.maskLastTopic || last == undefined || receiveTimeNs < last) {
+      this.maskDisplayStepNs = 0;
+    }
+    this.maskLastLogTimeNs = receiveTimeNs;
+    this.maskLastTopic = topic;
+
+    const wanted = BigInt(Math.round(this.maskDisplayStepNs * 2));
+    const horizonNs =
+      wanted < MASK_PREFETCH_MIN_HORIZON_NS
+        ? MASK_PREFETCH_MIN_HORIZON_NS
+        : wanted > MASK_PREFETCH_MAX_HORIZON_NS
+          ? MASK_PREFETCH_MAX_HORIZON_NS
+          : wanted;
+    return {
+      minFrames: MASK_PREFETCH_MIN_FRAMES,
+      maxFrames: MASK_PREFETCH_MAX_FRAMES,
+      horizonNs,
+    };
+  }
+
+  private renderMaskOverlay(): void {
+    const bridge = this.maskBridge;
+    const cache = this.maskCache;
+    if (
+      this.disposed ||
+      !bridge ||
+      !cache ||
+      !this.wrapper ||
+      this.cssWidth <= 0 ||
+      this.cssHeight <= 0
+    ) {
+      return;
+    }
+
+    const source = bridge.maskOverlay.get();
+    if (
+      !source ||
+      this.captureBlocked ||
+      !this.displayedMeta ||
+      this.lastSourceWidth <= 0 ||
+      this.lastSourceHeight <= 0
+    ) {
+      cache.updateConsumer(this.maskConsumerToken, { active: false });
+      this.clearMaskCanvas();
+      return;
+    }
+
+    const topic = this.displayedMeta.topic;
+    const receiveTimeNs = toNanoSec(this.displayedMeta.receiveTime);
+    const logTimeNs = receiveTimeNs.toString();
+    const controls = bridge.maskOverlayControls?.getState();
+    const frame = source.frame(topic, logTimeNs, controls);
+
+    const prefetchRange = this.computeMaskPrefetchWindow(topic, receiveTimeNs);
+    const upcoming = source.upcoming(topic, logTimeNs, prefetchRange);
+    cache.updateConsumer(this.maskConsumerToken, {
+      active: frame != undefined || upcoming.length > 0,
+      displayed: frame?.geometry.id,
+    });
+    if (upcoming.length > 0) {
+      const frameBytes = Math.max(
+        ...upcoming.map((item) => maskPlaneBytes(item.width, item.height, item.counts.length)),
+      );
+      const ahead = cache.framesAhead(frameBytes, upcoming.length);
+      for (const geometry of upcoming.slice(0, ahead)) {
+        cache.request(geometry);
+      }
+    }
+
+    if (!frame) {
+      this.clearMaskCanvas();
+      return;
+    }
+
+    const planes = cache.get(frame.geometry);
+    if (!planes) {
+      // Never show a neighbouring frame's mask while this frame's planes are still building.
+      this.clearMaskCanvas();
+      return;
+    }
+
+    const maskCtx = this.ensureMaskCanvasMounted();
+    const maskCanvas = this.maskCanvas;
+    if (!maskCtx || !maskCanvas) {
+      return;
+    }
+
+    const { width: backingW, height: backingH } = this.computeBackingStoreSize(
+      this.lastSourceWidth,
+      this.lastSourceHeight,
+    );
+    if (backingW <= 0 || backingH <= 0) {
+      return;
+    }
+    if (maskCanvas.width !== backingW || maskCanvas.height !== backingH) {
+      maskCanvas.width = backingW;
+      maskCanvas.height = backingH;
+    }
+
+    // Distorted calibrated cameras (D != 0): delegate to shared WebGL2 alpha mask pass.
+    if (this.transform.hasDistortion()) {
+      const rendered = getSharedImageCompositor().renderMaskToCanvas2D(
+        {
+          geometryId: frame.geometry.id,
+          planes,
+          style: frame.style,
+          sourceWidth: this.lastSourceWidth,
+          sourceHeight: this.lastSourceHeight,
+          targetWidth: backingW,
+          targetHeight: backingH,
+          frustum: this.transform.getFrustum(),
+          rotation: this.settings.rotation,
+          cameraModel: this.transform.getCameraModel(),
+          planeBounds: this.transform.getUndistortedPlaneBounds(),
+        },
+        maskCtx,
+      );
+      if (rendered) {
+        this.maskHasDrawnContent = true;
+        return;
+      }
+    }
+
+    // Undistorted fast path: rasterize transposed MaskPlanes once into a cached offscreen canvas
+    // and blit via exact Tier-1 affine transform (O(1) <0.1ms across pan/zoom redraws!).
+    const visLo = packMaskBitmask32(frame.style.visible, 0);
+    const visHi = packMaskBitmask32(frame.style.visible, 32);
+    if ((visLo | visHi) === 0) {
+      this.clearMaskCanvas();
+      return;
+    }
+    const selLo = packMaskBitmask32(frame.style.selected, 0);
+    const selHi = packMaskBitmask32(frame.style.selected, 32);
+    const effectiveScale = Math.max(1e-4, this.transform.getEffectiveScale());
+    const outlineStepPx = Math.max(1, Math.round(MASK_OUTLINE_SCREEN_PX / effectiveScale));
+    const colorHash = hashMaskStyleColors(frame.style.colors, planes.slots);
+    const rasterKey = `${frame.geometry.id}:${planes.width}x${planes.height}:${visLo}:${visHi}:${selLo}:${selHi}:${Math.round(frame.style.opacity * 1000)}:${outlineStepPx}:${colorHash}`;
+
+    if (this.maskRasterKey !== rasterKey || !this.maskRasterCanvas) {
+      if (!this.maskRasterCanvas) {
+        this.maskRasterCanvas = document.createElement("canvas");
+        this.maskRasterCtx = this.maskRasterCanvas.getContext("2d") ?? undefined;
+      }
+      const rasterCanvas = this.maskRasterCanvas;
+      const rasterCtx = this.maskRasterCtx;
+      if (!rasterCtx) {
+        return;
+      }
+      if (rasterCanvas.width !== planes.width || rasterCanvas.height !== planes.height) {
+        rasterCanvas.width = planes.width;
+        rasterCanvas.height = planes.height;
+        this.maskRasterImageData = undefined;
+      }
+      if (
+        this.maskRasterImageData?.width !== planes.width ||
+        this.maskRasterImageData.height !== planes.height
+      ) {
+        this.maskRasterImageData = new ImageData(planes.width, planes.height);
+      }
+      rasterizeMaskPlanesToRgba(
+        planes,
+        frame.style,
+        visLo,
+        visHi,
+        selLo,
+        selHi,
+        outlineStepPx,
+        this.maskRasterImageData.data,
+      );
+      rasterCtx.putImageData(this.maskRasterImageData, 0, 0);
+      this.maskRasterKey = rasterKey;
+    }
+
+    if (!this.ensureTier1DrawPlan(this.lastSourceWidth, this.lastSourceHeight)) {
+      return;
+    }
+
+    maskCtx.setTransform(1, 0, 0, 1, 0, 0);
+    maskCtx.clearRect(0, 0, backingW, backingH);
+    maskCtx.imageSmoothingEnabled = false;
+    maskCtx.setTransform(
+      this.cachedMatA,
+      this.cachedMatB,
+      this.cachedMatC,
+      this.cachedMatD,
+      this.cachedMatE,
+      this.cachedMatF,
+    );
+    maskCtx.drawImage(this.maskRasterCanvas, 0, 0, this.lastSourceWidth, this.lastSourceHeight);
+    this.maskHasDrawnContent = true;
   }
 
   private renderOverlayIfDirty(): void {
@@ -1004,38 +1602,57 @@ export class FastImageViewport implements IFastImageViewport {
     if (this.retainedFrame === next) {
       return;
     }
-    const prev = this.retainedFrame;
-    // VideoFrame.clone() shares the underlying pixels. The coordinator may close the
-    // borrowed handle as soon as this draw returns, even for a camera's last frame.
-    this.retainedFrame =
-      next.kind === "video-frame" && next.borrowed
-        ? { ...next, frame: next.frame.clone(), borrowed: false }
-        : next;
-    if (!prev) {
+    if (next.kind === "video-frame" && next.borrowed) {
+      if (this.isPlaying) {
+        // Zero-clone active playback: NEVER call VideoFrame.clone() on the hot render path!
+        // Release any previously retained frame immediately so 0 HW decoder surfaces stay pinned.
+        this.releaseRetainedFrame();
+        return;
+      }
+      // Paused single-frame presentation: retain one owned clone for pan/zoom/export/segmentation.
+      const prev = this.retainedFrame;
+      const prevOnClose = this.retainedOnClose;
+      this.retainedFrame = { ...next, frame: next.frame.clone(), borrowed: false };
+      this.retainedFromBorrowed = true;
+      this.retainedOnClose = undefined;
+      this.disposePreviousRetained(prev, next, prevOnClose);
       return;
     }
-    if (prev.kind === "video-frame" && !prev.borrowed) {
-      if (next.kind !== "video-frame" || prev.frame !== next.frame) {
-        closeSafe(prev.frame);
-      }
-    } else if (prev.kind === "bitmap") {
-      if (next.kind !== "bitmap" || prev.bitmap !== next.bitmap) {
-        closeSafe(prev.bitmap);
+
+    const prev = this.retainedFrame;
+    const prevOnClose = this.retainedOnClose;
+    this.retainedFrame = next;
+    this.retainedFromBorrowed = false;
+    this.retainedOnClose = undefined;
+    this.disposePreviousRetained(prev, next, prevOnClose);
+  }
+
+  private disposePreviousRetained(
+    prev: FastImageInputFrame | undefined,
+    next: FastImageInputFrame | undefined,
+    prevOnClose: (() => void) | undefined,
+  ): void {
+    if (prev) {
+      if (prev.kind === "video-frame" && !prev.borrowed) {
+        if (next?.kind !== "video-frame" || prev.frame !== next.frame) {
+          closeSafe(prev.frame);
+        }
+      } else if (prev.kind === "bitmap" && !isCachedImageBitmap(prev.bitmap)) {
+        if (next?.kind !== "bitmap" || prev.bitmap !== next.bitmap) {
+          closeSafe(prev.bitmap);
+        }
       }
     }
+    prevOnClose?.();
   }
 
   private releaseRetainedFrame(): void {
     const prev = this.retainedFrame;
+    const prevOnClose = this.retainedOnClose;
     this.retainedFrame = undefined;
-    if (!prev) {
-      return;
-    }
-    if (prev.kind === "video-frame" && !prev.borrowed) {
-      closeSafe(prev.frame);
-    } else if (prev.kind === "bitmap") {
-      closeSafe(prev.bitmap);
-    }
+    this.retainedFromBorrowed = false;
+    this.retainedOnClose = undefined;
+    this.disposePreviousRetained(prev, undefined, prevOnClose);
   }
 
   private updateSize(width: number, height: number): void {

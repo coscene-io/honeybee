@@ -24,16 +24,26 @@ type MockGl2Context = {
   LINK_STATUS: number;
   TEXTURE_2D: number;
   TEXTURE0: number;
+  TEXTURE1: number;
   TEXTURE_WRAP_S: number;
   TEXTURE_WRAP_T: number;
   TEXTURE_MIN_FILTER: number;
   TEXTURE_MAG_FILTER: number;
   CLAMP_TO_EDGE: number;
   LINEAR: number;
+  NEAREST: number;
   RGBA: number;
+  R8UI: number;
+  R16UI: number;
+  R32UI: number;
+  RED_INTEGER: number;
   UNSIGNED_BYTE: number;
+  UNSIGNED_SHORT: number;
+  UNSIGNED_INT: number;
   TRIANGLES: number;
   COLOR_BUFFER_BIT: number;
+  SCISSOR_TEST: number;
+  UNPACK_ALIGNMENT: number;
   UNPACK_FLIP_Y_WEBGL: number;
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: number;
   createShader: jest.Mock;
@@ -58,13 +68,17 @@ type MockGl2Context = {
   deleteTexture: jest.Mock;
   activeTexture: jest.Mock;
   pixelStorei: jest.Mock;
+  enable: jest.Mock;
+  scissor: jest.Mock;
   viewport: jest.Mock;
   clearColor: jest.Mock;
   clear: jest.Mock;
   useProgram: jest.Mock;
   uniform1i: jest.Mock;
+  uniform1ui: jest.Mock;
   uniform1f: jest.Mock;
   uniform2f: jest.Mock;
+  uniform3fv: jest.Mock;
   uniform4f: jest.Mock;
   drawArrays: jest.Mock;
   isContextLost: jest.Mock;
@@ -79,16 +93,26 @@ function createMockGl2(): MockGl2Context {
     LINK_STATUS: 0x8b82,
     TEXTURE_2D: 0x0de1,
     TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
     TEXTURE_WRAP_S: 0x2802,
     TEXTURE_WRAP_T: 0x2803,
     TEXTURE_MIN_FILTER: 0x2801,
     TEXTURE_MAG_FILTER: 0x2800,
     CLAMP_TO_EDGE: 0x812f,
     LINEAR: 0x2601,
+    NEAREST: 0x2600,
     RGBA: 0x1908,
+    R8UI: 0x8232,
+    R16UI: 0x8234,
+    R32UI: 0x8236,
+    RED_INTEGER: 0x8d94,
     UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
     TRIANGLES: 0x0004,
     COLOR_BUFFER_BIT: 0x4000,
+    SCISSOR_TEST: 0x0c11,
+    UNPACK_ALIGNMENT: 0x0cf5,
     UNPACK_FLIP_Y_WEBGL: 0x9240,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
     createShader: jest.fn(() => ({ id: nextId++ })),
@@ -113,13 +137,17 @@ function createMockGl2(): MockGl2Context {
     deleteTexture: jest.fn(),
     activeTexture: jest.fn(),
     pixelStorei: jest.fn(),
+    enable: jest.fn(),
+    scissor: jest.fn(),
     viewport: jest.fn(),
     clearColor: jest.fn(),
     clear: jest.fn(),
     useProgram: jest.fn(),
     uniform1i: jest.fn(),
+    uniform1ui: jest.fn(),
     uniform1f: jest.fn(),
     uniform2f: jest.fn(),
+    uniform3fv: jest.fn(),
     uniform4f: jest.fn(),
     drawArrays: jest.fn(),
     isContextLost: jest.fn(() => false),
@@ -172,14 +200,17 @@ function createTargetCtx(): {
   ctx: CanvasRenderingContext2D;
   drawImage: jest.Mock;
   setTransform: jest.Mock;
+  clearRect: jest.Mock;
 } {
   const drawImage = jest.fn();
   const setTransform = jest.fn();
+  const clearRect = jest.fn();
   const ctx = {
     drawImage,
     setTransform,
+    clearRect,
   } as unknown as CanvasRenderingContext2D;
-  return { ctx, drawImage, setTransform };
+  return { ctx, drawImage, setTransform, clearRect };
 }
 
 function makeRequest(overrides: Partial<CompositeRenderRequest> = {}): CompositeRenderRequest {
@@ -218,7 +249,7 @@ describe("SharedImageCompositor", () => {
       originalOffscreenCanvas;
   });
 
-  it("allocates MAX 1 WebGL2 context across multiple panels, draws 1 fullscreen triangle (3 verts), pools textures, and closes transferred ImageBitmaps", () => {
+  it("allocates MAX 1 WebGL2 context across multiple panels, draws 1 fullscreen triangle (3 verts), pools textures, and blits directly without transferToImageBitmap churn", () => {
     const gl = MockOffscreenCanvas.nextGl2!;
     const compositor = new SharedImageCompositor();
     const target1 = createTargetCtx();
@@ -254,13 +285,134 @@ describe("SharedImageCompositor", () => {
     expect(gl.texImage2D).toHaveBeenCalledTimes(1);
     expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
 
-    // Transferred ImageBitmaps are blitted to target 2D canvas and immediately closed (0 leaks)
-    expect(target1.drawImage).toHaveBeenCalledTimes(1);
-    expect(target2.drawImage).toHaveBeenCalledTimes(1);
-    const bmp1 = offscreen.transferToImageBitmap.mock.results[0]!.value as { close: jest.Mock };
-    const bmp2 = offscreen.transferToImageBitmap.mock.results[1]!.value as { close: jest.Mock };
-    expect(bmp1.close).toHaveBeenCalledTimes(1);
-    expect(bmp2.close).toHaveBeenCalledTimes(1);
+    // Direct sub-rect drawImage avoids transferToImageBitmap() allocation/detachment churn.
+    expect(offscreen.transferToImageBitmap).not.toHaveBeenCalled();
+    expect(target1.drawImage).toHaveBeenCalledWith(offscreen, 0, 0, 320, 240, 0, 0, 320, 240);
+    expect(target2.drawImage).toHaveBeenCalledWith(offscreen, 0, 0, 320, 240, 0, 0, 320, 240);
+
+    compositor.dispose();
+  });
+
+  it("uses a high-water-mark OffscreenCanvas with viewport/scissor sub-rects so heterogeneous panels never thrash framebuffer size", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    const compositor = new SharedImageCompositor();
+    const targetLarge = createTargetCtx();
+    const targetSmall = createTargetCtx();
+
+    // Render 800x450 first, then 320x180, then 640x360 inside the same frame loop.
+    expect(
+      compositor.renderToCanvas2D(
+        makeRequest({ targetWidth: 800, targetHeight: 450 }),
+        targetLarge.ctx,
+      ),
+    ).toBe(true);
+    const offscreen = MockOffscreenCanvas.instances[0]!;
+    expect(offscreen.width).toBe(800);
+    expect(offscreen.height).toBe(450);
+
+    expect(
+      compositor.renderToCanvas2D(
+        makeRequest({ targetWidth: 320, targetHeight: 180 }),
+        targetSmall.ctx,
+      ),
+    ).toBe(true);
+    // High-water-mark stays 800x450 (NO shrink / framebuffer reallocation!).
+    expect(offscreen.width).toBe(800);
+    expect(offscreen.height).toBe(450);
+    // WebGL Y origin is bottom-left: top-left 320x180 sits at glY = 450 - 180 = 270.
+    expect(gl.viewport).toHaveBeenLastCalledWith(0, 270, 320, 180);
+    expect(gl.scissor).toHaveBeenLastCalledWith(0, 270, 320, 180);
+    expect(targetSmall.drawImage).toHaveBeenLastCalledWith(
+      offscreen,
+      0,
+      0,
+      320,
+      180,
+      0,
+      0,
+      320,
+      180,
+    );
+
+    compositor.dispose();
+  });
+
+  it("pools textures for 8+ heterogeneous cameras without eviction thrashing", () => {
+    const gl = MockOffscreenCanvas.nextGl2!;
+    const compositor = new SharedImageCompositor();
+    const target = createTargetCtx();
+
+    // 8 distinct cameras with different resolutions / panel texture keys.
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 8; i++) {
+        const w = 640 + i * 16;
+        const h = 360 + i * 8;
+        expect(
+          compositor.renderToCanvas2D(
+            makeRequest({
+              sourceWidth: w,
+              sourceHeight: h,
+              textureKey: `panel-${i}`,
+              activePanelCount: 8,
+            }),
+            target.ctx,
+          ),
+        ).toBe(true);
+      }
+    }
+
+    // Strictly 8 textures created (never evicted!) -> 8 texImage2D + 16 texSubImage2D!
+    expect(gl.createTexture).toHaveBeenCalledTimes(8);
+    expect(gl.deleteTexture).not.toHaveBeenCalled();
+    expect(gl.texImage2D).toHaveBeenCalledTimes(8);
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(16);
+
+    compositor.dispose();
+  });
+
+  it("renders distorted segmentation mask bitplanes on a lazy alpha WebGL2 context without altering the video context", () => {
+    const compositor = new SharedImageCompositor();
+    const target = createTargetCtx();
+    const model = new PinholeCameraModel(createFallbackCameraInfo(8, 8));
+
+    const ok = compositor.renderMaskToCanvas2D(
+      {
+        geometryId: 1,
+        planes: {
+          width: 8,
+          height: 8,
+          slots: 1,
+          format: "R8UI",
+          planes: [new Uint8Array(64).fill(1)],
+          areas: [64],
+          buildMs: 0.1,
+        },
+        style: {
+          colors: [[0, 1, 0]],
+          visible: [true],
+          selected: [false],
+          opacity: 0.4,
+        },
+        sourceWidth: 8,
+        sourceHeight: 8,
+        targetWidth: 160,
+        targetHeight: 120,
+        frustum: { left: -0.5, right: 0.5, top: 0.5, bottom: -0.5 },
+        rotation: 0,
+        cameraModel: model,
+        planeBounds: undefined,
+      },
+      target.ctx,
+    );
+
+    expect(ok).toBe(true);
+    expect(MockOffscreenCanvas.instances).toHaveLength(1);
+    expect(MockOffscreenCanvas.instances[0]!.getContext).toHaveBeenCalledWith(
+      "webgl2",
+      expect.objectContaining({ alpha: true }),
+    );
+    expect(target.clearRect).toHaveBeenCalledWith(0, 0, 160, 120);
+    expect(target.drawImage).toHaveBeenCalledTimes(1);
 
     compositor.dispose();
   });

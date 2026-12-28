@@ -184,9 +184,15 @@ import {
 } from "./renderables/Images/ImageTypes";
 import {
   WorkerImageDecoder,
+  getSharedStillImageWorkerPool,
   type DecodeVideoFrameInput,
 } from "./renderables/Images/WorkerImageDecoder";
-import { decodeCompressedImageToBitmap, decodeRawImage } from "./renderables/Images/decodeImage";
+import {
+  DecodedImageBitmapCache,
+  decodeRawImage,
+  getSharedDecodedImageBitmapCache,
+  isCachedImageBitmap,
+} from "./renderables/Images/decodeImage";
 import { normalizeCompressedVideo } from "./renderables/Images/imageNormalizers";
 import {
   getTopicMatchPrefix,
@@ -228,6 +234,7 @@ const DECODE_IMAGE_ERR_KEY = "DecodeImage";
 const SYNC_STALE_SOURCE_HUD_ID = "SYNC_STALE_SOURCE_NOTICE";
 const SYNC_RECOVERING_HUD_ID = "SYNC_RECOVERING_NOTICE";
 const SYNC_STALLED_HUD_ID = "SYNC_STALLED_NOTICE";
+const SYNC_CATCHING_UP_HUD_ID = "SYNC_CATCHING_UP_NOTICE";
 const SYNC_DECODE_ERROR_ID = "SyncVideoDecodeError";
 const FALLBACK_DECODE_TIMEOUT_MS = 2_000;
 const ROBOT_DESCRIPTION_TOPIC = "/robot_description";
@@ -283,6 +290,14 @@ export const ALL_SUPPORTED_3D_TOPIC_SCHEMAS = new Set([
 type PendingNonVideoDecode = {
   event: MessageEvent<AnyImage>;
   annotationsByTopic: MessageRenderState["annotationsByTopic"];
+  epoch: number;
+  seq: number;
+};
+
+/** Optional lag/catch-up metadata supplied by SyncPresentationCoordinator on slow-camera slots. */
+type CatchUpMetadata = {
+  isCatchingUp?: boolean;
+  lagMs?: number;
 };
 
 /** Tracks active FastImagePanel instances app-wide so FastImageViewport can cap DPR on multi-camera playback. */
@@ -707,6 +722,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   latestConvertersRef.current = installedMessageConverters;
   const latestSyncCoordinatorRef = useRef(syncCoordinator);
   latestSyncCoordinatorRef.current = syncCoordinator;
+  const latestPlayerIdRef = useRef(playerId);
+  latestPlayerIdRef.current = playerId;
   const canRegisterWithSyncRef = useRef(false);
   const latestDiagnosticsRef = useRef(diagnosticsSession);
   latestDiagnosticsRef.current = diagnosticsSession;
@@ -738,9 +755,13 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   const deferredSyncCandidateRef = useRef<DeferredSyncCandidate | undefined>(undefined);
   const removeImageTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const nonManagedDecodeGenRef = useRef(0);
+  const nonVideoEpochRef = useRef(0);
+  const nonVideoSeqRef = useRef(0);
+  const lastPresentedNonVideoRef = useRef<{ epoch: number; seq: number }>({ epoch: -1, seq: -1 });
   const pendingNonVideoRef = useRef<PendingNonVideoDecode | undefined>(undefined);
   const activeNonVideoGenRef = useRef<number | undefined>(undefined);
   const nonVideoMicrotaskRef = useRef(false);
+  const stagingManagedAnnotationsRef = useRef(false);
   const unmanagedControllerRef = useRef<CompressedVideoController | undefined>(undefined);
   const unmanagedControllerTopicRef = useRef<string | undefined>(undefined);
   const unmanagedRendererFacadeRef = useRef<UnmanagedControllerRenderer | undefined>(undefined);
@@ -826,6 +847,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     hud?.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
     hud?.removeHUDItem(SYNC_RECOVERING_HUD_ID);
     hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
+    hud?.removeHUDItem(SYNC_CATCHING_UP_HUD_ID);
   }, []);
 
   const updatePanelConfig = useCallback((updater: (draft: Record<string, unknown>) => void) => {
@@ -894,25 +916,40 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   // — NEVER on normal incoming playback frames, preventing live-lock freezes under decode pressure.
   const invalidateNonVideoDecodes = useCallback(() => {
     nonManagedDecodeGenRef.current++;
+    nonVideoEpochRef.current++;
     pendingNonVideoRef.current = undefined;
     activeNonVideoGenRef.current = undefined;
   }, []);
 
-  // Unified single-flight + latest-pending non-video decode & present helper (mirrors ImageRenderable.#scheduleImage).
+  // Unified single-flight + latest-pending non-video decode & present helper with strict
+  // epoch/sequence monotonicity, off-thread worker decoding, and bounded ImageBitmap LRU caching.
   const decodeAndPresentNonVideo = useCallback(
     async (
       event: MessageEvent<AnyImage>,
       annotationsByTopic: MessageRenderState["annotationsByTopic"],
       gen: number,
+      epoch: number,
+      seq: number,
     ): Promise<void> => {
-      const isStillCurrent = (): boolean =>
-        gen === nonManagedDecodeGenRef.current &&
-        viewportRef.current != undefined &&
-        event.topic === latestSettingsRef.current.imageTopic;
+      const isStillCurrent = (): boolean => {
+        if (
+          gen !== nonManagedDecodeGenRef.current ||
+          epoch !== nonVideoEpochRef.current ||
+          viewportRef.current == undefined ||
+          event.topic !== latestSettingsRef.current.imageTopic
+        ) {
+          return false;
+        }
+        const last = lastPresentedNonVideoRef.current;
+        return epoch > last.epoch || (epoch === last.epoch && seq > last.seq);
+      };
 
       if (!isStillCurrent()) {
         return;
       }
+
+      const cache = getSharedDecodedImageBitmapCache();
+      const pool = getSharedStillImageWorkerPool();
 
       if (isRawImage(event.message, event.schemaName)) {
         const raw = event.message;
@@ -920,8 +957,90 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           return;
         }
         try {
-          const imageData = new ImageData(raw.width, raw.height);
           const s = latestSettingsRef.current;
+          const colorKey = getRawColorModeKey(s);
+
+          // In real browsers with Web Workers, decode RawImage pixel conversion OFF the main
+          // thread into a cached ImageBitmap for instant O(1) stepping/rewinds.
+          if (pool.isWorkerAvailable()) {
+            const cacheKey = DecodedImageBitmapCache.makeKey(
+              event.topic,
+              toNanoSec(event.receiveTime),
+              `${latestPlayerIdRef.current}\0raw\0${colorKey}`,
+            );
+            let cachedBitmap = cache.get(cacheKey);
+            let decodedResult: ImageBitmap | ImageData | undefined = cachedBitmap;
+            let fromCache = cachedBitmap != undefined;
+            if (!decodedResult) {
+              decodedResult = await pool.decodeRawToBitmap(raw, {
+                ...s,
+                gradient: [s.gradient[0], s.gradient[1]],
+              });
+              fromCache = false;
+            }
+            const isDecodedImageData =
+              typeof ImageData !== "undefined" && decodedResult instanceof ImageData;
+            const viewport = viewportRef.current;
+            if (!isStillCurrent() || !viewport) {
+              if (!isDecodedImageData && !fromCache && !isCachedImageBitmap(decodedResult)) {
+                decodedResult.close();
+              }
+              return;
+            }
+            if (!isDecodedImageData) {
+              cachedBitmap = fromCache
+                ? decodedResult
+                : cache.set(cacheKey, event.topic, decodedResult);
+              cache.pin(panelId, cacheKey);
+            }
+            layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
+            const meta: FastImageFrameMeta = {
+              topic: event.topic,
+              receiveTime: event.receiveTime,
+              timestamp: getTimestampFromImage(raw),
+              event,
+            };
+            clearRemoveImageTimeout();
+            lastRawImageEventRef.current = event as MessageEvent<RawImage | RosImage>;
+            lastDisplayedMetaRef.current = meta;
+            lastPresentedNonVideoRef.current = { epoch, seq };
+            checkCameraFrameIdMatch(raw);
+            if (isDecodedImageData) {
+              viewport.presentFrame(
+                {
+                  kind: "image-data",
+                  imageData: decodedResult,
+                  width: raw.width,
+                  height: raw.height,
+                },
+                meta,
+              );
+            } else {
+              viewport.presentFrame(
+                {
+                  kind: "bitmap",
+                  bitmap: cachedBitmap!,
+                  width: cachedBitmap!.width,
+                  height: cachedBitmap!.height,
+                },
+                meta,
+              );
+            }
+            if (annotationsByTopic != undefined) {
+              viewport.setAnnotations(annotationsByTopic);
+            }
+            latestDiagnosticsRef.current?.displayed(
+              panelId,
+              event.topic,
+              toNanoSec(event.receiveTime),
+              toNanoSec(meta.timestamp),
+              diagnosticsOwnerRef.current,
+            );
+            return;
+          }
+
+          // Main-thread fallback when Web Workers are unavailable (e.g. jsdom unit tests).
+          const imageData = new ImageData(raw.width, raw.height);
           decodeRawImage(raw, { ...s, gradient: [s.gradient[0], s.gradient[1]] }, imageData.data);
           if (!isStillCurrent()) {
             return;
@@ -940,6 +1059,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           clearRemoveImageTimeout();
           lastRawImageEventRef.current = event as MessageEvent<RawImage | RosImage>;
           lastDisplayedMetaRef.current = meta;
+          lastPresentedNonVideoRef.current = { epoch, seq };
           checkCameraFrameIdMatch(raw);
           viewport.presentFrame(
             { kind: "image-data", imageData, width: raw.width, height: raw.height },
@@ -971,12 +1091,26 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       if (isCompressedImageEvent(event.schemaName)) {
         const compressed = event.message as CompressedImage;
         try {
-          const bitmap = await decodeCompressedImageToBitmap(compressed);
+          const cacheKey = DecodedImageBitmapCache.makeKey(
+            event.topic,
+            toNanoSec(event.receiveTime),
+            `${latestPlayerIdRef.current}\0compressed`,
+          );
+          let bitmap = cache.get(cacheKey);
+          let fromCache = bitmap != undefined;
+          if (!bitmap) {
+            bitmap = await pool.decodeCompressedImage(compressed);
+            fromCache = false;
+          }
           const viewport = viewportRef.current;
           if (!isStillCurrent() || !viewport) {
-            bitmap.close();
+            if (!fromCache && !isCachedImageBitmap(bitmap)) {
+              bitmap.close();
+            }
             return;
           }
+          const canonicalBitmap = fromCache ? bitmap : cache.set(cacheKey, event.topic, bitmap);
+          cache.pin(panelId, cacheKey);
           layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
           const meta: FastImageFrameMeta = {
             topic: event.topic,
@@ -987,9 +1121,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           clearRemoveImageTimeout();
           lastRawImageEventRef.current = undefined;
           lastDisplayedMetaRef.current = meta;
+          lastPresentedNonVideoRef.current = { epoch, seq };
           checkCameraFrameIdMatch(event.message);
           viewport.presentFrame(
-            { kind: "bitmap", bitmap, width: bitmap.width, height: bitmap.height },
+            {
+              kind: "bitmap",
+              bitmap: canonicalBitmap,
+              width: canonicalBitmap.width,
+              height: canonicalBitmap.height,
+            },
             meta,
           );
           if (annotationsByTopic != undefined) {
@@ -1035,6 +1175,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           clearRemoveImageTimeout();
           lastRawImageEventRef.current = undefined;
           lastDisplayedMetaRef.current = meta;
+          lastPresentedNonVideoRef.current = { epoch, seq };
           checkCameraFrameIdMatch(event.message);
           viewport.presentFrame(
             { kind: "video-frame", frame, borrowed: false, width, height },
@@ -1085,11 +1226,20 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         return;
       }
       const gen = nonManagedDecodeGenRef.current;
-      if (pending.event.topic !== latestSettingsRef.current.imageTopic) {
+      if (
+        pending.epoch !== nonVideoEpochRef.current ||
+        pending.event.topic !== latestSettingsRef.current.imageTopic
+      ) {
         return;
       }
       activeNonVideoGenRef.current = gen;
-      void decodeAndPresentNonVideo(pending.event, pending.annotationsByTopic, gen).finally(() => {
+      void decodeAndPresentNonVideo(
+        pending.event,
+        pending.annotationsByTopic,
+        gen,
+        pending.epoch,
+        pending.seq,
+      ).finally(() => {
         if (activeNonVideoGenRef.current === gen) {
           activeNonVideoGenRef.current = undefined;
         }
@@ -1105,7 +1255,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       event: MessageEvent<AnyImage>,
       annotationsByTopic: MessageRenderState["annotationsByTopic"],
     ) => {
-      pendingNonVideoRef.current = { event, annotationsByTopic };
+      const seq = ++nonVideoSeqRef.current;
+      const epoch = nonVideoEpochRef.current;
+      pendingNonVideoRef.current = { event, annotationsByTopic, epoch, seq };
       scheduleNonVideoDrain();
     },
     [scheduleNonVideoDrain],
@@ -1161,7 +1313,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         for (const topic of newState.annotationsByTopic.keys()) {
           errors.remove(["imageAnnotations", topic], MISSING_SYNCHRONIZED_ANNOTATION);
         }
-        viewport?.setAnnotations(newState.annotationsByTopic);
+        if (stagingManagedAnnotationsRef.current && viewport instanceof FastImageViewport) {
+          // Stage annotations so Layer 1 paints atomically with Layer 0 on handleImperativeCommit.
+          viewport.stageAnnotations(newState.annotationsByTopic);
+        } else {
+          viewport?.setAnnotations(newState.annotationsByTopic);
+        }
       }
       for (const topic of newState.presentAnnotationTopics ?? []) {
         errors.remove(["imageAnnotations", topic], MISSING_SYNCHRONIZED_ANNOTATION);
@@ -1282,11 +1439,45 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       const hud = hudManagerRef.current;
       const errors = layerErrorsRef.current;
       const handler = messageHandlerRef.current;
+      const viewport = viewportRef.current;
+
+      const slotCatchUp = slot as CatchUpMetadata;
+      const payloadCatchUp = payload as CatchUpMetadata;
+      const isCatchingUp =
+        slotCatchUp.isCatchingUp === true || payloadCatchUp.isCatchingUp === true;
+      const catchUpLagMs = slotCatchUp.lagMs ?? payloadCatchUp.lagMs;
+
+      const syncCatchUpIndicator = () => {
+        if (isCatchingUp) {
+          const roundedLagMs =
+            typeof catchUpLagMs === "number" && Number.isFinite(catchUpLagMs) && catchUpLagMs > 0
+              ? Math.round(catchUpLagMs)
+              : undefined;
+          hud?.displayIfTrue(true, {
+            id: SYNC_CATCHING_UP_HUD_ID,
+            displayType: "notice",
+            group: IMAGE_MODE_HUD_GROUP_ID,
+            getMessage: () =>
+              roundedLagMs != undefined
+                ? `Catching up (${roundedLagMs} ms behind)`
+                : "Catching up\u2026",
+          });
+        } else {
+          hud?.removeHUDItem(SYNC_CATCHING_UP_HUD_ID);
+        }
+      };
+
+      const flushStagedAnnotationsIfNeeded = () => {
+        if (viewport instanceof FastImageViewport) {
+          viewport.flushStagedAnnotations();
+        }
+      };
 
       const handleFrameSlot = (
         readySlot: Extract<TopicPresentationSlot, { status: "ready" | "stale_source" }>,
       ) => {
         if (readySlot.frame == undefined) {
+          flushStagedAnnotationsIfNeeded();
           return;
         }
         if (handler != undefined && !handler.canDisplayImage(readySlot.event)) {
@@ -1322,7 +1513,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
 
       switch (slot.status) {
         case "ready": {
-          clearSyncHudItems();
+          hud?.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
+          hud?.removeHUDItem(SYNC_RECOVERING_HUD_ID);
+          hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
+          syncCatchUpIndicator();
           errors?.remove(IMAGE_TOPIC_PATH, SYNC_DECODE_ERROR_ID);
           hud?.removeHUDItem(WAITING_FOR_IMAGES_EMPTY_HUD_ID);
           hud?.removeHUDItem(WAITING_FOR_IMAGES_NOTICE_ID);
@@ -1334,6 +1528,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
           hud?.removeHUDItem(WAITING_FOR_IMAGES_EMPTY_HUD_ID);
           hud?.removeHUDItem(WAITING_FOR_IMAGES_NOTICE_ID);
+          syncCatchUpIndicator();
           const lagMs = Math.round(slot.skewMs);
           hud?.displayIfTrue(true, {
             id: SYNC_STALE_SOURCE_HUD_ID,
@@ -1348,7 +1543,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             clearDeferredSyncCandidate();
             lastCommittedEpochRef.current = undefined;
             lastDisplayedMetaRef.current = undefined;
-            viewportRef.current?.clearDisplay();
+            viewport?.clearDisplay();
           } else {
             handleFrameSlot(slot);
           }
@@ -1359,11 +1554,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           clearDeferredSyncCandidate();
           lastCommittedEpochRef.current = undefined;
           lastDisplayedMetaRef.current = undefined;
-          viewportRef.current?.clearDisplay();
+          viewport?.clearDisplay();
           break;
         }
         case "waiting_keyframe": {
-          clearSyncHudItems();
+          hud?.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
+          hud?.removeHUDItem(SYNC_RECOVERING_HUD_ID);
+          hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
+          syncCatchUpIndicator();
+          flushStagedAnnotationsIfNeeded();
           const diag = latestDiagnosticsRef.current;
           if (diag != undefined) {
             diag.panel(panelId, topic).status = "waiting";
@@ -1373,6 +1572,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         case "decoder_recovering": {
           hud?.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
           hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
+          syncCatchUpIndicator();
+          flushStagedAnnotationsIfNeeded();
           hud?.displayIfTrue(true, {
             id: SYNC_RECOVERING_HUD_ID,
             displayType: "notice",
@@ -1384,17 +1585,24 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         case "decoder_stalled": {
           hud?.removeHUDItem(SYNC_STALE_SOURCE_HUD_ID);
           hud?.removeHUDItem(SYNC_RECOVERING_HUD_ID);
-          const lagMs = Math.round(slot.stallDurationMs);
-          hud?.displayIfTrue(true, {
-            id: SYNC_STALLED_HUD_ID,
-            displayType: "notice",
-            group: IMAGE_MODE_HUD_GROUP_ID,
-            getMessage: () => t("threeDee:decoderStalled", { lagMs }),
-          });
+          syncCatchUpIndicator();
+          flushStagedAnnotationsIfNeeded();
+          if (isCatchingUp) {
+            hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
+          } else {
+            const lagMs = Math.round(slot.stallDurationMs);
+            hud?.displayIfTrue(true, {
+              id: SYNC_STALLED_HUD_ID,
+              displayType: "notice",
+              group: IMAGE_MODE_HUD_GROUP_ID,
+              getMessage: () => t("threeDee:decoderStalled", { lagMs }),
+            });
+          }
           break;
         }
         case "error": {
           clearSyncHudItems();
+          flushStagedAnnotationsIfNeeded();
           errors?.add(IMAGE_TOPIC_PATH, SYNC_DECODE_ERROR_ID, slot.error);
           break;
         }
@@ -1687,6 +1895,17 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       },
     });
     viewportRef.current = viewport;
+    if (viewport instanceof FastImageViewport) {
+      viewport.setPausedFrameProvider(() => {
+        const topic = latestSettingsRef.current.imageTopic;
+        if (topic == undefined || !isTopicManagedNow(topic)) {
+          return undefined;
+        }
+        const cloned = latestSyncCoordinatorRef.current?.clonePausedFrame(topic);
+        return cloned ? { frame: cloned.frame, onFrameClosed: cloned.onFrameClosed } : undefined;
+      });
+      viewport.setSegmentationMaskBridge(latestSegmentationRef.current);
+    }
     viewport.setSettings(buildViewSettings());
     viewport.setTabVisible(tabVisible);
     viewport.mount(mountEl);
@@ -1712,6 +1931,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       clearDeferredSyncCandidate();
       invalidateNonVideoDecodes();
       disposeUnmanagedVideoFallback();
+      getSharedDecodedImageBitmapCache().unpin(panelId);
       viewport.dispose();
       if (viewportRef.current === viewport) {
         viewportRef.current = undefined;
@@ -1723,6 +1943,14 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Viewport mounts once for panel lifetime (or configTooNew change).
   }, [configTooNew, createViewport, panelId]);
+
+  // Keep native 2D segmentation mask bridge synchronized when segmentation host attaches/detaches.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (viewport instanceof FastImageViewport) {
+      viewport.setSegmentationMaskBridge(configTooNew ? undefined : segmentation);
+    }
+  }, [configTooNew, segmentation]);
 
   // Propagate TabVisibilityContext changes to FastImageViewport -> SyncPresentationCoordinator.
   useEffect(() => {
@@ -1816,6 +2044,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       lastCommittedEpochRef.current = undefined;
       lastRawImageEventRef.current = undefined;
       segmentationCaptureRef.current = undefined;
+      getSharedDecodedImageBitmapCache().unpin(panelId);
       viewportRef.current?.clearDisplay();
       viewportRef.current?.setAnnotations(new Map());
       lastFpsTextRef.current = "";
@@ -1855,6 +2084,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     getMessagePipeline,
     imageModeSettings,
     invalidateNonVideoDecodes,
+    panelId,
     selectedImageTopic,
     studioTopics,
     updateFpsDom,
@@ -2055,13 +2285,25 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         if (!alreadyPaintedCurrentEpoch) {
           segmentationCaptureRef.current = undefined;
           viewportRef.current?.invalidateForSeek();
-          removeImageTimeoutRef.current ??= setTimeout(() => {
-            removeImageTimeoutRef.current = undefined;
-            lastDisplayedMetaRef.current = undefined;
-            lastRawImageEventRef.current = undefined;
-            viewportRef.current?.clearDisplay();
-            handler?.refreshHUD();
-          }, REMOVE_IMAGE_TIMEOUT_MS);
+          // Managed sync seeks rely on SyncPresentationCoordinator's authoritative slots
+          // (`no_frame_before_t` / `stale_source`) and NEVER blank valid frames after 500ms
+          // while a camera is catching up or cold-seeking a long GOP.
+          if (!isManagedSeek) {
+            removeImageTimeoutRef.current ??= setTimeout(() => {
+              removeImageTimeoutRef.current = undefined;
+              // Never blank while a replacement non-video decode is actively in flight.
+              if (
+                activeNonVideoGenRef.current != undefined ||
+                pendingNonVideoRef.current != undefined
+              ) {
+                return;
+              }
+              lastDisplayedMetaRef.current = undefined;
+              lastRawImageEventRef.current = undefined;
+              viewportRef.current?.clearDisplay();
+              handler?.refreshHUD();
+            }, REMOVE_IMAGE_TIMEOUT_MS);
+          }
         }
         viewportRef.current?.setAnnotations(new Map());
         handler?.clear();
@@ -2146,26 +2388,35 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         handler.handleCameraInfo(lastCameraInfoEvent as MessageEvent<CameraInfo>);
       }
 
-      // 2. Annotations
+      // 2. Annotations — stage atomically with pending managed video commits to eliminate 1-frame lag.
       if (annotationEvents.length > 0) {
-        if (!synchronize) {
-          const lastByTopic = new Map<string, MessageEvent>();
-          for (const ev of annotationEvents) {
-            lastByTopic.set(ev.topic, ev);
+        const hasPendingManagedCommit =
+          activeData.presentationCommitId != undefined &&
+          activeData.presentationCommitId > 0 &&
+          isTopicManagedNow(imgTopic, ctx);
+        stagingManagedAnnotationsRef.current = hasPendingManagedCommit;
+        try {
+          if (!synchronize) {
+            const lastByTopic = new Map<string, MessageEvent>();
+            for (const ev of annotationEvents) {
+              lastByTopic.set(ev.topic, ev);
+            }
+            for (const ev of lastByTopic.values()) {
+              handler.handleAnnotations(
+                ev as MessageEvent<FoxgloveImageAnnotations | RosImageMarker | RosImageMarkerArray>,
+              );
+            }
+          } else {
+            for (const ev of annotationEvents) {
+              handler.handleAnnotations(
+                ev as MessageEvent<FoxgloveImageAnnotations | RosImageMarker | RosImageMarkerArray>,
+              );
+            }
           }
-          for (const ev of lastByTopic.values()) {
-            handler.handleAnnotations(
-              ev as MessageEvent<FoxgloveImageAnnotations | RosImageMarker | RosImageMarkerArray>,
-            );
-          }
-        } else {
-          for (const ev of annotationEvents) {
-            handler.handleAnnotations(
-              ev as MessageEvent<FoxgloveImageAnnotations | RosImageMarker | RosImageMarkerArray>,
-            );
-          }
+          flushDeferredSyncCandidateIfReady();
+        } finally {
+          stagingManagedAnnotationsRef.current = false;
         }
-        flushDeferredSyncCandidateIfReady();
       }
 
       // 3. CompressedVideo messages
@@ -2257,6 +2508,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     lastCameraInfoValidRef.current = false;
     segmentationCaptureRef.current = undefined;
     lastFpsTextRef.current = "";
+    const bitmapCache = getSharedDecodedImageBitmapCache();
+    bitmapCache.unpin(panelId);
+    bitmapCache.evictUnpinned();
     viewportRef.current?.clearDisplay();
     viewportRef.current?.setAnnotations(new Map());
     messageHandlerRef.current?.clear();
@@ -2268,6 +2522,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     disposeUnmanagedVideoFallback,
     getMessagePipeline,
     invalidateNonVideoDecodes,
+    panelId,
     playerId,
     updateFpsDom,
   ]);
@@ -3217,7 +3472,30 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     }
 
     try {
-      const blob = await viewport.exportPngBlob();
+      let blob: Blob;
+      if (
+        viewport instanceof FastImageViewport &&
+        !viewport.hasRetainedFrame() &&
+        isPlayingRef.current &&
+        isTopicManagedNow(meta.topic)
+      ) {
+        const snapshot = await latestSyncCoordinatorRef.current?.requestFullResSnapshot(
+          meta.topic,
+          toNanoSec(meta.receiveTime),
+        );
+        if (snapshot != undefined) {
+          try {
+            blob = await viewport.exportPngBlob(snapshot.frame);
+          } finally {
+            closeVideoFrameSafe(snapshot.frame);
+            snapshot.onFrameClosed?.();
+          }
+        } else {
+          blob = await viewport.exportPngBlob();
+        }
+      } else {
+        blob = await viewport.exportPngBlob();
+      }
       const topicName = meta.topic.replace(/^\/+/, "");
       const stamp = meta.timestamp;
       const fileName = `${topicName}-${stamp.sec}-${stamp.nsec}`;
@@ -3231,7 +3509,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       log.error(error);
       enqueueSnackbar((error as Error).toString(), { variant: "error" });
     }
-  }, [analytics, enqueueSnackbar]);
+  }, [analytics, enqueueSnackbar, isTopicManagedNow]);
 
   const getContextMenuItems = useCallback((): PanelContextMenuItem[] => {
     return [

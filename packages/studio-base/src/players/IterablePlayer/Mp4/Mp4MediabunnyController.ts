@@ -18,6 +18,12 @@ import { RemoteMp4Readable } from "./RemoteMp4Readable";
 import type { RemoteVideoFrameProvider } from "./RemoteVideoFrameRegistry";
 
 const MAX_SEQUENTIAL_FRAME_GAP_NS = 2_000_000_000n;
+/** Keep at most 6 live HW VideoFrames cached per MP4 track to avoid exhausting GPU surface pools. */
+const MAX_LIVE_VIDEO_FRAMES = 6;
+/** Off-surface RAM decoded pixel cache budget per MP4 track (~40 1080p NV12 frames or ~90 720p). */
+const MAX_OFFSURFACE_CACHE_BYTES = 128 * 1024 * 1024;
+/** Number of upcoming frames opportunistically prefetched after sequential forward reads. */
+const PREFETCH_AHEAD_FRAMES = 3;
 
 export type Mp4FrameIndexEntry = {
   timestampNs: bigint;
@@ -36,10 +42,28 @@ export type Mp4MediabunnyInfo = {
   frames: readonly Mp4FrameIndexEntry[];
 };
 
-type DecodedFrame = {
-  frame: VideoFrame;
+type OffSurfacePixelSnapshot = {
+  buffer: Uint8Array<ArrayBuffer>;
+  format: VideoPixelFormat;
+  codedWidth: number;
+  codedHeight: number;
+  timestamp: number;
+  duration?: number;
+  displayWidth: number;
+  displayHeight: number;
+  visibleRect?: { x: number; y: number; width: number; height: number };
+  colorSpace?: VideoColorSpaceInit;
+  layout?: PlaneLayout[];
+  byteSize: number;
+};
+
+type CachedDecodedEntry = {
   timestampNs: bigint;
   durationNs: bigint;
+  /** Hot live VideoFrame (bounded <= MAX_LIVE_VIDEO_FRAMES total across cache). */
+  liveFrame?: VideoFrame;
+  /** Decoder-independent RAM snapshot for O(1) backward stepping & re-watch without HW surface pinning. */
+  offSurface?: OffSurfacePixelSnapshot;
 };
 
 type PendingFrameRequest = {
@@ -55,17 +79,111 @@ function secondsToNanoseconds(seconds: number): bigint {
   return BigInt(Math.round(seconds * 1e9));
 }
 
-function decodedFrameFromSample(sample: VideoSample, timelineStartTimestamp: number): DecodedFrame {
-  return {
-    frame: sample.toVideoFrame(),
-    timestampNs: secondsToNanoseconds(sample.timestamp - timelineStartTimestamp),
-    durationNs: secondsToNanoseconds(sample.duration),
-  };
+function closeVideoFrameSafe(frame: VideoFrame | undefined): void {
+  if (frame == undefined) {
+    return;
+  }
+  try {
+    frame.close();
+  } catch {
+    // Ignore double-close errors.
+  }
+}
+
+function findFrameIndexCovering(
+  frames: readonly Mp4FrameIndexEntry[],
+  timestampNs: bigint,
+): number {
+  let lo = 0;
+  let hi = frames.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (frames[mid]!.timestampNs <= timestampNs) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo - 1;
+}
+
+async function copyFrameOffSurface(
+  frame: VideoFrame,
+): Promise<OffSurfacePixelSnapshot | undefined> {
+  const format = frame.format;
+  if (
+    format == undefined ||
+    typeof frame.allocationSize !== "function" ||
+    typeof frame.copyTo !== "function" ||
+    typeof VideoFrame === "undefined"
+  ) {
+    return undefined;
+  }
+  try {
+    const byteSize = frame.allocationSize();
+    if (!Number.isFinite(byteSize) || byteSize <= 0 || byteSize > MAX_OFFSURFACE_CACHE_BYTES / 2) {
+      return undefined;
+    }
+    const buffer = new Uint8Array(new ArrayBuffer(byteSize));
+    const layout = await frame.copyTo(buffer);
+    const vr = frame.visibleRect;
+    const cs = frame.colorSpace;
+    return {
+      buffer,
+      format,
+      codedWidth: frame.codedWidth,
+      codedHeight: frame.codedHeight,
+      timestamp: frame.timestamp,
+      duration: frame.duration ?? undefined,
+      displayWidth: frame.displayWidth > 0 ? frame.displayWidth : frame.codedWidth,
+      displayHeight: frame.displayHeight > 0 ? frame.displayHeight : frame.codedHeight,
+      visibleRect:
+        vr != undefined ? { x: vr.x, y: vr.y, width: vr.width, height: vr.height } : undefined,
+      colorSpace: {
+        primaries: cs.primaries ?? undefined,
+        transfer: cs.transfer ?? undefined,
+        matrix: cs.matrix ?? undefined,
+        fullRange: cs.fullRange ?? undefined,
+      },
+      layout,
+      byteSize,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function reconstructVideoFrame(snapshot: OffSurfacePixelSnapshot): VideoFrame | undefined {
+  if (typeof VideoFrame === "undefined") {
+    return undefined;
+  }
+  try {
+    const init: VideoFrameBufferInit = {
+      format: snapshot.format,
+      codedWidth: snapshot.codedWidth,
+      codedHeight: snapshot.codedHeight,
+      timestamp: snapshot.timestamp,
+      duration: snapshot.duration,
+      displayWidth: snapshot.displayWidth,
+      displayHeight: snapshot.displayHeight,
+      visibleRect: snapshot.visibleRect,
+      colorSpace: snapshot.colorSpace,
+      layout: snapshot.layout,
+    };
+    return new VideoFrame(snapshot.buffer, init);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * Range-backed MP4 index and frame provider. Mediabunny owns random-access-point selection,
  * decode-order submission, presentation-order output, B-frame reordering, and VFR timestamps.
+ *
+ * Uses a single-decode streaming `VideoSampleSink.samples()` path (avoiding double-GOP decodes
+ * from `getSample()` followed by `samples()`), a bounded decoded frame cache (live GPU LRU +
+ * off-surface RAM pixel cache for O(1) backward stepping & re-watch), and cancellable forward
+ * lookahead prefetch.
  */
 export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   readonly #readable: RemoteMp4Readable;
@@ -73,10 +191,20 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   #sink?: VideoSampleSink;
   #info?: Mp4MediabunnyInfo;
   #timelineStartTimestamp = 0;
-  #cachedFrame?: DecodedFrame;
+
+  /** LRU-ordered decoded frame cache keyed by presentation timestampNs. */
+  readonly #cache = new Map<bigint, CachedDecodedEntry>();
+  /** Timestamp of the most recently decoded sample yielded by #frameIterator (iterator frontier). */
+  #iteratorFrontierNs?: bigint;
+  #liveFrameCount = 0;
+  #offSurfaceBytes = 0;
+
   #frameIterator?: AsyncGenerator<VideoSample>;
   #pendingFrameRequests: PendingFrameRequest[] = [];
   #processingFrameRequests?: Promise<void>;
+  #prefetchToken = 0;
+  #prefetchPromise?: Promise<void>;
+  #lastRequestedTimestampNs?: bigint;
   #disposed = false;
 
   public constructor(url: string) {
@@ -195,6 +323,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     if (this.#disposed) {
       throw new Error("The remote MP4 decoder has been disposed");
     }
+    this.#prefetchToken++;
     const timestampNs = toNanoSec(timestamp);
     return await new Promise<VideoFrame>((resolve, reject) => {
       this.#pendingFrameRequests.push({ timestampNs, resolve, reject });
@@ -202,8 +331,18 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     });
   }
 
+  /** Number of cached decoded frames currently held (live + off-surface). */
+  public getCachedFrameCount(): number {
+    return this.#cache.size;
+  }
+
+  #isDisposed(): boolean {
+    return this.#disposed;
+  }
+
   public async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#prefetchToken++;
     const error = new Error("The remote MP4 decoder has been disposed");
     for (const request of this.#pendingFrameRequests.splice(0)) {
       request.reject(error);
@@ -214,9 +353,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     this.#input?.dispose();
     this.#input = undefined;
     await this.#processingFrameRequests;
+    await this.#prefetchPromise;
     await this.#stopFrameIterator();
-    this.#cachedFrame?.frame.close();
-    this.#cachedFrame = undefined;
+    this.#clearCache();
+    this.#lastRequestedTimestampNs = undefined;
     this.#sink = undefined;
     this.#info = undefined;
   }
@@ -230,43 +370,50 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
       throw new Error(`MP4 frame time ${timestampNs}ns is outside the video timeline`);
     }
 
-    const cached = this.#cachedFrame;
-    if (
-      cached &&
-      timestampNs >= cached.timestampNs &&
-      timestampNs < cached.timestampNs + cached.durationNs
-    ) {
-      return cached.frame.clone();
+    // 1. O(1) cache hit (instant backward stepping, scrubbing, and re-watch loops — 0 decodes!).
+    const cachedHit = this.#checkoutFromCache(timestampNs);
+    if (cachedHit != undefined) {
+      return cachedHit;
     }
 
+    // 2. Continue active sequential stream without re-seeking if within MAX_SEQUENTIAL_FRAME_GAP_NS.
     const canContinueSequentially =
-      cached != undefined &&
-      timestampNs > cached.timestampNs &&
-      timestampNs - cached.timestampNs <= MAX_SEQUENTIAL_FRAME_GAP_NS;
-    if (canContinueSequentially && this.#frameIterator) {
-      while (this.#cachedFrame!.timestampNs < timestampNs) {
-        const result = await this.#frameIterator.next();
-        if (result.done === true) {
-          break;
-        }
-        const decoded = decodedFrameFromSample(result.value, this.#timelineStartTimestamp);
-        result.value.close();
-        if (decoded.timestampNs <= this.#cachedFrame!.timestampNs) {
-          decoded.frame.close();
-          continue;
-        }
-        this.#replaceCachedFrame(decoded);
-      }
-      const sequentialFrame = this.#cachedFrame;
-      if (
-        sequentialFrame &&
-        timestampNs >= sequentialFrame.timestampNs &&
-        timestampNs < sequentialFrame.timestampNs + sequentialFrame.durationNs
-      ) {
-        return sequentialFrame.frame.clone();
+      this.#frameIterator != undefined &&
+      this.#iteratorFrontierNs != undefined &&
+      timestampNs >= this.#iteratorFrontierNs &&
+      timestampNs - this.#iteratorFrontierNs <= MAX_SEQUENTIAL_FRAME_GAP_NS;
+    if (canContinueSequentially) {
+      const streamed = await this.#advanceIteratorTo(timestampNs);
+      if (streamed != undefined) {
+        return streamed;
       }
     }
 
+    // 3. Single-pass streaming seek via `samples()` starting at the target frame's exact start
+    // timestamp (decodes the GOP ONCE instead of `getSample()` + `samples()` double-decoding!).
+    await this.#stopFrameIterator();
+    const frameIdx = findFrameIndexCovering(info.frames, timestampNs);
+    const frameEntry = frameIdx >= 0 ? info.frames[frameIdx] : undefined;
+    const seekStartNs =
+      frameEntry != undefined &&
+      timestampNs >= frameEntry.timestampNs &&
+      timestampNs < frameEntry.timestampNs + frameEntry.durationNs
+        ? frameEntry.timestampNs
+        : timestampNs;
+    const startSec = this.#timelineStartTimestamp + Math.max(0, Number(seekStartNs) / 1e9 - 1e-6);
+    const endSec = this.#timelineStartTimestamp + info.durationSeconds;
+
+    this.#frameIterator = this.#requireSink().samples(startSec, endSec);
+    this.#iteratorFrontierNs = undefined;
+
+    const directHit = await this.#advanceIteratorTo(timestampNs);
+    if (directHit != undefined) {
+      return directHit;
+    }
+
+    // 4. Fallback to `getSample()` when `samples()` yields no sample covering `timestampNs`
+    // (e.g. edit-list boundaries or mock sinks in unit tests). Do NOT re-open `samples()` at the
+    // same timestamp immediately — wait until a subsequent sequential read actually needs it.
     await this.#stopFrameIterator();
     const sample = await this.#requireSink().getSample(
       this.#timelineStartTimestamp + Number(timestampNs) / 1e9,
@@ -274,23 +421,286 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     if (!sample) {
       throw new Error(`No decoded MP4 frame is available at ${timestampNs}ns`);
     }
-    try {
-      this.#replaceCachedFrame(decodedFrameFromSample(sample, this.#timelineStartTimestamp));
-    } finally {
-      sample.close();
-    }
+    const sampleTsNs = secondsToNanoseconds(sample.timestamp - this.#timelineStartTimestamp);
+    const sampleDurNs = secondsToNanoseconds(sample.duration);
+    const decodedFrame = sample.toVideoFrame();
+    sample.close();
 
-    const frame = this.#cachedFrame!;
-    this.#frameIterator = this.#requireSink().samples(
-      this.#timelineStartTimestamp + Number(frame.timestampNs) / 1e9,
-      this.#timelineStartTimestamp + info.durationSeconds,
-    );
-    return frame.frame.clone();
+    const stored = await this.#storeInCache(sampleTsNs, sampleDurNs, decodedFrame);
+    const out = this.#cloneFromEntry(stored);
+    if (out != undefined) {
+      return out;
+    }
+    throw new Error(`Failed to clone decoded MP4 frame at ${timestampNs}ns`);
   }
 
-  #replaceCachedFrame(frame: DecodedFrame): void {
-    this.#cachedFrame?.frame.close();
-    this.#cachedFrame = frame;
+  async #advanceIteratorTo(targetTimestampNs: bigint): Promise<VideoFrame | undefined> {
+    const iterator = this.#frameIterator;
+    if (!iterator) {
+      return undefined;
+    }
+
+    let matchedEntry: CachedDecodedEntry | undefined;
+    while (!this.#disposed && this.#frameIterator === iterator) {
+      const result = await iterator.next();
+      if (result.done === true) {
+        if (this.#frameIterator === iterator) {
+          this.#frameIterator = undefined;
+          this.#iteratorFrontierNs = undefined;
+        }
+        break;
+      }
+      const sample = result.value;
+      const sampleTsNs = secondsToNanoseconds(sample.timestamp - this.#timelineStartTimestamp);
+      const sampleDurNs = secondsToNanoseconds(sample.duration);
+      const videoFrame = sample.toVideoFrame();
+      sample.close();
+
+      if (this.#iteratorFrontierNs != undefined && sampleTsNs <= this.#iteratorFrontierNs) {
+        closeVideoFrameSafe(videoFrame);
+        continue;
+      }
+      this.#iteratorFrontierNs = sampleTsNs;
+
+      const entry = await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame);
+      if (
+        targetTimestampNs >= entry.timestampNs &&
+        targetTimestampNs < entry.timestampNs + entry.durationNs
+      ) {
+        matchedEntry = entry;
+        break;
+      }
+      if (entry.timestampNs > targetTimestampNs) {
+        // Overshot target (e.g. gap or edit list); leave sample cached and let caller fallback.
+        break;
+      }
+    }
+
+    if (matchedEntry != undefined) {
+      return this.#cloneFromEntry(matchedEntry);
+    }
+    return this.#checkoutFromCache(targetTimestampNs);
+  }
+
+  #scheduleForwardPrefetch(currentTimestampNs: bigint): void {
+    if (
+      this.#disposed ||
+      this.#frameIterator == undefined ||
+      this.#pendingFrameRequests.length > 0 ||
+      this.#prefetchPromise != undefined
+    ) {
+      return;
+    }
+    const info = this.#info;
+    if (!info) {
+      return;
+    }
+    // Never prefetch if the iterator frontier is already >= PREFETCH_AHEAD_FRAMES ahead
+    // of currentTimestampNs (prevents wasted decodes and cache eviction on cache hits).
+    const currentIdx = findFrameIndexCovering(info.frames, currentTimestampNs);
+    const targetAheadIdx = Math.min(
+      info.frames.length - 1,
+      Math.max(0, currentIdx) + PREFETCH_AHEAD_FRAMES,
+    );
+    const targetAheadNs = info.frames[targetAheadIdx]?.timestampNs ?? currentTimestampNs;
+    if (this.#iteratorFrontierNs != undefined && this.#iteratorFrontierNs >= targetAheadNs) {
+      return;
+    }
+
+    const token = ++this.#prefetchToken;
+    const iterator = this.#frameIterator;
+    const maxPrefetchNs = currentTimestampNs + MAX_SEQUENTIAL_FRAME_GAP_NS;
+    this.#prefetchPromise = (async () => {
+      try {
+        // Yield once so caller/new requests always take priority over speculative prefetch.
+        await Promise.resolve();
+        let prefetched = 0;
+        while (
+          !this.#disposed &&
+          token === this.#prefetchToken &&
+          this.#pendingFrameRequests.length === 0 &&
+          this.#frameIterator === iterator &&
+          prefetched < PREFETCH_AHEAD_FRAMES
+        ) {
+          if (
+            this.#iteratorFrontierNs != undefined &&
+            (this.#iteratorFrontierNs >= targetAheadNs || this.#iteratorFrontierNs >= maxPrefetchNs)
+          ) {
+            break;
+          }
+          const result = await iterator.next();
+          if (result.done === true) {
+            if (this.#frameIterator === iterator) {
+              this.#frameIterator = undefined;
+              this.#iteratorFrontierNs = undefined;
+            }
+            break;
+          }
+          const sample = result.value;
+          const sampleTsNs = secondsToNanoseconds(sample.timestamp - this.#timelineStartTimestamp);
+          const sampleDurNs = secondsToNanoseconds(sample.duration);
+          const videoFrame = sample.toVideoFrame();
+          sample.close();
+          if (this.#isDisposed()) {
+            closeVideoFrameSafe(videoFrame);
+            break;
+          }
+          if (this.#iteratorFrontierNs != undefined && sampleTsNs <= this.#iteratorFrontierNs) {
+            closeVideoFrameSafe(videoFrame);
+            continue;
+          }
+          this.#iteratorFrontierNs = sampleTsNs;
+          await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame);
+          prefetched++;
+        }
+      } catch {
+        // Ignore speculative prefetch cancellation / dispose errors.
+      } finally {
+        this.#prefetchPromise = undefined;
+      }
+    })();
+  }
+
+  #checkoutFromCache(timestampNs: bigint): VideoFrame | undefined {
+    // Fast exact-timestamp lookup first.
+    const exact = this.#cache.get(timestampNs);
+    if (exact != undefined) {
+      const frame = this.#cloneFromEntry(exact);
+      if (frame != undefined) {
+        this.#touchCacheEntry(exact);
+        return frame;
+      }
+    }
+    // Check covering interval [entry.timestampNs, entry.timestampNs + entry.durationNs).
+    for (const entry of this.#cache.values()) {
+      if (timestampNs >= entry.timestampNs && timestampNs < entry.timestampNs + entry.durationNs) {
+        const frame = this.#cloneFromEntry(entry);
+        if (frame != undefined) {
+          this.#touchCacheEntry(entry);
+          return frame;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  #cloneFromEntry(entry: CachedDecodedEntry): VideoFrame | undefined {
+    if (entry.liveFrame != undefined) {
+      try {
+        return entry.liveFrame.clone();
+      } catch {
+        // Live handle was detached/closed; fall through to off-surface snapshot if present.
+        this.#dropLiveFrame(entry);
+      }
+    }
+    if (entry.offSurface != undefined) {
+      return reconstructVideoFrame(entry.offSurface);
+    }
+    return undefined;
+  }
+
+  async #storeInCache(
+    timestampNs: bigint,
+    durationNs: bigint,
+    frame: VideoFrame,
+  ): Promise<CachedDecodedEntry> {
+    const existing = this.#cache.get(timestampNs);
+    if (existing != undefined) {
+      this.#removeCacheEntry(existing);
+    }
+
+    // Attempt off-surface pixel copy so older cached frames never pin scarce HW decoder surfaces.
+    const offSurface = await copyFrameOffSurface(frame);
+    if (this.#isDisposed()) {
+      closeVideoFrameSafe(frame);
+      return {
+        timestampNs,
+        durationNs: durationNs > 0n ? durationNs : 1n,
+        liveFrame: undefined,
+        offSurface: undefined,
+      };
+    }
+
+    const entry: CachedDecodedEntry = {
+      timestampNs,
+      durationNs: durationNs > 0n ? durationNs : 1n,
+      liveFrame: frame,
+      offSurface,
+    };
+    this.#cache.set(timestampNs, entry);
+    this.#liveFrameCount++;
+    if (offSurface != undefined) {
+      this.#offSurfaceBytes += offSurface.byteSize;
+    }
+
+    this.#evictCacheIfNeeded(timestampNs);
+    return entry;
+  }
+
+  #touchCacheEntry(entry: CachedDecodedEntry): void {
+    this.#cache.delete(entry.timestampNs);
+    this.#cache.set(entry.timestampNs, entry);
+  }
+
+  #dropLiveFrame(entry: CachedDecodedEntry): void {
+    if (entry.liveFrame != undefined) {
+      closeVideoFrameSafe(entry.liveFrame);
+      entry.liveFrame = undefined;
+      this.#liveFrameCount = Math.max(0, this.#liveFrameCount - 1);
+    }
+  }
+
+  #removeCacheEntry(entry: CachedDecodedEntry): void {
+    this.#cache.delete(entry.timestampNs);
+    this.#dropLiveFrame(entry);
+    if (entry.offSurface != undefined) {
+      this.#offSurfaceBytes = Math.max(0, this.#offSurfaceBytes - entry.offSurface.byteSize);
+      entry.offSurface = undefined;
+    }
+  }
+
+  #evictCacheIfNeeded(keepTimestampNs: bigint): void {
+    // 1. Demote oldest live HW VideoFrames once live count exceeds MAX_LIVE_VIDEO_FRAMES.
+    // Entries with an off-surface snapshot stay cached in RAM (0 pinned HW surfaces!).
+    if (this.#liveFrameCount > MAX_LIVE_VIDEO_FRAMES) {
+      for (const entry of [...this.#cache.values()]) {
+        if (this.#liveFrameCount <= MAX_LIVE_VIDEO_FRAMES) {
+          break;
+        }
+        if (entry.timestampNs === keepTimestampNs || entry.liveFrame == undefined) {
+          continue;
+        }
+        this.#dropLiveFrame(entry);
+        if (entry.offSurface == undefined) {
+          this.#cache.delete(entry.timestampNs);
+        }
+      }
+    }
+
+    // 2. Enforce off-surface system RAM byte budget (LRU eviction).
+    if (this.#offSurfaceBytes > MAX_OFFSURFACE_CACHE_BYTES) {
+      for (const entry of [...this.#cache.values()]) {
+        if (this.#offSurfaceBytes <= MAX_OFFSURFACE_CACHE_BYTES) {
+          break;
+        }
+        if (entry.timestampNs === keepTimestampNs) {
+          continue;
+        }
+        this.#removeCacheEntry(entry);
+      }
+    }
+  }
+
+  #clearCache(): void {
+    for (const entry of this.#cache.values()) {
+      closeVideoFrameSafe(entry.liveFrame);
+      entry.liveFrame = undefined;
+      entry.offSurface = undefined;
+    }
+    this.#cache.clear();
+    this.#liveFrameCount = 0;
+    this.#offSurfaceBytes = 0;
+    this.#iteratorFrontierNs = undefined;
   }
 
   #startProcessingFrameRequests(): void {
@@ -303,6 +713,9 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   }
 
   async #processFrameRequests(): Promise<void> {
+    let lastProcessedTimestampNs: bigint | undefined;
+    let shouldPrefetchAfterIdle = false;
+
     while (!this.#disposed && this.#pendingFrameRequests.length > 0) {
       // Requests from different renderables can be pending at the same time, and each can still be
       // current for its own consumer. Only coalesce requests for the exact same presentation time.
@@ -317,23 +730,47 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
       }
 
       for (const [timestampNs, requests] of requestsByTimestamp) {
+        // Ensure any speculative prefetch step has fully yielded before touching #frameIterator.
+        if (this.#prefetchPromise != undefined) {
+          this.#prefetchToken++;
+          await this.#prefetchPromise;
+        }
+        const isBackwardStep =
+          this.#lastRequestedTimestampNs != undefined &&
+          timestampNs < this.#lastRequestedTimestampNs;
+        this.#lastRequestedTimestampNs = timestampNs;
+
         try {
           const frame = await this.#getFrameInternal(timestampNs);
+          lastProcessedTimestampNs = timestampNs;
+          shouldPrefetchAfterIdle = !isBackwardStep;
           for (let index = 0; index < requests.length; index++) {
             requests[index]!.resolve(index === requests.length - 1 ? frame : frame.clone());
           }
         } catch (error) {
+          shouldPrefetchAfterIdle = false;
           for (const request of requests) {
             request.reject(error);
           }
         }
       }
     }
+
+    // Launch speculative forward lookahead ONLY once completely idle and not stepping backward.
+    if (
+      !this.#disposed &&
+      this.#pendingFrameRequests.length === 0 &&
+      shouldPrefetchAfterIdle &&
+      lastProcessedTimestampNs != undefined
+    ) {
+      this.#scheduleForwardPrefetch(lastProcessedTimestampNs);
+    }
   }
 
   async #stopFrameIterator(): Promise<void> {
     const iterator = this.#frameIterator;
     this.#frameIterator = undefined;
+    this.#iteratorFrontierNs = undefined;
     try {
       await iterator?.return(undefined);
     } catch {
