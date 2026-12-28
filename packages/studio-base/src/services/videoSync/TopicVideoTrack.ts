@@ -219,7 +219,6 @@ export class TopicVideoTrack {
   private readonly startTimeNs?: () => bigint | undefined;
   private readonly subscribeMessageRange?: SubscribeMessageRangeFn;
   private readonly requestCoalescedRange?: CoalescedRangeRequestFn;
-  private readonly acquireKeyframeSearchLock?: AcquireKeyframeSearchLockFn;
   private readonly decoderFactory?: StreamVideoDecoderFactory;
   private readonly decodePool?: IDecodeWorkerPool;
   private readonly now: () => number;
@@ -260,7 +259,6 @@ export class TopicVideoTrack {
   private l2BacklogStartMs: number | undefined;
   private lastRecoveryProbeAtMs = 0;
   private isolatedLagging = false;
-  private isolatedSinceMs: number | undefined;
   private suspendedWhileHidden = false;
   private lastCheckedBrokerGen = -1;
 
@@ -351,7 +349,6 @@ export class TopicVideoTrack {
     this.startTimeNs = options.startTimeNs;
     this.subscribeMessageRange = options.subscribeMessageRange;
     this.requestCoalescedRange = options.requestCoalescedRange;
-    this.acquireKeyframeSearchLock = options.acquireKeyframeSearchLock;
     this.decoderFactory = options.decoderFactory;
     this.decodePool =
       options.decoderFactory == undefined
@@ -427,7 +424,6 @@ export class TopicVideoTrack {
     if (this.pausedMode) {
       this.resetDegradation();
       this.isolatedLagging = false;
-      this.isolatedSinceMs = undefined;
     }
   }
 
@@ -439,13 +435,12 @@ export class TopicVideoTrack {
     return this.isolatedLagging;
   }
 
-  public setIsolatedLagging(mode: "isolated" | "normal", nowMs = this.now()): void {
+  public setIsolatedLagging(mode: "isolated" | "normal", _nowMs?: number): void {
     const isolated = mode === "isolated";
     if (this.isolatedLagging === isolated) {
       return;
     }
     this.isolatedLagging = isolated;
-    this.isolatedSinceMs = isolated ? nowMs : undefined;
   }
 
   public hasPendingScrubRefinement(): boolean {
@@ -1108,7 +1103,6 @@ export class TopicVideoTrack {
     this.afterTimestampReset = [];
     this.rapidScrubActive = false;
     this.isolatedLagging = false;
-    this.isolatedSinceMs = undefined;
     this.releasePausedFrame();
     this.ring.clear();
     this.knownFrames.clear();
@@ -1204,7 +1198,6 @@ export class TopicVideoTrack {
     this.lastCacheHitSeekEpoch = undefined;
     this.lastCacheHitSeekTargetNs = undefined;
     this.isolatedLagging = false;
-    this.isolatedSinceMs = undefined;
 
     // Fast path 0: O(1) DecodedFrameCache hit on backward step, rewind, or warm scrub!
     if (

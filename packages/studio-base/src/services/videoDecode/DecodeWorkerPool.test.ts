@@ -1036,7 +1036,7 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     events.length = 0;
 
     // Replay GOP directly in worker (0 main-thread byte transfer!) targeting 133ms.
-    session.replayGop({
+    session.replayGop!({
       epoch: 2,
       targetReceiveTimeNs: 133_000_000n,
       targetFrameSeq: 20,
@@ -1060,7 +1060,7 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     replayed[0]!.frame.close();
 
     // Requesting a non-existent GOP emits replay-gop-miss so TopicVideoTrack falls back cleanly!
-    session.replayGop({
+    session.replayGop!({
       epoch: 3,
       targetReceiveTimeNs: 999_000_000_000n,
       targetFrameSeq: 30,
@@ -1070,7 +1070,7 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     expect(events.some((e) => e.type === "replay-gop-miss" && e.epoch === 3)).toBe(true);
 
     // Requesting replayGop with expectedPrefixCount > stored prefix (incomplete playback GOP) emits replay-gop-miss!
-    session.replayGop({
+    session.replayGop!({
       epoch: 4,
       targetReceiveTimeNs: 133_000_000n,
       targetFrameSeq: 40,
@@ -1151,7 +1151,8 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
       ],
     });
     // Must complete in microtasks WITHOUT advancing any deadlock timers!
-    await flushMicrotasks(20);
+    await flushMicrotasks();
+    await flushMicrotasks();
 
     const decoder = MockVideoDecoder.instances[0]!;
     expect(decoder.chunks).toHaveLength(5);
@@ -1198,7 +1199,8 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
         },
       ],
     });
-    await flushMicrotasks(12);
+    await flushMicrotasks();
+    await flushMicrotasks();
     for (const ev of events) {
       if (ev.type === "decoded-frame") {
         ev.frame.close();
@@ -1209,14 +1211,15 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     // 1. Replay GOP with a LOWER targetFrameSeq (5 < 900): non-target chunk MUST use sentinel -1
     // so progress/decoded events NEVER advance lastCompletedFrameSeq to 900!
     MockVideoDecoder.autoEmitOnFlush = false;
-    session.replayGop({
+    session.replayGop!({
       epoch: 2,
       targetReceiveTimeNs: 133_000_000n,
       targetFrameSeq: 5,
       hwAccel: "prefer-hardware",
       retainAllInGop: true,
     });
-    await flushMicrotasks(12);
+    await flushMicrotasks();
+    await flushMicrotasks();
     const replayDec = MockVideoDecoder.instances[1]!;
     replayDec.emitOutput(3); // non-target IDR (sentinel -1)
     const progressBeforeTarget = events.filter(
@@ -1259,11 +1262,13 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
         },
       ],
     });
-    await flushMicrotasks(12);
+    await flushMicrotasks();
+    await flushMicrotasks();
     // Reset while flush() is still awaiting, then let old flush resolve!
     session.resetStream(3);
     resolveFlush();
-    await flushMicrotasks(12);
+    await flushMicrotasks();
+    await flushMicrotasks();
 
     // After reset, submitting a new delta without a keyframe must NOT silently replay the stale GOP
     // from leaked postFlushNeedsWarmup!
@@ -1284,7 +1289,8 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
         },
       ],
     });
-    await flushMicrotasks(12);
+    await flushMicrotasks();
+    await flushMicrotasks();
     // Because decoder was reset and postFlushNeedsWarmup did NOT leak, 0 warmup chunks were submitted!
     expect(replayDec.chunks.length).toBe(chunksBefore);
 
