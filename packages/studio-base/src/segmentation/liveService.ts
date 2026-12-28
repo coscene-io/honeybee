@@ -164,12 +164,6 @@ export type LiveSegmentationService = SegmentationService & {
    * fires.
    */
   timelineStateFor: (videoIds: readonly string[]) => { pending: boolean; warning?: string };
-  /**
-   * Whether a listing of this topic has returned a mask observation, before any of its frames is
-   * loaded (the preview lists a window while its frame times are read); `subscribeTimeline` fires
-   * when it becomes true. Polygons alone do not count: only masks need the 3D renderer.
-   */
-  expectsMasks: (topic: string) => boolean;
 };
 
 export { AnnotationRpcError } from "./errors";
@@ -442,6 +436,8 @@ export function createSegmentationServiceForClient(options: {
   /** Keys changed in place in `summaries` not taken yet; see takeTimelineChanges. */
   let summaryChanges: Set<string> | undefined;
   const timelineListeners = new Set<() => void>();
+  // A save may invalidate the initial read before the camera has any ranges.
+  const invalidatedTimelines = new Set<string>();
   /** Latest timeline read per camera, shared with previews while a new camera is loading. */
   const timelineReads = new Map<string, Promise<void>>();
   /** Aborts reads this service starts on its own (a camera registered later); see dispose(). */
@@ -451,14 +447,6 @@ export function createSegmentationServiceForClient(options: {
   const settledReads = new WeakSet<Promise<void>>();
   /** False until the first timeline refresh has finished: nothing is known before that. */
   let timelineReady = false;
-  /** Topics a listing has shown a mask on; see expectsMasks. */
-  const maskTopics = new Set<string>();
-  function noteMaskTopic(topic: string, wires: readonly WireFrame[]): void {
-    if (!maskTopics.has(topic) && wires.some((wire) => wire.geometry.case === "mask")) {
-      maskTopics.add(topic);
-      notifyTimeline();
-    }
-  }
   let recordTimeline: RecordTimeline | undefined;
   /** `ranges` by instance. Rebuilt on demand after they change. */
   function buildRecordTimeline(): RecordTimeline {
@@ -706,6 +694,7 @@ export function createSegmentationServiceForClient(options: {
         }
       },
     );
+    invalidatedTimelines.delete(videoId);
     timelineReads.set(videoId, read);
     await read;
   }
@@ -715,9 +704,7 @@ export function createSegmentationServiceForClient(options: {
    * camera's read record, and until they are read again those cameras count as unknown.
    */
   function refreshSavedTimelines(): void {
-    const savedVideos = doc.videos.filter(
-      (video) => ranges.has(video.id) && !timelineReads.has(video.id),
-    );
+    const savedVideos = doc.videos.filter((video) => invalidatedTimelines.has(video.id));
     if (savedVideos.length > 0) {
       void refreshTimeline(background.signal, savedVideos)
         .then(notifyTimeline)
@@ -936,7 +923,6 @@ export function createSegmentationServiceForClient(options: {
     }
     wireFrames ??= await listWindowWires(videoId, fromMicros, toMicros, signal);
     throwIfAborted(signal);
-    noteMaskTopic(videoOf(videoId).topic, wireFrames);
     const covered = new Set<string>();
     const saved = new Set<string>();
     for (const frame of doc.frames) {
@@ -1303,6 +1289,7 @@ export function createSegmentationServiceForClient(options: {
       }
     }
     for (const [frameId, { video, snapshot }] of snapshots) {
+      invalidatedTimelines.add(video.id);
       timelineReads.delete(video.id);
       frameSavedAt.set(frameId, epoch);
       if (!loadedFrames.has(frameId)) {
@@ -1536,7 +1523,6 @@ export function createSegmentationServiceForClient(options: {
     },
     recordTimeline: () => (recordTimeline ??= buildRecordTimeline()),
     timelineWarning: () => timelineWarning,
-    expectsMasks: (topic) => maskTopics.has(topic),
     timelineStateFor: (videoIds) => {
       const warnings: string[] = [];
       let pending = !timelineReady;
@@ -1697,9 +1683,12 @@ export function createSegmentationServiceForClient(options: {
       const to = windowBoundaryMicros(startNs, endSec) + 1n;
       const key = wirePrefetchKey(videoId, from, to);
       const existing = wirePrefetches.get(key);
-      if (existing) {
+      if (existing && existing.epoch !== saveEpoch) {
+        // Even a previously empty window may now contain the first saved observation.
+        dropWirePrefetch(key);
+      } else if (existing) {
         return existing.wires.then(
-          (wires) => wires.length > 0,
+          (wires) => existing.epoch !== saveEpoch || wires.length > 0,
           () => true,
         );
       }
@@ -1711,10 +1700,7 @@ export function createSegmentationServiceForClient(options: {
       };
       // Settled either way here; a consumer awaits it again and handles the failure.
       const hasObservations = entry.wires.then(
-        (wires) => {
-          noteMaskTopic(topic, wires);
-          return wires.length > 0;
-        },
+        (wires) => entry.epoch !== saveEpoch || wires.length > 0,
         () => {
           if (wirePrefetches.get(key) === entry) {
             wirePrefetches.delete(key);
@@ -1747,7 +1733,7 @@ export function createSegmentationServiceForClient(options: {
     },
     async previewWindowMayHaveAnnotations(videoId, startSec, endSec) {
       // Saving invalidates the old timeline. Refresh it on the next preview of this camera.
-      if (!timelineReads.has(videoId) && ranges.has(videoId)) {
+      if (invalidatedTimelines.has(videoId)) {
         void refreshTimeline(background.signal, [videoOf(videoId)])
           .then(notifyTimeline)
           .catch(() => {

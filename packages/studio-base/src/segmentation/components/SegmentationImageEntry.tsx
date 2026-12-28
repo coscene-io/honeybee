@@ -196,6 +196,67 @@ function startEarlyWires(
   }
 }
 
+/** Returns true only when ListFrames proved the window empty before its stamps arrived. */
+async function listPreviewFrames({
+  runtime,
+  videoId,
+  loader,
+  fromNs,
+  windowStart,
+  durationSec,
+  listing,
+  mode,
+}: {
+  runtime: SegmentationRuntime;
+  videoId: string;
+  loader: SourceFrameLoader | undefined;
+  fromNs: bigint;
+  windowStart: number;
+  durationSec: number;
+  listing: AbortController;
+  mode: "current" | "prefetch";
+}): Promise<boolean> {
+  const stamps = new AbortController();
+  const abortStamps = () => {
+    stamps.abort();
+  };
+  listing.signal.addEventListener("abort", abortStamps, { once: true });
+  let empty = false;
+  try {
+    const early = startEarlyWires(
+      runtime,
+      videoId,
+      loader,
+      fromNs,
+      windowStart,
+      durationSec,
+      listing,
+    );
+    void early?.then(
+      (hasObservations) => {
+        if (!hasObservations) {
+          empty = true;
+          abortStamps();
+        }
+      },
+      () => {
+        // A failed speculative listing leaves the ordinary frame window read in charge.
+      },
+    );
+    await loader?.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
+      signal: stamps.signal,
+    });
+  } catch (error) {
+    // The current window can still register cached and displayed frames.
+    if (mode === "prefetch") {
+      throw error;
+    }
+  } finally {
+    listing.signal.removeEventListener("abort", abortStamps);
+  }
+  return empty;
+}
+
 function propagationLocksContext(status: string): boolean {
   return status === "running" || status === "stopping";
 }
@@ -662,45 +723,20 @@ export function SegmentationImageEntry({
         // frames only once those are registered, so neither has to wait for the other. If the
         // listing proves this window has no observations, stop reading its frame times right away
         // so empty cameras do not download 10 s of video streams while the timeline is pending.
-        const stampsAbort = new AbortController();
-        const abortStamps = () => {
-          stampsAbort.abort();
-        };
-        listing.signal.addEventListener("abort", abortStamps, { once: true });
-        const earlyState = { empty: false };
-        const earlyWires = startEarlyWires(
+        const empty = await listPreviewFrames({
           runtime,
           videoId,
           loader,
           fromNs,
-          previewWindowStart,
+          windowStart: previewWindowStart,
           durationSec,
           listing,
-        );
-        void earlyWires?.then((hasObservations) => {
-          if (!hasObservations) {
-            earlyState.empty = true;
-            stampsAbort.abort();
-          }
+          mode: "current",
         });
-        try {
-          if (loader) {
-            try {
-              await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
-                signal: stampsAbort.signal,
-              });
-            } catch {
-              // Cancelled (e.g. empty window or superseded), unsupported or failed: the cached and
-              // displayed frames still register.
-            }
-            if (superseded()) {
-              return;
-            }
-          }
-        } finally {
-          listing.signal.removeEventListener("abort", abortStamps);
+        if (superseded()) {
+          return;
         }
-        if (earlyState.empty) {
+        if (empty) {
           setHasPreviewFrames(
             runtime.store
               .getState()
@@ -846,37 +882,17 @@ export function SegmentationImageEntry({
         }
         const loader = previewLoaderFor(runtime, videoId, topic, startNs, endNs);
         const fromNs = startNs + BigInt(previewPrefetchWindowStart) * 1_000_000_000n;
-        const stampsAbort = new AbortController();
-        const abortStamps = () => {
-          stampsAbort.abort();
-        };
-        listing.signal.addEventListener("abort", abortStamps, { once: true });
-        const earlyState = { empty: false };
-        const earlyWires = startEarlyWires(
+        const empty = await listPreviewFrames({
           runtime,
           videoId,
           loader,
           fromNs,
-          previewPrefetchWindowStart,
+          windowStart: previewPrefetchWindowStart,
           durationSec,
           listing,
-        );
-        void earlyWires?.then((hasObservations) => {
-          if (!hasObservations) {
-            earlyState.empty = true;
-            stampsAbort.abort();
-          }
+          mode: "prefetch",
         });
-        try {
-          if (loader) {
-            await loader.ensureRange(fromNs, fromNs + SOURCE_FRAME_WINDOW_NS - 1n, {
-              signal: stampsAbort.signal,
-            });
-          }
-        } finally {
-          listing.signal.removeEventListener("abort", abortStamps);
-        }
-        if (isAborted() || earlyState.empty) {
+        if (isAborted() || empty) {
           return;
         }
         const state = runtime.store.getState();

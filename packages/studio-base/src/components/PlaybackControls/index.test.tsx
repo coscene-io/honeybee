@@ -119,10 +119,12 @@ function Wrapper({
   realtimeHistory,
   timelineHeight = 200,
   playerId,
+  seekSequence,
 }: React.PropsWithChildren<{
   realtimeHistory?: RealtimeHistoryState;
   timelineHeight?: number;
   playerId?: string;
+  seekSequence?: number;
 }>): React.JSX.Element {
   return (
     <ThemeProvider isDark>
@@ -146,6 +148,17 @@ function Wrapper({
                   <MockMessagePipelineProvider
                     realtimeHistory={realtimeHistory}
                     playerId={playerId}
+                    activeData={
+                      seekSequence == undefined
+                        ? undefined
+                        : {
+                            acceptedSeek: {
+                              sequence: seekSequence,
+                              started: 0,
+                              target: { sec: 1, nsec: 0 },
+                            },
+                          }
+                    }
                   >
                     {children}
                     <SpeedObserver />
@@ -283,16 +296,19 @@ describe("<PlaybackControls />", () => {
 
   it("queues a Play pressed during keyframe search and starts playback once the search ends", () => {
     const play = jest.fn();
+    const seek = jest.fn();
+    const startTime = { sec: 0, nsec: 0 };
+    const endTime = { sec: 1, nsec: 0 };
     const renderControls = ({ active }: { active: boolean }) => (
       <Wrapper>
         <KeyframeSearchLock active={active} />
         <PlaybackControls
           isPlaying={false}
           repeatEnabled={false}
-          getTimeInfo={() => ({})}
+          getTimeInfo={() => ({ startTime, endTime, currentTime: endTime })}
           play={play}
           pause={jest.fn()}
-          seek={jest.fn()}
+          seek={seek}
           enableRepeatPlayback={jest.fn()}
         />
       </Wrapper>
@@ -310,10 +326,15 @@ describe("<PlaybackControls />", () => {
       document.dispatchEvent(
         new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
       );
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
     });
+    expect(seek).not.toHaveBeenCalled();
     expect(play).not.toHaveBeenCalled();
 
     rerender(renderControls({ active: false }));
+    expect(seek).toHaveBeenCalledWith(startTime);
     expect(play).toHaveBeenCalledTimes(1);
   });
 
@@ -342,28 +363,43 @@ describe("<PlaybackControls />", () => {
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("drops a queued Play when the player changes before the search ends", () => {
+  it.each([
+    { reason: "a new player", playerId: "b", seekSequence: 1, mounted: true },
+    { reason: "another seek", playerId: "a", seekSequence: 2, mounted: true },
+    { reason: "unmount", playerId: "a", seekSequence: 1, mounted: false },
+  ])("drops a queued Play on $reason", ({ playerId, seekSequence, mounted }) => {
     const play = jest.fn();
-    const renderControls = ({ active, playerId }: { active: boolean; playerId: string }) => (
-      <Wrapper playerId={playerId}>
+    const renderControls = ({
+      active,
+      id,
+      sequence,
+      show = true,
+    }: {
+      active: boolean;
+      id: string;
+      sequence: number;
+      show?: boolean;
+    }) => (
+      <Wrapper playerId={id} seekSequence={sequence}>
         <KeyframeSearchLock active={active} />
-        <PlaybackControls
-          isPlaying={false}
-          repeatEnabled={false}
-          getTimeInfo={() => ({})}
-          play={play}
-          pause={jest.fn()}
-          seek={jest.fn()}
-          enableRepeatPlayback={jest.fn()}
-        />
+        {show && (
+          <PlaybackControls
+            isPlaying={false}
+            repeatEnabled={false}
+            getTimeInfo={() => ({})}
+            play={play}
+            pause={jest.fn()}
+            seek={jest.fn()}
+            enableRepeatPlayback={jest.fn()}
+          />
+        )}
       </Wrapper>
     );
-    const { container, rerender } = render(renderControls({ active: true, playerId: "a" }));
+    const { container, rerender } = render(renderControls({ active: true, id: "a", sequence: 1 }));
     jest.mocked(console.warn).mockClear();
-
     fireEvent.click(container.querySelector("#play-pause-button")!);
-    rerender(renderControls({ active: true, playerId: "b" }));
-    rerender(renderControls({ active: false, playerId: "b" }));
+    rerender(renderControls({ active: true, id: playerId, sequence: seekSequence, show: mounted }));
+    rerender(renderControls({ active: false, id: playerId, sequence: seekSequence }));
     expect(play).not.toHaveBeenCalled();
   });
 

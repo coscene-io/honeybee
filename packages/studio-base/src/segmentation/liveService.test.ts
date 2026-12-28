@@ -938,7 +938,12 @@ describe("live annotation service", () => {
     const { server, service, document } = setup();
     seedServer(server);
     server.frames = [];
+    let release!: () => void;
+    server.holdNextTimeline = new Promise((resolve) => {
+      release = resolve;
+    });
     await service.loadDocument();
+    expect(await service.prefetchWindowWires!("video", 0, 5)).toBe(false);
     const spans = () => service.recordTimeline().byVideo.get("video")?.get(OTHER_ID) ?? [];
     expect(spans()).toEqual([]);
     const before = service.recordTimeline();
@@ -982,7 +987,16 @@ describe("live annotation service", () => {
         },
       ],
     });
+    // The save invalidated the initial listing before it had installed any ranges.
+    release();
     await changed;
+    expect(server.timelineReads).toBe(2);
+    while (service.timelineStateFor(["video"]).pending) {
+      await nextTimeline(service);
+    }
+    // The speculative empty result from before the save must not suppress the new observation.
+    expect(await service.prefetchWindowWires!("video", 0, 5)).toBe(true);
+    await service.loadFrameWindow("video", 0, 5);
     const micros = truncateToMicros(LOG_TIMES[1]!);
     expect(spans()).toEqual([{ fromMicros: micros, toMicros: micros }]);
     expect(service.recordTimeline()).not.toBe(before);
@@ -2888,41 +2902,6 @@ describe("first masks of a window", () => {
     expect(annotated(frameWindow)).toEqual([frameInstanceKey(document.frames[1]!.id, OTHER_ID)]);
     release();
     await waitUntil(() => !service.timelineStateFor(["video"]).pending);
-  });
-
-  it("expects masks on a camera once an early listing returns one, before its frames load", async () => {
-    const { server, service } = setup(sourceDocument([]));
-    seedServer(server);
-    server.frames.push(
-      wireFrame({
-        instance: `${R}/instances/${OTHER_ID}`,
-        frameTime: frameTimeOf(LOG_TIMES[2]!),
-        geometry: { case: "mask", value: { counts: "0" } },
-      }),
-    );
-    await loadWithTimeline(service);
-    const published = jest.fn();
-    service.subscribeTimeline(published);
-    expect(service.expectsMasks(TOPIC)).toBe(false);
-    void service.prefetchWindowWires!("video", 0, 5);
-    await waitUntil(() => service.expectsMasks(TOPIC));
-    expect(published).toHaveBeenCalled();
-    expect(service.expectsMasks("/other/topic")).toBe(false);
-  });
-
-  it("does not expect masks on a camera whose listing has polygons only", async () => {
-    const { server, service } = setup(sourceDocument([]));
-    seedServer(server);
-    await loadWithTimeline(service);
-    void service.prefetchWindowWires!("video", 0, 5);
-    await waitUntil(() => server.listFrames.length === 1);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(service.expectsMasks(TOPIC)).toBe(false);
-    // Nor once the window is read.
-    const registered = sourceDocument();
-    service.updateSourceMetadata!({ videos: registered.videos, frames: registered.frames });
-    await service.loadFrameWindow("video", 0, 5);
-    expect(service.expectsMasks(TOPIC)).toBe(false);
   });
 
   it("matches a listing that returned before the window's frames were registered", async () => {
