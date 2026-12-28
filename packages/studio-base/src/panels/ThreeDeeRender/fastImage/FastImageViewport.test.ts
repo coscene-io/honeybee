@@ -884,6 +884,30 @@ describe("FastImageViewport", () => {
     }
   });
 
+  it("scales playback-downscaled ImageBitmaps into full logical source coordinates while preserving native metadata", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+    const ctx = contextsByCanvas.get(viewport.getCanvasElement()!)!;
+
+    const scaledBitmap = { width: 640, height: 360, close: jest.fn() } as unknown as ImageBitmap;
+    viewport.presentFrame(
+      { kind: "bitmap", bitmap: scaledBitmap, width: 1920, height: 1080 },
+      makeMeta("/cam4/image", 1),
+    );
+
+    // Draws 640x360 bitmap stretched into logical 1920x1080 space (so annotations & CameraInfo stay exact!).
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(scaledBitmap, 0, 0, 1920, 1080);
+    expect(viewport.getDisplayedMetadata()).toEqual(
+      expect.objectContaining({ imageWidth: 1920, imageHeight: 1080, topic: "/cam4/image" }),
+    );
+
+    viewport.dispose();
+  });
+
   it("preserves full native resolution for pillarboxed 4:3 images and uses full Retina backing store when zoomed >1.5x", () => {
     const container = document.createElement("div");
     jest.spyOn(container, "clientWidth", "get").mockReturnValue(1280);

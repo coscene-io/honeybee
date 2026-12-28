@@ -1141,11 +1141,14 @@ export class FastImageViewport implements IFastImageViewport {
       if (backingW <= 0 || backingH <= 0) {
         return;
       }
+      const actualDims = getSourceDimensions(source);
       const rendered = getSharedImageCompositor().renderToCanvas2D(
         {
           source,
           sourceWidth: input.width,
           sourceHeight: input.height,
+          uploadWidth: actualDims.width !== input.width ? actualDims.width : undefined,
+          uploadHeight: actualDims.height !== input.height ? actualDims.height : undefined,
           targetWidth: backingW,
           targetHeight: backingH,
           frustum: this.transform.getFrustum(),
@@ -1217,7 +1220,12 @@ export class FastImageViewport implements IFastImageViewport {
     }
 
     try {
-      ctx.drawImage(drawable, 0, 0);
+      const drawableDims = getSourceDimensions(drawable);
+      if (drawableDims.width !== sourceWidth || drawableDims.height !== sourceHeight) {
+        ctx.drawImage(drawable, 0, 0, sourceWidth, sourceHeight);
+      } else {
+        ctx.drawImage(drawable, 0, 0);
+      }
     } finally {
       if (prevFilter != undefined) {
         ctx.filter = prevFilter;

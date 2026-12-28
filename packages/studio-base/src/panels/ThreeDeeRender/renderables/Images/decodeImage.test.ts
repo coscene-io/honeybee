@@ -17,6 +17,7 @@ import {
   isVideoKeyframe,
   getVideoDecoderConfig,
   decodeRawImage,
+  parseJpegDimensions,
 } from "./decodeImage";
 import { Image as RosImage } from "../../ros";
 
@@ -44,6 +45,56 @@ describe("decodeCompressedImageToBitmap", () => {
     };
     const bitmap = await decodeCompressedImageToBitmap(mockImage);
     expect(bitmap).toBeInstanceOf(ImageBitmap);
+  });
+});
+
+describe("parseJpegDimensions", () => {
+  function makeMinimalJpegHeader(width: number, height: number, sofMarker = 0xc0): Uint8Array {
+    // SOI + APP0 (length 6) + SOF0/SOF2 (length 11: precision=8, H, W, comps=3) + SOS
+    return new Uint8Array([
+      0xff,
+      0xd8, // SOI
+      0xff,
+      0xe0,
+      0x00,
+      0x06,
+      0x4a,
+      0x46,
+      0x49,
+      0x46, // APP0 payload
+      0xff,
+      sofMarker,
+      0x00,
+      0x0b, // segment length 11
+      0x08, // precision
+      (height >>> 8) & 0xff,
+      height & 0xff,
+      (width >>> 8) & 0xff,
+      width & 0xff,
+      0x03,
+      0x01,
+      0x11,
+      0x00,
+      0xff,
+      0xda, // SOS
+    ]);
+  }
+
+  it("extracts exact width and height from SOF0 and SOF2 JPEG headers", () => {
+    expect(parseJpegDimensions(makeMinimalJpegHeader(1920, 1080, 0xc0))).toEqual({
+      width: 1920,
+      height: 1080,
+    });
+    expect(parseJpegDimensions(makeMinimalJpegHeader(3840, 2160, 0xc2))).toEqual({
+      width: 3840,
+      height: 2160,
+    });
+  });
+
+  it("returns undefined for non-JPEG or truncated buffers", () => {
+    expect(parseJpegDimensions(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBeUndefined();
+    expect(parseJpegDimensions(new Uint8Array([0xff, 0xd8, 0xff, 0xc0]))).toBeUndefined();
+    expect(parseJpegDimensions(new Uint8Array([]))).toBeUndefined();
   });
 });
 
