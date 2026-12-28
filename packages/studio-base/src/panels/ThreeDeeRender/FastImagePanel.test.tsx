@@ -2408,7 +2408,8 @@ describe("FastImagePanel", () => {
       });
       expect(viewport.clearDisplay).not.toHaveBeenCalled();
 
-      // Slow-camera optional isCatchingUp/lagMs metadata displays non-blocking notice chip
+      // Slow-camera optional isCatchingUp/lagMs metadata on decoder_stalled (independent_bounded)
+      // displays ONLY the non-blocking catching-up chip (NOT a duplicate decoderStalled chip!)
       // without clearing the last causally valid frame.
       act(() => {
         harness.syncCoordinator.emitCommit({
@@ -2421,7 +2422,8 @@ describe("FastImagePanel", () => {
             [
               "/cam0",
               {
-                status: "waiting_keyframe",
+                status: "decoder_stalled",
+                stallDurationMs: 240,
                 isCatchingUp: true,
                 lagMs: 240,
               } as unknown as Parameters<
@@ -2434,12 +2436,35 @@ describe("FastImagePanel", () => {
         });
       });
       expect(screen.getByText("Catching up (240 ms behind)")).toBeTruthy();
+      expect(screen.queryByText(/Decoding lagged/i)).toBeNull();
       expect(viewport.clearDisplay).not.toHaveBeenCalled();
+
+      // Genuine decoder_stalled WITHOUT isCatchingUp still shows the stalled notice cleanly.
+      act(() => {
+        harness.syncCoordinator.emitCommit({
+          commitId: 3,
+          epoch: 2,
+          targetTimeNs: 51_500_000_000n,
+          isPlaying: true,
+          borrowedFrames: true,
+          slots: new Map([
+            [
+              "/cam0",
+              {
+                status: "decoder_stalled",
+                stallDurationMs: 600,
+              },
+            ],
+          ]),
+        });
+      });
+      expect(screen.queryByText("Catching up (240 ms behind)")).toBeNull();
+      expect(screen.getByText("Decoding lagged (-600 ms)")).toBeTruthy();
 
       // Once caught up, the indicator clears cleanly.
       act(() => {
         harness.syncCoordinator.emitCommit({
-          commitId: 3,
+          commitId: 4,
           epoch: 2,
           targetTimeNs: 52_000_000_000n,
           isPlaying: true,
@@ -2461,6 +2486,7 @@ describe("FastImagePanel", () => {
         });
       });
       expect(screen.queryByText("Catching up (240 ms behind)")).toBeNull();
+      expect(screen.queryByText(/Decoding lagged/i)).toBeNull();
     } finally {
       jest.useRealTimers();
     }

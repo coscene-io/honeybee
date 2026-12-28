@@ -1222,4 +1222,87 @@ describe("WorkerImageDecoder worker video batches", () => {
       jest.mocked(console.error).mockClear();
     });
   });
+
+  describe("decodeRawImageToBitmap", () => {
+    it("isolates scratch pixel buffers across overlapping concurrent decodes so pixels are never corrupted", async () => {
+      const originalImageData = (globalThis as { ImageData?: unknown }).ImageData;
+      const originalCreateImageBitmap = (globalThis as { createImageBitmap?: unknown })
+        .createImageBitmap;
+
+      class ZeroCopyImageData {
+        public readonly data: Uint8ClampedArray;
+        public readonly width: number;
+        public readonly height: number;
+        public constructor(
+          dataOrWidth: Uint8ClampedArray | number,
+          width: number,
+          height?: number,
+        ) {
+          if (dataOrWidth instanceof Uint8ClampedArray) {
+            this.data = dataOrWidth;
+            this.width = width;
+            this.height = height ?? 1;
+          } else {
+            this.width = dataOrWidth;
+            this.height = width;
+            this.data = new Uint8ClampedArray(this.width * this.height * 4);
+          }
+        }
+      }
+
+      const pendingBitmaps: Array<{
+        imageData: ZeroCopyImageData;
+        resolve: (bitmap: ImageBitmap) => void;
+      }> = [];
+
+      (globalThis as unknown as { ImageData: typeof ZeroCopyImageData }).ImageData =
+        ZeroCopyImageData;
+      (
+        globalThis as unknown as {
+          createImageBitmap: (img: ZeroCopyImageData) => Promise<ImageBitmap>;
+        }
+      ).createImageBitmap = async (img: ZeroCopyImageData) =>
+        await new Promise<ImageBitmap>((resolve) => {
+          pendingBitmaps.push({ imageData: img, resolve });
+        });
+
+      try {
+        const makeRaw = (r: number, g: number, b: number) => ({
+          timestamp: { sec: 0, nsec: 0 },
+          frame_id: "cam",
+          width: 2,
+          height: 1,
+          encoding: "rgb8",
+          step: 6,
+          data: new Uint8Array([r, g, b, r, g, b]),
+        });
+
+        // Start two concurrent RawImage decodes BEFORE either createImageBitmap resolves.
+        const p1 = service.decodeRawImageToBitmap(makeRaw(255, 0, 0), {});
+        const p2 = service.decodeRawImageToBitmap(makeRaw(0, 0, 255), {});
+
+        expect(pendingBitmaps).toHaveLength(2);
+        // Distinct backing buffers: Call 2 MUST NOT have overwritten Call 1's ImageData pixels!
+        expect(pendingBitmaps[0]!.imageData.data.buffer).not.toBe(
+          pendingBitmaps[1]!.imageData.data.buffer,
+        );
+        expect(Array.from(pendingBitmaps[0]!.imageData.data)).toEqual([
+          255, 0, 0, 255, 255, 0, 0, 255,
+        ]);
+        expect(Array.from(pendingBitmaps[1]!.imageData.data)).toEqual([
+          0, 0, 255, 255, 0, 0, 255, 255,
+        ]);
+
+        const bmp1 = { width: 2, height: 1, close: jest.fn() } as unknown as ImageBitmap;
+        const bmp2 = { width: 2, height: 1, close: jest.fn() } as unknown as ImageBitmap;
+        pendingBitmaps[0]!.resolve(bmp1);
+        pendingBitmaps[1]!.resolve(bmp2);
+        expect(await Promise.all([p1, p2])).toEqual([bmp1, bmp2]);
+      } finally {
+        (globalThis as { ImageData?: unknown }).ImageData = originalImageData;
+        (globalThis as { createImageBitmap?: unknown }).createImageBitmap =
+          originalCreateImageBitmap;
+      }
+    });
+  });
 });

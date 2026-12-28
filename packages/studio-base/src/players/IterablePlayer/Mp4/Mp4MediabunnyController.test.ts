@@ -220,7 +220,6 @@ describe("Mp4MediabunnyController", () => {
     const createdCloseSpies: jest.Mock[] = [];
     const trackedSampleAt = (timestampSeconds: number): VideoSample => {
       const close = jest.fn();
-      createdCloseSpies.push(close);
       const frame = {
         close,
         clone: jest.fn(() => videoFrameAt(timestampSeconds)),
@@ -230,7 +229,10 @@ describe("Mp4MediabunnyController", () => {
         close: jest.fn(),
         duration: 0.25,
         timestamp: timestampSeconds,
-        toVideoFrame: jest.fn(() => frame),
+        toVideoFrame: jest.fn(() => {
+          createdCloseSpies.push(close);
+          return frame;
+        }),
       } as unknown as VideoSample;
     };
 
@@ -295,5 +297,109 @@ describe("Mp4MediabunnyController", () => {
     for (const closeSpy of createdCloseSpies) {
       expect(closeSpy).toHaveBeenCalled();
     }
+  });
+
+  it("never overlaps iterator.next() across concurrent multi-timestamp requests and suppresses prefetch on backward cache hits", async () => {
+    async function* multiPackets(): AsyncGenerator<EncodedPacket> {
+      for (let i = 0; i < 10; i++) {
+        yield {
+          duration: 0.25,
+          sequenceNumber: i,
+          timestamp: i * 0.25,
+        } as EncodedPacket;
+      }
+    }
+
+    let activeNextCalls = 0;
+    let maxConcurrentNextCalls = 0;
+    let totalNextCalls = 0;
+
+    const trackedGenerator = (startSec: number): AsyncGenerator<VideoSample> => {
+      const timestamps: number[] = [];
+      for (let i = 0; i < 10; i++) {
+        const ts = i * 0.25;
+        if (ts + 0.25 > startSec) {
+          timestamps.push(ts);
+        }
+      }
+      let idx = 0;
+      const gen: AsyncGenerator<VideoSample> = {
+        async next() {
+          totalNextCalls++;
+          activeNextCalls++;
+          maxConcurrentNextCalls = Math.max(maxConcurrentNextCalls, activeNextCalls);
+          // Async yield to expose any overlapping iterator.next() race with prefetch.
+          await Promise.resolve();
+          await Promise.resolve();
+          activeNextCalls--;
+          if (idx >= timestamps.length) {
+            return { done: true, value: undefined };
+          }
+          const ts = timestamps[idx++]!;
+          return { done: false, value: videoSampleAt(ts) };
+        },
+        async return() {
+          idx = timestamps.length;
+          return { done: true, value: undefined };
+        },
+        async throw(err) {
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      return gen;
+    };
+
+    const track = {
+      canDecode: jest.fn(async () => true),
+      getCodec: jest.fn(async () => "avc"),
+      getDecoderConfig: jest.fn(async () => ({ codec: "avc1.640028" })),
+      getDisplayHeight: jest.fn(async () => 1080),
+      getDisplayWidth: jest.fn(async () => 1920),
+      getDurationFromMetadata: jest.fn(async () => 2.5),
+      getFirstTimestamp: jest.fn(async () => 0),
+      getRotation: jest.fn(async () => 0),
+    };
+
+    (Input as jest.Mock).mockImplementation(() => ({
+      dispose: jest.fn(),
+      getPrimaryVideoTrack: jest.fn(async () => track),
+    }));
+    (EncodedPacketSink as jest.Mock).mockImplementation(() => ({ packets: multiPackets }));
+    (VideoSampleSink as jest.Mock).mockImplementation(() => ({
+      getSample: jest.fn(),
+      samples: jest.fn((startSec?: number) => trackedGenerator(startSec ?? 0)),
+    }));
+
+    const controller = new Mp4MediabunnyController("https://example.com/video.mp4");
+
+    // Fire concurrent multi-timestamp requests in the same tick -> MUST serialize iterator.next().
+    const [f0, f1, f2] = await Promise.all([
+      controller.getFrame(fromNanoSec(0n)),
+      controller.getFrame(fromNanoSec(250_000_000n)),
+      controller.getFrame(fromNanoSec(500_000_000n)),
+    ]);
+    expect([frameTimestamp(f0), frameTimestamp(f1), frameTimestamp(f2)]).toEqual([0, 0.25, 0.5]);
+    expect(maxConcurrentNextCalls).toBe(1);
+
+    // Let idle forward prefetch settle (prefetch up to PREFETCH_AHEAD_FRAMES = 3 frames ahead).
+    for (let i = 0; i < 12; i++) {
+      await Promise.resolve();
+    }
+    const callsAfterIdlePrefetch = totalNextCalls;
+
+    // Repeated backward cache hits MUST trigger ZERO additional prefetch iterator.next() calls!
+    const b1 = await controller.getFrame(fromNanoSec(250_000_000n));
+    const b0 = await controller.getFrame(fromNanoSec(0n));
+    expect([frameTimestamp(b1), frameTimestamp(b0)]).toEqual([0.25, 0]);
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+    }
+    expect(totalNextCalls).toBe(callsAfterIdlePrefetch);
+    expect(maxConcurrentNextCalls).toBe(1);
+
+    await controller.dispose();
   });
 });

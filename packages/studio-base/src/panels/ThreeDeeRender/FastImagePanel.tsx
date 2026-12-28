@@ -988,11 +988,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
               return;
             }
             if (!isDecodedImageData) {
-              if (!fromCache) {
-                cache.set(cacheKey, event.topic, decodedResult);
-              }
+              cachedBitmap = fromCache
+                ? decodedResult
+                : cache.set(cacheKey, event.topic, decodedResult);
               cache.pin(panelId, cacheKey);
-              cachedBitmap = decodedResult;
             }
             layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
             const meta: FastImageFrameMeta = {
@@ -1110,9 +1109,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             }
             return;
           }
-          if (!fromCache) {
-            cache.set(cacheKey, event.topic, bitmap);
-          }
+          const canonicalBitmap = fromCache ? bitmap : cache.set(cacheKey, event.topic, bitmap);
           cache.pin(panelId, cacheKey);
           layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
           const meta: FastImageFrameMeta = {
@@ -1127,7 +1124,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           lastPresentedNonVideoRef.current = { epoch, seq };
           checkCameraFrameIdMatch(event.message);
           viewport.presentFrame(
-            { kind: "bitmap", bitmap, width: bitmap.width, height: bitmap.height },
+            {
+              kind: "bitmap",
+              bitmap: canonicalBitmap,
+              width: canonicalBitmap.width,
+              height: canonicalBitmap.height,
+            },
             meta,
           );
           if (annotationsByTopic != undefined) {
@@ -1585,13 +1587,17 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           hud?.removeHUDItem(SYNC_RECOVERING_HUD_ID);
           syncCatchUpIndicator();
           flushStagedAnnotationsIfNeeded();
-          const lagMs = Math.round(slot.stallDurationMs);
-          hud?.displayIfTrue(true, {
-            id: SYNC_STALLED_HUD_ID,
-            displayType: "notice",
-            group: IMAGE_MODE_HUD_GROUP_ID,
-            getMessage: () => t("threeDee:decoderStalled", { lagMs }),
-          });
+          if (isCatchingUp) {
+            hud?.removeHUDItem(SYNC_STALLED_HUD_ID);
+          } else {
+            const lagMs = Math.round(slot.stallDurationMs);
+            hud?.displayIfTrue(true, {
+              id: SYNC_STALLED_HUD_ID,
+              displayType: "notice",
+              group: IMAGE_MODE_HUD_GROUP_ID,
+              getMessage: () => t("threeDee:decoderStalled", { lagMs }),
+            });
+          }
           break;
         }
         case "error": {

@@ -142,30 +142,38 @@ export class DecodedImageBitmapCache {
     return entry.bitmap;
   }
 
+  /**
+   * Stores `bitmap` under immutable key `key` and returns the canonical cached `ImageBitmap`.
+   * If `key` is already cached (e.g. concurrent decodes across panels sharing the same topic),
+   * the existing entry is preserved & promoted to MRU (protecting pinned consumers from
+   * use-after-close crashes) and the redundant incoming bitmap is closed immediately.
+   */
   public set(
     key: string,
     topic: string,
     bitmap: ImageBitmap,
     width = bitmap.width,
     height = bitmap.height,
-  ): void {
-    const safeW = Math.max(1, width);
-    const safeH = Math.max(1, height);
-    const byteSize = safeW * safeH * 4;
-
+  ): ImageBitmap {
     const existing = this.#entries.get(key);
     if (existing != undefined) {
       this.#entries.delete(key);
-      this.#bytes = Math.max(0, this.#bytes - existing.byteSize);
+      this.#entries.set(key, existing);
       if (existing.bitmap !== bitmap) {
-        closeBitmapSafe(existing.bitmap);
+        closeBitmapSafe(bitmap);
       }
+      return existing.bitmap;
     }
+
+    const safeW = Math.max(1, width);
+    const safeH = Math.max(1, height);
+    const byteSize = safeW * safeH * 4;
 
     cacheOwnedBitmaps.add(bitmap);
     this.#entries.set(key, { key, topic, bitmap, width: safeW, height: safeH, byteSize });
     this.#bytes += byteSize;
     this.#evictIfNeeded(key);
+    return bitmap;
   }
 
   public pin(consumerId: string, key: string | undefined): void {

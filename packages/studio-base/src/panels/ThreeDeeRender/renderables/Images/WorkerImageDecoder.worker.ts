@@ -24,13 +24,27 @@ import type { Image as RosImage } from "../../ros";
 
 const log = Logger.getLogger(__filename);
 
-let reusableRawPixels: Uint8ClampedArray<ArrayBuffer> | undefined;
+const MAX_POOLED_RAW_BUFFERS = 4;
+const freeRawPixelBuffers: Uint8ClampedArray<ArrayBuffer>[] = [];
 
-function getScratchRawPixels(byteLength: number): Uint8ClampedArray<ArrayBuffer> {
-  if (reusableRawPixels == undefined || reusableRawPixels.byteLength < byteLength) {
-    reusableRawPixels = new Uint8ClampedArray(new ArrayBuffer(byteLength));
+function acquireScratchRawPixels(byteLength: number): Uint8ClampedArray<ArrayBuffer> {
+  for (let i = 0; i < freeRawPixelBuffers.length; i++) {
+    const candidate = freeRawPixelBuffers[i]!;
+    if (candidate.byteLength >= byteLength) {
+      freeRawPixelBuffers.splice(i, 1);
+      return candidate;
+    }
   }
-  return reusableRawPixels;
+  if (freeRawPixelBuffers.length > 0) {
+    freeRawPixelBuffers.pop();
+  }
+  return new Uint8ClampedArray(new ArrayBuffer(byteLength));
+}
+
+function releaseScratchRawPixels(buffer: Uint8ClampedArray<ArrayBuffer>): void {
+  if (freeRawPixelBuffers.length < MAX_POOLED_RAW_BUFFERS) {
+    freeRawPixelBuffers.push(buffer);
+  }
 }
 
 async function decodeCompressedImageWorker(
@@ -66,12 +80,16 @@ async function decodeRawImageToBitmapWorker(
   const { width, height } = image;
   const byteLength = width * height * 4;
   if (typeof createImageBitmap === "function" && typeof ImageData === "function") {
-    const scratch = getScratchRawPixels(byteLength);
-    const view = scratch.byteLength === byteLength ? scratch : scratch.subarray(0, byteLength);
-    decodeRawImage(image, options, view);
-    const imageData = new ImageData(view, width, height);
-    const bitmap = await createImageBitmap(imageData);
-    return Comlink.transfer(bitmap, [bitmap]);
+    const scratch = acquireScratchRawPixels(byteLength);
+    try {
+      const view = scratch.byteLength === byteLength ? scratch : scratch.subarray(0, byteLength);
+      decodeRawImage(image, options, view);
+      const imageData = new ImageData(view, width, height);
+      const bitmap = await createImageBitmap(imageData);
+      return Comlink.transfer(bitmap, [bitmap]);
+    } finally {
+      releaseScratchRawPixels(scratch);
+    }
   }
   return await decodeRawImageWorker(image, options);
 }

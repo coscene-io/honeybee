@@ -204,6 +204,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   #processingFrameRequests?: Promise<void>;
   #prefetchToken = 0;
   #prefetchPromise?: Promise<void>;
+  #lastRequestedTimestampNs?: bigint;
   #disposed = false;
 
   public constructor(url: string) {
@@ -355,6 +356,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     await this.#prefetchPromise;
     await this.#stopFrameIterator();
     this.#clearCache();
+    this.#lastRequestedTimestampNs = undefined;
     this.#sink = undefined;
     this.#info = undefined;
   }
@@ -371,7 +373,6 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     // 1. O(1) cache hit (instant backward stepping, scrubbing, and re-watch loops — 0 decodes!).
     const cachedHit = this.#checkoutFromCache(timestampNs);
     if (cachedHit != undefined) {
-      this.#scheduleForwardPrefetch(timestampNs);
       return cachedHit;
     }
 
@@ -384,7 +385,6 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     if (canContinueSequentially) {
       const streamed = await this.#advanceIteratorTo(timestampNs);
       if (streamed != undefined) {
-        this.#scheduleForwardPrefetch(timestampNs);
         return streamed;
       }
     }
@@ -408,7 +408,6 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
 
     const directHit = await this.#advanceIteratorTo(timestampNs);
     if (directHit != undefined) {
-      this.#scheduleForwardPrefetch(timestampNs);
       return directHit;
     }
 
@@ -492,12 +491,24 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     ) {
       return;
     }
-    const token = ++this.#prefetchToken;
-    const iterator = this.#frameIterator;
     const info = this.#info;
     if (!info) {
       return;
     }
+    // Never prefetch if the iterator frontier is already >= PREFETCH_AHEAD_FRAMES ahead
+    // of currentTimestampNs (prevents wasted decodes and cache eviction on cache hits).
+    const currentIdx = findFrameIndexCovering(info.frames, currentTimestampNs);
+    const targetAheadIdx = Math.min(
+      info.frames.length - 1,
+      Math.max(0, currentIdx) + PREFETCH_AHEAD_FRAMES,
+    );
+    const targetAheadNs = info.frames[targetAheadIdx]?.timestampNs ?? currentTimestampNs;
+    if (this.#iteratorFrontierNs != undefined && this.#iteratorFrontierNs >= targetAheadNs) {
+      return;
+    }
+
+    const token = ++this.#prefetchToken;
+    const iterator = this.#frameIterator;
     const maxPrefetchNs = currentTimestampNs + MAX_SEQUENTIAL_FRAME_GAP_NS;
     this.#prefetchPromise = (async () => {
       try {
@@ -511,7 +522,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
           this.#frameIterator === iterator &&
           prefetched < PREFETCH_AHEAD_FRAMES
         ) {
-          if (this.#iteratorFrontierNs != undefined && this.#iteratorFrontierNs >= maxPrefetchNs) {
+          if (
+            this.#iteratorFrontierNs != undefined &&
+            (this.#iteratorFrontierNs >= targetAheadNs || this.#iteratorFrontierNs >= maxPrefetchNs)
+          ) {
             break;
           }
           const result = await iterator.next();
@@ -530,6 +544,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
           if (this.#isDisposed()) {
             closeVideoFrameSafe(videoFrame);
             break;
+          }
+          if (this.#iteratorFrontierNs != undefined && sampleTsNs <= this.#iteratorFrontierNs) {
+            closeVideoFrameSafe(videoFrame);
+            continue;
           }
           this.#iteratorFrontierNs = sampleTsNs;
           await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame);
@@ -593,6 +611,15 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
 
     // Attempt off-surface pixel copy so older cached frames never pin scarce HW decoder surfaces.
     const offSurface = await copyFrameOffSurface(frame);
+    if (this.#isDisposed()) {
+      closeVideoFrameSafe(frame);
+      return {
+        timestampNs,
+        durationNs: durationNs > 0n ? durationNs : 1n,
+        liveFrame: undefined,
+        offSurface: undefined,
+      };
+    }
 
     const entry: CachedDecodedEntry = {
       timestampNs,
@@ -686,11 +713,9 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   }
 
   async #processFrameRequests(): Promise<void> {
-    // Wait for any in-flight speculative prefetch step to yield before touching #frameIterator.
-    if (this.#prefetchPromise != undefined) {
-      this.#prefetchToken++;
-      await this.#prefetchPromise;
-    }
+    let lastProcessedTimestampNs: bigint | undefined;
+    let shouldPrefetchAfterIdle = false;
+
     while (!this.#disposed && this.#pendingFrameRequests.length > 0) {
       // Requests from different renderables can be pending at the same time, and each can still be
       // current for its own consumer. Only coalesce requests for the exact same presentation time.
@@ -705,17 +730,40 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
       }
 
       for (const [timestampNs, requests] of requestsByTimestamp) {
+        // Ensure any speculative prefetch step has fully yielded before touching #frameIterator.
+        if (this.#prefetchPromise != undefined) {
+          this.#prefetchToken++;
+          await this.#prefetchPromise;
+        }
+        const isBackwardStep =
+          this.#lastRequestedTimestampNs != undefined &&
+          timestampNs < this.#lastRequestedTimestampNs;
+        this.#lastRequestedTimestampNs = timestampNs;
+
         try {
           const frame = await this.#getFrameInternal(timestampNs);
+          lastProcessedTimestampNs = timestampNs;
+          shouldPrefetchAfterIdle = !isBackwardStep;
           for (let index = 0; index < requests.length; index++) {
             requests[index]!.resolve(index === requests.length - 1 ? frame : frame.clone());
           }
         } catch (error) {
+          shouldPrefetchAfterIdle = false;
           for (const request of requests) {
             request.reject(error);
           }
         }
       }
+    }
+
+    // Launch speculative forward lookahead ONLY once completely idle and not stepping backward.
+    if (
+      !this.#disposed &&
+      this.#pendingFrameRequests.length === 0 &&
+      shouldPrefetchAfterIdle &&
+      lastProcessedTimestampNs != undefined
+    ) {
+      this.#scheduleForwardPrefetch(lastProcessedTimestampNs);
     }
   }
 

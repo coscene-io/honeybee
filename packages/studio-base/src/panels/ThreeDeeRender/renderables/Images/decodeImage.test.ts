@@ -91,6 +91,29 @@ describe("DecodedImageBitmapCache", () => {
 
     cache.dispose();
   });
+
+  it("preserves a pinned canonical bitmap when a duplicate decode races on the same key", () => {
+    const cache = new DecodedImageBitmapCache({ maxBytes: 1024 * 1024, maxEntries: 10 });
+    const first = makeBitmap(16, 16);
+    const duplicate = makeBitmap(16, 16);
+    const key = DecodedImageBitmapCache.makeKey("/cam0", 100n, "p1");
+
+    const canonical1 = cache.set(key, "/cam0", first.bitmap);
+    cache.pin("panel-1", key);
+    expect(canonical1).toBe(first.bitmap);
+
+    // Concurrent second panel finishes decoding the same immutable frame key:
+    // MUST NOT close the pinned first bitmap; closes duplicate and returns canonical first!
+    const canonical2 = cache.set(key, "/cam0", duplicate.bitmap);
+    expect(canonical2).toBe(first.bitmap);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(duplicate.close).toHaveBeenCalledTimes(1);
+    expect(isCachedImageBitmap(first.bitmap)).toBe(true);
+    expect(isCachedImageBitmap(duplicate.bitmap)).toBe(false);
+
+    cache.dispose();
+    expect(first.close).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("isVideoKeyframe", () => {
