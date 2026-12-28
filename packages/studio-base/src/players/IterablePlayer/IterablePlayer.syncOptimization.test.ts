@@ -147,7 +147,7 @@ function createMockSyncBridge(opts?: {
       effectiveSpeed: 1,
     }),
     getEpoch: () => epoch,
-    tryInstantSeek: jest.fn(() => opts?.tryInstantSeekResult ?? true),
+    tryInstantSeek: jest.fn<boolean, [Time]>(() => opts?.tryInstantSeekResult ?? true),
     setPausedMode: jest.fn(),
     flushExactPausedFrame: jest.fn(async () => {}),
     onDiscontinuity: (reason, targetTimeNs) => {
