@@ -974,7 +974,7 @@ export class FastImageViewport implements IFastImageViewport {
       } else if (
         retained?.kind === "bitmap" &&
         retained.borrowed === true &&
-        retained.bitmap.width < retained.width &&
+        (retained.bitmap.width < retained.width || retained.bitmap.height < retained.height) &&
         !this.isPlaying &&
         !this.captureBlocked
       ) {
@@ -1051,7 +1051,7 @@ export class FastImageViewport implements IFastImageViewport {
       } else if (
         retained?.kind === "bitmap" &&
         retained.borrowed === true &&
-        retained.bitmap.width < retained.width &&
+        (retained.bitmap.width < retained.width || retained.bitmap.height < retained.height) &&
         !this.isPlaying &&
         !this.captureBlocked
       ) {

@@ -514,6 +514,152 @@ describe("SharedImageCompositor", () => {
     }
   });
 
+  it("releases gpuCanvas and gpuDevice on WebGPU device.lost before falling back to WebGL2, and reclaims transient WebGL2 after returning to WebGPU-only draws", async () => {
+    const originalVideoFrame = (globalThis as { VideoFrame?: unknown }).VideoFrame;
+    const originalNavigator = globalThis.navigator;
+
+    class MockVideoFrame {
+      public readonly displayWidth = 640;
+      public readonly displayHeight = 480;
+      public readonly codedWidth = 640;
+      public readonly codedHeight = 480;
+      public readonly close = jest.fn();
+    }
+
+    const loseContext = jest.fn();
+    const gl = createMockGl2();
+    const glWithExt = {
+      ...gl,
+      getExtension: jest.fn((name: string) =>
+        name === "WEBGL_lose_context" ? { loseContext } : undefined,
+      ),
+    };
+    const uniformDestroy = jest.fn();
+    const deviceDestroy = jest.fn();
+    let resolveDeviceLost!: () => void;
+    const deviceLostPromise = new Promise<void>((resolve) => {
+      resolveDeviceLost = resolve;
+    });
+    const gpuCtx = {
+      configure: jest.fn(),
+      getCurrentTexture: jest.fn(() => ({ createView: jest.fn(() => ({})) })),
+    };
+    const gpuDevice = {
+      lost: deviceLostPromise,
+      queue: { writeBuffer: jest.fn(), submit: jest.fn() },
+      createShaderModule: jest.fn(() => ({})),
+      createRenderPipeline: jest.fn(() => ({ getBindGroupLayout: jest.fn(() => ({})) })),
+      createBuffer: jest.fn(() => ({ destroy: uniformDestroy })),
+      createSampler: jest.fn(() => ({})),
+      createBindGroup: jest.fn(() => ({})),
+      importExternalTexture: jest.fn(() => ({ external: true })),
+      createCommandEncoder: jest.fn(() => ({
+        beginRenderPass: jest.fn(() => ({
+          setViewport: jest.fn(),
+          setScissorRect: jest.fn(),
+          setPipeline: jest.fn(),
+          setBindGroup: jest.fn(),
+          draw: jest.fn(),
+          end: jest.fn(),
+        })),
+        finish: jest.fn(() => ({})),
+      })),
+      destroy: deviceDestroy,
+    };
+
+    const mockGetContext = jest.fn((contextId: string) => {
+      if (contextId === "webgl2") {
+        return glWithExt;
+      }
+      if (contextId === "webgpu") {
+        return gpuCtx;
+      }
+      return undefined;
+    });
+
+    class DualBackendOffscreenCanvas extends MockOffscreenCanvas {
+      public constructor(width: number, height: number) {
+        super(width, height);
+        this.getContext.mockImplementation(mockGetContext);
+      }
+    }
+
+    (globalThis as unknown as { VideoFrame: typeof MockVideoFrame }).VideoFrame = MockVideoFrame;
+    (
+      globalThis as unknown as { OffscreenCanvas: typeof DualBackendOffscreenCanvas }
+    ).OffscreenCanvas = DualBackendOffscreenCanvas;
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: jest.fn(async () => ({ requestDevice: async () => gpuDevice })),
+          getPreferredCanvasFormat: jest.fn(() => "bgra8unorm"),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      const compositor = new SharedImageCompositor();
+      const target = createTargetCtx();
+      const vf = new MockVideoFrame() as unknown as VideoFrame;
+      const previewBitmap = { width: 640, height: 480, close: jest.fn() } as unknown as ImageBitmap;
+
+      // Kick off WebGPU init & settle it.
+      expect(compositor.renderToCanvas2D(makeRequest({ source: vf }), target.ctx)).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(compositor.getBackend()).toBe("webgpu");
+      const gpuCanvas = MockOffscreenCanvas.instances[1]!;
+
+      // Render 1 VideoFrame via WebGPU to grow gpuCanvas to 640x480.
+      expect(
+        compositor.renderToCanvas2D(
+          makeRequest({ source: vf, targetWidth: 640, targetHeight: 480 }),
+          target.ctx,
+        ),
+      ).toBe(true);
+      expect(gpuCanvas.width).toBe(640);
+      expect(gpuCanvas.height).toBe(480);
+
+      // Transient paused ImageBitmap on distorted camera spins up WebGL2 again.
+      loseContext.mockClear();
+      gl.deleteTexture.mockClear();
+      expect(compositor.renderToCanvas2D(makeRequest({ source: previewBitmap }), target.ctx)).toBe(
+        true,
+      );
+      const transientGlCanvas = MockOffscreenCanvas.instances[2]!;
+      expect(transientGlCanvas.width).toBe(320);
+
+      // Returning to WebGPU-only VideoFrame draws reclaims transient WebGL2 after 30 draws!
+      for (let i = 0; i < 30; i++) {
+        expect(compositor.renderToCanvas2D(makeRequest({ source: vf }), target.ctx)).toBe(true);
+      }
+      expect(gl.deleteTexture).toHaveBeenCalledTimes(1);
+      expect(loseContext).toHaveBeenCalledTimes(1);
+      expect(transientGlCanvas.width).toBe(0);
+      expect(transientGlCanvas.height).toBe(0);
+
+      // WebGPU device.lost immediately destroys gpuUniformBuffer/gpuDevice, zeros gpuCanvas, and falls back to WebGL2 cleanly!
+      resolveDeviceLost();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(uniformDestroy).toHaveBeenCalledTimes(1);
+      expect(deviceDestroy).toHaveBeenCalledTimes(1);
+      expect(gpuCanvas.width).toBe(0);
+      expect(gpuCanvas.height).toBe(0);
+      expect(compositor.getBackend()).toBe("none");
+
+      expect(compositor.renderToCanvas2D(makeRequest({ source: vf }), target.ctx)).toBe(true);
+      expect(compositor.getBackend()).toBe("webgl2");
+
+      compositor.dispose();
+    } finally {
+      (globalThis as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+      Object.defineProperty(globalThis, "navigator", {
+        value: originalNavigator,
+        configurable: true,
+      });
+    }
+  });
+
   it("shrinks both video and mask HWM canvases after 30 low-area draws and purges to 1x1 + 0 textures on document.hidden", () => {
     const originalDocument = (globalThis as { document?: unknown }).document;
     const visibilityListeners = new Set<() => void>();

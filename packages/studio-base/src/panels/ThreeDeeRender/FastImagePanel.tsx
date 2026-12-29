@@ -1021,7 +1021,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       if (staged.cacheKeyToPin == undefined && hadPinnedKey) {
         pinnedBitmapKeyRef.current = undefined;
         cache.unpin(panelId);
-        cache.evictUnpinned();
+        if (isPlayingRef.current) {
+          cache.evictUnpinned();
+        }
       }
       if (staged.annotationsByTopic != undefined) {
         viewport.setAnnotations(staged.annotationsByTopic);

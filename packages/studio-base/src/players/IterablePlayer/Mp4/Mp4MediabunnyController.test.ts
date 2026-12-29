@@ -570,4 +570,245 @@ describe("Mp4MediabunnyController", () => {
 
     await controller.dispose();
   });
+
+  it("discards in-flight copyTo() snapshots on setPlaybackActive(true) and cancels in-flight prefetch on document.hidden", async () => {
+    const originalVideoFrame = (globalThis as { VideoFrame?: unknown }).VideoFrame;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const visibilityListeners = new Set<() => void>();
+    const mockDoc = {
+      hidden: false,
+      visibilityState: "visible",
+      addEventListener: jest.fn((type: string, fn: () => void) => {
+        if (type === "visibilitychange") {
+          visibilityListeners.add(fn);
+        }
+      }),
+      removeEventListener: jest.fn((type: string, fn: () => void) => {
+        if (type === "visibilitychange") {
+          visibilityListeners.delete(fn);
+        }
+      }),
+    };
+
+    class MockVideoFrame {
+      public readonly close = jest.fn();
+    }
+    (globalThis as unknown as { VideoFrame: typeof MockVideoFrame }).VideoFrame = MockVideoFrame;
+    (globalThis as unknown as { document: typeof mockDoc }).document = mockDoc;
+
+    async function* multiPackets(): AsyncGenerator<EncodedPacket> {
+      for (let i = 0; i < 4; i++) {
+        yield { duration: 0.25, sequenceNumber: i, timestamp: i * 0.25 } as EncodedPacket;
+      }
+    }
+
+    const pendingCopyTo = deferred<PlaneLayout[]>();
+    const copyToStarted = deferred<void>();
+    const pendingPrefetchNext = deferred<IteratorResult<VideoSample>>();
+    const prefetchNextStarted = deferred<void>();
+    const prefetchedFrameClose = jest.fn();
+
+    let nextIndex = 0;
+    const controlledSamples = (): AsyncGenerator<VideoSample> => ({
+      async next() {
+        const idx = nextIndex++;
+        if (idx === 0) {
+          const ts = 0;
+          const frame = {
+            close: jest.fn(),
+            clone: jest.fn(() => videoFrameAt(ts)),
+            format: "NV12",
+            codedWidth: 1920,
+            codedHeight: 1080,
+            displayWidth: 1920,
+            displayHeight: 1080,
+            timestamp: 0,
+            duration: 250_000,
+            colorSpace: {},
+            allocationSize: jest.fn(() => 3 * 1024 * 1024),
+            copyTo: jest.fn(async () => {
+              copyToStarted.resolve();
+              return await pendingCopyTo.promise;
+            }),
+            timestampSeconds: ts,
+          } as unknown as VideoFrame;
+          return {
+            done: false,
+            value: {
+              close: jest.fn(),
+              duration: 0.25,
+              timestamp: ts,
+              toVideoFrame: jest.fn(() => frame),
+            } as unknown as VideoSample,
+          };
+        }
+        if (idx === 1) {
+          return { done: false, value: videoSampleAt(0.25) };
+        }
+        if (idx === 2) {
+          prefetchNextStarted.resolve();
+          return await pendingPrefetchNext.promise;
+        }
+        return { done: true, value: undefined };
+      },
+      async return() {
+        return { done: true, value: undefined };
+      },
+      async throw(err) {
+        throw err;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async [Symbol.asyncDispose]() {},
+    });
+
+    const track = {
+      canDecode: jest.fn(async () => true),
+      getCodec: jest.fn(async () => "avc"),
+      getDecoderConfig: jest.fn(async () => ({ codec: "avc1.640028" })),
+      getDisplayHeight: jest.fn(async () => 1080),
+      getDisplayWidth: jest.fn(async () => 1920),
+      getDurationFromMetadata: jest.fn(async () => 1.0),
+      getFirstTimestamp: jest.fn(async () => 0),
+      getRotation: jest.fn(async () => 0),
+    };
+
+    (Input as jest.Mock).mockImplementation(() => ({
+      dispose: jest.fn(),
+      getPrimaryVideoTrack: jest.fn(async () => track),
+    }));
+    (EncodedPacketSink as jest.Mock).mockImplementation(() => ({ packets: multiPackets }));
+    (VideoSampleSink as jest.Mock).mockImplementation(() => ({
+      getSample: jest.fn(),
+      samples: jest.fn(() => controlledSamples()),
+    }));
+
+    try {
+      const controller = new Mp4MediabunnyController("https://example.com/video.mp4");
+
+      // 1. Mid-copyTo race: paused getFrame starts copyTo(), then setPlaybackActive(true) runs before copyTo() settles.
+      controller.setPlaybackActive(false);
+      const frame0Promise = controller.getFrame(fromNanoSec(0n));
+      await copyToStarted.promise;
+      controller.setPlaybackActive(true);
+      pendingCopyTo.resolve([{ offset: 0, stride: 1920 }]);
+      await frame0Promise;
+      expect(controller.getOffSurfaceCacheBytes()).toBe(0);
+
+      // 2. Mid-prefetch document.hidden race: frame 0.25 finishes -> prefetch starts awaiting frame 0.5 ->
+      // document becomes hidden -> prefetch resolves -> MUST close VideoFrame and leave cache empty!
+      await controller.getFrame(fromNanoSec(250_000_000n));
+      await prefetchNextStarted.promise;
+      mockDoc.hidden = true;
+      mockDoc.visibilityState = "hidden";
+      for (const listener of visibilityListeners) {
+        listener();
+      }
+      expect(controller.getCachedFrameCount()).toBe(0);
+
+      const prefetchedFrame = {
+        close: prefetchedFrameClose,
+        clone: jest.fn(() => videoFrameAt(0.5)),
+        timestampSeconds: 0.5,
+      } as unknown as VideoFrame;
+      pendingPrefetchNext.resolve({
+        done: false,
+        value: {
+          close: jest.fn(),
+          duration: 0.25,
+          timestamp: 0.5,
+          toVideoFrame: jest.fn(() => prefetchedFrame),
+        } as unknown as VideoSample,
+      });
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+      expect(prefetchedFrameClose).toHaveBeenCalledTimes(1);
+      expect(controller.getCachedFrameCount()).toBe(0);
+      expect(controller.getLiveFrameCount()).toBe(0);
+
+      await controller.dispose();
+    } finally {
+      (globalThis as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
+  it("auto-purges paused off-surface cache after 15s idle in worker contexts without document", async () => {
+    const originalVideoFrame = (globalThis as { VideoFrame?: unknown }).VideoFrame;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    class MockVideoFrame {
+      public readonly close = jest.fn();
+    }
+    (globalThis as unknown as { VideoFrame: typeof MockVideoFrame }).VideoFrame = MockVideoFrame;
+    (globalThis as { document?: unknown }).document = undefined;
+
+    async function* multiPackets(): AsyncGenerator<EncodedPacket> {
+      yield { duration: 0.25, sequenceNumber: 0, timestamp: 0 } as EncodedPacket;
+      yield { duration: 0.25, sequenceNumber: 1, timestamp: 0.25 } as EncodedPacket;
+    }
+
+    const sampleAt = (ts: number): VideoSample => {
+      const frame = {
+        close: jest.fn(),
+        clone: jest.fn(() => videoFrameAt(ts)),
+        format: "NV12",
+        codedWidth: 1920,
+        codedHeight: 1080,
+        displayWidth: 1920,
+        displayHeight: 1080,
+        timestamp: Math.round(ts * 1e6),
+        duration: 250_000,
+        colorSpace: {},
+        allocationSize: jest.fn(() => 4 * 1024 * 1024),
+        copyTo: jest.fn(async () => [{ offset: 0, stride: 1920 }]),
+        timestampSeconds: ts,
+      } as unknown as VideoFrame;
+      return {
+        close: jest.fn(),
+        duration: 0.25,
+        timestamp: ts,
+        toVideoFrame: jest.fn(() => frame),
+      } as unknown as VideoSample;
+    };
+
+    const track = {
+      canDecode: jest.fn(async () => true),
+      getCodec: jest.fn(async () => "avc"),
+      getDecoderConfig: jest.fn(async () => ({ codec: "avc1.640028" })),
+      getDisplayHeight: jest.fn(async () => 1080),
+      getDisplayWidth: jest.fn(async () => 1920),
+      getDurationFromMetadata: jest.fn(async () => 0.5),
+      getFirstTimestamp: jest.fn(async () => 0),
+      getRotation: jest.fn(async () => 0),
+    };
+
+    (Input as jest.Mock).mockImplementation(() => ({
+      dispose: jest.fn(),
+      getPrimaryVideoTrack: jest.fn(async () => track),
+    }));
+    (EncodedPacketSink as jest.Mock).mockImplementation(() => ({ packets: multiPackets }));
+    (VideoSampleSink as jest.Mock).mockImplementation(() => ({
+      getSample: jest.fn(),
+      samples: jest.fn(() => noSamples([sampleAt(0), sampleAt(0.25)])),
+    }));
+
+    jest.useFakeTimers();
+    try {
+      const controller = new Mp4MediabunnyController("https://example.com/video.mp4");
+      controller.setPlaybackActive(false);
+      await controller.getFrame(fromNanoSec(0n));
+      expect(controller.getOffSurfaceCacheBytes()).toBe(4 * 1024 * 1024);
+
+      jest.advanceTimersByTime(15_000);
+      expect(controller.getOffSurfaceCacheBytes()).toBe(0);
+
+      await controller.dispose();
+    } finally {
+      jest.useRealTimers();
+      (globalThis as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
 });

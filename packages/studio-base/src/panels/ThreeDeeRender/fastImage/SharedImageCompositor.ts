@@ -559,6 +559,7 @@ export class SharedImageCompositor {
   private gpuLowAreaDraws = 0;
   private gpuLowAreaMaxW = 0;
   private gpuLowAreaMaxH = 0;
+  private gpuDrawsWithLiveGl = 0;
   private gpuUniformF32 = new Float32Array(WEBGPU_UNIFORM_BYTES / 4);
   private gpuUniformU32 = new Uint32Array(this.gpuUniformF32.buffer);
 
@@ -769,6 +770,10 @@ export class SharedImageCompositor {
     this.maskLowAreaMaxW = 0;
     this.maskLowAreaMaxH = 0;
 
+    this.releaseGpuBackend();
+  }
+
+  private releaseGpuBackend(): void {
     this.gpuUniformBuffer?.destroy();
     this.gpuUniformBuffer = undefined;
     this.gpuDevice?.destroy();
@@ -788,6 +793,7 @@ export class SharedImageCompositor {
     this.gpuLowAreaDraws = 0;
     this.gpuLowAreaMaxW = 0;
     this.gpuLowAreaMaxH = 0;
+    this.gpuDrawsWithLiveGl = 0;
   }
 
   private onDocumentVisibilityChange = (): void => {
@@ -874,6 +880,7 @@ export class SharedImageCompositor {
     this.glLowAreaDraws = 0;
     this.glLowAreaMaxW = 0;
     this.glLowAreaMaxH = 0;
+    this.gpuDrawsWithLiveGl = 0;
   }
 
   private onMaskGlContextLost = (event: Event): void => {
@@ -1365,6 +1372,7 @@ export class SharedImageCompositor {
   }
 
   private renderWebGl2(req: CompositeRenderRequest, targetCtx: CanvasRenderingContext2D): boolean {
+    this.gpuDrawsWithLiveGl = 0;
     const gl = this.ensureGl2(req.targetWidth, req.targetHeight);
     if (!gl || !this.glProgram || !this.glLocs || !this.glCanvas) {
       return false;
@@ -1510,52 +1518,65 @@ export class SharedImageCompositor {
           return;
         }
         const canvas = createBackingCanvas(1, 1);
-        const ctx = canvas.getContext("webgpu") as GpuCanvasContextLike | ReactNull;
-        if (!ctx) {
+        let uniformBuffer: GpuBufferLike | undefined;
+        try {
+          const ctx = canvas.getContext("webgpu") as GpuCanvasContextLike | ReactNull;
+          if (!ctx) {
+            canvas.width = 0;
+            canvas.height = 0;
+            device.destroy();
+            return;
+          }
+          const format = gpu.getPreferredCanvasFormat();
+          ctx.configure({
+            device,
+            format,
+            usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
+            alphaMode: "opaque",
+          });
+          const shaderModule = device.createShaderModule({ code: WGSL_EXTERNAL_SHADER });
+          const pipeline = device.createRenderPipeline({
+            layout: "auto",
+            vertex: { module: shaderModule, entryPoint: "vsMain" },
+            fragment: {
+              module: shaderModule,
+              entryPoint: "fsMain",
+              targets: [{ format }],
+            },
+            primitive: { topology: "triangle-list" },
+          });
+          uniformBuffer = device.createBuffer({
+            size: WEBGPU_UNIFORM_BYTES,
+            usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+          });
+          const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+
+          this.gpuCanvas = canvas;
+          this.gpuCtx = ctx;
+          this.gpuDevice = device;
+          this.gpuPipeline = pipeline;
+          this.gpuBindGroupLayout = pipeline.getBindGroupLayout(0);
+          this.gpuUniformBuffer = uniformBuffer;
+          this.gpuSampler = sampler;
+          this.gpuHwmWidth = 1;
+          this.gpuHwmHeight = 1;
+          this.gpuReady = true;
+          // Immediately dispose WebGL2 resources & canvas so WebGL2 and WebGPU allocations are
+          // never alive simultaneously on shared-RAM iGPUs.
+          this.releaseGlBackend();
+
+          void device.lost?.then(() => {
+            if (this.gpuDevice === device) {
+              this.releaseGpuBackend();
+            }
+          });
+        } catch {
+          uniformBuffer?.destroy();
+          canvas.width = 0;
+          canvas.height = 0;
           device.destroy();
-          return;
-        }
-        const format = gpu.getPreferredCanvasFormat();
-        ctx.configure({
-          device,
-          format,
-          usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
-          alphaMode: "opaque",
-        });
-        const shaderModule = device.createShaderModule({ code: WGSL_EXTERNAL_SHADER });
-        const pipeline = device.createRenderPipeline({
-          layout: "auto",
-          vertex: { module: shaderModule, entryPoint: "vsMain" },
-          fragment: {
-            module: shaderModule,
-            entryPoint: "fsMain",
-            targets: [{ format }],
-          },
-          primitive: { topology: "triangle-list" },
-        });
-        const uniformBuffer = device.createBuffer({
-          size: WEBGPU_UNIFORM_BYTES,
-          usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-        });
-        const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-
-        this.gpuCanvas = canvas;
-        this.gpuCtx = ctx;
-        this.gpuDevice = device;
-        this.gpuPipeline = pipeline;
-        this.gpuBindGroupLayout = pipeline.getBindGroupLayout(0);
-        this.gpuUniformBuffer = uniformBuffer;
-        this.gpuSampler = sampler;
-        this.gpuHwmWidth = 1;
-        this.gpuHwmHeight = 1;
-        this.gpuReady = true;
-        // Immediately dispose WebGL2 resources & canvas so WebGL2 and WebGPU allocations are
-        // never alive simultaneously on shared-RAM iGPUs.
-        this.releaseGlBackend();
-
-        void device.lost?.then(() => {
           this.gpuReady = false;
-        });
+        }
       })
       .catch(() => {
         this.gpuReady = false;
@@ -1707,9 +1728,15 @@ export class SharedImageCompositor {
         req.targetWidth,
         req.targetHeight,
       );
+      if (this.gl != undefined || this.glCanvas != undefined) {
+        this.gpuDrawsWithLiveGl++;
+        if (this.gpuDrawsWithLiveGl >= HWM_SHRINK_IDLE_DRAWS) {
+          this.releaseGlBackend();
+        }
+      }
       return true;
     } catch {
-      this.gpuReady = false;
+      this.releaseGpuBackend();
       return false;
     }
   }
