@@ -88,6 +88,42 @@ describe("<PlaybackSpeedControls />", () => {
     expect(openMenu().scrollTop).toBe(416);
   });
 
+  it("opens below when the menu fits and flips above when one pixel short", async () => {
+    const button = renderControls();
+    jest.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(224);
+    // Both sides fit at first, including the 8px viewport margin.
+    const top = window.innerHeight - 224 - 8 - 32;
+    const rect = jest
+      .spyOn(button, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(100, top, 48, 32));
+    fireEvent.click(button);
+    const paper = screen.getByRole("menu").parentElement!;
+    expect(paper.style.top).toBe(`${top + 32}px`);
+
+    fireEvent(window, new Event("resize"));
+    rect.mockReturnValue(new DOMRect(100, top + 1, 48, 32));
+    await waitFor(() => {
+      expect(paper.style.top).toBe(`${top + 1 - 224}px`);
+    });
+    fireEvent.keyDown(screen.getByRole("menuitemradio", { checked: true }), { key: "Escape" });
+    fireEvent.click(button);
+    expect(screen.getByRole("menu").parentElement!.style.top).toBe(`${top + 1 - 224}px`);
+  });
+
+  it.each([
+    { top: 180, menuTop: 8 },
+    { top: 88, menuTop: 120 },
+  ])("uses the roomier side in a short viewport at y=$top", ({ top, menuTop }) => {
+    jest.replaceProperty(window, "innerHeight", 300);
+    const button = renderControls();
+    jest.spyOn(button, "getBoundingClientRect").mockReturnValue(new DOMRect(100, top, 48, 32));
+    jest.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(172);
+    fireEvent.click(button);
+    const paper = screen.getByRole("menu").parentElement!;
+    expect(paper.style.maxHeight).toBe("172px");
+    expect(paper.style.top).toBe(`${menuTop}px`);
+  });
+
   it("closes on selection and focuses the committed speed even when reopened immediately", () => {
     const button = renderControls();
     fireEvent.click(button);

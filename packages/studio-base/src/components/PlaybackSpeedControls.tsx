@@ -8,6 +8,7 @@
 import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
 import CheckIcon from "@mui/icons-material/Check";
 import { Button, Menu, MenuItem, Tooltip } from "@mui/material";
+import { debounce } from "@mui/material/utils";
 import { useCallback, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
@@ -30,7 +31,26 @@ import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/use
 
 const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackControls.speed;
 const OPTION_HEIGHT_PX = 32;
-const VISIBLE_OPTIONS = 7;
+const MENU_HEIGHT_PX = OPTION_HEIGHT_PX * 7;
+const VIEWPORT_MARGIN_PX = 8;
+
+type MenuPlacement = {
+  anchorEl: HTMLElement;
+  openAbove: boolean;
+  maxHeight: number;
+};
+
+function getMenuPlacement(anchorEl: HTMLElement): MenuPlacement {
+  const { ownerDocument } = anchorEl;
+  const viewportHeight =
+    ownerDocument.defaultView?.innerHeight ?? ownerDocument.documentElement.clientHeight;
+  const rect = anchorEl.getBoundingClientRect();
+  const below = viewportHeight - rect.bottom - VIEWPORT_MARGIN_PX;
+  const above = rect.top - VIEWPORT_MARGIN_PX;
+  // Prefer below. If neither side fits all seven rows, use the larger side and scroll.
+  const openAbove = below < MENU_HEIGHT_PX && above > below;
+  return { anchorEl, openAbove, maxHeight: Math.max(0, Math.floor(openAbove ? above : below)) };
+}
 
 const useStyles = makeStyles()((theme) => ({
   button: {
@@ -46,7 +66,7 @@ const useStyles = makeStyles()((theme) => ({
     },
   },
   menuPaper: {
-    height: OPTION_HEIGHT_PX * VISIBLE_OPTIONS,
+    height: MENU_HEIGHT_PX,
     minWidth: 104,
     overflowY: "auto",
     overscrollBehavior: "contain",
@@ -62,8 +82,9 @@ const useStyles = makeStyles()((theme) => ({
 function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element {
   const { classes } = useStyles();
   const menuId = useId();
-  const [anchorEl, setAnchorEl] = useState<undefined | HTMLElement>(undefined);
-  const open = anchorEl != undefined;
+  const [menu, setMenu] = useState<MenuPlacement>();
+  const anchorEl = menu?.anchorEl;
+  const open = menu != undefined;
   const speed = useWorkspaceStore(selectPlaybackSpeed);
   const setPlaybackSpeed = useMessagePipeline(useCallback((state) => state.setPlaybackSpeed, []));
   const { t } = useTranslation("general");
@@ -78,8 +99,24 @@ function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element
     }
   }, [speed, setPlaybackSpeed]);
 
+  useEffect(() => {
+    if (!anchorEl) {
+      return;
+    }
+    const view = anchorEl.ownerDocument.defaultView;
+    // The timeline adjusts its height on the next frame after a window resize.
+    const reposition = debounce(() => {
+      setMenu(getMenuPlacement(anchorEl));
+    });
+    view?.addEventListener("resize", reposition);
+    return () => {
+      view?.removeEventListener("resize", reposition);
+      reposition.clear();
+    };
+  }, [anchorEl]);
+
   const handleClose = () => {
-    setAnchorEl(undefined);
+    setMenu(undefined);
   };
 
   return (
@@ -93,7 +130,7 @@ function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element
           aria-expanded={open}
           aria-controls={open ? menuId : undefined}
           onClick={(event) => {
-            setAnchorEl(event.currentTarget);
+            setMenu(getMenuPlacement(event.currentTarget));
           }}
           data-testid="PlaybackSpeedControls-Dropdown"
           disabled={props.disabled}
@@ -111,10 +148,11 @@ function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element
           open
           anchorEl={anchorEl}
           onClose={handleClose}
-          anchorOrigin={{ vertical: "top", horizontal: "center" }}
-          transformOrigin={{ vertical: "bottom", horizontal: "center" }}
+          marginThreshold={VIEWPORT_MARGIN_PX}
+          anchorOrigin={{ vertical: menu.openAbove ? "top" : "bottom", horizontal: "center" }}
+          transformOrigin={{ vertical: menu.openAbove ? "bottom" : "top", horizontal: "center" }}
           slotProps={{
-            paper: { className: classes.menuPaper },
+            paper: { className: classes.menuPaper, style: { maxHeight: menu.maxHeight } },
             transition: {
               onEntering: (paper) => {
                 // Focus alone can leave an already visible option at the edge of the menu.
