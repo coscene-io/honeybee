@@ -319,6 +319,13 @@ type CatchUpMetadata = {
   lagMs?: number;
 };
 
+/** Optional paused micro-ring preview metadata supplied by SyncPresentationCoordinator. */
+type PreviewSlotMetadata = {
+  previewBitmap?: ImageBitmap;
+  logicalWidth?: number;
+  logicalHeight?: number;
+};
+
 /** Tracks active FastImagePanel instances app-wide so FastImageViewport can cap DPR on multi-camera playback. */
 const viewportCountListeners = new Set<() => void>();
 
@@ -787,6 +794,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   const lastRawImageEventRef = useRef<MessageEvent<RawImage | RosImage> | undefined>(undefined);
   const lastCompressedImageEventRef = useRef<MessageEvent<CompressedImage> | undefined>(undefined);
   const lastCompressedImageScaledRef = useRef(false);
+  const pinnedBitmapKeyRef = useRef<string | undefined>(undefined);
+  const lastManagedFrameIsPreviewRef = useRef(false);
   const stagedNonVideoRef = useRef<StagedNonVideoFrame | undefined>(undefined);
   const deferredSyncCandidateRef = useRef<DeferredSyncCandidate | undefined>(undefined);
   const removeImageTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -993,8 +1002,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         return;
       }
       // Pin under display key BEFORE unpinning staged key so there is zero unpinned eviction gap.
+      const hadPinnedKey = pinnedBitmapKeyRef.current != undefined;
       if (staged.cacheKeyToPin != undefined) {
         cache.pin(panelId, staged.cacheKeyToPin);
+        pinnedBitmapKeyRef.current = staged.cacheKeyToPin;
       }
       cache.unpin(stagedPinKey);
       layerErrorsRef.current?.remove(IMAGE_TOPIC_PATH, DECODE_IMAGE_ERR_KEY);
@@ -1002,10 +1013,18 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       lastRawImageEventRef.current = staged.rawEvent;
       lastCompressedImageEventRef.current = staged.compressedEvent;
       lastCompressedImageScaledRef.current = staged.compressedWasScaled === true;
+      lastManagedFrameIsPreviewRef.current = false;
       lastDisplayedMetaRef.current = staged.meta;
       lastPresentedNonVideoRef.current = { epoch: staged.epoch, seq: staged.seq };
       checkCameraFrameIdMatch(staged.meta.event.message);
       viewport.presentFrame(staged.input, staged.meta);
+      if (staged.cacheKeyToPin == undefined && hadPinnedKey) {
+        pinnedBitmapKeyRef.current = undefined;
+        cache.unpin(panelId);
+        if (isPlayingRef.current) {
+          cache.evictUnpinned();
+        }
+      }
       if (staged.annotationsByTopic != undefined) {
         viewport.setAnnotations(staged.annotationsByTopic);
       } else if (viewport instanceof FastImageViewport) {
@@ -1182,10 +1201,13 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
               }
               return;
             }
+            const shouldCache = !isPlayingRef.current;
             if (!isImageDataResult(decodedResult)) {
               cachedBitmap = fromCache
                 ? decodedResult
-                : cache.set(cacheKey, event.topic, decodedResult);
+                : shouldCache
+                  ? cache.set(cacheKey, event.topic, decodedResult)
+                  : decodedResult;
             }
             const meta: FastImageFrameMeta = {
               topic: event.topic,
@@ -1214,7 +1236,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
               epoch,
               seq,
               rawEvent: event as MessageEvent<RawImage | RosImage>,
-              cacheKeyToPin: isImageDataResult(decodedResult) ? undefined : cacheKey,
+              cacheKeyToPin:
+                isImageDataResult(decodedResult) || (!fromCache && !shouldCache)
+                  ? undefined
+                  : cacheKey,
             });
             return;
           }
@@ -1300,7 +1325,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             }
             return;
           }
-          const canonicalBitmap = fromCache ? bitmap : cache.set(cacheKey, event.topic, bitmap);
+          const shouldCache = !isPlayingRef.current;
+          const canonicalBitmap = fromCache
+            ? bitmap
+            : shouldCache
+              ? cache.set(cacheKey, event.topic, bitmap)
+              : bitmap;
           const meta: FastImageFrameMeta = {
             topic: event.topic,
             receiveTime: event.receiveTime,
@@ -1340,7 +1370,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             seq,
             compressedEvent: event as MessageEvent<CompressedImage>,
             compressedWasScaled: wasScaled,
-            cacheKeyToPin: cacheKey,
+            cacheKeyToPin: fromCache || shouldCache ? cacheKey : undefined,
           });
           // If playback paused or the user zoomed while this scaled decode was in flight,
           // immediately upgrade THIS frame (never an older frame!) to full native resolution.
@@ -1587,6 +1617,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       event: MessageEvent<CompressedVideo>,
       receiveTimeNs: bigint,
       mediaTimeNs: bigint,
+      logicalWidth?: number,
+      logicalHeight?: number,
     ) => {
       const borrowed = ownership === "borrowed";
       const viewport = viewportRef.current;
@@ -1596,7 +1628,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         }
         return;
       }
-      const { width, height } = getVideoFrameDimensions(frame);
+      const frameDims = getVideoFrameDimensions(frame);
+      const width = logicalWidth != undefined && logicalWidth > 0 ? logicalWidth : frameDims.width;
+      const height =
+        logicalHeight != undefined && logicalHeight > 0 ? logicalHeight : frameDims.height;
       const timestamp = getTimestampFromImage(event.message);
       const meta: FastImageFrameMeta = {
         topic,
@@ -1606,10 +1641,55 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       };
       clearRemoveImageTimeout();
       lastRawImageEventRef.current = undefined;
+      lastManagedFrameIsPreviewRef.current = false;
       lastDisplayedMetaRef.current = meta;
       checkCameraFrameIdMatch(event.message);
 
       viewport.presentFrame({ kind: "video-frame", frame, borrowed, width, height }, meta);
+      messageHandlerRef.current?.updateImageState(event, event.message);
+      latestDiagnosticsRef.current?.displayed(
+        panelId,
+        topic,
+        receiveTimeNs,
+        mediaTimeNs,
+        diagnosticsOwnerRef.current,
+      );
+    },
+    [checkCameraFrameIdMatch, clearRemoveImageTimeout, panelId],
+  );
+
+  // Present a borrowed paused micro-ring ImageBitmap preview with logical source dimensions.
+  const presentManagedPreviewBitmap = useCallback(
+    (
+      topic: string,
+      bitmap: ImageBitmap,
+      logicalWidth: number | undefined,
+      logicalHeight: number | undefined,
+      event: MessageEvent<CompressedVideo>,
+      receiveTimeNs: bigint,
+      mediaTimeNs: bigint,
+    ) => {
+      const viewport = viewportRef.current;
+      if (!viewport) {
+        return;
+      }
+      const width = logicalWidth != undefined && logicalWidth > 0 ? logicalWidth : bitmap.width;
+      const height =
+        logicalHeight != undefined && logicalHeight > 0 ? logicalHeight : bitmap.height;
+      const timestamp = getTimestampFromImage(event.message);
+      const meta: FastImageFrameMeta = {
+        topic,
+        receiveTime: event.receiveTime,
+        timestamp,
+        event,
+      };
+      clearRemoveImageTimeout();
+      lastRawImageEventRef.current = undefined;
+      lastManagedFrameIsPreviewRef.current = true;
+      lastDisplayedMetaRef.current = meta;
+      checkCameraFrameIdMatch(event.message);
+
+      viewport.presentFrame({ kind: "bitmap", bitmap, borrowed: true, width, height }, meta);
       messageHandlerRef.current?.updateImageState(event, event.message);
       latestDiagnosticsRef.current?.displayed(
         panelId,
@@ -1695,8 +1775,29 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       const handleFrameSlot = (
         readySlot: Extract<TopicPresentationSlot, { status: "ready" | "stale_source" }>,
       ) => {
+        const previewMeta = readySlot as PreviewSlotMetadata;
         if (readySlot.frame == undefined) {
-          flushStagedAnnotationsIfNeeded();
+          const previewBitmap = previewMeta.previewBitmap;
+          if (previewBitmap == undefined) {
+            flushStagedAnnotationsIfNeeded();
+            return;
+          }
+          if (handler != undefined && !handler.canDisplayImage(readySlot.event)) {
+            handler.recordCompressedVideo(readySlot.event);
+            handler.refreshHUD();
+            return;
+          }
+          clearDeferredSyncCandidate();
+          lastCommittedEpochRef.current = payload.epoch;
+          presentManagedPreviewBitmap(
+            topic,
+            previewBitmap,
+            previewMeta.logicalWidth,
+            previewMeta.logicalHeight,
+            readySlot.event,
+            readySlot.receiveTimeNs,
+            readySlot.mediaTimeNs,
+          );
           return;
         }
         if (handler != undefined && !handler.canDisplayImage(readySlot.event)) {
@@ -1727,6 +1828,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           readySlot.event,
           readySlot.receiveTimeNs,
           readySlot.mediaTimeNs,
+          previewMeta.logicalWidth,
+          previewMeta.logicalHeight,
         );
       };
 
@@ -1832,6 +1935,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       clearRemoveImageTimeout,
       clearSyncHudItems,
       panelId,
+      presentManagedPreviewBitmap,
       presentManagedVideoFrame,
     ],
   );
@@ -2165,6 +2269,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       invalidateNonVideoDecodes();
       disposeUnmanagedVideoFallback();
       const bitmapCache = getSharedDecodedImageBitmapCache();
+      pinnedBitmapKeyRef.current = undefined;
       bitmapCache.unpin(panelId);
       bitmapCache.unpin(stagedPinKey);
       viewport.dispose();
@@ -2176,6 +2281,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       lastRawImageEventRef.current = undefined;
       lastCompressedImageEventRef.current = undefined;
       lastCompressedImageScaledRef.current = false;
+      lastManagedFrameIsPreviewRef.current = false;
       segmentationCaptureRef.current = undefined;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Viewport mounts once for panel lifetime (or configTooNew change).
@@ -2295,7 +2401,9 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       lastRawImageEventRef.current = undefined;
       lastCompressedImageEventRef.current = undefined;
       lastCompressedImageScaledRef.current = false;
+      lastManagedFrameIsPreviewRef.current = false;
       segmentationCaptureRef.current = undefined;
+      pinnedBitmapKeyRef.current = undefined;
       getSharedDecodedImageBitmapCache().unpin(panelId);
       viewportRef.current?.clearDisplay();
       viewportRef.current?.setAnnotations(new Map());
@@ -2500,6 +2608,11 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           Math.max(1, viewportCountListeners.size),
           nextSpeed,
         );
+        if (!wasPlaying && nextIsPlaying) {
+          // Immediately purge unpinned paused ImageBitmap entries on playback start so
+          // active playback stays at 0 cached bitmap overhead.
+          getSharedDecodedImageBitmapCache().evictUnpinned();
+        }
         if (wasPlaying && !nextIsPlaying) {
           // Immediately flush any staged mixed-codec non-video frame on pause and upgrade
           // playback-downscaled CompressedImage frames to full native resolution without
@@ -2789,11 +2902,13 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     lastRawImageEventRef.current = undefined;
     lastCompressedImageEventRef.current = undefined;
     lastCompressedImageScaledRef.current = false;
+    lastManagedFrameIsPreviewRef.current = false;
     lastCameraInfoRef.current = undefined;
     lastCameraInfoValidRef.current = false;
     segmentationCaptureRef.current = undefined;
     lastFpsTextRef.current = "";
     const bitmapCache = getSharedDecodedImageBitmapCache();
+    pinnedBitmapKeyRef.current = undefined;
     bitmapCache.unpin(panelId);
     bitmapCache.evictUnpinned();
     viewportRef.current?.clearDisplay();
@@ -3775,9 +3890,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           }
         }
       } else if (
-        viewport instanceof FastImageViewport &&
-        !viewport.hasRetainedFrame() &&
-        isPlayingRef.current &&
+        (lastManagedFrameIsPreviewRef.current ||
+          (viewport instanceof FastImageViewport &&
+            !viewport.hasRetainedFrame() &&
+            isPlayingRef.current)) &&
         isTopicManagedNow(meta.topic)
       ) {
         const snapshot = await latestSyncCoordinatorRef.current?.requestFullResSnapshot(

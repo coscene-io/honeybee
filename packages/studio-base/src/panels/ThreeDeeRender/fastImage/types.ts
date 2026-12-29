@@ -30,7 +30,7 @@ export type NormalizedAnnotations = {
 
 export type FastImageInputFrame =
   | { kind: "video-frame"; frame: VideoFrame; borrowed: boolean; width: number; height: number }
-  | { kind: "bitmap"; bitmap: ImageBitmap; width: number; height: number }
+  | { kind: "bitmap"; bitmap: ImageBitmap; borrowed?: boolean; width: number; height: number }
   | { kind: "image-data"; imageData: ImageData; width: number; height: number };
 
 export type FastImageFrameMeta = Readonly<{

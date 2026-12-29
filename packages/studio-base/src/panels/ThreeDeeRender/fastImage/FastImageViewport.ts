@@ -50,10 +50,11 @@ const DEFAULT_SETTINGS: FastImageViewSettings = {
 const WHEEL_DELTA_CLAMP = 30;
 const WHEEL_ZOOM_STEP = 0.01;
 const DRAG_CLICK_THRESHOLD_PX = 4;
-const ADAPTIVE_DPR_PANEL_THRESHOLD = 4;
+const ADAPTIVE_DPR_PANEL_THRESHOLD = 2;
 const ADAPTIVE_DPR_SPEED_THRESHOLD = 1.05;
 const ADAPTIVE_DPR_ZOOM_THRESHOLD = 1.5;
 const HERO_AREA_THRESHOLD = 640 * 480;
+const MASK_RASTER_IDLE_RELEASE_MS = 2_000;
 
 const MASK_PREFETCH_MIN_FRAMES = 8;
 const MASK_PREFETCH_MAX_FRAMES = 24;
@@ -119,6 +120,8 @@ function rasterizeMaskPlanesToRgba(
   selLo: number,
   selHi: number,
   outlineStepPx: number,
+  outWidth: number,
+  outHeight: number,
   outRgba: Uint8ClampedArray,
 ): void {
   const width = planes.width;
@@ -148,31 +151,104 @@ function rasterizeMaskPlanesToRgba(
   const maxY = height - 1;
   const step = Math.max(1, outlineStepPx);
 
-  for (let x = 0; x < width; x++) {
-    const colBase = x * height;
-    const xLeftBase = (x >= step ? x - step : 0) * height;
-    const xRightBase = (x + step <= maxX ? x + step : maxX) * height;
+  if (outWidth === width && outHeight === height) {
+    for (let x = 0; x < width; x++) {
+      const colBase = x * height;
+      const xLeftBase = (x >= step ? x - step : 0) * height;
+      const xRightBase = (x + step <= maxX ? x + step : maxX) * height;
 
-    for (let y = 0; y < height; y++) {
-      const idx = colBase + y;
+      for (let y = 0; y < height; y++) {
+        const idx = colBase + y;
+        const hereLo = (plane0[idx]! & visLo) >>> 0;
+        const hereHi = twoPlanes ? (plane1[idx]! & visHi) >>> 0 : 0;
+        if ((hereLo | hereHi) === 0) {
+          continue;
+        }
+
+        const yUp = y >= step ? y - step : 0;
+        const yDown = y + step <= maxY ? y + step : maxY;
+        const innerLo =
+          (plane0[xLeftBase + y]! &
+            plane0[xRightBase + y]! &
+            plane0[colBase + yUp]! &
+            plane0[colBase + yDown]! &
+            visLo) >>>
+          0;
+        const innerHi = twoPlanes
+          ? (plane1[xLeftBase + y]! &
+              plane1[xRightBase + y]! &
+              plane1[colBase + yUp]! &
+              plane1[colBase + yDown]! &
+              visHi) >>>
+            0
+          : 0;
+
+        const edgeLo = (hereLo & ~innerLo) >>> 0;
+        const edgeHi = (hereHi & ~innerHi) >>> 0;
+
+        let slot: number;
+        let alphaByte: number;
+        if ((edgeLo | edgeHi) !== 0) {
+          const edgeSelLo = (edgeLo & selLo) >>> 0;
+          const edgeSelHi = (edgeHi & selHi) >>> 0;
+          const pickLo = (edgeSelLo | edgeSelHi) !== 0 ? edgeSelLo : edgeLo;
+          const pickHi = (edgeSelLo | edgeSelHi) !== 0 ? edgeSelHi : edgeHi;
+          slot = pickHi !== 0 ? 32 + highestMaskBit32(pickHi) : highestMaskBit32(pickLo);
+          alphaByte = 255;
+        } else {
+          const hereSelLo = (hereLo & selLo) >>> 0;
+          const hereSelHi = (hereHi & selHi) >>> 0;
+          const isSelected = (hereSelLo | hereSelHi) !== 0;
+          const pickLo = isSelected ? hereSelLo : hereLo;
+          const pickHi = isSelected ? hereSelHi : hereHi;
+          slot = pickHi !== 0 ? 32 + highestMaskBit32(pickHi) : highestMaskBit32(pickLo);
+          alphaByte = isSelected ? selectedOpacityByte : opacityByte;
+        }
+
+        const dst = (y * width + x) * 4;
+        outRgba[dst] = colorR[slot]!;
+        outRgba[dst + 1] = colorG[slot]!;
+        outRgba[dst + 2] = colorB[slot]!;
+        outRgba[dst + 3] = alphaByte;
+      }
+    }
+    return;
+  }
+
+  // Downscaled playback rasterization: sample pixel centers at viewport backing resolution
+  // (4x-16x fewer pixels and 8x-16x smaller ImageData/canvas backing RAM during playback).
+  const srcYMap = new Int32Array(outHeight);
+  for (let ry = 0; ry < outHeight; ry++) {
+    srcYMap[ry] = Math.min(maxY, Math.floor(((ry + 0.5) * height) / outHeight));
+  }
+
+  for (let rx = 0; rx < outWidth; rx++) {
+    const srcX = Math.min(maxX, Math.floor(((rx + 0.5) * width) / outWidth));
+    const colBase = srcX * height;
+    const xLeftBase = (srcX >= step ? srcX - step : 0) * height;
+    const xRightBase = (srcX + step <= maxX ? srcX + step : maxX) * height;
+
+    for (let ry = 0; ry < outHeight; ry++) {
+      const srcY = srcYMap[ry]!;
+      const idx = colBase + srcY;
       const hereLo = (plane0[idx]! & visLo) >>> 0;
       const hereHi = twoPlanes ? (plane1[idx]! & visHi) >>> 0 : 0;
       if ((hereLo | hereHi) === 0) {
         continue;
       }
 
-      const yUp = y >= step ? y - step : 0;
-      const yDown = y + step <= maxY ? y + step : maxY;
+      const yUp = srcY >= step ? srcY - step : 0;
+      const yDown = srcY + step <= maxY ? srcY + step : maxY;
       const innerLo =
-        (plane0[xLeftBase + y]! &
-          plane0[xRightBase + y]! &
+        (plane0[xLeftBase + srcY]! &
+          plane0[xRightBase + srcY]! &
           plane0[colBase + yUp]! &
           plane0[colBase + yDown]! &
           visLo) >>>
         0;
       const innerHi = twoPlanes
-        ? (plane1[xLeftBase + y]! &
-            plane1[xRightBase + y]! &
+        ? (plane1[xLeftBase + srcY]! &
+            plane1[xRightBase + srcY]! &
             plane1[colBase + yUp]! &
             plane1[colBase + yDown]! &
             visHi) >>>
@@ -201,7 +277,7 @@ function rasterizeMaskPlanesToRgba(
         alphaByte = isSelected ? selectedOpacityByte : opacityByte;
       }
 
-      const dst = (y * width + x) * 4;
+      const dst = (ry * outWidth + rx) * 4;
       outRgba[dst] = colorR[slot]!;
       outRgba[dst + 1] = colorG[slot]!;
       outRgba[dst + 2] = colorB[slot]!;
@@ -350,6 +426,7 @@ export class FastImageViewport implements IFastImageViewport {
   private maskRasterCtx: CanvasRenderingContext2D | undefined;
   private maskRasterImageData: ImageData | undefined;
   private maskRasterKey: string | undefined;
+  private maskRasterIdleTimer: ReturnType<typeof setTimeout> | undefined;
   private maskBridge: SegmentationPanelBridge | undefined;
   private maskCache: MaskPlaneCache | undefined;
   private readonly maskConsumerToken = {};
@@ -460,7 +537,7 @@ export class FastImageViewport implements IFastImageViewport {
 
     this.wrapper = wrapper;
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d", { alpha: false, desynchronized: true }) ?? undefined;
+    this.ctx = canvas.getContext("2d", { alpha: false }) ?? undefined;
 
     canvas.addEventListener("wheel", this.onWheel, { passive: false });
     canvas.addEventListener("mousedown", this.onMouseDown);
@@ -524,14 +601,7 @@ export class FastImageViewport implements IFastImageViewport {
       this.maskCanvas = undefined;
       this.maskCtx = undefined;
     }
-    if (this.maskRasterCanvas) {
-      this.maskRasterCanvas.width = 0;
-      this.maskRasterCanvas.height = 0;
-      this.maskRasterCanvas = undefined;
-      this.maskRasterCtx = undefined;
-      this.maskRasterImageData = undefined;
-      this.maskRasterKey = undefined;
-    }
+    this.releaseMaskRasterResources();
     this.overlay.dispose();
 
     if (this.imageDataStagingCanvas) {
@@ -631,6 +701,7 @@ export class FastImageViewport implements IFastImageViewport {
     this.detachSegmentationMaskBridge();
     if (!bridge || this.disposed) {
       this.clearMaskCanvas();
+      this.releaseMaskRasterResources();
       return;
     }
     this.maskBridge = bridge;
@@ -668,6 +739,7 @@ export class FastImageViewport implements IFastImageViewport {
   // eslint-disable-next-line @coscene-io/no-boolean-parameters
   public setPlaybackActive(isPlaying: boolean, activePanelCount: number, speed: number): void {
     const prevDpr = this.cachedEffectiveDpr;
+    const prevIsPlaying = this.isPlaying;
 
     this.isPlaying = isPlaying;
     this.activePanelCount = Math.max(1, activePanelCount);
@@ -684,6 +756,10 @@ export class FastImageViewport implements IFastImageViewport {
     if (nextDpr !== prevDpr) {
       this.invalidateDrawPlan();
       this.redrawRetainedOrBackground();
+    } else if (prevIsPlaying !== isPlaying && this.maskHasDrawnContent) {
+      // Snap undistorted mask raster resolution immediately between viewport-size playback
+      // and full-res paused mode even on 1.0 DPR displays where effectiveDpr did not change.
+      this.renderMaskOverlay();
     }
   }
 
@@ -691,7 +767,11 @@ export class FastImageViewport implements IFastImageViewport {
     if (this.disposed) {
       if (input.kind === "video-frame" && !input.borrowed) {
         closeSafe(input.frame);
-      } else if (input.kind === "bitmap" && !isCachedImageBitmap(input.bitmap)) {
+      } else if (
+        input.kind === "bitmap" &&
+        input.borrowed !== true &&
+        !isCachedImageBitmap(input.bitmap)
+      ) {
         closeSafe(input.bitmap);
       }
       return;
@@ -708,6 +788,10 @@ export class FastImageViewport implements IFastImageViewport {
       this.cssHeight > 0 &&
       input.width === this.lastSourceWidth &&
       input.height === this.lastSourceHeight &&
+      (input.frame.displayWidth > 0 ? input.frame.displayWidth : input.frame.codedWidth) ===
+        input.width &&
+      (input.frame.displayHeight > 0 ? input.frame.displayHeight : input.frame.codedHeight) ===
+        input.height &&
       this.cachedMatValid &&
       this.cachedPlanVersion === this.transform.getVersion() &&
       this.cachedPlanCssW === this.cssWidth &&
@@ -878,91 +962,145 @@ export class FastImageViewport implements IFastImageViewport {
   }
 
   public async exportPngBlob(frameOverride?: VideoFrame | ImageBitmap | ImageData): Promise<Blob> {
-    if (!frameOverride && !this.retainedFrame) {
-      this.ensurePausedFrameIfNeeded();
-    }
-    const rawSource = frameOverride ?? this.getRetainedCompositeSource();
-    if (rawSource) {
-      const { width: imageWidth, height: imageHeight } = getSourceDimensions(rawSource);
-      if (imageWidth <= 0 || imageHeight <= 0) {
-        throw new Error("Cannot export empty image frame");
+    let transientPausedFrame: PausedFrameProviderResult | undefined;
+    if (!frameOverride) {
+      const retained = this.retainedFrame;
+      if (
+        retained?.kind === "bitmap" &&
+        retained.borrowed === true &&
+        (retained.bitmap.width <= 0 || retained.bitmap.height <= 0)
+      ) {
+        this.releaseRetainedFrame();
+      } else if (
+        retained?.kind === "bitmap" &&
+        retained.borrowed === true &&
+        (retained.bitmap.width < retained.width || retained.bitmap.height < retained.height) &&
+        !this.isPlaying &&
+        !this.captureBlocked
+      ) {
+        transientPausedFrame = this.pausedFrameProvider?.();
       }
-      const { rotation, flipHorizontal, flipVertical } = this.settings;
-      const width = rotation === 90 || rotation === 270 ? imageHeight : imageWidth;
-      const height = rotation === 90 || rotation === 270 ? imageWidth : imageHeight;
+      if (!this.retainedFrame && !transientPausedFrame) {
+        this.ensurePausedFrameIfNeeded();
+      }
+    }
+    const rawSource =
+      frameOverride ?? transientPausedFrame?.frame ?? this.getRetainedCompositeSource();
+    try {
+      if (rawSource) {
+        const { width: imageWidth, height: imageHeight } = getSourceDimensions(rawSource);
+        if (imageWidth <= 0 || imageHeight <= 0) {
+          throw new Error("Cannot export empty image frame");
+        }
+        const { rotation, flipHorizontal, flipVertical } = this.settings;
+        const width = rotation === 90 || rotation === 270 ? imageHeight : imageWidth;
+        const height = rotation === 90 || rotation === 270 ? imageWidth : imageHeight;
 
-      const outCanvas = document.createElement("canvas");
-      outCanvas.width = width;
-      outCanvas.height = height;
-      const ctx = outCanvas.getContext("2d");
-      if (!ctx) {
-        throw new Error("Unable to create 2D rendering context for image export");
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = width;
+        outCanvas.height = height;
+        const ctx = outCanvas.getContext("2d");
+        if (!ctx) {
+          throw new Error("Unable to create 2D rendering context for image export");
+        }
+
+        const drawable = this.toDrawableSource(rawSource, imageWidth, imageHeight);
+        if (!drawable) {
+          throw new Error("Unable to stage image data for PNG export");
+        }
+
+        // Apply exact orientation transform matching ImageMode download callback.
+        ctx.translate(width / 2, height / 2);
+        ctx.scale(flipHorizontal ? -1 : 1, flipVertical ? -1 : 1);
+        ctx.rotate((rotation / 180) * Math.PI);
+        ctx.translate(-imageWidth / 2, -imageHeight / 2);
+        ctx.drawImage(drawable, 0, 0);
+
+        return await canvasToPngBlob(outCanvas, width, height);
       }
 
-      const drawable = this.toDrawableSource(rawSource, imageWidth, imageHeight);
-      if (!drawable) {
-        throw new Error("Unable to stage image data for PNG export");
+      if (
+        !this.captureBlocked &&
+        this.displayedMeta != undefined &&
+        this.canvas != undefined &&
+        this.canvas.width > 0 &&
+        this.canvas.height > 0
+      ) {
+        return await canvasToPngBlob(this.canvas, this.canvas.width, this.canvas.height);
       }
 
-      // Apply exact orientation transform matching ImageMode download callback.
-      ctx.translate(width / 2, height / 2);
-      ctx.scale(flipHorizontal ? -1 : 1, flipVertical ? -1 : 1);
-      ctx.rotate((rotation / 180) * Math.PI);
-      ctx.translate(-imageWidth / 2, -imageHeight / 2);
-      ctx.drawImage(drawable, 0, 0);
-
-      return await canvasToPngBlob(outCanvas, width, height);
+      throw new Error("No displayed image frame available for export");
+    } finally {
+      if (transientPausedFrame != undefined) {
+        closeSafe(transientPausedFrame.frame);
+        transientPausedFrame.onFrameClosed?.();
+      }
     }
-
-    if (
-      !this.captureBlocked &&
-      this.displayedMeta != undefined &&
-      this.canvas != undefined &&
-      this.canvas.width > 0 &&
-      this.canvas.height > 0
-    ) {
-      return await canvasToPngBlob(this.canvas, this.canvas.width, this.canvas.height);
-    }
-
-    throw new Error("No displayed image frame available for export");
   }
 
   public encodeDataUrlSync(frameOverride?: VideoFrame | ImageBitmap | ImageData): string {
-    if (!frameOverride && !this.retainedFrame) {
-      this.ensurePausedFrameIfNeeded();
+    let transientPausedFrame: PausedFrameProviderResult | undefined;
+    if (!frameOverride) {
+      const retained = this.retainedFrame;
+      if (
+        retained?.kind === "bitmap" &&
+        retained.borrowed === true &&
+        (retained.bitmap.width <= 0 || retained.bitmap.height <= 0)
+      ) {
+        this.releaseRetainedFrame();
+      } else if (
+        retained?.kind === "bitmap" &&
+        retained.borrowed === true &&
+        (retained.bitmap.width < retained.width || retained.bitmap.height < retained.height) &&
+        !this.isPlaying &&
+        !this.captureBlocked
+      ) {
+        transientPausedFrame = this.pausedFrameProvider?.();
+      }
+      if (!this.retainedFrame && !transientPausedFrame) {
+        this.ensurePausedFrameIfNeeded();
+      }
     }
-    const rawSource = frameOverride ?? this.getRetainedCompositeSource();
-    if (rawSource) {
-      const { width, height } = getSourceDimensions(rawSource);
-      if (width <= 0 || height <= 0) {
-        return "";
+    const rawSource =
+      frameOverride ?? transientPausedFrame?.frame ?? this.getRetainedCompositeSource();
+    try {
+      if (rawSource) {
+        const { width, height } = getSourceDimensions(rawSource);
+        if (width <= 0 || height <= 0) {
+          return "";
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          return "";
+        }
+        if (isImageData(rawSource)) {
+          ctx.putImageData(rawSource, 0, 0);
+        } else {
+          ctx.drawImage(rawSource, 0, 0);
+        }
+        return canvas.toDataURL("image/png");
       }
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        return "";
-      }
-      if (isImageData(rawSource)) {
-        ctx.putImageData(rawSource, 0, 0);
-      } else {
-        ctx.drawImage(rawSource, 0, 0);
-      }
-      return canvas.toDataURL("image/png");
-    }
 
-    if (
-      !this.captureBlocked &&
-      this.displayedMeta != undefined &&
-      this.canvas != undefined &&
-      this.canvas.width > 0 &&
-      this.canvas.height > 0
-    ) {
-      return this.canvas.toDataURL("image/png");
-    }
+      if (
+        !this.captureBlocked &&
+        this.displayedMeta != undefined &&
+        this.canvas != undefined &&
+        this.canvas.width > 0 &&
+        this.canvas.height > 0
+      ) {
+        return this.canvas.toDataURL("image/png");
+      }
 
-    return "";
+      return "";
+    } finally {
+      if (transientPausedFrame != undefined) {
+        closeSafe(transientPausedFrame.frame);
+        transientPausedFrame.onFrameClosed?.();
+      }
+    }
   }
 
   /** Exposed for diagnostics and unit tests to inspect backing store dimensions / effective DPR. */
@@ -988,7 +1126,7 @@ export class FastImageViewport implements IFastImageViewport {
     this.rawDpr = this.readDevicePixelRatio();
     const shouldThrottleDpr =
       this.isPlaying &&
-      (this.activePanelCount > ADAPTIVE_DPR_PANEL_THRESHOLD ||
+      (this.activePanelCount >= ADAPTIVE_DPR_PANEL_THRESHOLD ||
         this.playbackSpeed > ADAPTIVE_DPR_SPEED_THRESHOLD) &&
       this.transform.getUserZoom() <= ADAPTIVE_DPR_ZOOM_THRESHOLD;
     return shouldThrottleDpr ? Math.min(this.rawDpr, 1.0) : this.rawDpr;
@@ -1131,6 +1269,10 @@ export class FastImageViewport implements IFastImageViewport {
     }
 
     const source = this.extractCompositeSource(input);
+    const actualDims = getSourceDimensions(source);
+    if (actualDims.width <= 0 || actualDims.height <= 0) {
+      return;
+    }
     this.cachedNeedsTier2 = this.needsTier2Compositor();
 
     if (this.cachedNeedsTier2) {
@@ -1141,7 +1283,6 @@ export class FastImageViewport implements IFastImageViewport {
       if (backingW <= 0 || backingH <= 0) {
         return;
       }
-      const actualDims = getSourceDimensions(source);
       const rendered = getSharedImageCompositor().renderToCanvas2D(
         {
           source,
@@ -1282,6 +1423,12 @@ export class FastImageViewport implements IFastImageViewport {
   }
 
   private redrawRetainedOrBackground(): void {
+    if (
+      this.retainedFrame?.kind === "bitmap" &&
+      (this.retainedFrame.bitmap.width <= 0 || this.retainedFrame.bitmap.height <= 0)
+    ) {
+      this.releaseRetainedFrame();
+    }
     if (!this.retainedFrame) {
       this.ensurePausedFrameIfNeeded();
     }
@@ -1333,8 +1480,44 @@ export class FastImageViewport implements IFastImageViewport {
     return this.maskCtx;
   }
 
+  private cancelMaskRasterIdleRelease(): void {
+    if (this.maskRasterIdleTimer != undefined) {
+      clearTimeout(this.maskRasterIdleTimer);
+      this.maskRasterIdleTimer = undefined;
+    }
+  }
+
+  private releaseMaskRasterResources(): void {
+    this.cancelMaskRasterIdleRelease();
+    if (this.maskRasterCanvas) {
+      this.maskRasterCanvas.width = 0;
+      this.maskRasterCanvas.height = 0;
+      this.maskRasterCanvas = undefined;
+      this.maskRasterCtx = undefined;
+    }
+    this.maskRasterImageData = undefined;
+    this.maskRasterKey = undefined;
+  }
+
+  private scheduleMaskRasterIdleRelease(): void {
+    if (
+      this.disposed ||
+      this.maskRasterIdleTimer != undefined ||
+      (this.maskRasterCanvas == undefined && this.maskRasterImageData == undefined)
+    ) {
+      return;
+    }
+    this.maskRasterIdleTimer = setTimeout(() => {
+      this.maskRasterIdleTimer = undefined;
+      if (!this.disposed && !this.maskHasDrawnContent) {
+        this.releaseMaskRasterResources();
+      }
+    }, MASK_RASTER_IDLE_RELEASE_MS);
+  }
+
   private clearMaskCanvas(): void {
     if (!this.maskHasDrawnContent) {
+      this.scheduleMaskRasterIdleRelease();
       return;
     }
     this.maskHasDrawnContent = false;
@@ -1347,6 +1530,7 @@ export class FastImageViewport implements IFastImageViewport {
       this.maskCtx.setTransform(1, 0, 0, 1, 0, 0);
       this.maskCtx.clearRect(0, 0, this.maskCanvas.width, this.maskCanvas.height);
     }
+    this.scheduleMaskRasterIdleRelease();
   }
 
   private computeMaskPrefetchWindow(
@@ -1482,11 +1666,13 @@ export class FastImageViewport implements IFastImageViewport {
       );
       if (rendered) {
         this.maskHasDrawnContent = true;
+        this.releaseMaskRasterResources();
         return;
       }
     }
 
     // Undistorted fast path: rasterize transposed MaskPlanes once into a cached offscreen canvas
+    // (at viewport backing size during playback, full native resolution when paused or zoomed >1.5x)
     // and blit via exact Tier-1 affine transform (O(1) <0.1ms across pan/zoom redraws!).
     const visLo = packMaskBitmask32(frame.style.visible, 0);
     const visHi = packMaskBitmask32(frame.style.visible, 32);
@@ -1499,8 +1685,21 @@ export class FastImageViewport implements IFastImageViewport {
     const effectiveScale = Math.max(1e-4, this.transform.getEffectiveScale());
     const outlineStepPx = Math.max(1, Math.round(MASK_OUTLINE_SCREEN_PX / effectiveScale));
     const colorHash = hashMaskStyleColors(frame.style.colors, planes.slots);
-    const rasterKey = `${frame.geometry.id}:${planes.width}x${planes.height}:${visLo}:${visHi}:${selLo}:${selHi}:${Math.round(frame.style.opacity * 1000)}:${outlineStepPx}:${colorHash}`;
 
+    let rasterW = planes.width;
+    let rasterH = planes.height;
+    if (this.isPlaying && this.transform.getUserZoom() <= ADAPTIVE_DPR_ZOOM_THRESHOLD) {
+      const rotated = this.settings.rotation === 90 || this.settings.rotation === 270;
+      const maxViewW = rotated ? backingH : backingW;
+      const maxViewH = rotated ? backingW : backingH;
+      const scale = Math.min(1, maxViewW / planes.width, maxViewH / planes.height);
+      rasterW = Math.max(1, Math.min(planes.width, Math.ceil(planes.width * scale)));
+      rasterH = Math.max(1, Math.min(planes.height, Math.ceil(planes.height * scale)));
+    }
+
+    const rasterKey = `${frame.geometry.id}:${planes.width}x${planes.height}:${rasterW}x${rasterH}:${visLo}:${visHi}:${selLo}:${selHi}:${Math.round(frame.style.opacity * 1000)}:${outlineStepPx}:${colorHash}`;
+
+    this.cancelMaskRasterIdleRelease();
     if (this.maskRasterKey !== rasterKey || !this.maskRasterCanvas) {
       if (!this.maskRasterCanvas) {
         this.maskRasterCanvas = document.createElement("canvas");
@@ -1511,16 +1710,16 @@ export class FastImageViewport implements IFastImageViewport {
       if (!rasterCtx) {
         return;
       }
-      if (rasterCanvas.width !== planes.width || rasterCanvas.height !== planes.height) {
-        rasterCanvas.width = planes.width;
-        rasterCanvas.height = planes.height;
+      if (rasterCanvas.width !== rasterW || rasterCanvas.height !== rasterH) {
+        rasterCanvas.width = rasterW;
+        rasterCanvas.height = rasterH;
         this.maskRasterImageData = undefined;
       }
       if (
-        this.maskRasterImageData?.width !== planes.width ||
-        this.maskRasterImageData.height !== planes.height
+        this.maskRasterImageData?.width !== rasterW ||
+        this.maskRasterImageData.height !== rasterH
       ) {
-        this.maskRasterImageData = new ImageData(planes.width, planes.height);
+        this.maskRasterImageData = new ImageData(rasterW, rasterH);
       }
       rasterizeMaskPlanesToRgba(
         planes,
@@ -1530,6 +1729,8 @@ export class FastImageViewport implements IFastImageViewport {
         selLo,
         selHi,
         outlineStepPx,
+        rasterW,
+        rasterH,
         this.maskRasterImageData.data,
       );
       rasterCtx.putImageData(this.maskRasterImageData, 0, 0);
@@ -1627,6 +1828,20 @@ export class FastImageViewport implements IFastImageViewport {
       return;
     }
 
+    if (next.kind === "bitmap" && next.borrowed === true) {
+      if (this.isPlaying) {
+        this.releaseRetainedFrame();
+        return;
+      }
+      const prev = this.retainedFrame;
+      const prevOnClose = this.retainedOnClose;
+      this.retainedFrame = next;
+      this.retainedFromBorrowed = true;
+      this.retainedOnClose = undefined;
+      this.disposePreviousRetained(prev, next, prevOnClose);
+      return;
+    }
+
     const prev = this.retainedFrame;
     const prevOnClose = this.retainedOnClose;
     this.retainedFrame = next;
@@ -1645,7 +1860,11 @@ export class FastImageViewport implements IFastImageViewport {
         if (next?.kind !== "video-frame" || prev.frame !== next.frame) {
           closeSafe(prev.frame);
         }
-      } else if (prev.kind === "bitmap" && !isCachedImageBitmap(prev.bitmap)) {
+      } else if (
+        prev.kind === "bitmap" &&
+        prev.borrowed !== true &&
+        !isCachedImageBitmap(prev.bitmap)
+      ) {
         if (next?.kind !== "bitmap" || prev.bitmap !== next.bitmap) {
           closeSafe(prev.bitmap);
         }
@@ -1727,6 +1946,12 @@ export class FastImageViewport implements IFastImageViewport {
 
   private onDocumentVisibilityChange = (): void => {
     this.emitViewportStateIfChanged();
+    if (
+      typeof document !== "undefined" &&
+      (document.hidden || document.visibilityState === "hidden")
+    ) {
+      this.releaseMaskRasterResources();
+    }
   };
 
   private onWheel = (event: WheelEvent): void => {

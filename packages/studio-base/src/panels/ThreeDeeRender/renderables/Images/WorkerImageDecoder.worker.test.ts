@@ -1304,5 +1304,80 @@ describe("WorkerImageDecoder worker video batches", () => {
           originalCreateImageBitmap;
       }
     });
+
+    it("caps pooled raw scratch buffers at 1 and frees the scratch buffer after 5s idle", async () => {
+      const originalImageData = (globalThis as { ImageData?: unknown }).ImageData;
+      const originalCreateImageBitmap = (globalThis as { createImageBitmap?: unknown })
+        .createImageBitmap;
+
+      class ZeroCopyImageData {
+        public readonly data: Uint8ClampedArray;
+        public readonly width: number;
+        public readonly height: number;
+        public constructor(
+          dataOrWidth: Uint8ClampedArray | number,
+          width: number,
+          height?: number,
+        ) {
+          if (dataOrWidth instanceof Uint8ClampedArray) {
+            this.data = dataOrWidth;
+            this.width = width;
+            this.height = height ?? 1;
+          } else {
+            this.width = dataOrWidth;
+            this.height = width;
+            this.data = new Uint8ClampedArray(this.width * this.height * 4);
+          }
+        }
+      }
+
+      const observedBuffers: ArrayBufferLike[] = [];
+      (globalThis as unknown as { ImageData: typeof ZeroCopyImageData }).ImageData =
+        ZeroCopyImageData;
+      (
+        globalThis as unknown as {
+          createImageBitmap: (img: ZeroCopyImageData) => Promise<ImageBitmap>;
+        }
+      ).createImageBitmap = async (img: ZeroCopyImageData) => {
+        observedBuffers.push(img.data.buffer);
+        return { width: img.width, height: img.height, close: jest.fn() };
+      };
+
+      jest.useFakeTimers();
+      try {
+        // Flush any buffer left pooled by prior tests.
+        jest.advanceTimersByTime(5_000);
+
+        const raw = {
+          timestamp: { sec: 0, nsec: 0 },
+          frame_id: "cam",
+          width: 4,
+          height: 2,
+          encoding: "rgb8",
+          step: 12,
+          data: new Uint8Array(24).fill(120),
+        };
+
+        await service.decodeRawImageToBitmap(raw, {});
+        await service.decodeRawImageToBitmap(raw, {});
+        // Sequential decodes within 5s reuse the single pooled scratch buffer (0 realloc churn).
+        expect(observedBuffers).toHaveLength(2);
+        expect(observedBuffers[1]).toBe(observedBuffers[0]);
+
+        // After 5s idle, the pooled scratch buffer is freed -> next decode allocates a fresh buffer.
+        jest.advanceTimersByTime(5_000);
+        await service.decodeRawImageToBitmap(raw, {});
+        expect(observedBuffers).toHaveLength(3);
+        expect(observedBuffers[2]).not.toBe(observedBuffers[0]);
+
+        // Clear timer cleanly before leaving fake timers.
+        jest.advanceTimersByTime(5_000);
+      } finally {
+        jest.useRealTimers();
+        (globalThis as { ImageData?: unknown }).ImageData = originalImageData;
+        (globalThis as { createImageBitmap?: unknown }).createImageBitmap =
+          originalCreateImageBitmap;
+      }
+    });
   });
 });

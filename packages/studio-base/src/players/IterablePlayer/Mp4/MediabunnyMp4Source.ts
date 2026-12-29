@@ -8,7 +8,7 @@
 import type { CustomSourceOptions } from "mediabunny";
 
 export const MEDIABUNNY_MP4_CACHE_SIZE_IN_BYTES = 8 * 1024 * 1024;
-export const REMOTE_MP4_CACHE_SIZE_IN_BYTES = 192 * 1024 * 1024;
+export const REMOTE_MP4_CACHE_SIZE_IN_BYTES = 48 * 1024 * 1024;
 export const MAX_MP4_RANGE_WINDOW_SIZE_IN_BYTES = 512 * 1024;
 
 const MINIMUM_FILE_WINDOW_COUNT = 16;
@@ -41,7 +41,7 @@ function toExactBuffer(data: Uint8Array, sliceStart: number, length: number): Ui
  * straddles a window boundary resolves through each covering window so fetches stay aligned and
  * cache-reusable. Reads that are already larger than a window are fetched at exactly their
  * requested size. Mediabunny's adaptive/background prefetch stays disabled. The 8 MiB Mediabunny
- * cache plus the 192 MiB HTTP cache remain bounded at 200 MiB.
+ * cache plus the 48 MiB HTTP cache remain bounded at 56 MiB.
  */
 export function createMediabunnyMp4SourceOptions(
   readable: Mp4RandomAccessReadable,

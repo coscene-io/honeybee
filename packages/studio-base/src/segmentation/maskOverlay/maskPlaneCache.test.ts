@@ -5,7 +5,11 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { MaskPlaneCache } from "./maskPlaneCache";
+import {
+  LOW_MEMORY_MASK_PLANE_CACHE_BYTES,
+  MASK_PLANE_CACHE_BYTES,
+  MaskPlaneCache,
+} from "./maskPlaneCache";
 import { planeBytes } from "./maskPlanes";
 import { encodeCounts } from "../maskCodec";
 import maskFixture from "../testing/fixtures/masks.json";
@@ -304,6 +308,35 @@ describe("mask plane cache budget and failures", () => {
       expect(cache.getWorkerPoolSize()).toBe(0);
     } finally {
       (globalThis as { Worker?: unknown }).Worker = OriginalWorker;
+    }
+  });
+
+  it("caps default lazy mask worker pool at <= 2 and lowers default budget to 48 MiB on deviceMemory <= 8", () => {
+    const originalNavigator = globalThis.navigator;
+    try {
+      Object.defineProperty(globalThis, "navigator", {
+        value: { hardwareConcurrency: 16, deviceMemory: 8 },
+        configurable: true,
+      });
+      const cache8 = new MaskPlaneCache(undefined);
+      expect(cache8.getMaxWorkers()).toBe(2);
+      expect(cache8.getBudgetBytes()).toBe(LOW_MEMORY_MASK_PLANE_CACHE_BYTES);
+      expect(LOW_MEMORY_MASK_PLANE_CACHE_BYTES).toBe(48 * 1024 * 1024);
+      cache8.dispose();
+
+      Object.defineProperty(globalThis, "navigator", {
+        value: { hardwareConcurrency: 16, deviceMemory: 16 },
+        configurable: true,
+      });
+      const cache16 = new MaskPlaneCache(undefined);
+      expect(cache16.getMaxWorkers()).toBe(2);
+      expect(cache16.getBudgetBytes()).toBe(MASK_PLANE_CACHE_BYTES);
+      cache16.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        value: originalNavigator,
+        configurable: true,
+      });
     }
   });
 });
