@@ -4605,5 +4605,262 @@ describe("Track 2 100x Video Sync Redesign", () => {
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
+
+    it("guards full-res settle upgrade ordering & hidden-tab purge, avoids speculative Tier-1b drops past effectiveMaxSubmitNs, releases pausedFrame on hide, and syncs throughput-collapse SW teardown", async () => {
+      jest.useFakeTimers();
+      try {
+        // 1. Paused settle upgrade: hiding the tab purges cache and prevents 150ms decodeSnapshot leak;
+        //    hiding a visible paused panel also immediately frees pausedFrame (0 live VideoFrames!).
+        {
+          const pool = new MockDecodeWorkerPool();
+          const rafQueue: Array<() => void> = [];
+          const coordinator = new SyncPresentationCoordinator({
+            decodePool: pool,
+            scheduleRaf: (cb) => rafQueue.push(cb),
+            cancelRaf: () => {},
+            isDocumentHidden: () => false,
+          });
+          coordinator.setAttachedToPlayer("attached");
+          coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+          const session = pool.sessionsByTopic.get("/cam0")!;
+
+          const gop = Array.from({ length: 5 }, (_, i) =>
+            makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
+          );
+          const ep = coordinator.onDiscontinuity("seek", 132n * MS);
+          coordinator.onSeekBackfill(ep, 132n * MS, gop);
+          await flushMicrotasks(12);
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          // Paused frame is retained while visible -> 1 live VideoFrame.
+          expect(coordinator.getLiveVideoFramesCurrent()).toBe(1);
+          const pausedClone = coordinator.clonePausedFrame("/cam0");
+          expect(pausedClone).toBeDefined();
+          pausedClone?.frame.close();
+          pausedClone?.onFrameClosed();
+
+          // Hiding panel (Tier-0) MUST release pausedFrame immediately (0 live VideoFrames!)
+          coordinator.setParticipantViewport("p0", {
+            visible: false,
+            cssWidth: 0,
+            cssHeight: 0,
+            dpr: 1,
+          });
+          expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+          expect(coordinator.clonePausedFrame("/cam0")).toBeUndefined();
+
+          // Re-reveal, populate preview bitmap, instant-step to 99ms, then simulate document.hidden:
+          // 150ms settle timer MUST NOT call decodeSnapshot!
+          coordinator.setParticipantViewport("p0", {
+            visible: true,
+            cssWidth: 640,
+            cssHeight: 360,
+            dpr: 1,
+          });
+          const bmClose = jest.fn();
+          session.emitCachedBitmap({
+            epoch: 1,
+            frameSeq: -1,
+            receiveTimeNs: 99n * MS,
+            isKeyframe: false,
+            bitmap: { width: 640, height: 360, close: bmClose },
+            logicalWidth: 1920,
+            logicalHeight: 1080,
+          });
+          expect(coordinator.tryInstantSeek(fromNanoSec(99n * MS))).toBe(true);
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          coordinator.getDecodedFrameCache().onDocumentHidden();
+          jest.advanceTimersByTime(200);
+          await flushMicrotasks(12);
+          expect(session.snapshotCalls).toHaveLength(0);
+
+          // Now verify ordered insertion when newer frames already exist in knownFrames ahead of the upgraded preview!
+          session.emitCachedBitmap({
+            epoch: 1,
+            frameSeq: -1,
+            receiveTimeNs: 66n * MS,
+            isKeyframe: false,
+            bitmap: { width: 640, height: 360, close: jest.fn() },
+            logicalWidth: 1920,
+            logicalHeight: 1080,
+          });
+          expect(coordinator.tryInstantSeek(fromNanoSec(66n * MS))).toBe(true);
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          // Push a later frame (99ms) into lookahead while 66ms settle timer is pending!
+          coordinator.pushLookaheadMessages({
+            epoch: coordinator.getEpoch(),
+            videoMessages: [gop[3]!], // 99ms
+            sourceWatermarkNs: 99n * MS,
+            sourceExhausted: false,
+          });
+          jest.advanceTimersByTime(150);
+          await flushMicrotasks(12);
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          // Stepping forward to 99ms MUST resolve 99ms (NOT stale 66ms appended out-of-order at tail!).
+          const prep99 = await coordinator.preparePresentation({
+            epoch: coordinator.getEpoch(),
+            fromTimeNs: 66n * MS,
+            proposedTargetTimeNs: 99n * MS,
+            untilTimeNs: 132n * MS,
+            targetSpeed: 1,
+            signal: new AbortController().signal,
+          });
+          expect(prep99.action).toBe("commit");
+          expect(coordinator.getLiveVideoFramesCurrent()).toBeGreaterThanOrEqual(0);
+          coordinator.dispose();
+          expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+        }
+
+        // 2. No speculative Tier-1b pruning past effectiveMaxSubmitNs:
+        //    At T_1=667ms, T_2=833ms with GOP 1 IDR at 990ms, frames 858..957ms (> 833ms) MUST NOT
+        //    be speculatively dropped before T_2 advances, so speed-down to 1x needs 0 warm-GOP replays!
+        {
+          const pool = new MockDecodeWorkerPool();
+          const rafQueue: Array<() => void> = [];
+          const coordinator = new SyncPresentationCoordinator({
+            decodePool: pool,
+            scheduleRaf: (cb) => rafQueue.push(cb),
+            cancelRaf: () => {},
+            isDocumentHidden: () => false,
+          });
+          coordinator.setAttachedToPlayer("attached");
+          for (let c = 0; c < 4; c++) {
+            coordinator.registerParticipant(`p${c}`, `/cam${c}`, { mode: "imperative" });
+          }
+          coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+          const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+          const stream: MessageEvent<CompressedVideo>[] = [];
+          for (let i = 0; i < 60; i++) {
+            const kind = i % 30 === 0 ? "key" : "ref-p";
+            for (let c = 0; c < 4; c++) {
+              stream.push(makePacket(`/cam${c}`, i * 33, kind));
+            }
+          }
+          coordinator.pushLookaheadMessages({
+            epoch: ep,
+            videoMessages: stream,
+            sourceWatermarkNs: 2000n * MS,
+            sourceExhausted: true,
+          });
+          // Commit T=667ms (plannedTargets=[667, 833], next planned=[833, 1000] only AFTER commit!).
+          // First commit at 500ms so planned=[667, 833] (effectiveMaxSubmitNs = 833ms < 858ms!).
+          const prep500 = await coordinator.preparePresentation({
+            epoch: ep,
+            fromTimeNs: 333n * MS,
+            proposedTargetTimeNs: 500n * MS,
+            untilTimeNs: 2000n * MS,
+            targetSpeed: 5,
+            signal: new AbortController().signal,
+          });
+          expect(prep500.action).toBe("commit");
+          if (prep500.action === "commit") {
+            coordinator.onPlayerStateDispatched(prep500.commitId);
+          }
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          // Now slow down 5x -> 1x: frames in (833ms, 990ms) were NOT speculatively dropped!
+          const s0 = pool.sessionsByTopic.get("/cam0")!;
+          const resetsBeforeSlowdown = s0.resetEpochs.length;
+          coordinator.onSpeedChange(1);
+          const prep860 = await coordinator.preparePresentation({
+            epoch: ep,
+            fromTimeNs: 833n * MS,
+            proposedTargetTimeNs: 860n * MS,
+            untilTimeNs: 2000n * MS,
+            targetSpeed: 1,
+            signal: new AbortController().signal,
+          });
+          expect(prep860.action).toBe("commit");
+          expect(s0.resetEpochs.length).toBe(resetsBeforeSlowdown);
+          coordinator.dispose();
+          expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+        }
+
+        // 3. Throughput-collapse broker teardown stays synced with live worker recreateDecoder!
+        {
+          let nowMs = 1_000;
+          const broker = new HardwareDecoderBroker({ defaultHwCap: 2 });
+          const pool = new (class extends MockDecodeWorkerPool {
+            public override readonly broker = broker;
+          })(() => nowMs);
+          const rafQueue: Array<() => void> = [];
+          const coordinator = new SyncPresentationCoordinator({
+            decodePool: pool,
+            now: () => nowMs,
+            scheduleRaf: (cb) => rafQueue.push(cb),
+            cancelRaf: () => {},
+            config: { stallPolicy: "hold_group" },
+          });
+          coordinator.setAttachedToPlayer("attached");
+          coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+          coordinator.registerParticipant("p1", "/cam1", { mode: "imperative" });
+          coordinator.onPlaybackStateChange({ isPlaying: true, speed: 3 });
+          const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+          const s0 = pool.sessionsByTopic.get("/cam0")!;
+          const s1 = pool.sessionsByTopic.get("/cam1")!;
+          s0.holdOutput = true;
+          const stream: MessageEvent<CompressedVideo>[] = [];
+          for (let i = 0; i < 60; i++) {
+            const kind = i % 30 === 0 ? "key" : "ref-p";
+            stream.push(makePacket("/cam0", i * 33, kind), makePacket("/cam1", i * 33, kind));
+          }
+          coordinator.pushLookaheadMessages({
+            epoch: ep,
+            videoMessages: stream,
+            sourceWatermarkNs: 2000n * MS,
+            sourceExhausted: true,
+          });
+          expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 0 });
+          expect(s1.submittedBatches.length).toBeGreaterThan(0);
+
+          // Simulate /cam0 collapsing to ~5fps (200ms per decoded frame!) over 4 ticks so
+          // collapsedThroughputStreak >= 3 fires reportThroughputCollapse + synchronized recreateDecoder!
+          const advanceCollapsed = () => {
+            nowMs += 200;
+          };
+          for (let step = 0; step < 5; step++) {
+            const targetMs = (step + 1) * 99;
+            const prep = coordinator.preparePresentation({
+              epoch: ep,
+              fromTimeNs: BigInt(step * 99) * MS,
+              proposedTargetTimeNs: BigInt(targetMs) * MS,
+              untilTimeNs: 2000n * MS,
+              targetSpeed: 3,
+              signal: new AbortController().signal,
+            });
+            await flushMicrotasks(6);
+            s0.flushHeld(advanceCollapsed);
+            const res = await prep;
+            if (res.action === "commit") {
+              coordinator.onPlayerStateDispatched(res.commitId);
+            }
+            while (rafQueue.length > 0) {
+              rafQueue.shift()!();
+            }
+            if (broker.getStats().hwCap < 2) {
+              break;
+            }
+          }
+          // Broker decremented hwCap AND worker session recreated decoder to prefer-software in sync!
+          expect(broker.getStats().hwCap).toBe(1);
+          expect(broker.getStats().hwActive).toBe(1);
+          expect(s0.recreateEpochs.length).toBeGreaterThanOrEqual(1);
+
+          coordinator.dispose();
+          expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+        }
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 });

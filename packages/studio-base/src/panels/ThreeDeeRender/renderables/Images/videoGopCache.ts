@@ -20,6 +20,7 @@ export const DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 export const MIN_VIDEO_GOP_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 /** Detach Uint8Array payload when backing ArrayBuffer (e.g. shared packSlab) exceeds 4x frame size. */
 const SLAB_DETACH_RATIO = 4;
+const NAL_SCAN_META_SYMBOL = Symbol.for("honeybee.nalScanMeta");
 export const DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC = 20_000;
 export const VIDEO_LOOKBACK_WINDOWS_SEC = [1, 2, 5, 10, 20, 40, 60] as const;
 /**
@@ -1231,13 +1232,22 @@ function detachOversizedSlabMessage(msg: MessageEvent, frame: CompressedVideoLik
   // Detach from multi-topic / multi-frame worker packSlab so retaining a single video frame
   // in VideoGopCache never pins a 1–4 MiB backing ArrayBuffer after source eviction.
   const detachedData = data.slice();
-  return {
+  const detached: MessageEvent = {
     ...msg,
     message: {
       ...(msg.message as Record<string, unknown>),
       data: detachedData,
     },
   };
+  const nalMeta = (msg as unknown as Record<symbol, unknown>)[NAL_SCAN_META_SYMBOL];
+  if (nalMeta != undefined) {
+    Object.defineProperty(detached, NAL_SCAN_META_SYMBOL, {
+      value: nalMeta,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return detached;
 }
 
 function cachedVideoFrame(

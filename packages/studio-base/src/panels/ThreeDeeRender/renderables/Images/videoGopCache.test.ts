@@ -980,6 +980,12 @@ describe("VideoGopCache", () => {
       },
       sizeInBytes: 16,
     };
+    const nalMetaSymbol = Symbol.for("honeybee.nalScanMeta");
+    const nalMetaValue = { nalFlags: 3, isKeyframe: true, format: "h264" };
+    Object.defineProperty(slabBackedEvent, nalMetaSymbol, {
+      value: nalMetaValue,
+      enumerable: false,
+    });
 
     expect(cache.addFrame(slabBackedEvent)).toBe(true);
     const retained = cache.framesForTopic(TOPIC)[0]!;
@@ -988,6 +994,8 @@ describe("VideoGopCache", () => {
     expect(retainedData.buffer).not.toBe(hugeSlab.buffer);
     expect(retainedData.buffer.byteLength).toBe(16);
     expect(Array.from(retainedData)).toEqual(Array.from(hugeSlab.subarray(1024, 1040)));
+    // Non-enumerable off-main-thread NAL metadata symbol MUST survive detachment!
+    expect((retained as unknown as Record<symbol, unknown>)[nalMetaSymbol]).toBe(nalMetaValue);
 
     // Add a second GOP and verify setMaxBytes dynamically prunes frames while keeping KeyframeTimeIndex!
     cache.addFrame(h264Frame(20, 200, "key", 512));

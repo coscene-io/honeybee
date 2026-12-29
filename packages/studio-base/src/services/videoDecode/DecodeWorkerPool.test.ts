@@ -1504,4 +1504,86 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
       (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCreateImageBitmap;
     }
   });
+
+  it("never tears down a live decoder for optimizeForLatency switch on SPS-less IDRs, but switches cleanly on IDRs carrying inline SPS/PPS", async () => {
+    const H264_SPS_LESS_IDR = new Uint8Array([0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_idr_switch", (ev) => events.push(ev));
+
+    // 1. Initialize with optimizeForLatency=true using GOP 0 keyframe (carries SPS+PPS+IDR).
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      optimizeForLatency: true,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    const dec0 = MockVideoDecoder.instances[0]!;
+    expect(dec0.configuredConfig?.optimizeForLatency).toBe(true);
+    dec0.emitOutput(1);
+    await flushMicrotasks();
+
+    // 2. Submit an SPS-less IDR with optimizeForLatency=false -> MUST NOT recreate/close dec0!
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      optimizeForLatency: false,
+      items: [
+        {
+          frameSeq: 2,
+          receiveTimeNs: 1_000_000_000n,
+          publishTimeNs: 1_000_000_000n,
+          format: "h264",
+          data: H264_SPS_LESS_IDR,
+          nalFlags: NalFlags.AnnexB | NalFlags.Keyframe,
+          retainOutput: true,
+          gopId: 2,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(MockVideoDecoder.instances).toHaveLength(1);
+    expect(dec0.state).toBe("configured");
+    expect(dec0.chunks).toHaveLength(2);
+    dec0.emitOutput(2);
+    await flushMicrotasks();
+
+    // 3. Submit an IDR WITH inline SPS+PPS and optimizeForLatency=false -> cleanly switches to dec1!
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      optimizeForLatency: false,
+      items: [
+        {
+          frameSeq: 3,
+          receiveTimeNs: 2_000_000_000n,
+          publishTimeNs: 2_000_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 3,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(MockVideoDecoder.instances).toHaveLength(2);
+    const dec1 = MockVideoDecoder.instances[1]!;
+    expect(dec1.configuredConfig?.optimizeForLatency).toBe(false);
+    dec1.emitOutput(3);
+
+    pool.dispose();
+  });
 });

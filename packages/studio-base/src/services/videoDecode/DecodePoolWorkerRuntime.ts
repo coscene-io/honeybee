@@ -1689,10 +1689,12 @@ export class DecodePoolWorkerRuntime {
       }
 
       const chunkType: "key" | "delta" = isKey ? "key" : "delta";
-      // On clean idle keyframe boundaries for non-B-frame streams, allow switching optimizeForLatency
-      // (e.g. paused true -> continuous >= 2x false for MediaFoundation GPU command batching).
+      // On clean idle keyframe boundaries carrying inline SPS/PPS config for non-B-frame streams,
+      // allow switching optimizeForLatency (e.g. paused true -> continuous >= 2x false for
+      // MediaFoundation GPU command batching). NEVER tear down on an SPS-less IDR!
       if (
         isKey &&
+        (nalFlags & NalFlags.HasSps) !== 0 &&
         player.isInitialized() &&
         session.streamHasBFrames !== true &&
         optimizeForLatency != undefined &&
@@ -1700,8 +1702,16 @@ export class DecodePoolWorkerRuntime {
         player.decodeQueueSize() === 0 &&
         session.pendingRetainedTargets.size === 0
       ) {
-        player.recreateDecoder({ preserveConfig: false });
-        session.activeOptimizeForLatency = undefined;
+        let hasInlineConfig = false;
+        try {
+          hasInlineConfig = getDecoderConfig(format, data) != undefined;
+        } catch {
+          hasInlineConfig = false;
+        }
+        if (hasInlineConfig) {
+          player.recreateDecoder({ preserveConfig: false });
+          session.activeOptimizeForLatency = undefined;
+        }
       }
       if (!player.isInitialized()) {
         const initialized = await this.ensureSessionInitialized(

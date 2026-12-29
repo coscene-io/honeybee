@@ -310,6 +310,7 @@ export class TopicVideoTrack {
   private l2OverloadStreak = 0;
   private l2BacklogStartMs: number | undefined;
   private collapsedThroughputStreak = 0;
+  private pendingSwFallbackOnCollapse = false;
   private lastRecoveryProbeAtMs = 0;
   private isolatedLagging = false;
   private suspendedWhileHidden = false;
@@ -551,6 +552,7 @@ export class TopicVideoTrack {
     this.overloadStreak = 0;
     this.l2OverloadStreak = 0;
     this.l2BacklogStartMs = undefined;
+    this.pendingSwFallbackOnCollapse = false;
   }
 
   /**
@@ -599,6 +601,8 @@ export class TopicVideoTrack {
       (measuredFps != undefined && measuredFps > 0 && requiredFps > 2.2 * measuredFps);
 
     // Track silent DXVA -> SW throughput collapse on Windows MediaFoundation.
+    // Release the broker HW lease ONLY when we simultaneously recreate the worker decoder off HW
+    // (either right now if idle, or at the next clean IDR boundary in pumpToWorker()).
     if (
       !this.streamHasBFrames &&
       hadTrackStall &&
@@ -609,10 +613,26 @@ export class TopicVideoTrack {
       this.collapsedThroughputStreak++;
       if (this.collapsedThroughputStreak >= 3) {
         this.collapsedThroughputStreak = 0;
-        this.decodePool?.broker.reportThroughputCollapse?.(this.topic);
+        if (this.session != undefined && this.decodePool != undefined) {
+          if (this.inflight.size === 0) {
+            if (this.decodePool.broker.reportThroughputCollapse?.(this.topic) === true) {
+              this.trackEpoch++;
+              this.ring.clear();
+              this.busyStartAtMs = undefined;
+              this.needsKeyframe = true;
+              this.warmGopKeyframeNs = undefined;
+              this.warmLastSubmittedReceiveNs = undefined;
+              this.warmChainIntact = false;
+              this.session.recreateDecoder(this.trackEpoch, "prefer-software");
+            }
+          } else {
+            this.pendingSwFallbackOnCollapse = true;
+          }
+        }
       }
     } else if (measuredFps != undefined && measuredFps >= sourceHz * 0.8) {
       this.collapsedThroughputStreak = 0;
+      this.pendingSwFallbackOnCollapse = false;
     }
 
     // Reserve L3 keyframe-only strictly for extreme sustained saturation (`effectiveSpeed < 0.35 * targetSpeed`),
@@ -703,19 +723,27 @@ export class TopicVideoTrack {
     this.decodePool?.broker.updatePriority(this.topic, priority);
 
     if (!visible) {
-      if (wasVisible && this.session != undefined && this.decodePool != undefined) {
-        // Immediately drop live HW decoder + release DXVA lease so visible cameras can promote cleanly.
-        this.trackEpoch++;
-        this.ring.clear();
-        this.inflight.clear();
-        this.busyStartAtMs = undefined;
-        this.needsKeyframe = true;
-        this.warmGopKeyframeNs = undefined;
-        this.warmLastSubmittedReceiveNs = undefined;
-        this.warmChainIntact = false;
-        this.suspendedWhileHidden = true;
-        this.session.recreateDecoder(this.trackEpoch, "prefer-software");
-        this.decodePool.broker.releaseHardwareLease?.(this.topic);
+      if (wasVisible) {
+        // Release any retained paused full-res VideoFrame / preview bitmap / stale replay state immediately!
+        this.releasePausedFrame();
+        this.clearActivePreviewSlot();
+        this.pendingReplayFallback = undefined;
+        this.decoderDpbSkipped = false;
+        this.pendingSwFallbackOnCollapse = false;
+        if (this.session != undefined && this.decodePool != undefined) {
+          // Immediately drop live HW decoder + release DXVA lease so visible cameras can promote cleanly.
+          this.trackEpoch++;
+          this.ring.clear();
+          this.inflight.clear();
+          this.busyStartAtMs = undefined;
+          this.needsKeyframe = true;
+          this.warmGopKeyframeNs = undefined;
+          this.warmLastSubmittedReceiveNs = undefined;
+          this.warmChainIntact = false;
+          this.suspendedWhileHidden = true;
+          this.session.recreateDecoder(this.trackEpoch, "prefer-software");
+          this.decodePool.broker.releaseHardwareLease?.(this.topic);
+        }
       }
       this.trimPendingWhileHidden();
       return false;
@@ -1771,6 +1799,7 @@ export class TopicVideoTrack {
     this.cancelActiveLookback();
     this.releaseSeekLock();
     this.pendingReplayFallback = undefined;
+    this.pendingSwFallbackOnCollapse = false;
     this.lastCacheHitSeekEpoch = undefined;
     this.lastCacheHitSeekTargetNs = undefined;
     this.isolatedLagging = false;
@@ -2378,6 +2407,7 @@ export class TopicVideoTrack {
             decodedAtMs: nowMs,
           });
         } else {
+          this.releasePausedFrame();
           this.activePreviewSlot = {
             frameSeq: latest.frameSeq,
             receiveTimeNs: latest.receiveTimeNs,
@@ -3304,19 +3334,23 @@ export class TopicVideoTrack {
     ) {
       const current = this.pendingQueue.peek()!;
 
+      // Do not pre-submit or speculatively prune frames beyond the active lookahead submission window;
+      // wait until target slots shift so EWMA speed deceleration or pause+step never hits dropped frames!
+      if (effectiveMaxSubmitNs != undefined && current.receiveTimeNs > effectiveMaxSubmitNs) {
+        break;
+      }
+
       // Tier 1b (100% Lossless Dead GOP-Tail Pruning — Extended 1.5–2.0s Compressed-Only Horizon!):
       // Decoupled from DecodedSlotRing `maxSlots = 2` (0 extra GPU surfaces!):
-      // Whenever a newer IDR sits in `#pendingQueue` within the 1.5–2.0s compressed pruning horizon
-      // (`nextKey <= maxPruningTargetNs`) and ZERO projected presentation targets fall in
-      // `[current.receiveTimeNs, nextKey.receiveTimeNs)`, drop ALL dead tail P-frames BEFORE decode()!
+      // Once `current` enters the active submission window (`<= effectiveMaxSubmitNs`), if a newer IDR
+      // sits in `#pendingQueue` within the 1.5–2.0s compressed pruning horizon (`nextKey <= maxPruningTargetNs`)
+      // and ZERO projected presentation targets fall in `[current.receiveTimeNs, nextKey.receiveTimeNs)`,
+      // drop ALL dead tail P-frames BEFORE decode()!
       if (
         maxPruningTargetNs != undefined &&
         pruningTargets.length > 0 &&
         this.pendingQueue.size() > 1 &&
-        current.receiveTimeNs <= maxPruningTargetNs &&
-        (!this.ptsReorderDetected ||
-          (current.receiveTimeNs <= (effectiveMaxSubmitNs ?? maxPruningTargetNs) &&
-            current.presentationTimeNs <= current.receiveTimeNs))
+        (!this.ptsReorderDetected || current.presentationTimeNs <= current.receiveTimeNs)
       ) {
         const nextKeyIdx = this.findNextKeyframeIndexInPending(1);
         if (nextKeyIdx > 0) {
@@ -3339,9 +3373,22 @@ export class TopicVideoTrack {
         }
       }
 
-      // Do not pre-submit frames beyond the active DecodedSlotRing lookahead horizon; wait until target slots shift.
-      if (effectiveMaxSubmitNs != undefined && current.receiveTimeNs > effectiveMaxSubmitNs) {
-        break;
+      // Deferred silent-SW-fallback teardown at clean GOP boundary: release broker HW lease and
+      // recreate worker decoder to "prefer-software" simultaneously once prior GOP drains!
+      if (
+        current.isKeyframe &&
+        this.pendingSwFallbackOnCollapse &&
+        this.session != undefined &&
+        this.decodePool != undefined
+      ) {
+        if (this.inflight.size > 0 || submittedRecords.length > 0) {
+          break;
+        }
+        this.pendingSwFallbackOnCollapse = false;
+        if (this.decodePool.broker.reportThroughputCollapse?.(this.topic) === true) {
+          this.trackEpoch++;
+          this.session.recreateDecoder(this.trackEpoch, "prefer-software");
+        }
       }
 
       // Dynamic HW promotion check at GOP boundary: if a peer camera released an HW decoder slot,
@@ -5679,7 +5726,7 @@ export class TopicVideoTrack {
       clearTimeout(this.fullResSettleTimer);
       this.fullResSettleTimer = undefined;
     }
-    if (this.disposed || !this.pausedMode || this.session == undefined) {
+    if (this.disposed || !this.pausedMode || !this.visible || this.session == undefined) {
       return;
     }
     const expectedEpoch = this.trackEpoch;
@@ -5690,9 +5737,11 @@ export class TopicVideoTrack {
       if (
         this.disposed ||
         !this.pausedMode ||
+        !this.visible ||
+        (typeof document !== "undefined" && document.visibilityState === "hidden") ||
         this.trackEpoch !== expectedEpoch ||
         this.coordinatorEpoch !== expectedCoordEpoch ||
-        this.activePreviewSlot?.frameSeq !== expectedFrameSeq ||
+        !this.hasLivePreviewForSeq(expectedFrameSeq, record.receiveTimeNs) ||
         this.session == undefined
       ) {
         return;
@@ -5706,6 +5755,8 @@ export class TopicVideoTrack {
           if (
             this.disposed ||
             !this.pausedMode ||
+            !this.visible ||
+            (typeof document !== "undefined" && document.visibilityState === "hidden") ||
             this.trackEpoch !== expectedEpoch ||
             this.coordinatorEpoch !== expectedCoordEpoch ||
             this.activePreviewSlot?.frameSeq !== expectedFrameSeq
@@ -5719,8 +5770,7 @@ export class TopicVideoTrack {
             ...record,
             frameSeq: upgradeSeq,
           };
-          this.knownFrames.push(upgradeRecord);
-          this.knownBySeq.set(upgradeSeq, upgradeRecord);
+          this.insertKnownFrameOrdered(upgradeRecord, expectedFrameSeq);
           const upgradeNowMs = this.now();
           this.tracker.acquired();
           this.ring.insert({
@@ -5737,6 +5787,37 @@ export class TopicVideoTrack {
         })
         .catch(() => undefined);
     }, PAUSED_FULL_RES_SETTLE_MS);
+    (this.fullResSettleTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Insert `record` into `knownFrames` preserving ascending `receiveTimeNs` order so backward
+   * scans in `findLatestKnownAtOrBefore()` never return an older record appended at the tail.
+   */
+  private insertKnownFrameOrdered(record: TrackChunkRecord, replaceFrameSeq?: number): void {
+    const ordered: TrackChunkRecord[] = [];
+    const removeReplaced =
+      replaceFrameSeq != undefined && replaceFrameSeq !== this.lastCommitted?.frameSeq;
+    let inserted = false;
+    while (this.knownFrames.size() > 0) {
+      const existing = this.knownFrames.shift()!;
+      if (removeReplaced && existing.frameSeq === replaceFrameSeq) {
+        this.knownBySeq.delete(existing.frameSeq);
+        continue;
+      }
+      if (!inserted && existing.receiveTimeNs > record.receiveTimeNs) {
+        ordered.push(record);
+        inserted = true;
+      }
+      ordered.push(existing);
+    }
+    if (!inserted) {
+      ordered.push(record);
+    }
+    for (const item of ordered) {
+      this.knownFrames.push(item);
+    }
+    this.knownBySeq.set(record.frameSeq, record);
   }
 
   private findLatestKnownKeyframeAtOrBefore(targetTimeNs: bigint): TrackChunkRecord | undefined {
