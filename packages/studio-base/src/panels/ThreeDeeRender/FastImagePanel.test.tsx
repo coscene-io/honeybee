@@ -284,7 +284,10 @@ function createMockSyncCoordinator() {
   let currentEpoch = 1;
   const cached: MessageEvent[] = [];
 
+  const unregisterIndependentImagePanel = jest.fn();
   const coordinator = {
+    registerIndependentImagePanel: jest.fn((_panelId: string) => unregisterIndependentImagePanel),
+    unregisterIndependentImagePanel,
     isTopicManaged: jest.fn(() => true),
     isActive: jest.fn(() => true),
     getEpoch: jest.fn(() => currentEpoch),
@@ -671,6 +674,21 @@ describe("FastImagePanel", () => {
     expect(first.getViewport().setPlaybackActive).toHaveBeenLastCalledWith(true, 2, 4);
     second.unmount();
     expect(first.getViewport().setPlaybackActive).toHaveBeenLastCalledWith(true, 1, 4);
+  });
+
+  it("reports independently rendered images only while their tab is visible", () => {
+    const harness = setupHarness({
+      topics: [{ name: "/cam0", schemaName: "foxglove.CompressedImage" }],
+    });
+    const { registerIndependentImagePanel, unregisterIndependentImagePanel } =
+      harness.syncCoordinator;
+    expect(registerIndependentImagePanel).toHaveBeenCalledWith("Image!test");
+    harness.rerenderPanel({ tabVisible: false });
+    expect(unregisterIndependentImagePanel).toHaveBeenCalledTimes(1);
+    harness.rerenderPanel({ tabVisible: true });
+    expect(registerIndependentImagePanel).toHaveBeenCalledTimes(2);
+    harness.unmount();
+    expect(unregisterIndependentImagePanel).toHaveBeenCalledTimes(2);
   });
 
   it("propagates TabVisibilityContext changes to FastImageViewport and syncCoordinator.setParticipantViewport", () => {

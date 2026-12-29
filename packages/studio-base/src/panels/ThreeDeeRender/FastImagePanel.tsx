@@ -2591,6 +2591,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     isNativeCompressedVideo &&
     syncCoordinator != undefined;
 
+  const independentImageVisible =
+    tabVisible && !configTooNew && selectedTopicObj != undefined && !isNativeCompressedVideo;
+  useEffect(() => {
+    if (independentImageVisible) {
+      return syncCoordinator?.registerIndependentImagePanel(panelId);
+    }
+    return undefined;
+  }, [independentImageVisible, panelId, syncCoordinator]);
+
   useEffect(() => {
     canRegisterWithSyncRef.current = canRegisterWithSync;
     if (syncCoordinator == undefined || selectedImageTopic == undefined || !canRegisterWithSync) {

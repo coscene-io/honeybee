@@ -9,7 +9,8 @@
 
 import type { PlaybackDegradedReason } from "@foxglove/studio-base/services/playbackDiagnostics";
 
-const CADENCE_STEPS_MS = [1000 / 60, 1000 / 30, 50] as const;
+const CADENCE_STEPS_MS = [1000 / 60, 1000 / 30, 50, 1000 / 15] as const;
+const DEFAULT_MAX_CADENCE_INDEX = 2; // 20 Hz
 const BASE_MAX_MEDIA_STEP_MS = 250;
 const ABSOLUTE_MAX_MEDIA_STEP_MS = 1200;
 const MIN_LOOKAHEAD_MEDIA_MS = 150;
@@ -80,7 +81,7 @@ export type SchedulerTickObservation = {
 
 /**
  * Coordinates planned presentation timestamps [T_1 .. T_K], compressed-only virtual pruning
- * targets across a 1.5–2.0s lookahead horizon, multi-cam high-speed 30Hz presentation cadence,
+ * targets across a 1.5–2.0s lookahead horizon, adaptive multi-camera presentation cadence,
  * and smooth group-wide asymmetric EWMA speed adaptation under sustained hardware overload.
  */
 export class PresentationScheduler {
@@ -88,7 +89,9 @@ export class PresentationScheduler {
   private effectiveSpeed = 1.0;
   private degradedReason: PlaybackDegradedReason | undefined;
   private cadenceIndex = 0;
+  private busyTicks = 0;
   private visibleTrackCount = 1;
+  private hasIndependentImages = false;
   private readonly hardwareConcurrency: number;
   private healthyBufferSinceMs: number | undefined;
   private fastCommitSinceMs: number | undefined;
@@ -134,11 +137,17 @@ export class PresentationScheduler {
     return this.visibleTrackCount;
   }
 
-  public setVisibleTrackCount(count: number): void {
+  public setVisibleTrackCount(count: number, independentImageCount = 0): void {
     if (!Number.isFinite(count)) {
       return;
     }
     this.visibleTrackCount = Math.max(1, Math.trunc(count));
+    this.hasIndependentImages = independentImageCount > 0;
+    if (!this.prefersSpeed()) {
+      this.busyTicks = 0;
+      // Already scheduled targets may still be spaced for 15 Hz. Recover gradually.
+      this.cadenceIndex = Math.min(this.cadenceIndex, DEFAULT_MAX_CADENCE_INDEX);
+    }
     const minCadence = this.getMinCadenceIndex();
     if (this.cadenceIndex < minCadence) {
       this.cadenceIndex = minCadence;
@@ -156,16 +165,11 @@ export class PresentationScheduler {
   public setTargetSpeed(speed: number): void {
     const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
     this.targetSpeed = safeSpeed;
-    this.effectiveSpeed = safeSpeed;
-    this.degradedReason = undefined;
-    this.healthyBufferSinceMs = undefined;
-    this.fastCommitSinceMs = undefined;
-    // Start multi-cam high-speed playback (>= 3 visible cams @ >= 3x) at 30Hz (33.3ms),
-    // immediately cutting D3D11/Canvas2D blits & MessagePort traffic by 50% while keeping 1-2 cams or 1x-2x at 60Hz!
-    this.cadenceIndex = this.getMinCadenceIndex();
+    this.resetAdaptation();
   }
 
   public resetAdaptation(): void {
+    this.busyTicks = 0;
     this.effectiveSpeed = this.targetSpeed;
     this.degradedReason = undefined;
     this.healthyBufferSinceMs = undefined;
@@ -269,11 +273,8 @@ export class PresentationScheduler {
   }
 
   /**
-   * Stage 1: widen presentation cadence (60Hz -> 30Hz -> 20Hz) to cut GPU blits and maximize
-   * Tier-1b dead-GOP-tail pruning while preserving fluid motion.
-   * Stage 2: smoothly glide group `effectiveSpeed` via asymmetric EWMA when sustained group-wide
-   * decode throughput < targetSpeed so ALL cameras & timeline stay strictly synchronized with
-   * fluid non-keyframe motion and 0 stalls!
+   * Space out shared presentation targets before reducing the group's effective speed.
+   * The number of decoded slots stays fixed as the time between targets grows.
    */
   public observeTick(obs: SchedulerTickObservation): void {
     const {
@@ -290,22 +291,20 @@ export class PresentationScheduler {
       this.cadenceIndex = minCadenceIndex;
     }
 
-    // Fill-ratio-aware readiness threshold:
-    // - lookaheadSlots >= 3 (1-3 cams) -> >= 2 ready future slots
-    // - lookaheadSlots == 2 (4-8 cams) -> >= 1 ready future slot (eliminates 4+ cam recovery deadlock!)
-    // - lookaheadSlots == 1 (9+ cams) -> >= 1 ready future slot
-    const healthySlotThreshold = Math.min(2, Math.max(1, this.lookaheadSlots - 1));
-
-    // Stage 1: Cadence widening at high speed.
-    // - On commit wall pressure (blit/render bottleneck), widen 60Hz -> 30Hz -> 20Hz.
-    // - On group decode pressure while at 60Hz, widen 60Hz -> 30Hz immediately (50% fewer blits + tail pruning).
-    // - While at 30Hz under decode pressure, prefer smooth EWMA effectiveSpeed at 30fps (fluid >= 24fps!)
-    //   and only widen 30Hz -> 20Hz if effectiveSpeed is already severely compressed (< 0.5 * targetSpeed)
-    //   or commitWallMs itself exceeds budget.
     const currentInterval = this.getTargetCommitIntervalMs();
     const isMultiCamHighSpeed =
       this.visibleTrackCount >= MULTI_CAM_30HZ_MIN_TRACKS &&
       this.targetSpeed >= MULTI_CAM_30HZ_MIN_SPEED;
+    const speedFirst = this.prefersSpeed();
+    const nextInterval = CADENCE_STEPS_MS[this.cadenceIndex + 1];
+    const canWiden =
+      nextInterval != undefined && (speedFirst || this.cadenceIndex < DEFAULT_MAX_CADENCE_INDEX);
+    // Leave room for dispatch and the next vsync when no future group is ready.
+    const busy =
+      groupDecodeSaturated ||
+      commitWallMs > currentInterval ||
+      (minReadySlots === 0 && commitWallMs >= currentInterval * 0.75);
+    this.busyTicks = speedFirst && canWiden && busy ? this.busyTicks + 1 : 0;
     const blitOverBudget =
       this.targetSpeed > 1 &&
       commitWallMs > currentInterval * 1.25 &&
@@ -324,9 +323,21 @@ export class PresentationScheduler {
         ? MULTI_CAM_REACTIVE_60HZ_RECOVER_WALL_MS
         : 14;
 
-    if (blitOverBudget || reactiveMultiCam30Hz || decodeNeedsWiderCadence) {
-      if (this.cadenceIndex < CADENCE_STEPS_MS.length - 1) {
+    // With one slot the next target is only submitted after this observation.
+    const hasHeadroom =
+      this.lookaheadSlots === 1 && speedFirst
+        ? commitWallMs < cadenceRecoverThresholdMs
+        : minReadySlots >= Math.min(2, Math.max(1, this.lookaheadSlots - 1));
+    // Ignore a single busy tick unless it would miss even the next cadence.
+    const widen =
+      reactiveMultiCam30Hz ||
+      (speedFirst
+        ? this.busyTicks >= 2 || (canWiden && commitWallMs > nextInterval)
+        : blitOverBudget || decodeNeedsWiderCadence);
+    if (widen) {
+      if (canWiden) {
         this.cadenceIndex++;
+        this.busyTicks = 0;
       }
       this.fastCommitSinceMs = undefined;
     } else if (
@@ -334,7 +345,7 @@ export class PresentationScheduler {
       commitWallMs < cadenceRecoverThresholdMs &&
       !hadGroupHold &&
       !groupDecodeSaturated &&
-      minReadySlots >= healthySlotThreshold
+      hasHeadroom
     ) {
       this.fastCommitSinceMs ??= nowMs;
       if (nowMs - this.fastCommitSinceMs >= CADENCE_RECOVERY_HYSTERESIS_MS) {
@@ -346,7 +357,7 @@ export class PresentationScheduler {
     }
 
     // Stage 2: Smooth group-wide asymmetric EWMA speed adaptation.
-    if (minReadySlots < healthySlotThreshold || hadGroupHold || groupDecodeSaturated) {
+    if (!hasHeadroom || hadGroupHold || groupDecodeSaturated) {
       this.healthyBufferSinceMs = undefined;
     }
 
@@ -357,6 +368,11 @@ export class PresentationScheduler {
       minThroughputRatio > 0;
 
     if (hadGroupHold || groupDecodeSaturated) {
+      // A brief wait can fit within a slower presentation cadence. Only reduce 5x
+      // after the group still misses the full 15 Hz budget.
+      if (speedFirst && (canWiden || commitWallMs <= currentInterval)) {
+        return;
+      }
       const sustainable = hasMeasuredThroughput
         ? Math.max(minSpeedFloor, Math.min(this.targetSpeed, minThroughputRatio))
         : undefined;
@@ -385,7 +401,7 @@ export class PresentationScheduler {
       return;
     }
 
-    if (minReadySlots >= healthySlotThreshold && this.effectiveSpeed < this.targetSpeed) {
+    if (hasHeadroom && this.effectiveSpeed < this.targetSpeed) {
       this.healthyBufferSinceMs ??= nowMs;
       if (nowMs - this.healthyBufferSinceMs >= RECOVERY_HYSTERESIS_MS) {
         const cap = hasMeasuredThroughput
@@ -404,6 +420,14 @@ export class PresentationScheduler {
     } else if (this.effectiveSpeed >= this.targetSpeed * 0.97) {
       this.degradedReason = undefined;
     }
+  }
+
+  private prefersSpeed(): boolean {
+    return (
+      this.targetSpeed === 5 &&
+      this.visibleTrackCount >= MULTI_CAM_30HZ_MIN_TRACKS &&
+      !this.hasIndependentImages
+    );
   }
 
   private getMinCadenceIndex(): number {

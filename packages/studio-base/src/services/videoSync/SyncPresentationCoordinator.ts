@@ -193,6 +193,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private readonly topicSubscribers = new Map<string, Set<string>>();
   private readonly panelTopics = new Map<string, Set<string>>();
   private readonly participants = new Map<string, PanelParticipantRecord>();
+  private readonly independentImagePanels = new Set<string>();
   /** `${panelId}\0${topic}` -> last presented frameSeq on that panel */
   private readonly panelLastFrameSeq = new Map<string, number>();
 
@@ -399,6 +400,16 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return false;
   }
 
+  /** Independent image decoders cannot skip to the group's next video target atomically. */
+  public registerIndependentImagePanel(panelId: string): () => void {
+    this.independentImagePanels.add(panelId);
+    this.syncSchedulerVisibleTrackCount();
+    return () => {
+      this.independentImagePanels.delete(panelId);
+      this.syncSchedulerVisibleTrackCount();
+    };
+  }
+
   /**
    * Register a panel viewing one or more compressed-video topics (refcounted per topic).
    * Accepts either a single topic string (legacy/3D) or a readonly string[] (FastImagePanel).
@@ -489,6 +500,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           // immediately rather than staying blank on `unchanged: true`!
           track.ensureHydratedForLateJoin(this.lastKnownTimeNs);
         }
+      } else if (this.excludedTopics.has(topic)) {
+        this.syncSchedulerVisibleTrackCount();
       }
     }
   }
@@ -1824,6 +1837,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.topicSubscribers.clear();
     this.panelTopics.clear();
     this.participants.clear();
+    this.independentImagePanels.clear();
     this.panelLastFrameSeq.clear();
     this.notifyWaiters();
   }
@@ -2035,6 +2049,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private syncTopicVisibility(topic: string): boolean {
     const track = this.tracks.get(topic);
     if (track == undefined) {
+      if (this.excludedTopics.has(topic)) {
+        this.syncSchedulerVisibleTrackCount();
+      }
       return false;
     }
     const subscribers = this.topicSubscribers.get(topic);
@@ -2076,7 +2093,16 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         visibleCount++;
       }
     }
-    this.scheduler.setVisibleTrackCount(Math.max(1, visibleCount));
+    // Script outputs can have a CompressedVideo schema but use an independent decoder.
+    let independentImageCount = this.independentImagePanels.size;
+    for (const topic of this.excludedTopics) {
+      for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+        if (this.participants.get(panelId)?.viewport.visible === true) {
+          independentImageCount++;
+        }
+      }
+    }
+    this.scheduler.setVisibleTrackCount(Math.max(1, visibleCount), independentImageCount);
   }
 
   private rebalanceDynamicRingSlots(): void {
