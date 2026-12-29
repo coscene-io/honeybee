@@ -188,8 +188,6 @@ export interface TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
-    /** Override `VideoDecoderConfig.optimizeForLatency` (false for continuous >= 2x non-B-frame playback). */
-    optimizeForLatency?: boolean;
     /** Copy frames in this batch off-surface into paused micro-ring (bounded by `cacheCopyMinReceiveTimeNs`). */
     cacheAllInGop?: boolean;
     /** Lower bound timestamp for `cacheAllInGop` micro-ring capture (skips early GOP prefix frames). */
@@ -219,8 +217,6 @@ export interface TopicDecoderSession {
     epoch: number;
     targetReceiveTimeNs: bigint;
     hwAccel: HardwareAcceleration;
-    /** Override `VideoDecoderConfig.optimizeForLatency` (default true for paused seek/step). */
-    optimizeForLatency?: boolean;
     /** Frame sequence number expected by caller for the target frame output. */
     targetFrameSeq?: number;
     /** When true, materialize paused micro-ring entries for decoded frames >= `cacheCopyMinReceiveTimeNs`. */

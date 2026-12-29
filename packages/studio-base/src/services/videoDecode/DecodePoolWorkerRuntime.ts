@@ -601,7 +601,6 @@ class WorkerTopicSession {
 
   public streamHasBFrames: boolean | undefined;
   public activeHwAccel: HardwareAcceleration = "prefer-hardware";
-  public activeOptimizeForLatency: boolean | undefined;
   public activeFormat: "h264" | "h265" | undefined;
   public errorReportedInSubmit = false;
   public closed = false;
@@ -720,7 +719,6 @@ export class DecodePoolWorkerRuntime {
         break;
       case "replay-gop":
         this.enqueueReplayGop(msg.topicId, msg.epoch, msg.targetReceiveTimeNs, msg.hwAccel, {
-          optimizeForLatency: msg.optimizeForLatency,
           targetFrameSeq: msg.targetFrameSeq,
           retainAllInGop: msg.retainAllInGop,
           cacheCopyMinReceiveTimeNs: msg.cacheCopyMinReceiveTimeNs,
@@ -1202,7 +1200,6 @@ export class DecodePoolWorkerRuntime {
       session.epoch = epoch;
     }
     session.activeHwAccel = hwAccel;
-    session.activeOptimizeForLatency = undefined;
     session.resetGeneration++;
     session.initPromise = undefined;
     session.lastSubmittedReceiveTimeNs = undefined;
@@ -1494,7 +1491,6 @@ export class DecodePoolWorkerRuntime {
       flags: callerFlags,
       retainMask,
       formatMask,
-      optimizeForLatency,
       cacheAllInGop = false,
       cacheCopyMinReceiveTimeNs,
       cacheRetainedFrames = false,
@@ -1620,7 +1616,6 @@ export class DecodePoolWorkerRuntime {
                   prevType,
                   hwAccel,
                   enqueuedResetGen,
-                  { optimizeForLatency },
                 );
                 if (!ok || isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
                   return;
@@ -1689,30 +1684,6 @@ export class DecodePoolWorkerRuntime {
       }
 
       const chunkType: "key" | "delta" = isKey ? "key" : "delta";
-      // On clean idle keyframe boundaries carrying inline SPS/PPS config for non-B-frame streams,
-      // allow switching optimizeForLatency (e.g. paused true -> continuous >= 2x false for
-      // MediaFoundation GPU command batching). NEVER tear down on an SPS-less IDR!
-      if (
-        isKey &&
-        (nalFlags & NalFlags.HasSps) !== 0 &&
-        player.isInitialized() &&
-        session.streamHasBFrames !== true &&
-        optimizeForLatency != undefined &&
-        session.activeOptimizeForLatency !== optimizeForLatency &&
-        player.decodeQueueSize() === 0 &&
-        session.pendingRetainedTargets.size === 0
-      ) {
-        let hasInlineConfig = false;
-        try {
-          hasInlineConfig = getDecoderConfig(format, data) != undefined;
-        } catch {
-          hasInlineConfig = false;
-        }
-        if (hasInlineConfig) {
-          player.recreateDecoder({ preserveConfig: false });
-          session.activeOptimizeForLatency = undefined;
-        }
-      }
       if (!player.isInitialized()) {
         const initialized = await this.ensureSessionInitialized(
           session,
@@ -1722,7 +1693,6 @@ export class DecodePoolWorkerRuntime {
           chunkType,
           hwAccel,
           enqueuedResetGen,
-          { optimizeForLatency },
         );
         if (isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
           return;
@@ -1886,7 +1856,6 @@ export class DecodePoolWorkerRuntime {
     chunkType: "key" | "delta",
     hwAccel: HardwareAcceleration,
     expectedResetGen: number,
-    options?: { optimizeForLatency?: boolean },
   ): Promise<boolean> {
     if (player.isInitialized()) {
       return true;
@@ -1911,18 +1880,11 @@ export class DecodePoolWorkerRuntime {
 
     const effectiveHwAccel = resolveEffectiveHwAccel(format, hwAccel);
     const hasBFrames = session.streamHasBFrames === true;
-    const effectiveOptimizeForLatency = hasBFrames ? false : (options?.optimizeForLatency ?? true);
 
     const promise = player
       .init(decoderConfig, {
         hardwareAcceleration: effectiveHwAccel,
         hasBFrames,
-        optimizeForLatency: effectiveOptimizeForLatency,
-      })
-      .then(() => {
-        if (!isSessionResetStale(session, expectedResetGen) && player.isInitialized()) {
-          session.activeOptimizeForLatency = effectiveOptimizeForLatency;
-        }
       })
       .catch((error: unknown) => {
         if (isSessionResetStale(session, expectedResetGen)) {
@@ -2240,7 +2202,6 @@ export class DecodePoolWorkerRuntime {
     targetReceiveTimeNs: bigint,
     hwAccel: HardwareAcceleration,
     options?: {
-      optimizeForLatency?: boolean;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
@@ -2277,7 +2238,6 @@ export class DecodePoolWorkerRuntime {
     hwAccel: HardwareAcceleration,
     enqueuedResetGen: number,
     options?: {
-      optimizeForLatency?: boolean;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
@@ -2353,13 +2313,11 @@ export class DecodePoolWorkerRuntime {
 
     const player = this.ensureSessionPlayer(session);
     player.recreateDecoder({ preserveConfig: false });
-    session.activeOptimizeForLatency = undefined;
     session.lastSubmittedReceiveTimeNs = undefined;
 
     const retainAllInGop = options?.retainAllInGop === true;
     const cacheCopyMinReceiveTimeNs = options?.cacheCopyMinReceiveTimeNs;
     const cacheResizeWidth = options?.cacheResizeWidth;
-    const optimizeForLatency = options?.optimizeForLatency ?? true;
     const flushBFrames = options?.flushBFrames === true;
     const endIdx = retainAllInGop ? prefix.length - 1 : targetIdx;
 
@@ -2379,7 +2337,6 @@ export class DecodePoolWorkerRuntime {
           chunkType,
           hwAccel,
           enqueuedResetGen,
-          { optimizeForLatency },
         );
         if (!ok || isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
           return;

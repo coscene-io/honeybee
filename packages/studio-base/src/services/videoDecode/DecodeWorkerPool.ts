@@ -167,7 +167,6 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
         }
         this.broker.markSubmitted(record.topic);
         this.postBatchSlab(record, args.epoch, args.items, args.hwAccel, {
-          optimizeForLatency: args.optimizeForLatency,
           cacheAllInGop: args.cacheAllInGop,
           cacheCopyMinReceiveTimeNs: args.cacheCopyMinReceiveTimeNs,
           cacheRetainedFrames: args.cacheRetainedFrames,
@@ -227,7 +226,6 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
           epoch: args.epoch,
           targetReceiveTimeNs: args.targetReceiveTimeNs,
           hwAccel: args.hwAccel,
-          optimizeForLatency: args.optimizeForLatency,
           targetFrameSeq: args.targetFrameSeq,
           retainAllInGop: args.retainAllInGop,
           cacheCopyMinReceiveTimeNs: args.cacheCopyMinReceiveTimeNs,
@@ -397,7 +395,6 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
     items: readonly SubmitSlabItem[],
     hwAccel: HardwareAcceleration,
     options?: {
-      optimizeForLatency?: boolean;
       cacheAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
       cacheRetainedFrames?: boolean;
@@ -464,7 +461,6 @@ export class DecodeWorkerPool implements IDecodeWorkerPool {
       flags,
       retainMask,
       formatMask,
-      optimizeForLatency: options?.optimizeForLatency,
       cacheAllInGop: options?.cacheAllInGop,
       cacheCopyMinReceiveTimeNs: options?.cacheCopyMinReceiveTimeNs,
       cacheRetainedFrames: options?.cacheRetainedFrames,

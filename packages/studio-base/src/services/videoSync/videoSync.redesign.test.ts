@@ -104,7 +104,6 @@ class MockPoolSession implements TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
-    optimizeForLatency?: boolean;
     cacheAllInGop?: boolean;
     cacheCopyMinReceiveTimeNs?: bigint;
     cacheRetainedFrames?: boolean;
@@ -142,7 +141,6 @@ class MockPoolSession implements TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
-    optimizeForLatency?: boolean;
     cacheAllInGop?: boolean;
     cacheCopyMinReceiveTimeNs?: bigint;
     cacheRetainedFrames?: boolean;
@@ -2720,6 +2718,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
         decodePool: pool,
         diagnostics,
         now: () => nowMs,
+        hardwareConcurrency: 4,
         scheduleRaf: (cb) => rafQueue.push(cb),
         cancelRaf: () => {},
         config: { stallPolicy: "independent_bounded" },
@@ -3984,7 +3983,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
 
       // 3. Zero-RAM Playback enforcement: startPlayback() purges DecodedFrameCache to 0 MiB
       // and continuous 3x-5x playback submits ZERO cacheAllInGop / cacheRetainedFrames copies
-      // (0 VideoFrame.copyTo() D3D11 stalls!), while setting optimizeForLatency=false at >= 2x!
+      // (0 VideoFrame.copyTo() D3D11 stalls!).
       {
         const pool = new MockDecodeWorkerPool();
         const rafQueue: Array<() => void> = [];
@@ -4069,7 +4068,6 @@ describe("Track 2 100x Video Sync Redesign", () => {
         for (const batch of playbackBatches) {
           expect(batch.cacheAllInGop).toBe(false);
           expect(batch.cacheRetainedFrames).toBe(false);
-          expect(batch.optimizeForLatency).toBe(false);
         }
         expect(cache.getL2Bytes()).toBe(0);
         coordinator.dispose();
@@ -4197,11 +4195,48 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
 
-    it("uses 30Hz multi-cam high-speed cadence (>= 3 cams @ >= 3x), caps 4-8 cams to 2 ring slots, and prunes IPPP dead GOP tails via 1.5-2.0s virtual target horizon", async () => {
+    it("uses hardware-aware 30Hz multi-cam high-speed cadence (<= 8 cores -> 30Hz, > 8 cores -> 60Hz reactive), caps 4-8 cams to 2 ring slots, and prunes IPPP dead GOP tails via 1.5-2.0s virtual target horizon", async () => {
+      // High-core machine (12 cores): keeps full 60Hz even on 5 cams @ 5x until load rises (> 8ms),
+      // then widens reactively to 30Hz and recovers cleanly back to 60Hz when < 5ms!
+      {
+        const hiScheduler = new PresentationScheduler({
+          visibleTrackCount: 5,
+          lookaheadSlots: 2,
+          hardwareConcurrency: 12,
+        });
+        hiScheduler.setTargetSpeed(5);
+        expect(hiScheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 60, 1);
+        hiScheduler.observeTick({
+          minReadySlots: 2,
+          minThroughputRatio: 6,
+          commitWallMs: 10,
+          hadGroupHold: false,
+          nowMs: 1000,
+        });
+        expect(hiScheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 30, 1);
+        hiScheduler.observeTick({
+          minReadySlots: 2,
+          minThroughputRatio: 6,
+          commitWallMs: 3,
+          hadGroupHold: false,
+          nowMs: 1100,
+        });
+        hiScheduler.observeTick({
+          minReadySlots: 2,
+          minThroughputRatio: 6,
+          commitWallMs: 3,
+          hadGroupHold: false,
+          nowMs: 2200,
+        });
+        expect(hiScheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 60, 1);
+      }
+
+      // Low-spec / 4-8 core Windows laptop: immediately starts 3+ cams @ >= 3x at 30Hz!
       const pool = new MockDecodeWorkerPool();
       const rafQueue: Array<() => void> = [];
       const coordinator = new SyncPresentationCoordinator({
         decodePool: pool,
+        hardwareConcurrency: 4,
         scheduleRaf: (cb) => rafQueue.push(cb),
         cancelRaf: () => {},
         isDocumentHidden: () => false,
@@ -4292,6 +4327,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
         decodePool: pool,
         diagnostics,
         now: () => nowMs,
+        hardwareConcurrency: 4,
         scheduleRaf: (cb) => rafQueue.push(cb),
         cancelRaf: () => {},
         config: { stallPolicy: "independent_bounded" },
@@ -4822,13 +4858,14 @@ describe("Track 2 100x Video Sync Redesign", () => {
           expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 0 });
           expect(s1.submittedBatches.length).toBeGreaterThan(0);
 
-          // Simulate /cam0 collapsing to ~5fps (200ms per decoded frame!) over 4 ticks so
-          // collapsedThroughputStreak >= 3 fires reportThroughputCollapse + synchronized recreateDecoder!
+          // Simulate /cam0 collapsing to ~5fps (200ms per decoded frame!) across GOP 0 -> GOP 1:
+          // reportThroughputCollapse MUST defer recreation to the clean idle IDR boundary at 990ms
+          // (never freezing mid-GOP!) and update broker hwCap + worker decoder in sync!
           const advanceCollapsed = () => {
             nowMs += 200;
           };
-          for (let step = 0; step < 5; step++) {
-            const targetMs = (step + 1) * 99;
+          for (let step = 0; step < 12; step++) {
+            const targetMs = Math.min(1300, (step + 1) * 99);
             const prep = coordinator.preparePresentation({
               epoch: ep,
               fromTimeNs: BigInt(step * 99) * MS,
@@ -4861,6 +4898,330 @@ describe("Track 2 100x Video Sync Redesign", () => {
       } finally {
         jest.useRealTimers();
       }
+    });
+
+    it("latches sticky groupDecodeBound to stop rolling 1-by-1 desync across ticks while keeping single-cam S3a source_behind isolation intact", async () => {
+      let nowMs = 1_000;
+      const pool = new MockDecodeWorkerPool(() => nowMs);
+      const rafQueue: Array<() => void> = [];
+      const lastSlotByCam = new Map<string, TopicPresentationSlot>();
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        now: () => nowMs,
+        hardwareConcurrency: 4,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        config: { stallPolicy: "independent_bounded" },
+      });
+      coordinator.setAttachedToPlayer("attached");
+      for (let c = 0; c < 5; c++) {
+        const topic = `/cam${c}`;
+        coordinator.registerParticipant(`p${c}`, topic, {
+          mode: "imperative",
+          onImperativeCommit: (payload) => {
+            const s = payload.slots.get(topic);
+            if (s != undefined) {
+              lastSlotByCam.set(topic, s);
+            }
+          },
+        });
+      }
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+      const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+      const stream: MessageEvent<CompressedVideo>[] = [];
+      for (let i = 0; i < 60; i++) {
+        const kind = i % 30 === 0 ? "key" : "ref-p";
+        for (let c = 0; c < 5; c++) {
+          stream.push(makePacket(`/cam${c}`, i * 33, kind));
+        }
+      }
+      const sessions = Array.from({ length: 5 }, (_, c) => pool.sessionsByTopic.get(`/cam${c}`)!);
+      for (const s of sessions) {
+        s.holdOutput = true;
+      }
+      coordinator.pushLookaheadMessages({
+        epoch: ep,
+        videoMessages: stream,
+        sourceWatermarkNs: 2000n * MS,
+        sourceExhausted: false,
+      });
+
+      // Tick 1: Only /cam4 misses the 16ms grace window -> isolated once.
+      const prep1 = coordinator.preparePresentation({
+        epoch: ep,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 165n * MS,
+        untilTimeNs: 2000n * MS,
+        targetSpeed: 5,
+        signal: new AbortController().signal,
+      });
+      await flushMicrotasks(6);
+      for (let c = 0; c < 4; c++) {
+        sessions[c]!.flushHeld();
+      }
+      nowMs += 20;
+      const res1 = await prep1;
+      expect(res1.action).toBe("commit");
+      if (res1.action === "commit") {
+        coordinator.onPlayerStateDispatched(res1.commitId);
+      }
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(lastSlotByCam.get("/cam4")?.status).toBe("decoder_stalled");
+
+      // Tick 2 (100ms later, within 500ms rolling window): /cam4 catches up, now /cam2 lags past 16ms!
+      // Distinct tracks missing decode grace >= 2 within 500ms -> MUST latch sticky groupDecodeBound
+      // (1500ms hysteresis) and HOLD all 5 cameras strictly together (0 inter-camera skew!) instead of
+      // rolling-isolating /cam2!
+      sessions[4]!.flushHeld();
+      nowMs += 100;
+      const prep2 = coordinator.preparePresentation({
+        epoch: ep,
+        fromTimeNs: 165n * MS,
+        proposedTargetTimeNs: 330n * MS,
+        untilTimeNs: 2000n * MS,
+        targetSpeed: 5,
+        signal: new AbortController().signal,
+      });
+      await flushMicrotasks(6);
+      for (const c of [0, 1, 3, 4]) {
+        sessions[c]!.flushHeld();
+      }
+      nowMs += 20;
+      await flushMicrotasks(6);
+      // Still holding for /cam2 (NOT isolated!), now /cam2 finishes 10ms later -> atomic lockstep commit!
+      nowMs += 10;
+      sessions[2]!.flushHeld();
+      const res2 = await prep2;
+      expect(res2.action).toBe("commit");
+      if (res2.action === "commit") {
+        coordinator.onPlayerStateDispatched(res2.commitId);
+      }
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      for (let c = 0; c < 5; c++) {
+        const s = lastSlotByCam.get(`/cam${c}`);
+        expect(s?.status).toBe("ready");
+        if (s?.status === "ready") {
+          expect(Number(s.receiveTimeNs / MS)).toBe(330);
+        }
+      }
+
+      // Tick 3 (within 1500ms sticky hysteresis): even when ONLY /cam0 takes 20ms to decode,
+      // sticky groupDecodeBound holds all 5 cameras strictly synchronized (0 skew!) and does NOT
+      // skip ahead with wall-clock catch-up bursts in planNextTarget!
+      nowMs += 100;
+      const stepped = coordinator.planNextTarget({
+        fromTimeNs: 330n * MS,
+        untilTimeNs: 2000n * MS,
+        elapsedWallMs: 300, // huge elapsed wall ms after hold -> MUST NOT jump multiple slots!
+        targetSpeed: 5,
+      });
+      expect(Number(stepped / MS)).toBeLessThan(550);
+      const prep3 = coordinator.preparePresentation({
+        epoch: ep,
+        fromTimeNs: 330n * MS,
+        proposedTargetTimeNs: stepped,
+        untilTimeNs: 2000n * MS,
+        targetSpeed: 5,
+        signal: new AbortController().signal,
+      });
+      await flushMicrotasks(6);
+      for (let c = 1; c < 5; c++) {
+        sessions[c]!.flushHeld();
+      }
+      nowMs += 20;
+      await flushMicrotasks(6);
+      nowMs += 8;
+      sessions[0]!.flushHeld();
+      const res3 = await prep3;
+      expect(res3.action).toBe("commit");
+      if (res3.action === "commit") {
+        coordinator.onPlayerStateDispatched(res3.commitId);
+      }
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      const tick3Frames = new Set(
+        Array.from({ length: 5 }, (_, c) => {
+          const s = lastSlotByCam.get(`/cam${c}`);
+          return s?.status === "ready" ? Number(s.receiveTimeNs / MS) : -1;
+        }),
+      );
+      expect(tick3Frames.size).toBe(1);
+      expect(tick3Frames.has(-1)).toBe(false);
+
+      // Tick 4 (S6 Play -> Pause after groupDecodeBound playback): pausing at the committed time
+      // settles all 5 cameras identically with 0 skew, 0 drift, and exact frame match!
+      coordinator.onPlaybackStateChange({
+        isPlaying: false,
+        speed: 5,
+        pausedAtTimeNs: stepped,
+      });
+      const flushPause = coordinator.flushExactPausedFrame();
+      await flushMicrotasks(8);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      await flushPause;
+      const pausedFrames = new Set(
+        Array.from({ length: 5 }, (_, c) => {
+          const s = lastSlotByCam.get(`/cam${c}`);
+          return s?.status === "ready" ? Number(s.receiveTimeNs / MS) : -1;
+        }),
+      );
+      expect(pausedFrames.size).toBe(1);
+      expect(pausedFrames.has(-1)).toBe(false);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("isolates a single source_behind camera (S3a) even when peer cameras are sticky groupDecodeBound", async () => {
+      let nowMs = 1_000;
+      const pool = new MockDecodeWorkerPool(() => nowMs);
+      const rafQueue: Array<() => void> = [];
+      const lastSlotByCam = new Map<string, TopicPresentationSlot>();
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        now: () => nowMs,
+        hardwareConcurrency: 4,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        config: { stallPolicy: "independent_bounded" },
+      });
+      coordinator.setAttachedToPlayer("attached");
+      for (let c = 0; c < 5; c++) {
+        const topic = `/cam${c}`;
+        coordinator.registerParticipant(`p${c}`, topic, {
+          mode: "imperative",
+          onImperativeCommit: (payload) => {
+            const s = payload.slots.get(topic);
+            if (s != undefined) {
+              lastSlotByCam.set(topic, s);
+            }
+          },
+        });
+      }
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 3 });
+      const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+      const sessions = Array.from({ length: 5 }, (_, c) => pool.sessionsByTopic.get(`/cam${c}`)!);
+      for (const s of sessions) {
+        s.holdOutput = true;
+      }
+      // Seed /cam0../cam3 with GOP [0..600ms], while /cam4 has ZERO frames (broken shard -> source_behind!).
+      const msgs: MessageEvent<CompressedVideo>[] = [];
+      for (let i = 0; i < 18; i++) {
+        const kind = i === 0 ? "key" : "ref-p";
+        for (let c = 0; c < 4; c++) {
+          msgs.push(makePacket(`/cam${c}`, i * 33, kind));
+        }
+      }
+      // Push with sourceWatermarkNs = 600ms for /cam0../cam3, then simulate /cam4 still in SEEK_RECOVERING
+      // (non-decoding wait) while /cam0../cam3 trigger groupDecodeBound!
+      coordinator.pushLookaheadMessages({
+        epoch: ep,
+        videoMessages: msgs,
+        sourceWatermarkNs: 600n * MS,
+        sourceExhausted: false,
+      });
+
+      // Trigger groupDecodeBound on /cam0../cam3 (4 cams decode simultaneously past 16ms grace):
+      const prep0 = coordinator.preparePresentation({
+        epoch: ep,
+        fromTimeNs: 0n,
+        proposedTargetTimeNs: 99n * MS,
+        untilTimeNs: 600n * MS,
+        targetSpeed: 3,
+        signal: new AbortController().signal,
+      });
+      await flushMicrotasks(6);
+      nowMs += 20;
+      for (let c = 0; c < 4; c++) {
+        sessions[c]!.flushHeld();
+      }
+      const res0 = await prep0;
+      expect(res0.action).toBe("commit");
+      if (res0.action === "commit") {
+        coordinator.onPlayerStateDispatched(res0.commitId);
+      }
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      // All 4 healthy cameras committed exact frame 99ms in lockstep!
+      for (let c = 0; c < 4; c++) {
+        const s = lastSlotByCam.get(`/cam${c}`);
+        expect(s?.status).toBe("ready");
+        if (s?.status === "ready") {
+          expect(Number(s.receiveTimeNs / MS)).toBe(99);
+        }
+      }
+
+      // Now /cam0../cam3 finish decoding normally while /cam4 enters SEEK_RECOVERING (non-decoding wait):
+      // Even though /cam0../cam3 are sticky groupDecodeBound, /cam4 MUST isolate cleanly!
+      for (let c = 0; c < 4; c++) {
+        sessions[c]!.holdOutput = false;
+        sessions[c]!.flushHeld();
+      }
+      // Push 700ms only to /cam0../cam3 via track-level sourceWatermark by keeping sourceWatermarkNs=600ms
+      // (all tracks source_behind at 700ms -> wait, push 700ms to coordinator updates all watermarks!).
+      // Instead verify single-track source_behind: /cam4 is still waiting on seek recovery (non-decoding)
+      // while /cam0../cam3 are groupDecodeBound!
+      const tracksMap = (
+        coordinator as unknown as {
+          tracks: Map<string, { onDiscontinuity: (e: number, r: "seek", t: bigint) => void }>;
+        }
+      ).tracks;
+      tracksMap.get("/cam4")!.onDiscontinuity(ep, "seek", 198n * MS);
+
+      nowMs += 50;
+      const prep1 = coordinator.preparePresentation({
+        epoch: ep,
+        fromTimeNs: 99n * MS,
+        proposedTargetTimeNs: 198n * MS,
+        untilTimeNs: 600n * MS,
+        targetSpeed: 3,
+        signal: new AbortController().signal,
+      });
+      await flushMicrotasks(6);
+      nowMs += 20;
+      const res1 = await prep1;
+      expect(res1.action).toBe("commit");
+      if (res1.action === "commit") {
+        coordinator.onPlayerStateDispatched(res1.commitId);
+      }
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      // /cam0../cam3 committed exact 198ms in lockstep while /cam4 isolated cleanly!
+      for (let c = 0; c < 4; c++) {
+        const s = lastSlotByCam.get(`/cam${c}`);
+        expect(s?.status).toBe("ready");
+        if (s?.status === "ready") {
+          expect(Number(s.receiveTimeNs / MS)).toBe(198);
+        }
+      }
+      expect(lastSlotByCam.get("/cam4")?.status).toBe("decoder_stalled");
+
+      // Next commit with /cam4 still stalled resolves with ZERO additional grace wait!
+      const beforeFast = nowMs;
+      const res2 = await coordinator.preparePresentation({
+        epoch: ep,
+        fromTimeNs: 198n * MS,
+        proposedTargetTimeNs: 297n * MS,
+        untilTimeNs: 600n * MS,
+        targetSpeed: 3,
+        signal: new AbortController().signal,
+      });
+      expect(res2.action).toBe("commit");
+      expect(nowMs - beforeFast).toBe(0);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
   });
 });

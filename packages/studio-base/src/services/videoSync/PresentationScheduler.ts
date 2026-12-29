@@ -20,11 +20,33 @@ const BASE_MAX_LOOKAHEAD_MEDIA_MS = 2_000;
 const ABSOLUTE_MAX_LOOKAHEAD_MEDIA_MS = 6_000;
 const MAX_VIRTUAL_PRUNING_TARGETS = 32;
 const EWMA_ALPHA_DOWN = 0.25;
+const EWMA_ALPHA_DOWN_HEAVY = 0.4;
+const HEAVY_HOLD_WALL_MS = 100;
 const EWMA_ALPHA_UP = 0.14;
 const RECOVERY_HYSTERESIS_MS = 300;
 const CADENCE_RECOVERY_HYSTERESIS_MS = 1000;
 const MULTI_CAM_30HZ_MIN_TRACKS = 3;
 const MULTI_CAM_30HZ_MIN_SPEED = 3;
+/** Laptops/desktops with <= 8 logical cores start multi-cam >= 3x playback at 30Hz (50% less blit/IPC load). */
+const LOW_SPEC_MAX_CORES = 8;
+/** High-core machines (> 8 cores) stay at 60Hz until commit wall load exceeds 8ms, then adapt reactively. */
+const MULTI_CAM_REACTIVE_30HZ_COMMIT_WALL_MS = 8;
+const MULTI_CAM_REACTIVE_60HZ_RECOVER_WALL_MS = 5;
+
+function detectHardwareConcurrency(explicit?: number): number {
+  if (explicit != undefined && Number.isFinite(explicit) && explicit > 0) {
+    return Math.trunc(explicit);
+  }
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    Number.isFinite(navigator.hardwareConcurrency) &&
+    navigator.hardwareConcurrency > 0
+  ) {
+    return Math.trunc(navigator.hardwareConcurrency);
+  }
+  return 4;
+}
 
 export function computeEffectiveMaxSkewMs(
   baseMaxSkewMs: number,
@@ -67,17 +89,24 @@ export class PresentationScheduler {
   private degradedReason: PlaybackDegradedReason | undefined;
   private cadenceIndex = 0;
   private visibleTrackCount = 1;
+  private readonly hardwareConcurrency: number;
   private healthyBufferSinceMs: number | undefined;
   private fastCommitSinceMs: number | undefined;
   private readonly lookaheadWallMs: number;
   private lookaheadSlots: number;
 
   public constructor(
-    options: { lookaheadWallMs?: number; lookaheadSlots?: number; visibleTrackCount?: number } = {},
+    options: {
+      lookaheadWallMs?: number;
+      lookaheadSlots?: number;
+      visibleTrackCount?: number;
+      hardwareConcurrency?: number;
+    } = {},
   ) {
     this.lookaheadWallMs = options.lookaheadWallMs ?? 250;
     this.lookaheadSlots = Math.max(1, Math.min(6, Math.trunc(options.lookaheadSlots ?? 3)));
     this.visibleTrackCount = Math.max(1, Math.trunc(options.visibleTrackCount ?? 1));
+    this.hardwareConcurrency = detectHardwareConcurrency(options.hardwareConcurrency);
     this.cadenceIndex = this.getMinCadenceIndex();
   }
 
@@ -274,24 +303,35 @@ export class PresentationScheduler {
     //   and only widen 30Hz -> 20Hz if effectiveSpeed is already severely compressed (< 0.5 * targetSpeed)
     //   or commitWallMs itself exceeds budget.
     const currentInterval = this.getTargetCommitIntervalMs();
+    const isMultiCamHighSpeed =
+      this.visibleTrackCount >= MULTI_CAM_30HZ_MIN_TRACKS &&
+      this.targetSpeed >= MULTI_CAM_30HZ_MIN_SPEED;
     const blitOverBudget =
       this.targetSpeed > 1 &&
       commitWallMs > currentInterval * 1.25 &&
       (minThroughputRatio == undefined || minThroughputRatio >= this.targetSpeed * 0.85);
+    const reactiveMultiCam30Hz =
+      this.cadenceIndex === 0 &&
+      isMultiCamHighSpeed &&
+      commitWallMs > MULTI_CAM_REACTIVE_30HZ_COMMIT_WALL_MS;
     const decodeNeedsWiderCadence =
       this.targetSpeed > 1 &&
       (hadGroupHold || groupDecodeSaturated) &&
       (this.cadenceIndex === 0 ||
         (this.cadenceIndex === 1 && this.effectiveSpeed < this.targetSpeed * 0.5));
+    const cadenceRecoverThresholdMs =
+      this.cadenceIndex === 1 && minCadenceIndex === 0 && isMultiCamHighSpeed
+        ? MULTI_CAM_REACTIVE_60HZ_RECOVER_WALL_MS
+        : 14;
 
-    if (blitOverBudget || decodeNeedsWiderCadence) {
+    if (blitOverBudget || reactiveMultiCam30Hz || decodeNeedsWiderCadence) {
       if (this.cadenceIndex < CADENCE_STEPS_MS.length - 1) {
         this.cadenceIndex++;
       }
       this.fastCommitSinceMs = undefined;
     } else if (
       this.cadenceIndex > minCadenceIndex &&
-      commitWallMs < 14 &&
+      commitWallMs < cadenceRecoverThresholdMs &&
       !hadGroupHold &&
       !groupDecodeSaturated &&
       minReadySlots >= healthySlotThreshold
@@ -321,8 +361,11 @@ export class PresentationScheduler {
         ? Math.max(minSpeedFloor, Math.min(this.targetSpeed, minThroughputRatio))
         : undefined;
       if (sustainable != undefined && sustainable < this.effectiveSpeed) {
-        this.effectiveSpeed =
-          this.effectiveSpeed * (1 - EWMA_ALPHA_DOWN) + sustainable * EWMA_ALPHA_DOWN;
+        const alphaDown =
+          hadGroupHold && commitWallMs > HEAVY_HOLD_WALL_MS
+            ? EWMA_ALPHA_DOWN_HEAVY
+            : EWMA_ALPHA_DOWN;
+        this.effectiveSpeed = this.effectiveSpeed * (1 - alphaDown) + sustainable * alphaDown;
         this.effectiveSpeed = Math.max(
           minSpeedFloor,
           Math.min(this.targetSpeed, this.effectiveSpeed),
@@ -359,7 +402,8 @@ export class PresentationScheduler {
   }
 
   private getMinCadenceIndex(): number {
-    return this.visibleTrackCount >= MULTI_CAM_30HZ_MIN_TRACKS &&
+    return this.hardwareConcurrency <= LOW_SPEC_MAX_CORES &&
+      this.visibleTrackCount >= MULTI_CAM_30HZ_MIN_TRACKS &&
       this.targetSpeed >= MULTI_CAM_30HZ_MIN_SPEED
       ? 1
       : 0;
