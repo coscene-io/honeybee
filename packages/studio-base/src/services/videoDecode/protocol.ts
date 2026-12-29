@@ -41,7 +41,6 @@ export type PoolWorkerInMessage =
       flags: Uint16Array;
       retainMask: Uint8Array;
       formatMask: Uint8Array;
-      optimizeForLatency?: boolean;
       cacheAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
       cacheRetainedFrames?: boolean;
@@ -73,7 +72,6 @@ export type PoolWorkerInMessage =
       epoch: number;
       targetReceiveTimeNs: bigint;
       hwAccel: HardwareAcceleration;
-      optimizeForLatency?: boolean;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;

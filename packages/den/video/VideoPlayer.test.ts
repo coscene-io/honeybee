@@ -177,15 +177,24 @@ describe("VideoPlayer", () => {
     });
   });
 
-  it("honors optimizeForLatency=false option for continuous >= 2x non-B-frame throughput batching", async () => {
-    const player = new VideoPlayer();
-    await player.init(
+  it("keeps optimizeForLatency=true unconditionally for non-B-frame streams and only sets false when hasBFrames=true", async () => {
+    const pNonB = new VideoPlayer();
+    await pNonB.init(
       { codec: "avc1.640028" },
-      { hardwareAcceleration: "prefer-hardware", optimizeForLatency: false },
+      { hardwareAcceleration: "prefer-hardware", hasBFrames: false },
     );
+    expect(MockVideoDecoder.instances[0]?.configuredConfig).toEqual({
+      codec: "avc1.640028",
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-hardware",
+    });
 
-    const decoder = MockVideoDecoder.instances[0];
-    expect(decoder?.configuredConfig).toEqual({
+    const pBFrame = new VideoPlayer();
+    await pBFrame.init(
+      { codec: "avc1.640028" },
+      { hardwareAcceleration: "prefer-hardware", hasBFrames: true },
+    );
+    expect(MockVideoDecoder.instances[1]?.configuredConfig).toEqual({
       codec: "avc1.640028",
       optimizeForLatency: false,
       hardwareAcceleration: "prefer-hardware",

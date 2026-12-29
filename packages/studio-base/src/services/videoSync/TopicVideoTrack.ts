@@ -304,7 +304,6 @@ export class TopicVideoTrack {
   private priority: DecoderPriority = "visible";
   private lastFormat: "h264" | "h265" = "h264";
   private pausedMode = true;
-  private targetPlaybackSpeed = 1;
   private degradationLevel: TrackDegradationLevel = 1;
   private overloadStreak = 0;
   private l2OverloadStreak = 0;
@@ -313,6 +312,9 @@ export class TopicVideoTrack {
   private pendingSwFallbackOnCollapse = false;
   private lastRecoveryProbeAtMs = 0;
   private isolatedLagging = false;
+  private isolationReason: "source_behind" | "decoding" | undefined;
+  private lastReportedDecodeQueueSize = 0;
+  private lastDecodedAtMs = 0;
   private suspendedWhileHidden = false;
   private lastCheckedBrokerGen = -1;
   private pausedBackwardMicroRingActive = false;
@@ -467,10 +469,12 @@ export class TopicVideoTrack {
     return this.cache.getMaxBytes();
   }
 
-  public setTargetPlaybackSpeed(speed: number): void {
-    if (Number.isFinite(speed) && speed > 0) {
-      this.targetPlaybackSpeed = speed;
-    }
+  public getDecodeQueueSize(): number {
+    return this.inflight.size > 0 ? this.lastReportedDecodeQueueSize : 0;
+  }
+
+  public getLastDecodedAtMs(): number {
+    return this.lastDecodedAtMs;
   }
 
   public getDecoderHangDeadlineMs(): number | undefined {
@@ -518,6 +522,7 @@ export class TopicVideoTrack {
     if (this.pausedMode) {
       this.resetDegradation();
       this.isolatedLagging = false;
+      this.isolationReason = undefined;
     } else {
       // Entering playback: immediately drop any paused micro-ring preview & settle timer!
       // Playback uses 0 MiB DecodedFrameCache and 0 VideoFrame.copyTo() calls.
@@ -534,12 +539,21 @@ export class TopicVideoTrack {
     return this.isolatedLagging;
   }
 
-  public setIsolatedLagging(mode: "isolated" | "normal", _nowMs?: number): void {
+  public getIsolationReason(): "source_behind" | "decoding" | undefined {
+    return this.isolatedLagging ? this.isolationReason : undefined;
+  }
+
+  public setIsolatedLagging(
+    mode: "isolated" | "normal",
+    reason?: "source_behind" | "decoding",
+  ): void {
     const isolated = mode === "isolated";
-    if (this.isolatedLagging === isolated) {
+    const nextReason = isolated ? (reason ?? "decoding") : undefined;
+    if (this.isolatedLagging === isolated && this.isolationReason === nextReason) {
       return;
     }
     this.isolatedLagging = isolated;
+    this.isolationReason = nextReason;
   }
 
   public hasPendingScrubRefinement(): boolean {
@@ -561,9 +575,10 @@ export class TopicVideoTrack {
    * Low-spec Windows iGPU smoothness hierarchy:
    * - Prefer smooth synchronized group EWMA `effectiveSpeed` reduction over choppy L2<->L3
    *   keyframe slideshows at 3x–5x.
-   * - Reserve L3 keyframe-only STRICTLY as a last-resort escape for extreme sustained saturation
-   *   (`effectiveSpeed < 0.35 * targetSpeed` OR `targetSpeed >= 8` OR isolated single-camera catch-up),
-   *   ALWAYS with mandatory 1.2s GOP-boundary auto-recovery probes.
+   * - Reserve L3 keyframe-only STRICTLY as a last-resort escape for ultra-high speeds (`>= 8x`),
+   *   single isolated slow-camera catch-up (`>= 4x`), or extreme sub-realtime collapse
+   *   (`effectiveSpeed < 0.5 && effectiveSpeed < 0.25 * targetSpeed`), ALWAYS with mandatory
+   *   1.2s GOP-boundary auto-recovery probes.
    * - Detect silent Windows MediaFoundation SW fallback via sustained throughput collapse and
    *   report to HardwareDecoderBroker so it stops oversubscribing DXVA.
    */
@@ -600,34 +615,21 @@ export class TopicVideoTrack {
       (ratio != undefined && ratio < targetSpeed * 0.55) ||
       (measuredFps != undefined && measuredFps > 0 && requiredFps > 2.2 * measuredFps);
 
-    // Track silent DXVA -> SW throughput collapse on Windows MediaFoundation.
-    // Release the broker HW lease ONLY when we simultaneously recreate the worker decoder off HW
-    // (either right now if idle, or at the next clean IDR boundary in pumpToWorker()).
+    // Track catastrophic DXVA -> SW throughput collapse on Windows MediaFoundation (< 8 fps).
+    // Always defer broker HW lease release + worker SW recreation to the next clean idle IDR
+    // boundary in pumpToWorker() so mid-GOP long-GOP playback NEVER freezes waiting for a keyframe!
     if (
       !this.streamHasBFrames &&
       hadTrackStall &&
       measuredFps != undefined &&
       measuredFps > 0 &&
-      measuredFps < Math.min(15, sourceHz * 0.5)
+      measuredFps < Math.min(8, sourceHz * 0.25)
     ) {
       this.collapsedThroughputStreak++;
       if (this.collapsedThroughputStreak >= 3) {
         this.collapsedThroughputStreak = 0;
         if (this.session != undefined && this.decodePool != undefined) {
-          if (this.inflight.size === 0) {
-            if (this.decodePool.broker.reportThroughputCollapse?.(this.topic) === true) {
-              this.trackEpoch++;
-              this.ring.clear();
-              this.busyStartAtMs = undefined;
-              this.needsKeyframe = true;
-              this.warmGopKeyframeNs = undefined;
-              this.warmLastSubmittedReceiveNs = undefined;
-              this.warmChainIntact = false;
-              this.session.recreateDecoder(this.trackEpoch, "prefer-software");
-            }
-          } else {
-            this.pendingSwFallbackOnCollapse = true;
-          }
+          this.pendingSwFallbackOnCollapse = true;
         }
       }
     } else if (measuredFps != undefined && measuredFps >= sourceHz * 0.8) {
@@ -635,11 +637,12 @@ export class TopicVideoTrack {
       this.pendingSwFallbackOnCollapse = false;
     }
 
-    // Reserve L3 keyframe-only strictly for extreme sustained saturation (`effectiveSpeed < 0.35 * targetSpeed`),
-    // ultra-high speed (`targetSpeed >= 8`), or single isolated lagging camera catch-up (`>= 4x`).
+    // Reserve L3 keyframe-only strictly for ultra-high speeds (>= 8x), single isolated slow camera
+    // catch-up (>= 4x), or extreme sub-realtime collapse (< 0.5x & < 25% targetSpeed).
+    // At 3x-5x under low-spec SW decode (e.g. smooth 1.0x-2.5x EWMA), NEVER drop into a choppy L3 slideshow!
     const allowL3Escape =
       targetSpeed >= 8 ||
-      currentEffectiveSpeed < targetSpeed * 0.35 ||
+      (currentEffectiveSpeed < 0.5 && currentEffectiveSpeed < targetSpeed * 0.25) ||
       (this.isolatedLagging && targetSpeed >= 4);
 
     // 1. Mandatory auto-recovery probes (ZERO permanent keyframe lock!).
@@ -730,6 +733,9 @@ export class TopicVideoTrack {
         this.pendingReplayFallback = undefined;
         this.decoderDpbSkipped = false;
         this.pendingSwFallbackOnCollapse = false;
+        this.isolatedLagging = false;
+        this.isolationReason = undefined;
+        this.lastReportedDecodeQueueSize = 0;
         if (this.session != undefined && this.decodePool != undefined) {
           // Immediately drop live HW decoder + release DXVA lease so visible cameras can promote cleanly.
           this.trackEpoch++;
@@ -1386,6 +1392,7 @@ export class TopicVideoTrack {
     this.afterTimestampReset = [];
     this.rapidScrubActive = false;
     this.isolatedLagging = false;
+    this.isolationReason = undefined;
     this.releasePausedFrame();
     this.ring.clear();
     this.knownFrames.clear();
@@ -1622,6 +1629,7 @@ export class TopicVideoTrack {
     this.afterTimestampReset = [];
     this.rapidScrubActive = false;
     this.isolatedLagging = false;
+    this.isolationReason = undefined;
     this.sourceWatermarkNs =
       this.sourceWatermarkNs == undefined || targetTimeNs > this.sourceWatermarkNs
         ? targetTimeNs
@@ -1736,7 +1744,6 @@ export class TopicVideoTrack {
       this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
       // Warm +1 forward step runs at 0 extra RAM (no micro-ring copy!).
       this.submitRecords(submitted, this.trackEpoch, {
-        optimizeForLatency: true,
         cacheAllInGop: false,
         cacheRetainedFrames: false,
         flushBFrames: false,
@@ -1803,6 +1810,7 @@ export class TopicVideoTrack {
     this.lastCacheHitSeekEpoch = undefined;
     this.lastCacheHitSeekTargetNs = undefined;
     this.isolatedLagging = false;
+    this.isolationReason = undefined;
 
     // Snapshot previous seek/commit position BEFORE clearing state so recoverSeek can distinguish
     // local backward steps (bounded trailing burst copy) from cold seeks/forward jumps (target-only copy).
@@ -2804,6 +2812,8 @@ export class TopicVideoTrack {
     this.releasePausedFrame();
     this.ring.clear();
     this.inflight.clear();
+    this.lastReportedDecodeQueueSize = 0;
+    this.lastDecodedAtMs = 0;
     this.pendingQueue.clear();
     this.postSeekPendingChunks = [];
     this.knownFrames.clear();
@@ -2896,6 +2906,7 @@ export class TopicVideoTrack {
   private resetDecoderPreserveRing(): void {
     this.trackEpoch++;
     this.inflight.clear();
+    this.lastReportedDecodeQueueSize = 0;
     this.busyStartAtMs = undefined;
     this.lastProgressAtMs = this.now();
     this.warmGopKeyframeNs = undefined;
@@ -3559,10 +3570,9 @@ export class TopicVideoTrack {
     }
 
     // Zero-RAM Playback: NEVER run VideoFrame.copyTo() or populate DecodedFrameCache during playback!
-    // Unlocks zero D3D11 readback stalls, 0 MiB decoded cache while playing, and Windows MediaFoundation
-    // GPU command batching (`optimizeForLatency: false`) during continuous >= 2x non-B-frame streaming.
+    // Decoder stays optimizeForLatency=true unconditionally so FFmpeg SW / silent DXVA->SW fallback
+    // never enables multi-frame thread buffering that deadlocks small lookahead rings.
     this.submitRecords(submittedRecords, this.trackEpoch, {
-      optimizeForLatency: this.computeOptimizeForLatency(),
       cacheAllInGop: false,
       cacheRetainedFrames: false,
     });
@@ -3572,7 +3582,6 @@ export class TopicVideoTrack {
     submittedRecords: ReadonlyArray<{ record: TrackChunkRecord; retainOutput: boolean }>,
     epoch: number,
     options?: {
-      optimizeForLatency?: boolean;
       cacheAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
       cacheRetainedFrames?: boolean;
@@ -3634,7 +3643,6 @@ export class TopicVideoTrack {
         epoch,
         items,
         hwAccel,
-        optimizeForLatency: options?.optimizeForLatency,
         cacheAllInGop: options?.cacheAllInGop,
         cacheCopyMinReceiveTimeNs: options?.cacheCopyMinReceiveTimeNs,
         cacheRetainedFrames: options?.cacheRetainedFrames,
@@ -3741,8 +3749,8 @@ export class TopicVideoTrack {
         // Worker evicted or pruned this GOP -> seamlessly re-submit from main-thread cache without
         // double-counting `totalChunksSubmitted`!
         this.inflight.clear();
+        this.lastReportedDecodeQueueSize = 0;
         this.submitRecords(fallback.records, ev.epoch, {
-          optimizeForLatency: true,
           cacheAllInGop: fallback.cacheAllInGop,
           cacheCopyMinReceiveTimeNs: fallback.cacheCopyMinReceiveTimeNs,
           cacheRetainedFrames: fallback.cacheAllInGop && this.pausedMode,
@@ -3765,6 +3773,8 @@ export class TopicVideoTrack {
 
     if (ev.type === "decoded-frame") {
       this.lastProgressAtMs = nowMs;
+      this.lastDecodedAtMs = nowMs;
+      this.lastReportedDecodeQueueSize = ev.decodeQueueSize;
       this.pendingReplayFallback = undefined;
       this.tracker.acquired();
       const inflight = this.inflight.get(ev.frameSeq);
@@ -3829,6 +3839,7 @@ export class TopicVideoTrack {
     }
 
     if (ev.type === "progress") {
+      this.lastReportedDecodeQueueSize = ev.decodeQueueSize;
       this.handleProgressEvent(
         ev.lastCompletedFrameSeq,
         ev.droppedSinceLast,
@@ -3918,6 +3929,7 @@ export class TopicVideoTrack {
 
     if (msg.type === "decoded-frame") {
       this.lastProgressAtMs = nowMs;
+      this.lastDecodedAtMs = nowMs;
       this.tracker.acquired();
       const inflight = this.inflight.get(msg.frameSeq);
       this.inflight.delete(msg.frameSeq);
@@ -4090,6 +4102,7 @@ export class TopicVideoTrack {
     this.trackEpoch++;
     this.ring.clear();
     this.inflight.clear();
+    this.lastReportedDecodeQueueSize = 0;
     this.busyStartAtMs = undefined;
     this.lastProgressAtMs = this.now();
     this.warmGopKeyframeNs = undefined;
@@ -4172,6 +4185,7 @@ export class TopicVideoTrack {
     this.trackEpoch++;
     this.ring.clear();
     this.inflight.clear();
+    this.lastReportedDecodeQueueSize = 0;
     this.busyStartAtMs = undefined;
     this.lastProgressAtMs = nowMs;
     this.needsKeyframe = true;
@@ -5183,7 +5197,6 @@ export class TopicVideoTrack {
               epoch: this.trackEpoch,
               targetReceiveTimeNs: lastRecord.receiveTimeNs,
               hwAccel,
-              optimizeForLatency: true,
               targetFrameSeq: lastRecord.frameSeq,
               retainAllInGop: cacheAllInGop,
               cacheCopyMinReceiveTimeNs,
@@ -5193,7 +5206,6 @@ export class TopicVideoTrack {
             });
           } else {
             this.submitRecords(submitted, this.trackEpoch, {
-              optimizeForLatency: true,
               cacheAllInGop,
               cacheCopyMinReceiveTimeNs,
               cacheRetainedFrames: cacheAllInGop,
@@ -5360,7 +5372,6 @@ export class TopicVideoTrack {
         this.updateObservedPublishBounds(submitted);
         this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
         this.submitRecords(submitted, this.trackEpoch, {
-          optimizeForLatency: true,
           cacheAllInGop: false,
           cacheRetainedFrames: false,
           flushBFrames: this.pausedMode && this.streamHasBFrames,
@@ -5689,16 +5700,6 @@ export class TopicVideoTrack {
       }
     }
     return -1;
-  }
-
-  private computeOptimizeForLatency(): boolean {
-    if (this.streamHasBFrames) {
-      return false;
-    }
-    // Keep low-latency single-frame responsiveness when paused or at < 2x speed.
-    // During continuous >= 2x non-B-frame playback, optimizeForLatency=false unlocks 30-50%
-    // higher Windows MediaFoundation / D3D11VA HW throughput via GPU command batching!
-    return this.pausedMode || this.targetPlaybackSpeed < 2;
   }
 
   private hasLivePreviewForSeq(frameSeq: number, receiveTimeNs: bigint): boolean {
