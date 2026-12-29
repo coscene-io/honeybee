@@ -37,6 +37,7 @@ import {
   type TopicDecoderSession,
 } from "@foxglove/studio-base/services/videoDecode";
 import { VideoRun } from "@foxglove/studio-base/services/videoDiagnostics";
+import { shouldLimitPlaybackCaches } from "@foxglove/studio-base/util/shouldLimitPlaybackCaches";
 import { hasIntegerTime } from "@foxglove/studio-base/util/time";
 
 import { CircularQueue, RollingNumberRing } from "./CircularQueue";
@@ -5144,12 +5145,9 @@ export class TopicVideoTrack {
               ? targetNs
               : this.sourceWatermarkNs;
 
-          // Lazy Paused-Only On-Demand Micro-Ring (<= 20 MiB global hard cap!):
-          // - Normal pause, cold seek, forward jump, or rapid scrub: 0 MiB cached (`cacheAllInGop = false`,
-          //   `cacheRetainedFrames = false`) -> ZERO wasted GPU/CPU readback!
-          // - Local paused backward step (`-1`) miss: lazily populate ONLY the trailing micro-window
-          //   as GPU-downscaled 640x360 ImageBitmaps (~0.88 MiB/frame, 4-5 frames/cam <= 20 MiB across 5 cams!).
-          const cacheAllInGop = isLocalBackwardStep;
+          // Scaling previews in each decode worker can retain GPU resources well beyond the
+          // bitmap budget. Skip the extra copies without changing which frame is displayed.
+          const cacheAllInGop = isLocalBackwardStep && !shouldLimitPlaybackCaches();
           this.pausedBackwardMicroRingActive = cacheAllInGop;
           let cacheCopyMinReceiveTimeNs: bigint | undefined;
           const cacheResizeWidth = cacheAllInGop ? DEFAULT_MICRO_RING_RESIZE_WIDTH : undefined;
@@ -5214,7 +5212,7 @@ export class TopicVideoTrack {
               retainAllInGop: cacheAllInGop,
               cacheCopyMinReceiveTimeNs,
               cacheResizeWidth,
-              expectedPrefixCount: cacheAllInGop ? submitted.length : undefined,
+              expectedPrefixCount: isLocalBackwardStep ? submitted.length : undefined,
               flushBFrames: shouldFlushBFrames,
             });
           } else {

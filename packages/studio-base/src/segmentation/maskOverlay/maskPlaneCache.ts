@@ -9,6 +9,7 @@ import * as Comlink from "@coscene-io/comlink";
 
 import { ComlinkWrap } from "@foxglove/den/worker";
 import Logger from "@foxglove/log";
+import { shouldLimitPlaybackCaches } from "@foxglove/studio-base/util/shouldLimitPlaybackCaches";
 
 import type { SegmentationMaskGeometry } from "../imageSource";
 import { buildMaskPlanes, planeBytes, type MaskPlanes } from "./maskPlanes";
@@ -36,14 +37,7 @@ const MIN_MASK_WORKERS = 1;
 const MAX_MASK_WORKERS = 2;
 
 function defaultMaskPlaneCacheBytes(): number {
-  const deviceMemory =
-    typeof navigator !== "undefined"
-      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
-      : undefined;
-  if (deviceMemory == undefined || (Number.isFinite(deviceMemory) && deviceMemory <= 16)) {
-    return LOW_MEMORY_MASK_PLANE_CACHE_BYTES;
-  }
-  return MASK_PLANE_CACHE_BYTES;
+  return shouldLimitPlaybackCaches() ? LOW_MEMORY_MASK_PLANE_CACHE_BYTES : MASK_PLANE_CACHE_BYTES;
 }
 
 function defaultMaxMaskWorkers(): number {

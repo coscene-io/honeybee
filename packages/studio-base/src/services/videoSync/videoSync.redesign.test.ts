@@ -3315,59 +3315,88 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
 
-    it("uses target-only copy on cold seeks (preserving warm-seek anchors) and bounded trailing window on local backward steps", async () => {
-      const pool = new MockDecodeWorkerPool();
-      const rafQueue: Array<() => void> = [];
-      const coordinator = new SyncPresentationCoordinator({
-        decodePool: pool,
-        decodedFrameCacheOptions: {
-          maxL2Bytes: 512 * 1024 * 1024, // 512 MiB
-        },
-        scheduleRaf: (cb) => rafQueue.push(cb),
-        cancelRaf: () => {},
-        isDocumentHidden: () => false,
-      });
-      coordinator.setAttachedToPlayer("attached");
-      coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
-      const session = pool.sessionsByTopic.get("/cam0")!;
+    it.each([
+      { deviceMemory: undefined, previews: false },
+      { deviceMemory: 16, previews: false },
+      { deviceMemory: 32, previews: true },
+    ])(
+      "steps back to the exact frame with deviceMemory=$deviceMemory and previews=$previews",
+      async ({ deviceMemory, previews }) => {
+        const pool = new MockDecodeWorkerPool();
+        const rafQueue: Array<() => void> = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          isDocumentHidden: () => false,
+        });
+        const committed: bigint[] = [];
+        coordinator.setAttachedToPlayer("attached");
+        coordinator.registerParticipant("p0", "/cam0", {
+          mode: "imperative",
+          onImperativeCommit: ({ slots }) => {
+            const slot = slots.get("/cam0");
+            if (slot?.status === "ready" && slot.frame != undefined) {
+              committed.push(slot.receiveTimeNs);
+            }
+          },
+        });
+        const session = pool.sessionsByTopic.get("/cam0")!;
+        const gop = Array.from({ length: 40 }, (_, i) =>
+          makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
+        );
+        const seek = async (frame: number) => {
+          const target = BigInt(frame * 33) * MS;
+          const epoch = coordinator.onDiscontinuity("seek", target);
+          coordinator.onSeekBackfill(epoch, target, gop.slice(0, frame + 1));
+          await flushMicrotasks(12);
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!();
+          }
+          expect(committed.at(-1)).toBe(target);
+        };
+        Object.defineProperty(navigator, "deviceMemory", {
+          configurable: true,
+          value: deviceMemory,
+        });
+        try {
+          await seek(30);
+          const coldBatch = session.submittedBatches.at(-1)!;
+          expect(coldBatch.cacheAllInGop).toBe(false);
+          expect(coldBatch.cacheRetainedFrames).toBe(false);
 
-      // Build a 40-frame GOP [0, 33, ..., 1287ms].
-      const gop = Array.from({ length: 40 }, (_, i) =>
-        makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
-      );
-
-      // 1. Cold seek to frame 30 (990ms) without backward stepping:
-      // ZERO cached copies (`cacheAllInGop=false, cacheRetainedFrames=false`) -> 0 MiB on normal pause!
-      const ep1 = coordinator.onDiscontinuity("seek", 990n * MS);
-      coordinator.onSeekBackfill(ep1, 990n * MS, gop.slice(0, 31));
-      await flushMicrotasks(12);
-      while (rafQueue.length > 0) {
-        rafQueue.shift()!();
-      }
-      const coldBatch = session.submittedBatches.at(-1)!;
-      expect(coldBatch.cacheAllInGop).toBe(false);
-      expect(coldBatch.cacheRetainedFrames).toBe(false);
-
-      // 2. Local backward step -1 to frame 29 (957ms) on micro-ring miss: lazily triggers bounded
-      // trailing window (`cacheAllInGop: true`, `cacheResizeWidth: 640`, `cacheCopyMinReceiveTimeNs > 0n`)!
-      session.forceReplayGopMiss = true;
-      const ep2 = coordinator.onDiscontinuity("seek", 957n * MS);
-      coordinator.onSeekBackfill(ep2, 957n * MS, gop.slice(0, 30));
-      await flushMicrotasks(12);
-      while (rafQueue.length > 0) {
-        rafQueue.shift()!();
-      }
-      const backwardBatch = session.submittedBatches.at(-1)!;
-      expect(backwardBatch.cacheAllInGop).toBe(true);
-      expect(backwardBatch.cacheRetainedFrames).toBe(true);
-      expect(backwardBatch.cacheResizeWidth).toBe(640);
-      expect(backwardBatch.cacheCopyMinReceiveTimeNs).toBeDefined();
-      expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeGreaterThan(0n);
-      expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeLessThanOrEqual(957n * MS);
-
-      coordinator.dispose();
-      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
-    });
+          // The worker replay and its fallback must make the same decision before copying.
+          session.forceReplayGopMiss = true;
+          await seek(29);
+          expect(session.replayGopCalls.at(-1)).toMatchObject({
+            retainAllInGop: previews,
+            expectedPrefixCount: 30,
+          });
+          const backwardBatch = session.submittedBatches.at(-1)!;
+          expect(backwardBatch.cacheAllInGop).toBe(previews);
+          expect(backwardBatch.cacheRetainedFrames).toBe(previews);
+          if (previews) {
+            expect(backwardBatch.cacheResizeWidth).toBe(640);
+            expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeGreaterThan(0n);
+            expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeLessThanOrEqual(957n * MS);
+          } else {
+            expect(backwardBatch.cacheResizeWidth).toBeUndefined();
+            expect(backwardBatch.cacheCopyMinReceiveTimeNs).toBeUndefined();
+          }
+          session.forceReplayGopMiss = false;
+          await seek(28);
+          expect(session.replayGopCalls).toHaveLength(2);
+          expect(session.replayGopCalls.at(-1)).toMatchObject({
+            retainAllInGop: previews,
+            expectedPrefixCount: 29,
+          });
+        } finally {
+          Reflect.deleteProperty(navigator, "deviceMemory");
+          coordinator.dispose();
+        }
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      },
+    );
 
     it("repaints both cameras together when the lower-rate camera has no new frame", async () => {
       const pool = new MockDecodeWorkerPool();
