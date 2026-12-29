@@ -329,10 +329,7 @@ export class TopicVideoTrack {
    * `DecodedFrameCache` in O(1) when `targetTimeNs` sits mid-slot past `VideoGopCache`'s last frame
    * (e.g. `106.016s` for frame at `106.000s`).
    */
-  private readonly verifiedSeekCoverage = new Map<
-    bigint,
-    { coveredTargetNs: bigint; event: MessageEvent<CompressedVideo> }
-  >();
+  private readonly verifiedSeekCoverage = new Map<bigint, bigint>();
   private pendingReplayFallback:
     | {
         epoch: number;
@@ -833,7 +830,7 @@ export class TopicVideoTrack {
    * (Segmentation `encodeImageUrl` / Download PNG) and paused late-join / tab-reveal work
    * without triggering full seek resets.
    */
-  public hydratePausedFrame(pausedAtTimeNs?: bigint): void {
+  public hydratePausedFrame(pausedAtTimeNs?: bigint, onSnapshotReady?: () => void): void {
     if (this.disposed || this.pausedFrame != undefined) {
       return;
     }
@@ -907,6 +904,7 @@ export class TopicVideoTrack {
           publishTimeNs: record.publishTimeNs,
           onFrameClosed: this.makeOnceCloseCallback(),
         };
+        onSnapshotReady?.();
         this.onStateChange?.();
       })
       .catch(() => undefined);
@@ -1214,15 +1212,19 @@ export class TopicVideoTrack {
     }
     let bestRecvNs: bigint | undefined;
     let bestEvent: MessageEvent<CompressedVideo> | undefined;
-    for (const [recvNs, entry] of this.verifiedSeekCoverage.entries()) {
+    for (const [recvNs, coveredTargetNs] of this.verifiedSeekCoverage) {
       if (
         recvNs <= targetTimeNs &&
-        targetTimeNs <= entry.coveredTargetNs &&
-        (bestRecvNs == undefined || recvNs > bestRecvNs) &&
-        this.cache.framesForReceiveTime(this.topic, fromNanoSec(recvNs)) != undefined
+        targetTimeNs <= coveredTargetNs &&
+        (bestRecvNs == undefined || recvNs > bestRecvNs)
       ) {
-        bestRecvNs = recvNs;
-        bestEvent = entry.event;
+        // Keep only timestamps here. An event can pin an entire batch after GOP eviction.
+        const gop = this.cache.framesForReceiveTime(this.topic, fromNanoSec(recvNs));
+        const tail = gop?.at(-1);
+        if (tail != undefined && toNanoSec(tail.receiveTime) === recvNs) {
+          bestRecvNs = recvNs;
+          bestEvent = tail as MessageEvent<CompressedVideo>;
+        }
       }
     }
     return bestEvent;
@@ -4924,7 +4926,7 @@ export class TopicVideoTrack {
             this.lastObservedInputReceiveNs = targetRecvNs;
             this.lastObservedReceiveTimeNs = targetRecvNs;
             if (!this.ptsReorderDetected && verifiedBackfillRecvNs === targetRecvNs) {
-              this.recordVerifiedSeekCoverage(targetRecvNs, targetNs, normalized);
+              this.recordVerifiedSeekCoverage(targetRecvNs, targetNs);
             }
             const hitNowMs = this.now();
             if (directHit.kind === "video-frame") {
@@ -5118,11 +5120,7 @@ export class TopicVideoTrack {
           if (!isPhase1ScrubPreview) {
             this.markAnchorReceiveTime(anchorRecord.receiveTimeNs);
             if (!this.ptsReorderDetected && verifiedBackfillRecvNs === anchorRecord.receiveTimeNs) {
-              this.recordVerifiedSeekCoverage(
-                anchorRecord.receiveTimeNs,
-                targetNs,
-                anchorRecord.event,
-              );
+              this.recordVerifiedSeekCoverage(anchorRecord.receiveTimeNs, targetNs);
             }
           }
           this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
@@ -5363,11 +5361,7 @@ export class TopicVideoTrack {
           !this.ptsReorderDetected &&
           pending.verifiedBackfillRecvNs === lastRecord.receiveTimeNs
         ) {
-          this.recordVerifiedSeekCoverage(
-            lastRecord.receiveTimeNs,
-            pending.targetNs,
-            lastRecord.event,
-          );
+          this.recordVerifiedSeekCoverage(lastRecord.receiveTimeNs, pending.targetNs);
         }
         this.updateObservedPublishBounds(submitted);
         this.lastObservedInputReceiveNs = lastRecord.receiveTimeNs;
@@ -5953,23 +5947,16 @@ export class TopicVideoTrack {
     }
   }
 
-  private recordVerifiedSeekCoverage(
-    receiveTimeNs: bigint,
-    targetNs: bigint,
-    event: MessageEvent<CompressedVideo>,
-  ): void {
+  private recordVerifiedSeekCoverage(receiveTimeNs: bigint, targetNs: bigint): void {
     if (targetNs < receiveTimeNs) {
       return;
     }
     const existing = this.verifiedSeekCoverage.get(receiveTimeNs);
-    const coveredTargetNs =
-      existing != undefined && existing.coveredTargetNs > targetNs
-        ? existing.coveredTargetNs
-        : targetNs;
-    if (existing != undefined) {
-      this.verifiedSeekCoverage.delete(receiveTimeNs);
-    }
-    this.verifiedSeekCoverage.set(receiveTimeNs, { coveredTargetNs, event });
+    this.verifiedSeekCoverage.delete(receiveTimeNs);
+    this.verifiedSeekCoverage.set(
+      receiveTimeNs,
+      existing != undefined && existing > targetNs ? existing : targetNs,
+    );
     if (this.verifiedSeekCoverage.size > 64) {
       const oldest = this.verifiedSeekCoverage.keys().next().value;
       if (oldest != undefined) {
@@ -5979,17 +5966,9 @@ export class TopicVideoTrack {
   }
 
   private invalidateVerifiedSeekCoverageOver(observedReceiveTimeNs: bigint): void {
-    if (this.verifiedSeekCoverage.size === 0) {
-      return;
-    }
-    for (const [recvNs, entry] of this.verifiedSeekCoverage.entries()) {
-      if (recvNs < observedReceiveTimeNs && observedReceiveTimeNs <= entry.coveredTargetNs) {
-        const shrunk = observedReceiveTimeNs - 1n;
-        if (shrunk >= recvNs) {
-          entry.coveredTargetNs = shrunk;
-        } else {
-          this.verifiedSeekCoverage.delete(recvNs);
-        }
+    for (const [recvNs, coveredTargetNs] of this.verifiedSeekCoverage) {
+      if (recvNs < observedReceiveTimeNs && observedReceiveTimeNs <= coveredTargetNs) {
+        this.verifiedSeekCoverage.set(recvNs, observedReceiveTimeNs - 1n);
       }
     }
   }

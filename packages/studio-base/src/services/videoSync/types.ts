@@ -82,6 +82,7 @@ export type ParticipantRegistrationOptions = {
   /** The panel to report diagnostics under. Default: the participant id. */
   diagnosticsPanelId?: string;
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
+  onPausedFrameReady?: () => void;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   initialViewport?: ParticipantViewportState;
 };
@@ -141,7 +142,7 @@ export const DEFAULT_SYNC_COORDINATOR_CONFIG: Readonly<SyncCoordinatorConfig> = 
   hardDecoderHangMs: 2_500,
   commitStageBarrierTimeoutMs: 50,
   hiddenTabCommitFallbackMs: 32,
-  stallPolicy: "independent_bounded",
+  stallPolicy: "hold_group",
   skewPolicy: "mark_stale",
 });
 

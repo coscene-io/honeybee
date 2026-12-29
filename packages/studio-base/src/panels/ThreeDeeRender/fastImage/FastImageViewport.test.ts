@@ -608,6 +608,37 @@ describe("FastImageViewport", () => {
     viewport.dispose();
   });
 
+  it("waits for native pixels on pause before exporting a zoomed segmentation image", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(320);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(180);
+    const onFramePresented = jest.fn();
+    const viewport = new FastImageViewport({ onFramePresented });
+    viewport.mount(container);
+    viewport.setPlaybackActive(true, 5, 3);
+    viewport.presentFrame(
+      {
+        kind: "video-frame",
+        borrowed: true,
+        frame: new MockVideoFrame(1280, 720) as unknown as VideoFrame,
+        width: 1280,
+        height: 720,
+      },
+      makeMeta(),
+    );
+    viewport.setPlaybackActive(false, 5, 3);
+    viewport.zoomAt(2, 100, 100);
+    expect(viewport.encodeDataUrlSync()).toBe("");
+    onFramePresented.mockClear();
+    viewport.setPausedFrameProvider(() => ({
+      frame: new MockVideoFrame(1280, 720) as unknown as VideoFrame,
+    }));
+    viewport.refreshPausedFrame();
+    expect(onFramePresented).toHaveBeenCalledTimes(1);
+    expect(viewport.encodeDataUrlSync()).toBe("data:image/png;base64,1280x720");
+    viewport.dispose();
+  });
+
   it("performs zero VideoFrame.clone() calls during active playback and lazily acquires a paused frame on demand", async () => {
     const container = document.createElement("div");
     jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);

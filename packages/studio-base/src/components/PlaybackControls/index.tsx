@@ -57,6 +57,12 @@ import {
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { useWorkspaceSlotValues } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+import {
+  COMPRESSED_IMAGE_DATATYPES,
+  COMPRESSED_VIDEO_DATATYPES,
+  IMAGE_ANNOTATIONS_DATATYPES,
+  RAW_IMAGE_DATATYPES,
+} from "@foxglove/studio-base/panels/ThreeDeeRender/foxglove";
 import { Player, PlayerPresence } from "@foxglove/studio-base/players/types";
 
 import PlaybackTimeDisplay from "./PlaybackTimeDisplay";
@@ -200,7 +206,7 @@ export default function PlaybackControls(props: {
     seek,
     isPlaying,
     getTimeInfo,
-    playUntil: _playUntil,
+    playUntil,
     repeatEnabled,
     enableRepeatPlayback,
   } = props;
@@ -466,10 +472,24 @@ export default function PlaybackControls(props: {
         return;
       }
 
-      // Route forward stepping through exact single-step seek (matching ArrowLeft) instead of
-      // playUntil(), which toggled isPlaying true->false across ~100ms wall time and dropped
-      // rapid consecutive keypresses while untilTime was active.
-      const anchorTime = resolveStepBaseTime(currentTime);
+      // A seek returns only the latest message per topic. Preserve intermediate
+      // updates (e.g. TF) unless all subscribers consume individual image frames.
+      const { subscriptions, sortedTopics } = getPipeline();
+      const sequential =
+        playUntil != undefined &&
+        subscriptions.some(({ topic }) => {
+          const schema = sortedTopics.find((t) => t.name === topic)?.schemaName;
+          return (
+            schema == undefined ||
+            !(
+              COMPRESSED_VIDEO_DATATYPES.has(schema) ||
+              COMPRESSED_IMAGE_DATATYPES.has(schema) ||
+              RAW_IMAGE_DATATYPES.has(schema) ||
+              IMAGE_ANNOTATIONS_DATATYPES.has(schema)
+            )
+          );
+        });
+      const anchorTime = sequential ? currentTime : resolveStepBaseTime(currentTime);
       const targetTime = jumpSeek(DIRECTION.FORWARD, anchorTime, step.modifiers, effectiveSeekMs);
       const clampedTargetTime = clampTime(targetTime, start, end);
 
@@ -477,9 +497,22 @@ export default function PlaybackControls(props: {
         return;
       }
 
-      seekStepTo(currentTime, clampedTargetTime);
+      if (sequential) {
+        pendingStepAnchorRef.current = undefined;
+        playUntil(clampedTargetTime);
+      } else {
+        seekStepTo(currentTime, clampedTargetTime);
+      }
     },
-    [getTimeInfo, effectiveSeekMs, overrideStep, resolveStepBaseTime, seekStepTo],
+    [
+      getPipeline,
+      getTimeInfo,
+      effectiveSeekMs,
+      overrideStep,
+      resolveStepBaseTime,
+      seekStepTo,
+      playUntil,
+    ],
   );
 
   const seekBackwardAction = useCallback(

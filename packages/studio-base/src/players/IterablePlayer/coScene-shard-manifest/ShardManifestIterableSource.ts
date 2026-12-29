@@ -114,10 +114,6 @@ const INIT_READ_AHEAD_BYTES = 4 * 1024;
 export const TOTAL_SHARD_LRU_CACHE_BYTES = 32 * 1024 * 1024;
 export const MIN_PER_SHARD_LRU_CACHE_BYTES = 4 * 1024 * 1024;
 export const MAX_PER_SHARD_LRU_CACHE_BYTES = 16 * 1024 * 1024;
-// Bounded wall-clock grace before bypassing a slow/throttled shard during multi-shard streaming
-// playback (`consumptionType === "partial"`). Well above healthy LAN/CDN RTTs and well below
-// the 250 ms visual stall threshold so healthy cameras sustain full playback speed with 0 stalls.
-const DEFAULT_MAX_SHARD_STALL_MS = 120;
 const MAX_CATCHUP_LEAD_SEC = 15;
 
 export type OmittedTopicRange = {
@@ -290,6 +286,7 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
   public constructor(args: {
     manifestUrl: string;
     preferredProfile?: string;
+    // Opt-in only. Skipping a late shard can lose one-off state and video reference frames.
     maxShardStallMs?: number;
   }) {
     this.#manifestUrl = args.manifestUrl;
@@ -297,7 +294,7 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     this.#maxShardStallMs =
       args.maxShardStallMs != undefined && Number.isFinite(args.maxShardStallMs)
         ? Math.max(0, args.maxShardStallMs)
-        : DEFAULT_MAX_SHARD_STALL_MS;
+        : 0;
   }
 
   public setPlaybackSpeed(speed: number): void {
@@ -738,7 +735,13 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
       this.#maxShardStallMs > 0 &&
       args.consumptionType === "partial" &&
       args.fetchCompleteTopicState !== "complete" &&
-      shardsToOpen.length > 1;
+      shardsToOpen.length > 1 &&
+      shardsToOpen.every(
+        ({ shard }) =>
+          shard.kind === "topic" &&
+          shard.schema != undefined &&
+          COMPRESSED_VIDEO_DATATYPES.has(shard.schema),
+      );
 
     if (!enableNonBlockingIsolation) {
       let children: Array<{ child: ShardChild; topics: MessageIteratorArgs["topics"] }>;

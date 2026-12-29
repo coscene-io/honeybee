@@ -487,6 +487,11 @@ export default class UserScriptPlayer implements Player {
     }
     const wrappedBridge: PlaybackSyncBridge = {
       isActive: () => bridge.isActive(),
+      getEpoch: bridge.getEpoch?.bind(bridge),
+      setPausedMode: bridge.setPausedMode?.bind(bridge),
+      flushExactPausedFrame: bridge.flushExactPausedFrame?.bind(bridge),
+      tryInstantSeek: bridge.tryInstantSeek?.bind(bridge),
+      tryWarmForwardStep: bridge.tryWarmForwardStep?.bind(bridge),
       getManagedVideoTopics: () => {
         const topics = bridge.getManagedVideoTopics();
         if (this.#scriptRegistrationsByOutputTopic.size === 0) {

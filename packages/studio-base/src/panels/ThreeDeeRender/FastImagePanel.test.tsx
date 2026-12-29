@@ -2309,7 +2309,14 @@ describe("FastImagePanel", () => {
       });
       const viewport = harness.getViewport();
 
-      const emitJpeg = (sec: number) => {
+      const jpeg = (sec: number, id: number) => ({
+        timestamp: { sec, nsec: 0 },
+        frame_id: "cam0",
+        data: new Uint8Array([0xff, 0xd8, 0xff, id]),
+        format: "jpeg",
+      });
+      const first = jpeg(1, 1);
+      const emitJpeg = (sec: number, message = sec === 1 ? first : jpeg(sec, sec)) => {
         harness.store.getState().dispatch({
           type: "update-player-state",
           playerState: makePlayerState({
@@ -2322,12 +2329,7 @@ describe("FastImagePanel", () => {
                 schemaName: "foxglove.CompressedImage",
                 receiveTime: { sec, nsec: 0 },
                 sizeInBytes: 4,
-                message: {
-                  timestamp: { sec, nsec: 0 },
-                  frame_id: "cam0",
-                  data: new Uint8Array([0xff, 0xd8, 0xff, sec]),
-                  format: "jpeg",
-                },
+                message,
               },
             ],
           }),
@@ -2355,6 +2357,16 @@ describe("FastImagePanel", () => {
       expect(decodeMock).toHaveBeenCalledTimes(2);
       expect(viewport.presentFrame).toHaveBeenLastCalledWith(
         expect.objectContaining({ kind: "bitmap", bitmap: bitmaps.get(1) }),
+        expect.objectContaining({ receiveTime: { sec: 1, nsec: 0 } }),
+      );
+
+      // A second message at the same receive time must replace the displayed pixels.
+      await act(async () => {
+        emitJpeg(1, jpeg(1, 3));
+      });
+      expect(decodeMock).toHaveBeenCalledTimes(3);
+      expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "bitmap", bitmap: bitmaps.get(3) }),
         expect.objectContaining({ receiveTime: { sec: 1, nsec: 0 } }),
       );
     } finally {

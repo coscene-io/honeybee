@@ -163,6 +163,29 @@ describe("mask plane cache budget and failures", () => {
     cache.dispose();
   });
 
+  it.each([
+    [1920, 1080, 33],
+    [3840, 2160, 9],
+  ])(
+    "keeps a %dx%d frame with %d instances visible on the smaller budget",
+    async (width, height, slots) => {
+      const cache = new MaskPlaneCache(undefined, LOW_MEMORY_MASK_PLANE_CACHE_BYTES);
+      const geometry = {
+        ...geometryOf(
+          1,
+          Array.from({ length: slots }, () => encodeCounts([0, 5, width * height - 5])),
+        ),
+        width,
+        height,
+      };
+      cache.request(geometry);
+      await settle(cache);
+      expect(cache.error(geometry)).toBeUndefined();
+      expect(cache.get(geometry)?.areas).toEqual(Array.from({ length: slots }, () => 5));
+      cache.dispose();
+    },
+  );
+
   it("retries a failed build after a delay, but not a permanent failure", async () => {
     let now = 0;
     const cache = new MaskPlaneCache(undefined, 96 * 1024 * 1024, () => now);
@@ -311,7 +334,7 @@ describe("mask plane cache budget and failures", () => {
     }
   });
 
-  it("caps default lazy mask worker pool at <= 2 and lowers default budget to 48 MiB on deviceMemory <= 8", () => {
+  it("caps default lazy mask worker pool at <= 2 and lowers default budget to 48 MiB on deviceMemory <= 16", () => {
     const originalNavigator = globalThis.navigator;
     try {
       Object.defineProperty(globalThis, "navigator", {
@@ -330,8 +353,16 @@ describe("mask plane cache budget and failures", () => {
       });
       const cache16 = new MaskPlaneCache(undefined);
       expect(cache16.getMaxWorkers()).toBe(2);
-      expect(cache16.getBudgetBytes()).toBe(MASK_PLANE_CACHE_BYTES);
+      expect(cache16.getBudgetBytes()).toBe(LOW_MEMORY_MASK_PLANE_CACHE_BYTES);
       cache16.dispose();
+
+      Object.defineProperty(globalThis, "navigator", {
+        value: { deviceMemory: 32 },
+        configurable: true,
+      });
+      const cache32 = new MaskPlaneCache(undefined);
+      expect(cache32.getBudgetBytes()).toBe(MASK_PLANE_CACHE_BYTES);
+      cache32.dispose();
     } finally {
       Object.defineProperty(globalThis, "navigator", {
         value: originalNavigator,

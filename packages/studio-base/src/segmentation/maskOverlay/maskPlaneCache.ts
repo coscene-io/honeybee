@@ -23,6 +23,9 @@ const log = Logger.getLogger(__filename);
 export const MASK_PLANE_CACHE_BYTES = 96 * 1024 * 1024;
 export const LOW_MEMORY_MASK_PLANE_CACHE_BYTES = 48 * 1024 * 1024;
 
+// Keep the existing single-frame limit independent of how many past frames we retain.
+const MAX_MASK_FRAME_BYTES = 24 * 1024 * 1024;
+
 /** Part of the budget prefetch may fill; the rest is headroom for the frames panels display. */
 const PREFETCH_BUDGET_SHARE = 0.75;
 
@@ -37,7 +40,7 @@ function defaultMaskPlaneCacheBytes(): number {
     typeof navigator !== "undefined"
       ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
       : undefined;
-  if (deviceMemory == undefined || (Number.isFinite(deviceMemory) && deviceMemory <= 8)) {
+  if (deviceMemory == undefined || (Number.isFinite(deviceMemory) && deviceMemory <= 16)) {
     return LOW_MEMORY_MASK_PLANE_CACHE_BYTES;
   }
   return MASK_PLANE_CACHE_BYTES;
@@ -214,7 +217,7 @@ export class MaskPlaneCache {
     }
     if (
       planeBytes(geometry.width, geometry.height, geometry.counts.length) >
-      this.budgetBytes / 4
+      Math.min(MAX_MASK_FRAME_BYTES, this.budgetBytes)
     ) {
       this.#fail(geometry.id, "Mask planes exceed the cache budget", { permanent: true });
       return;

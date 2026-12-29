@@ -10,13 +10,7 @@ import PlayerProblemManager from "@foxglove/studio-base/players/PlayerProblemMan
 import { MessageBlock } from "@foxglove/studio-base/players/types";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
-import {
-  BlockLoader,
-  DEFAULT_BLOCK_LOADER_CACHE_SIZE_BYTES,
-  getDefaultBlockLoaderCacheSizeBytes,
-  LOW_MEMORY_BLOCK_LOADER_CACHE_SIZE_BYTES,
-  MEMORY_INFO_PRELOADED_MSGS,
-} from "./BlockLoader";
+import { BlockLoader, MEMORY_INFO_PRELOADED_MSGS } from "./BlockLoader";
 import {
   GetBackfillMessagesArgs,
   IDeserializedIterableSource,
@@ -815,13 +809,5 @@ describe("BlockLoader", () => {
     });
 
     expect(firstCursorEnded).toBe(true);
-  });
-
-  it("caps default preload budget to 256 MiB when deviceMemory <= 8 GiB while honoring explicit cacheSizeBytes", () => {
-    expect(getDefaultBlockLoaderCacheSizeBytes(4)).toBe(LOW_MEMORY_BLOCK_LOADER_CACHE_SIZE_BYTES);
-    expect(getDefaultBlockLoaderCacheSizeBytes(8)).toBe(LOW_MEMORY_BLOCK_LOADER_CACHE_SIZE_BYTES);
-    expect(LOW_MEMORY_BLOCK_LOADER_CACHE_SIZE_BYTES).toBe(256 * 1024 * 1024);
-    expect(getDefaultBlockLoaderCacheSizeBytes(16)).toBe(DEFAULT_BLOCK_LOADER_CACHE_SIZE_BYTES);
-    expect(DEFAULT_BLOCK_LOADER_CACHE_SIZE_BYTES).toBe(1.0e9);
   });
 });

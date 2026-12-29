@@ -1646,7 +1646,9 @@ describe("Track 2 100x Video Sync Redesign", () => {
       });
       coordinator.setAttachedToPlayer("attached");
 
+      const onPausedFrameReady = jest.fn();
       coordinator.registerParticipant("p0", "/cam0", {
+        onPausedFrameReady,
         mode: "imperative",
         onImperativeCommit: () => {},
       });
@@ -1686,6 +1688,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
       });
       await flushMicrotasks();
 
+      expect(onPausedFrameReady).toHaveBeenCalledTimes(1);
       const pausedClone = coordinator.clonePausedFrame("/cam0");
       expect(pausedClone).toBeDefined();
       pausedClone?.frame.close();
@@ -1712,6 +1715,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
       await flushMicrotasks();
 
       expect(deferredFrame.closed).toBe(true);
+      expect(onPausedFrameReady).toHaveBeenCalledTimes(1);
       expect(coordinator.clonePausedFrame("/cam0")).toBeUndefined();
       coordinator.dispose();
     });
@@ -3363,6 +3367,48 @@ describe("Track 2 100x Video Sync Redesign", () => {
 
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("represents the lower-rate camera after a warm step invalidates capture", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+      });
+      coordinator.setAttachedToPlayer("attached");
+      const painted: bigint[] = [];
+      for (const topic of ["/fast", "/slow"]) {
+        coordinator.registerParticipant(topic, topic, {
+          mode: "imperative",
+          onImperativeCommit: ({ slots }) => {
+            const slot = slots.get("/slow");
+            if (slot?.status === "ready" && slot.frame != undefined) {
+              painted.push(slot.receiveTimeNs);
+            }
+          },
+        });
+      }
+      const epoch = coordinator.onDiscontinuity("seek", 0n);
+      coordinator.onSeekBackfill(epoch, 0n, [
+        makePacket("/fast", 0, "key"),
+        makePacket("/slow", 0, "key"),
+      ]);
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(painted).toEqual([0n]);
+      expect(
+        coordinator.tryWarmForwardStep(fromSec(0.033), [makePacket("/fast", 33, "ref-p")]),
+      ).toBe(true);
+      await flushMicrotasks(12);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(painted).toEqual([0n, 0n]);
+      coordinator.dispose();
     });
 
     it("executes 1-delta warm intra-GOP forward steps via both tryWarmForwardStep() and optimistic onDiscontinuity() with 0 decoder resets", async () => {

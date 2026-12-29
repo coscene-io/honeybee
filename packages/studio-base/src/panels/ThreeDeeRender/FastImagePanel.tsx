@@ -627,6 +627,19 @@ function isImageDataResult(value: ImageBitmap | ImageData): value is ImageData {
   return typeof ImageData !== "undefined" && value instanceof ImageData;
 }
 
+// Receive times can repeat. Reuse a bitmap only for the same immutable payload,
+// without keeping its compressed bytes alive after the source cache evicts it.
+const imageDataIds = new WeakMap<object, number>();
+let nextImageDataId = 1;
+function imageDataId(message: object): number {
+  let id = imageDataIds.get(message);
+  if (id == undefined) {
+    id = nextImageDataId++;
+    imageDataIds.set(message, id);
+  }
+  return id;
+}
+
 function isCompressedImageEvent(schemaName: string): boolean {
   return (
     COMPRESSED_IMAGE_DATATYPES.has(schemaName) || ROS_COMPRESSED_IMAGE_DATATYPES.has(schemaName)
@@ -1178,7 +1191,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
             const cacheKey = DecodedImageBitmapCache.makeKey(
               event.topic,
               toNanoSec(event.receiveTime),
-              `${latestPlayerIdRef.current}\0raw\0${colorKey}`,
+              `${latestPlayerIdRef.current}\0raw\0${colorKey}\0${imageDataId(raw.data)}:${raw.width}:${raw.height}:${raw.step}:${raw.encoding}`,
             );
             let cachedBitmap = cache.get(cacheKey);
             let decodedResult: ImageBitmap | ImageData | undefined = cachedBitmap;
@@ -1286,17 +1299,14 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         try {
           const plan = computePlaybackCompressedPlan(compressed, resolution);
           const receiveTimeNs = toNanoSec(event.receiveTime);
-          const fullCacheKey = DecodedImageBitmapCache.makeKey(
-            event.topic,
-            receiveTimeNs,
-            `${latestPlayerIdRef.current}\0compressed`,
-          );
+          const variant = `${latestPlayerIdRef.current}\0compressed\0${imageDataId(compressed.data)}:${compressed.format}`;
+          const fullCacheKey = DecodedImageBitmapCache.makeKey(event.topic, receiveTimeNs, variant);
           const scaledCacheKey =
             plan.resizeWidth != undefined
               ? DecodedImageBitmapCache.makeKey(
                   event.topic,
                   receiveTimeNs,
-                  `${latestPlayerIdRef.current}\0compressed\0w${plan.resizeWidth}`,
+                  `${variant}\0w${plan.resizeWidth}`,
                 )
               : undefined;
 
@@ -2239,7 +2249,19 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
           return undefined;
         }
         const cloned = latestSyncCoordinatorRef.current?.clonePausedFrame(topic);
-        return cloned ? { frame: cloned.frame, onFrameClosed: cloned.onFrameClosed } : undefined;
+        if (!cloned) {
+          return undefined;
+        }
+        const meta = viewport.getDisplayedMetadata();
+        if (
+          meta?.topic !== topic ||
+          toNanoSec(meta.receiveTime) !== toNanoSec(cloned.event.receiveTime)
+        ) {
+          cloned.frame.close();
+          cloned.onFrameClosed();
+          return undefined;
+        }
+        return { frame: cloned.frame, onFrameClosed: cloned.onFrameClosed };
       });
       viewport.setSegmentationMaskBridge(latestSegmentationRef.current);
     }
@@ -2563,6 +2585,12 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     syncCoordinator.registerParticipant(panelId, selectedImageTopic, {
       mode: "imperative",
       onImperativeCommit: handleImperativeCommit,
+      onPausedFrameReady: () => {
+        const viewport = viewportRef.current;
+        if (viewport instanceof FastImageViewport) {
+          viewport.refreshPausedFrame();
+        }
+      },
       initialViewport: latestViewportStateRef.current,
     });
     syncCoordinator.setParticipantViewport(panelId, latestViewportStateRef.current);
@@ -3785,6 +3813,10 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       if (!metadata) {
         return undefined;
       }
+      const current = viewportRef.current;
+      if (current instanceof FastImageViewport && !current.ensureNativeFrame()) {
+        return undefined;
+      }
       const prev = segmentationCaptureRef.current;
       if (prev?.image.decodedIdentity === metadata.decodedIdentity) {
         if (!nativeViewsEqual(prev.image.nativeView, metadata.nativeView)) {
@@ -3802,8 +3834,11 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         if (viewport?.getDisplayedMetadata()?.decodedIdentity !== metadata.decodedIdentity) {
           return "";
         }
-        cachedUrl = viewport.encodeDataUrlSync();
-        return cachedUrl;
+        const url = viewport.encodeDataUrlSync();
+        if (url.length > 0) {
+          cachedUrl = url;
+        }
+        return url;
       };
 
       const image: SegmentationImage = { ...metadata, encodeImageUrl: encode };

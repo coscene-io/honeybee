@@ -2448,7 +2448,14 @@ describe("UserScriptPlayer", () => {
       let registeredReader: RangeReader;
       const excludedTopicsCalls: ReadonlySet<string>[] = [];
 
+      const setPausedMode = jest.fn();
+      const flushExactPausedFrame = jest.fn(async () => {});
       const attached = userScriptPlayer.setPlaybackSyncBridge({
+        getEpoch: () => 42,
+        setPausedMode,
+        flushExactPausedFrame,
+        tryInstantSeek: () => true,
+        tryWarmForwardStep: () => true,
         isActive: () => true,
         getManagedVideoTopics: () => new Set(["/cam0", outputTopic]),
         getLookaheadConfig: () => ({
@@ -2481,6 +2488,13 @@ describe("UserScriptPlayer", () => {
       });
       expect(attached).toBe(true);
       expect(attachedBridge).toBeDefined();
+      expect(attachedBridge!.getEpoch?.()).toBe(42);
+      expect(attachedBridge!.tryInstantSeek?.({ sec: 1, nsec: 0 })).toBe(true);
+      expect(attachedBridge!.tryWarmForwardStep?.({ sec: 2, nsec: 0 }, [])).toBe(true);
+      attachedBridge!.setPausedMode?.(true);
+      expect(setPausedMode).toHaveBeenCalledWith(true);
+      await attachedBridge!.flushExactPausedFrame?.();
+      expect(flushExactPausedFrame).toHaveBeenCalledTimes(1);
       expect(excludedTopicsCalls.at(-1)?.has(outputTopic)).toBe(true);
 
       const underlyingCalls: string[][] = [];

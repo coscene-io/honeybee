@@ -59,7 +59,7 @@ import type {
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import delay from "@foxglove/studio-base/util/delay";
 
-import { BlockLoader, getDefaultBlockLoaderCacheSizeBytes } from "./BlockLoader";
+import { BlockLoader } from "./BlockLoader";
 import { BufferedIterableSource } from "./BufferedIterableSource";
 import { DeserializingIterableSource } from "./DeserializingIterableSource";
 import {
@@ -70,6 +70,9 @@ import {
 } from "./IIterableSource";
 
 const log = Log.getLogger(__filename);
+
+// Exceeding this budget stops full-topic loading (e.g. plots). Only trim evictable playback data.
+const FULL_PRELOAD_CACHE_SIZE_BYTES = 1.0e9;
 
 // Unified real-byte playback cache budget (80 MiB ~= 32s of 5x1080p video) applied to BOTH
 // serialized and deserialized sources so HybridDirectMiniMcap never falls through to 600 MiB.
@@ -119,18 +122,6 @@ const PAUSED_AHEAD_WARM_CHECK_TIME: Time = { sec: 1, nsec: 0 };
 const VSYNC_CADENCE_TOLERANCE_MS = 2;
 
 const EMPTY_ARRAY = Object.freeze([]);
-
-type ExtendedPlaybackSyncBridge = PlaybackSyncBridge & {
-  getEpoch?: () => number;
-  tryInstantSeek?: (targetTime: Time) => boolean;
-  tryWarmForwardStep?: (
-    targetTime: Time,
-    deltaVideoMessages: readonly MessageEvent<CompressedVideo>[],
-  ) => boolean;
-  // eslint-disable-next-line @coscene-io/no-boolean-parameters
-  setPausedMode?: (paused: boolean) => void;
-  flushExactPausedFrame?: () => Promise<void>;
-};
 
 type ExtendedBufferedIterableSource = BufferedIterableSource & {
   // eslint-disable-next-line @coscene-io/no-boolean-parameters
@@ -270,7 +261,7 @@ export class IterablePlayer implements Player {
   #untilTime?: Time;
 
   // Synchronized multi-camera lookahead bridge & decoupled read-ahead queue
-  #syncBridge?: ExtendedPlaybackSyncBridge;
+  #syncBridge?: PlaybackSyncBridge;
   #syncEpoch = 0;
   #presentationCommitId?: number;
   #lookaheadQueue = new CircularQueue<MessageEvent>(64);
@@ -646,12 +637,31 @@ export class IterablePlayer implements Player {
     return undefined;
   }
 
+  // The coordinator draws video directly, but raw-message panels and scripts may also
+  // subscribe to those same topics. A local seek must deliver the ordinary backfill to both.
+  #readLocalSeekMessages(
+    managedTopics: ReadonlySet<string>,
+    target: Time,
+  ): MessageEvent[] | undefined {
+    const video = new Set<string>();
+    const other = new Set<string>();
+    for (const topic of this.#allTopics.keys()) {
+      (managedTopics.has(topic) ? video : other).add(topic);
+    }
+    const messages = this.#readCachedBackfill(other, target);
+    const frames = this.#readCachedBackfill(video, target);
+    if (messages == undefined || frames == undefined) {
+      return undefined;
+    }
+    return [...frames, ...messages].sort((a, b) => compare(a.receiveTime, b.receiveTime));
+  }
+
   #commitLocalSeek(
     targetTime: Time,
-    nonVideoBackfill: MessageEvent[],
-    syncBridge: ExtendedPlaybackSyncBridge,
+    backfill: MessageEvent[],
+    syncBridge: PlaybackSyncBridge,
   ): void {
-    // Instant/warm local hit: commit exact frame(s) and non-video messages in 1 synchronous step
+    // Instant/warm local hit: commit exact frame(s) and subscriber messages in 1 synchronous step
     // WITHOUT destroying #playbackIterator, calling stopProducer(), or running worker getBackfillMessages.
     this.#localSeekGeneration++;
     this.#pendingPlaybackResults = undefined;
@@ -663,8 +673,8 @@ export class IterablePlayer implements Player {
     this.#presentationCommitId = undefined;
     this.#currentTime = targetTime;
     this.#currentTimeFromUnsettledSeekAck = false;
-    this.#messages = nonVideoBackfill;
-    this.#recordNonVideoSnapshot(targetTime, nonVideoBackfill, syncBridge.getManagedVideoTopics());
+    this.#messages = backfill;
+    this.#recordNonVideoSnapshot(targetTime, backfill, syncBridge.getManagedVideoTopics());
     // Enforce strict monotonicity so consecutive same-millisecond local seeks still trigger didSeek.
     const now = Date.now();
     this.#lastSeekEmitTime = now > this.#lastSeekEmitTime ? now : this.#lastSeekEmitTime + 1;
@@ -678,7 +688,7 @@ export class IterablePlayer implements Player {
     if (this.#seekStartTime != undefined) {
       this.#metricsCollector.recordSeekLatency(Date.now() - this.#seekStartTime, {
         topicCount: this.#allTopics.size,
-        messageCount: nonVideoBackfill.length,
+        messageCount: backfill.length,
       });
       this.#seekStartTime = undefined;
     }
@@ -711,17 +721,8 @@ export class IterablePlayer implements Player {
     }
 
     const managedTopics = syncBridge.getManagedVideoTopics();
-    const nonVideoTopics = new Set<string>();
-    for (const topic of this.#allTopics.keys()) {
-      if (!managedTopics.has(topic)) {
-        nonVideoTopics.add(topic);
-      }
-    }
-
-    // Verify cached non-video backfill BEFORE committing video so we never leave panels out of sync
-    // when a non-video topic requires an async worker backfill fallback.
-    const nonVideoBackfill = this.#readCachedBackfill(nonVideoTopics, targetTime);
-    if (nonVideoBackfill == undefined) {
+    const backfill = this.#readLocalSeekMessages(managedTopics, targetTime);
+    if (backfill == undefined) {
       return false;
     }
 
@@ -729,7 +730,7 @@ export class IterablePlayer implements Player {
       return false;
     }
 
-    this.#commitLocalSeek(targetTime, nonVideoBackfill, syncBridge);
+    this.#commitLocalSeek(targetTime, backfill, syncBridge);
     return true;
   }
 
@@ -771,17 +772,8 @@ export class IterablePlayer implements Player {
       return false;
     }
 
-    const nonVideoTopics = new Set<string>();
-    for (const topic of this.#allTopics.keys()) {
-      if (!managedTopics.has(topic)) {
-        nonVideoTopics.add(topic);
-      }
-    }
-
-    // Verify cached non-video backfill BEFORE submitting video delta frames so panels stay
-    // atomically synchronized if a non-video topic requires an async worker backfill fallback.
-    const nonVideoBackfill = this.#readCachedBackfill(nonVideoTopics, targetTime);
-    if (nonVideoBackfill == undefined) {
+    const backfill = this.#readLocalSeekMessages(managedTopics, targetTime);
+    if (backfill == undefined) {
       return false;
     }
 
@@ -800,7 +792,7 @@ export class IterablePlayer implements Player {
       return false;
     }
 
-    this.#commitLocalSeek(targetTime, nonVideoBackfill, syncBridge);
+    this.#commitLocalSeek(targetTime, backfill, syncBridge);
     return true;
   }
 
@@ -809,7 +801,7 @@ export class IterablePlayer implements Player {
    * when resuming playback after a paused seek/step, so decode workers start at t=0ms instead of
    * waiting behind iterator teardown and producer startup.
    */
-  #preseedLookaheadFromCache(syncBridge: ExtendedPlaybackSyncBridge): Time | undefined {
+  #preseedLookaheadFromCache(syncBridge: PlaybackSyncBridge): Time | undefined {
     if (
       !this.#currentTime ||
       !this.#start ||
@@ -1572,7 +1564,7 @@ export class IterablePlayer implements Player {
           }
 
           this.#blockLoader = new BlockLoader({
-            cacheSizeBytes: getDefaultBlockLoaderCacheSizeBytes(),
+            cacheSizeBytes: FULL_PRELOAD_CACHE_SIZE_BYTES,
             source: blockLoaderSource,
             start: this.#start,
             end: this.#end,

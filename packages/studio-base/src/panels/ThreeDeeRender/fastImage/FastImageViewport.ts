@@ -981,7 +981,7 @@ export class FastImageViewport implements IFastImageViewport {
         transientPausedFrame = this.pausedFrameProvider?.();
       }
       if (!this.retainedFrame && !transientPausedFrame) {
-        this.ensurePausedFrameIfNeeded();
+        this.acquirePausedFrame();
       }
     }
     const rawSource =
@@ -1039,67 +1039,52 @@ export class FastImageViewport implements IFastImageViewport {
   }
 
   public encodeDataUrlSync(frameOverride?: VideoFrame | ImageBitmap | ImageData): string {
-    let transientPausedFrame: PausedFrameProviderResult | undefined;
-    if (!frameOverride) {
-      const retained = this.retainedFrame;
-      if (
-        retained?.kind === "bitmap" &&
-        retained.borrowed === true &&
-        (retained.bitmap.width <= 0 || retained.bitmap.height <= 0)
-      ) {
-        this.releaseRetainedFrame();
-      } else if (
-        retained?.kind === "bitmap" &&
-        retained.borrowed === true &&
-        (retained.bitmap.width < retained.width || retained.bitmap.height < retained.height) &&
-        !this.isPlaying &&
-        !this.captureBlocked
-      ) {
-        transientPausedFrame = this.pausedFrameProvider?.();
-      }
-      if (!this.retainedFrame && !transientPausedFrame) {
-        this.ensurePausedFrameIfNeeded();
+    if (!frameOverride && !this.ensureNativeFrame()) {
+      return "";
+    }
+    const source = frameOverride ?? this.getRetainedCompositeSource();
+    if (!source) {
+      return "";
+    }
+    const { width, height } = getSourceDimensions(source);
+    if (width <= 0 || height <= 0) {
+      return "";
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return "";
+    }
+    if (isImageData(source)) {
+      ctx.putImageData(source, 0, 0);
+    } else {
+      ctx.drawImage(source, 0, 0);
+    }
+    return canvas.toDataURL("image/png");
+  }
+
+  // Segmentation coordinates refer to the native pixels. A cropped viewport or a
+  // downscaled playback preview cannot substitute for a pending worker snapshot.
+  public ensureNativeFrame(): boolean {
+    if (this.captureBlocked || !this.displayedMeta) {
+      return false;
+    }
+    const source = this.getRetainedCompositeSource();
+    if (source) {
+      const { width, height } = getSourceDimensions(source);
+      if (width === this.lastSourceWidth && height === this.lastSourceHeight) {
+        return true;
       }
     }
-    const rawSource =
-      frameOverride ?? transientPausedFrame?.frame ?? this.getRetainedCompositeSource();
-    try {
-      if (rawSource) {
-        const { width, height } = getSourceDimensions(rawSource);
-        if (width <= 0 || height <= 0) {
-          return "";
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          return "";
-        }
-        if (isImageData(rawSource)) {
-          ctx.putImageData(rawSource, 0, 0);
-        } else {
-          ctx.drawImage(rawSource, 0, 0);
-        }
-        return canvas.toDataURL("image/png");
-      }
+    return this.acquirePausedFrame();
+  }
 
-      if (
-        !this.captureBlocked &&
-        this.displayedMeta != undefined &&
-        this.canvas != undefined &&
-        this.canvas.width > 0 &&
-        this.canvas.height > 0
-      ) {
-        return this.canvas.toDataURL("image/png");
-      }
-
-      return "";
-    } finally {
-      if (transientPausedFrame != undefined) {
-        closeSafe(transientPausedFrame.frame);
-        transientPausedFrame.onFrameClosed?.();
-      }
+  public refreshPausedFrame(): void {
+    if (!this.isPlaying && this.ensureNativeFrame()) {
+      this.redrawRetainedOrBackground();
+      this.callbacks.onFramePresented?.();
     }
   }
 
@@ -1391,26 +1376,26 @@ export class FastImageViewport implements IFastImageViewport {
     ctx.fillRect(0, 0, backingW, backingH);
   }
 
-  private ensurePausedFrameIfNeeded(): void {
+  private acquirePausedFrame(): boolean {
     if (
-      this.retainedFrame != undefined ||
       this.isPlaying ||
       this.captureBlocked ||
       this.displayedMeta == undefined ||
       this.pausedFrameProvider == undefined
     ) {
-      return;
+      return false;
     }
     const acquired = this.pausedFrameProvider();
     if (!acquired) {
-      return;
+      return false;
     }
     const { width, height } = getSourceDimensions(acquired.frame);
-    if (width <= 0 || height <= 0) {
+    if (width !== this.lastSourceWidth || height !== this.lastSourceHeight) {
       closeSafe(acquired.frame);
       acquired.onFrameClosed?.();
-      return;
+      return false;
     }
+    this.releaseRetainedFrame();
     this.retainedFrame = {
       kind: "video-frame",
       frame: acquired.frame,
@@ -1420,6 +1405,7 @@ export class FastImageViewport implements IFastImageViewport {
     };
     this.retainedFromBorrowed = true;
     this.retainedOnClose = acquired.onFrameClosed;
+    return true;
   }
 
   private redrawRetainedOrBackground(): void {
@@ -1430,7 +1416,7 @@ export class FastImageViewport implements IFastImageViewport {
       this.releaseRetainedFrame();
     }
     if (!this.retainedFrame) {
-      this.ensurePausedFrameIfNeeded();
+      this.acquirePausedFrame();
     }
     if (this.retainedFrame) {
       this.drawInputFrame(this.retainedFrame);

@@ -829,11 +829,12 @@ describe("<RealtimeVizPlaybackControls />", () => {
 
   describe("back / forward steps", () => {
     const at = { sec: 1, nsec: 0 };
-    function renderStepControls() {
+    function renderStepControls(subscriber?: React.ReactNode) {
       const seek = jest.fn();
       const playUntil = jest.fn();
       render(
         <Wrapper>
+          {subscriber}
           <PlaybackControls
             isPlaying={false}
             repeatEnabled={false}
@@ -872,6 +873,33 @@ describe("<RealtimeVizPlaybackControls />", () => {
         );
       });
     };
+
+    it("plays through intermediate state updates when stepping a mixed layout", () => {
+      let pipeline: React.ContextType<typeof ContextInternal>;
+      function Probe(): ReactNull {
+        const store = useContext(ContextInternal);
+        useEffect(() => {
+          pipeline = store;
+        }, [store]);
+        return ReactNull;
+      }
+      const { seek, playUntil } = renderStepControls(<Probe />);
+      act(() => {
+        pipeline!.setState(({ public: ctx }) => ({
+          public: {
+            ...ctx,
+            sortedTopics: [
+              { name: "/cam", schemaName: "foxglove.CompressedVideo" },
+              { name: "/tf", schemaName: "tf2_msgs/TFMessage" },
+            ],
+            subscriptions: [{ topic: "/cam" }, { topic: "/tf" }],
+          },
+        }));
+      });
+      press("ArrowRight");
+      expect(playUntil).toHaveBeenCalledWith({ sec: 1, nsec: 100_000_000 });
+      expect(seek).not.toHaveBeenCalled();
+    });
 
     it("routes both forward and backward steps through exact seek with Alt large, Shift small, and rapid accumulation", () => {
       const { seek, playUntil } = renderStepControls();

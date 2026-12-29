@@ -92,6 +92,7 @@ type PanelParticipantRecord = {
   diagnosticsPanelId: string;
   mode: "imperative" | "three-dee";
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
+  onPausedFrameReady?: () => void;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   viewport: ParticipantViewportState;
 };
@@ -415,6 +416,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       diagnosticsPanelId: options?.diagnosticsPanelId ?? existing?.diagnosticsPanelId ?? panelId,
       mode: options?.mode ?? existing?.mode ?? "three-dee",
       onImperativeCommit: options?.onImperativeCommit ?? existing?.onImperativeCommit,
+      onPausedFrameReady: options?.onPausedFrameReady ?? existing?.onPausedFrameReady,
       onDirectCommit: options?.onDirectCommit ?? existing?.onDirectCommit,
       viewport: options?.initialViewport ?? existing?.viewport ?? DEFAULT_VIEWPORT,
     };
@@ -845,19 +847,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.resetGroupDecodeBoundState();
     this.plannedTargetsNs = [];
     this.targetRemainderNs = 0n;
-    // Preserve panelLastFrameSeq for unchanged lower-Hz tracks so panels retain their displayed
-    // frame without redundant clones/repaints; clear it for tracks advancing via warm-delta or instant seek.
-    for (const [track, prepared] of preparedByTrack.entries()) {
-      if (prepared.mode === "unchanged" || prepared.mode === "hidden") {
-        continue;
-      }
-      const subscribers = this.topicSubscribers.get(track.topic);
-      if (subscribers != undefined) {
-        for (const panelId of subscribers) {
-          this.panelLastFrameSeq.delete(panelTopicKey(panelId, track.topic));
-        }
-      }
-    }
+    // A seek invalidates capture in every panel, including cameras between two samples.
+    this.panelLastFrameSeq.clear();
     this.cancelAllPendingCommits();
     this.diagnostics?.resetSyncCommitClock();
     this.scheduler.resetAdaptation();
@@ -1062,7 +1053,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       }
       for (const [topic, track] of this.tracks.entries()) {
         if (!tracksWithPendingPausedFrame.has(topic)) {
-          track.hydratePausedFrame(state.pausedAtTimeNs);
+          track.hydratePausedFrame(state.pausedAtTimeNs, () => {
+            for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+              this.participants.get(panelId)?.onPausedFrameReady?.();
+            }
+          });
         }
       }
       this.diagnostics?.resetSyncCommitClock();

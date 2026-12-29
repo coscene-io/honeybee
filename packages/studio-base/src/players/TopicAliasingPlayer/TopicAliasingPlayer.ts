@@ -118,6 +118,13 @@ export class TopicAliasingPlayer implements Player {
 
     const wrappedBridge: PlaybackSyncBridge = {
       isActive: () => bridge.isActive(),
+      getEpoch: bridge.getEpoch?.bind(bridge),
+      setPausedMode: bridge.setPausedMode?.bind(bridge),
+      flushExactPausedFrame: bridge.flushExactPausedFrame?.bind(bridge),
+      tryInstantSeek: bridge.tryInstantSeek?.bind(bridge),
+      tryWarmForwardStep: bridge.tryWarmForwardStep
+        ? (time, messages) => bridge.tryWarmForwardStep!(time, expandVideoMessages(messages))
+        : undefined,
       getManagedVideoTopics: () => {
         const requested = bridge.getManagedVideoTopics();
         if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {

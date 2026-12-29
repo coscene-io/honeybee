@@ -257,7 +257,7 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
     expect(stopProducerSpy.mock.calls.length).toBe(initialStopProducerCalls);
     expect(discontinuities.length).toBe(initialDiscontinuities);
 
-    // Non-video annotation backfill at the final 200ms step was delivered accurately from cache.
+    // Other subscribers receive the same video and annotation snapshot as a cold seek.
     const latestSeekWithMsgs = [...states]
       .reverse()
       .find(
@@ -266,7 +266,14 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
           compare(s.activeData.currentTime, fromMillis(200)) === 0 &&
           s.activeData.messages.length > 0,
       );
-    expect(latestSeekWithMsgs?.activeData?.messages).toEqual([annotationMsg(200, 2)]);
+    expect(latestSeekWithMsgs?.activeData?.messages).toEqual([
+      expect.objectContaining({
+        topic: VIDEO_TOPIC,
+        receiveTime: fromMillis(200),
+        message: videoFrame(200).message,
+      }),
+      annotationMsg(200, 2),
+    ]);
 
     // Resuming playback pre-seeds (200ms..600ms] from RAM into lookahead immediately and lazily
     // repositions BufferedIterableSource iterator ONCE after the pre-seeded watermark (600ms + 1ns)
@@ -465,6 +472,7 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
       );
     expect(latestStepState?.activeData?.messages).toMatchObject([
       { topic: CAMERA_INFO_TOPIC, receiveTime: fromMillis(0) },
+      { topic: VIDEO_TOPIC, receiveTime: fromMillis(165) },
       { topic: ANNOTATION_TOPIC, receiveTime: fromMillis(165), message: { id: 5 } },
     ]);
 
@@ -798,6 +806,7 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
       );
     expect(stepState?.activeData?.messages).toMatchObject([
       { topic: CAMERA_INFO_TOPIC, receiveTime: fromMillis(0) },
+      { topic: VIDEO_TOPIC, receiveTime: fromMillis(200) },
       { topic: ANNOTATION_TOPIC, receiveTime: fromMillis(200), message: { id: 2 } },
     ]);
 

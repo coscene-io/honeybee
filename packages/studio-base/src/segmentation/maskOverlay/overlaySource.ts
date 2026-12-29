@@ -103,6 +103,9 @@ export type MaskOverlaySourceStats = {
   framesBuilt: number;
 };
 
+// Geometry ids also key the shared GPU texture across multiple segmentation sessions.
+let nextGeometryId = 1;
+
 /**
  * Reads the shared segmentation session: the editing runtime when the session is open, otherwise
  * the read-only preview runtime. Mask observations only; polygons stay on the SVG layer.
@@ -114,7 +117,6 @@ export function createMaskOverlaySource({
 }): SegmentationMaskOverlaySource & {
   stats: MaskOverlaySourceStats;
 } {
-  let nextId = 1;
   let topics: Map<string, TopicFrames> | undefined;
   /**
    * Geometry per topic + log time and what it was built from. A new document (one per propagated
@@ -278,7 +280,15 @@ export function createMaskOverlaySource({
       }
       geometry = same
         ? previous
-        : { id: nextId++, topic, logTimeNs: frame.logTimeNs, width, height, instanceIds, counts };
+        : {
+            id: nextGeometryId++,
+            topic,
+            logTimeNs: frame.logTimeNs,
+            width,
+            height,
+            instanceIds,
+            counts,
+          };
     }
     geometries.delete(cacheKey);
     if (geometries.size >= LAST_GEOMETRY_LIMIT) {

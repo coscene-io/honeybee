@@ -696,6 +696,61 @@ describe("ShardManifestIterableSource", () => {
     expect(init.hasCompressedVideoTopic).toBe(true);
   });
 
+  it("keeps delayed state messages in order during partial playback", async () => {
+    const data = manifest();
+    data.shards[1] = {
+      ...shard("tail"),
+      kind: "tail",
+      topic: undefined,
+      schema: undefined,
+      profile: undefined,
+      topics: [{ name: "/tf", schema: "tf2_msgs/TFMessage", messageCount: 2 }],
+    };
+    global.fetch = jest.fn(async () => ({ ok: true, json: async () => data }) as Response);
+    // initialize() opens the tail before opening the video lazily.
+    const child = (topic: string, schemaName: string) =>
+      ({
+        sourceType: "serialized",
+        initialize: async () => ({ ...initResult(), topics: [{ name: topic, schemaName }] }),
+        async *messageIterator() {
+          for (const nsec of [0, topic === "/tf" ? 250_000_000 : 500_000_000]) {
+            if (topic === "/tf" && nsec > 0) {
+              await new Promise((resolve) => setTimeout(resolve, 160));
+            }
+            yield {
+              type: "message-event" as const,
+              msgEvent: {
+                topic,
+                schemaName,
+                receiveTime: { sec: 0, nsec },
+                message: new Uint8Array([1]),
+                sizeInBytes: 1,
+              },
+            };
+          }
+        },
+      }) as unknown as McapIndexedIterableSource;
+    mockMcapIndexedIterableSource
+      .mockImplementationOnce(() => child("/tf", "tf2_msgs/TFMessage"))
+      .mockImplementationOnce(() => child("/cam/h264", "CompressedImage"));
+    const source = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+    });
+    await source.initialize();
+    const times: number[] = [];
+    for await (const item of source.messageIterator({
+      topics: mockTopicSelection("/cam/h264", "/tf"),
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 1, nsec: 0 },
+      consumptionType: "partial",
+    })) {
+      if (item.type === "message-event") {
+        times.push(item.msgEvent.receiveTime.nsec);
+      }
+    }
+    expect(times).toEqual([0, 0, 250_000_000, 500_000_000]);
+  });
+
   it("streams 4 healthy camera shards without stalling when shard 5 blocks 500ms/call and preserves exact CachingIterableSource backfill/range semantics", async () => {
     const { CachingIterableSource } = await import("../CachingIterableSource");
     const NS_PER_SEC = 1_000_000_000n;
@@ -717,13 +772,13 @@ describe("ShardManifestIterableSource", () => {
         id: `cam-${idx}`,
         kind: "topic",
         topic,
-        schema: "CompressedVideo",
+        schema: "foxglove.CompressedVideo",
         profile: "native",
         filename: `cam-${idx}.mcap`,
         sizeBytes: 2048,
         sha256: "0".repeat(64),
         timeRange: { startNs: "0", endNs: (5n * NS_PER_SEC).toString() },
-        topics: [{ name: topic, schema: "CompressedVideo", messageCount: 6 }],
+        topics: [{ name: topic, schema: "foxglove.CompressedVideo", messageCount: 6 }],
         messageCount: 6,
       })),
     };
@@ -753,7 +808,7 @@ describe("ShardManifestIterableSource", () => {
         initialize: jest.fn(async () => ({
           start: { sec: 0, nsec: 0 },
           end: { sec: 5, nsec: 0 },
-          topics: [{ name: topic, schemaName: "CompressedVideo" }],
+          topics: [{ name: topic, schemaName: "foxglove.CompressedVideo" }],
           topicStats: new Map([[topic, { numMessages: 6 }]]),
           datatypes: new Map(),
           profile: undefined,
@@ -777,7 +832,7 @@ describe("ShardManifestIterableSource", () => {
                 receiveTime: { sec, nsec: 0 },
                 message: new Uint8Array([idx, sec]),
                 sizeInBytes: 2,
-                schemaName: "CompressedVideo",
+                schemaName: "foxglove.CompressedVideo",
               },
             };
           }
@@ -791,7 +846,7 @@ describe("ShardManifestIterableSource", () => {
               receiveTime: { sec, nsec: 0 },
               message: new Uint8Array([idx, sec]),
               sizeInBytes: 2,
-              schemaName: "CompressedVideo",
+              schemaName: "foxglove.CompressedVideo",
             },
           ];
         }),

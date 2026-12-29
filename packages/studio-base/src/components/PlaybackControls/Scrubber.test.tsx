@@ -607,28 +607,44 @@ describe("<Scrubber />", () => {
     expect(screen.getByTestId("timeline-progress-loading")).toBeTruthy();
   });
 
-  it("preempts overlapping keyframe locks immediately during timeline scrubbing", () => {
-    const onSeek = jest.fn();
-    const element = (locks: number, playerId: string) => (
-      <Wrapper playerId={playerId}>
-        {locks >= 1 && <KeyframeSearchLock />}
-        {locks >= 2 && <KeyframeSearchLock />}
-        <Scrubber onSeek={onSeek} />
-      </Wrapper>
-    );
-    const { rerender } = render(element(0, "first"));
-    const slider = screen.getByTestId("scrubber-slider");
-    jest.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 20));
-    fireEvent(slider, new MouseEvent("pointerdown", { bubbles: true, clientX: 10 }));
-    expect(onSeek.mock.calls).toEqual([[{ sec: 1, nsec: 0 }]]);
+  it.each([0, 45])(
+    "flushes the final seek with overlapping keyframe locks after a %d ms drag",
+    (elapsedMs) => {
+      jest.useFakeTimers();
+      try {
+        const onSeek = jest.fn();
+        const element = (locks: number, playerId: string) => (
+          <Wrapper playerId={playerId}>
+            {locks >= 1 && <KeyframeSearchLock />}
+            {locks >= 2 && <KeyframeSearchLock />}
+            <Scrubber onSeek={onSeek} />
+          </Wrapper>
+        );
+        const { rerender } = render(element(0, "first"));
+        const slider = screen.getByTestId("scrubber-slider");
+        jest.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 20));
+        fireEvent(slider, new MouseEvent("pointerdown", { bubbles: true, clientX: 10 }));
+        expect(onSeek.mock.calls).toEqual([[{ sec: 1, nsec: 0 }]]);
 
-    rerender(element(2, "first"));
-    expect(screen.getByTestId("timeline-progress-loading")).toBeTruthy();
-    fireEvent(window, new MouseEvent("pointermove", { clientX: 60 }));
-    fireEvent(window, new MouseEvent("pointerup", { clientX: 90 }));
-    // Release immediately flushes exact target without waiting for keyframe search locks to clear.
-    expect(onSeek.mock.calls).toEqual([[{ sec: 1, nsec: 0 }], [{ sec: 9, nsec: 0 }]]);
-  });
+        act(() => {
+          jest.advanceTimersByTime(elapsedMs);
+        });
+        rerender(element(2, "first"));
+        expect(screen.getByTestId("timeline-progress-loading")).toBeTruthy();
+        fireEvent(window, new MouseEvent("pointermove", { clientX: 60 }));
+        fireEvent(window, new MouseEvent("pointerup", { clientX: 90 }));
+        // Release immediately flushes exact target without waiting for keyframe search locks to clear.
+        const expected = elapsedMs === 0 ? [1, 9] : [1, 6, 9];
+        expect(onSeek.mock.calls).toEqual(expected.map((sec) => [{ sec, nsec: 0 }]));
+        act(() => {
+          jest.advanceTimersByTime(50);
+        });
+        expect(onSeek).toHaveBeenCalledTimes(expected.length);
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it("uses the default cursor for the timeline slider", () => {
     render(
