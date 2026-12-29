@@ -36,19 +36,3 @@ export function stepPlaybackSpeed(
 
   return PLAYBACK_SPEED_OPTIONS[Math.max(currentOrHigherOptionIndex - 1, 0)]!;
 }
-
-export function fractionToPlaybackSpeed(fraction: number): PlaybackSpeed {
-  const clamped = Math.min(1, Math.max(0, fraction));
-  const lastIndex = PLAYBACK_SPEED_OPTIONS.length - 1;
-  const index = Math.round(clamped * lastIndex);
-  return PLAYBACK_SPEED_OPTIONS[index]!;
-}
-
-export function playbackSpeedToFraction(speed: PlaybackSpeed): number {
-  const lastIndex = PLAYBACK_SPEED_OPTIONS.length - 1;
-  const index = PLAYBACK_SPEED_OPTIONS.indexOf(speed);
-  if (index < 0) {
-    return playbackSpeedToFraction(1);
-  }
-  return index / lastIndex;
-}

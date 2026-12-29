@@ -947,6 +947,7 @@ describe("<Scrubber />", () => {
     jest.spyOn(timeline, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 80));
 
     fireEvent.click(screen.getByTestId("PlaybackSpeedControls-Dropdown"));
+    const menu = screen.getByRole("menu", { name: "Playback speed" });
     const backdrop = document.querySelector(".MuiBackdrop-root")!;
     const move = (target: Element, clientY: number) =>
       fireEvent(target, new MouseEvent("pointermove", { bubbles: true, clientX: 100, clientY }));
@@ -960,7 +961,7 @@ describe("<Scrubber />", () => {
     fireEvent.mouseDown(backdrop);
     fireEvent.click(backdrop);
     await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(menu.isConnected).toBe(false);
     });
     move(timeline, 40);
     expect(await screen.findByTestId("timeline-hover-tooltip")).toBeTruthy();

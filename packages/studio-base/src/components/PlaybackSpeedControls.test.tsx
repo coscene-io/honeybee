@@ -6,188 +6,126 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import KeyListener from "@foxglove/studio-base/components/KeyListener";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
-import {
-  PLAYBACK_SPEED_SLIDER_RESET_TEST_ID,
-  PLAYBACK_SPEED_SLIDER_TRACK_TEST_ID,
-} from "@foxglove/studio-base/components/PlaybackControls/PlaybackSpeedSlider";
 import { useWorkspaceStore } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
+import { type PlaybackSpeed } from "@foxglove/studio-base/players/types";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
 
 import PlaybackSpeedControls from "./PlaybackSpeedControls";
-
-// jsdom 26 does not implement PointerEvent, so fireEvent.pointer* would otherwise
-// construct a generic Event without clientX.
-if (typeof window.PointerEvent === "undefined") {
-  class PointerEventPolyfill extends MouseEvent {
-    public pointerId: number;
-
-    public constructor(type: string, init: MouseEventInit & { pointerId?: number } = {}) {
-      super(type, init);
-      this.pointerId = init.pointerId ?? 0;
-    }
-  }
-
-  Object.defineProperty(window, "PointerEvent", {
-    configurable: true,
-    writable: true,
-    value: PointerEventPolyfill,
-  });
-}
-
-const TRACK_LEFT = 100;
-const TRACK_WIDTH = 250;
+import { formatPlaybackSpeed, PLAYBACK_SPEED_OPTIONS } from "./playbackSpeed";
 
 function SpeedObserver(): React.JSX.Element {
   const speed = useWorkspaceStore((store) => store.playbackControls.speed);
   return <div data-testid="committed-speed">{speed}</div>;
 }
 
-function renderControls(): HTMLElement {
+function renderControls({
+  speed = 1,
+  disabled = false,
+}: {
+  speed?: PlaybackSpeed;
+  disabled?: boolean;
+} = {}): HTMLElement {
   render(
     <ThemeProvider isDark>
       <WorkspaceContextProvider
         disablePersistence
-        initialState={{ playbackControls: { repeat: false, speed: 1 } }}
+        initialState={{ playbackControls: { repeat: false, speed } }}
       >
         <MockMessagePipelineProvider>
-          <PlaybackSpeedControls />
+          <PlaybackSpeedControls disabled={disabled} />
           <SpeedObserver />
         </MockMessagePipelineProvider>
       </WorkspaceContextProvider>
     </ThemeProvider>,
   );
 
-  fireEvent.click(screen.getByTestId("PlaybackSpeedControls-Dropdown"));
-  const track = screen.getByTestId(PLAYBACK_SPEED_SLIDER_TRACK_TEST_ID);
-  jest.spyOn(track, "getBoundingClientRect").mockReturnValue({
-    bottom: 68,
-    height: 28,
-    left: TRACK_LEFT,
-    right: TRACK_LEFT + TRACK_WIDTH,
-    top: 40,
-    width: TRACK_WIDTH,
-    x: TRACK_LEFT,
-    y: 40,
-    toJSON: () => ({}),
-  });
-  // jsdom has no layout, so offsetWidth is always 0 — mirror the mocked rect width.
-  Object.defineProperty(track, "offsetWidth", { configurable: true, value: TRACK_WIDTH });
-  return track;
-}
-
-function clientXForIndex(index: number): number {
-  return TRACK_LEFT + 10 + (index / 25) * (TRACK_WIDTH - 20);
+  return screen.getByRole("button", { name: `Playback speed ${formatPlaybackSpeed(speed)}` });
 }
 
 describe("<PlaybackSpeedControls />", () => {
-  it("opens a slider popover instead of a menu", () => {
-    renderControls();
-    expect(screen.getByRole("slider")).toBeTruthy();
-    expect(screen.queryByRole("menu")).toBeNull();
-    expect(screen.getByRole("dialog", { name: "Playback speed" })).toBeTruthy();
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").getAttribute("aria-haspopup")).toBe(
-      "dialog",
+  it("shows every preset in a fixed-height scrollable menu focused on the current speed", () => {
+    const button = renderControls({ speed: 9.5 });
+    fireEvent.click(button);
+
+    const menu = screen.getByRole("menu", { name: "Playback speed" });
+    expect(button.getAttribute("aria-controls")).toBe(menu.id);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const paper = getComputedStyle(menu.parentElement!);
+    expect(paper.height).toBe("224px");
+    expect(paper.overflowY).toBe("auto");
+    const options = screen.getAllByRole("menuitemradio");
+    expect(options.map((option) => option.textContent)).toEqual(
+      PLAYBACK_SPEED_OPTIONS.map(formatPlaybackSpeed),
     );
+    const selected = screen.getByRole("menuitemradio", { checked: true });
+    expect(selected.textContent).toBe("9.5×");
+    expect(document.activeElement).toBe(selected);
   });
 
-  it("focuses the slider when the popover opens", () => {
-    const track = renderControls();
-    expect(document.activeElement).toBe(track);
-  });
+  it("closes on selection and focuses the committed speed even when reopened immediately", () => {
+    const button = renderControls();
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "10×" }));
 
-  it("does not commit workspace speed while dragging", () => {
-    const track = renderControls();
-    fireEvent.pointerDown(track, { pointerId: 1, clientX: clientXForIndex(25) });
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: clientXForIndex(25), buttons: 1 });
-    expect(screen.getByTestId("committed-speed").textContent).toBe("1");
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("10×");
-  });
-
-  it("commits workspace speed on pointerup", () => {
-    const track = renderControls();
-    fireEvent.pointerDown(track, { pointerId: 1, clientX: clientXForIndex(8) });
-    fireEvent.pointerUp(window, { pointerId: 1, clientX: clientXForIndex(8) });
-    expect(screen.getByTestId("committed-speed").textContent).toBe("1.5");
-  });
-
-  it("resets to 1× when the reset button is clicked", () => {
-    const track = renderControls();
-    fireEvent.pointerDown(track, { pointerId: 1, clientX: clientXForIndex(8) });
-    fireEvent.pointerUp(window, { pointerId: 1, clientX: clientXForIndex(8) });
-    expect(screen.getByTestId("committed-speed").textContent).toBe("1.5");
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("1.5×");
-
-    fireEvent.click(screen.getByTestId(PLAYBACK_SPEED_SLIDER_RESET_TEST_ID));
-
-    expect(screen.getByTestId("committed-speed").textContent).toBe("1");
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("1×");
-    // The popover stays open so the slider can be adjusted again right away.
-    expect(screen.getByTestId(PLAYBACK_SPEED_SLIDER_TRACK_TEST_ID)).toBeTruthy();
-  });
-
-  it("clears an in-progress preview when the reset button is clicked", () => {
-    const track = renderControls();
-    fireEvent.pointerDown(track, { pointerId: 1, clientX: clientXForIndex(25) });
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("10×");
-
-    fireEvent.click(screen.getByTestId(PLAYBACK_SPEED_SLIDER_RESET_TEST_ID));
-
-    expect(screen.getByTestId("committed-speed").textContent).toBe("1");
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("1×");
-  });
-
-  it("activates reset with Space without invoking global playback shortcuts", () => {
-    const onSpace = jest.fn((event: KeyboardEvent) => {
-      event.preventDefault();
-    });
-    render(<KeyListener global keyDownHandlers={{ Space: onSpace }} />);
-    const track = renderControls();
-    fireEvent.keyDown(track, { key: "End" });
     expect(screen.getByTestId("committed-speed").textContent).toBe("10");
-    const resetButton = screen.getByTestId(PLAYBACK_SPEED_SLIDER_RESET_TEST_ID);
-    act(() => {
-      resetButton.focus();
-    });
-    expect(fireEvent.keyDown(resetButton, { key: " ", code: "Space" })).toBe(true);
-    fireEvent.keyUp(resetButton, { key: " ", code: "Space" });
-    // jsdom does not synthesize the native button click after Space.
-    fireEvent.click(resetButton);
-    expect(onSpace).not.toHaveBeenCalled();
+    expect(button.textContent).toBe("10×");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitemradio", { name: "10×", checked: true }),
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "1×" }));
     expect(screen.getByTestId("committed-speed").textContent).toBe("1");
   });
 
-  it("restores the committed speed when an in-progress drag is cancelled", () => {
-    const track = renderControls();
-    fireEvent.pointerDown(track, { pointerId: 1, clientX: clientXForIndex(25) });
-    fireEvent.keyDown(track, { key: "Escape" });
+  it.each([
+    { key: " ", code: "Space" },
+    { key: "Enter", code: "Enter" },
+  ])("keeps navigation and $code inside the menu and commits only on selection", (key) => {
+    const onShortcut = jest.fn();
+    render(
+      <KeyListener global keyDownHandlers={{ ArrowDown: onShortcut, [key.code]: onShortcut }} />,
+    );
+    fireEvent.click(renderControls());
+    const current = screen.getByRole("menuitemradio", { checked: true });
+    fireEvent.keyDown(current, { key: "ArrowDown" });
+
+    const next = screen.getByRole("menuitemradio", { name: "1.5×" });
+    expect(document.activeElement).toBe(next);
     expect(screen.getByTestId("committed-speed").textContent).toBe("1");
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("1×");
+    fireEvent.keyDown(next, key);
+    fireEvent.keyUp(next, key);
+    expect(screen.getByTestId("committed-speed").textContent).toBe("1.5");
+    expect(onShortcut).not.toHaveBeenCalled();
   });
 
-  it("does not commit a cancelled drag during the popover exit transition", () => {
-    const track = renderControls();
-    fireEvent.pointerDown(track, { pointerId: 1, clientX: clientXForIndex(25) });
-    // A second contact can close the popover while the first pointer is still down.
-    const backdrop = document.querySelector(".MuiBackdrop-root")!;
-    fireEvent.mouseDown(backdrop);
-    fireEvent.click(backdrop);
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: clientXForIndex(16), buttons: 1 });
-    fireEvent.pointerUp(window, { pointerId: 1, clientX: clientXForIndex(16) });
-    expect(screen.getByTestId("committed-speed").textContent).toBe("1");
-    expect(screen.getByTestId("PlaybackSpeedControls-Dropdown").textContent).toBe("1×");
-  });
+  it("allows navigating to the limits and cancelling with Escape", async () => {
+    const button = renderControls();
+    fireEvent.click(button);
+    fireEvent.keyDown(screen.getByRole("menuitemradio", { checked: true }), { key: "Home" });
+    const first = screen.getByRole("menuitemradio", { name: "0.01×" });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "End" });
+    const last = screen.getByRole("menuitemradio", { name: "10×" });
+    expect(document.activeElement).toBe(last);
+    fireEvent.keyDown(last, { key: "Escape" });
 
-  it("closes the popover on Escape when no drag is in progress", async () => {
-    const track = renderControls();
-    fireEvent.keyDown(track, { key: "Escape" });
     await waitFor(() => {
-      expect(screen.queryByTestId(PLAYBACK_SPEED_SLIDER_TRACK_TEST_ID)).toBeNull();
+      expect(screen.queryByRole("menu")).toBeNull();
     });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByTestId("committed-speed").textContent).toBe("1");
+  });
+
+  it("does not open when playback controls are disabled", () => {
+    const button = renderControls({ disabled: true });
+    fireEvent.click(button);
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 });
