@@ -380,6 +380,9 @@ class BufferedIterableSource<MessageType = unknown>
     this.#backgroundMode = hidden;
     this.#readAheadDuration = this.#computeEffectiveReadAheadDuration();
     if (hidden) {
+      // Sync latest consumer #readHead (which drainBatch/messageIterator may have advanced while
+      // the producer was paused or done) before trimming blocks outside the ±10s hot window.
+      this.#source.setCurrentReadHead(this.#readHead);
       this.#source.trimOutsideHotWindow();
     } else if (!this.#pausedPrefetchMode) {
       this.#writeSignal.notifyAll();

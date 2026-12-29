@@ -13,6 +13,7 @@ import { IndexedDbMessageStore } from "@foxglove/studio-base/persistence/Indexed
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
 import { BufferedIterableSource } from "./BufferedIterableSource";
+import { CachingIterableSource } from "./CachingIterableSource";
 import {
   GetBackfillMessagesArgs,
   IIterableSource,
@@ -975,5 +976,98 @@ describe("BufferedIterableSource", () => {
 
     await iter.return?.();
     await bufferedSource.terminate();
+  });
+
+  it("syncs consumer #readHead advanced by drainBatch() before trimming cache on background mode", async () => {
+    const source = new TestSource();
+    source.initialize = async () => ({
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 60, nsec: 0 },
+      topics: [],
+      topicStats: new Map(),
+      profile: undefined,
+      problems: [],
+      datatypes: new Map(),
+      publishersByTopic: new Map(),
+    });
+    const bufferedSource = new BufferedIterableSource(source, {
+      readAheadDuration: { sec: 60, nsec: 0 },
+      minReadAheadDuration: { sec: 0, nsec: 0 },
+      maxCacheSizeBytes: 1000,
+    });
+    await bufferedSource.initialize();
+
+    const produced = waiter(1);
+    source.messageIterator = async function* messageIterator(
+      _args: MessageIteratorArgs,
+    ): AsyncIterableIterator<Readonly<IteratorResult>> {
+      for (const sec of [0, 5, 45, 50]) {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "cam",
+            receiveTime: { sec, nsec: 0 },
+            message: { sec },
+            sizeInBytes: 100,
+            schemaName: "foo",
+          },
+        };
+      }
+      produced.notify();
+    };
+
+    const callOrder: string[] = [];
+    const realSetHead = Object.getOwnPropertyDescriptor(
+      CachingIterableSource.prototype,
+      "setCurrentReadHead",
+    )?.value as (this: CachingIterableSource, head: { sec: number; nsec: number }) => void;
+    const realTrim = Object.getOwnPropertyDescriptor(
+      CachingIterableSource.prototype,
+      "trimOutsideHotWindow",
+    )?.value as (this: CachingIterableSource, maxBytes?: number) => void;
+    const setHeadSpy = jest
+      .spyOn(CachingIterableSource.prototype, "setCurrentReadHead")
+      .mockImplementation(function (this: CachingIterableSource, head) {
+        callOrder.push(`setCurrentReadHead:${head.sec}`);
+        realSetHead.call(this, head);
+      });
+    const trimSpy = jest
+      .spyOn(CachingIterableSource.prototype, "trimOutsideHotWindow")
+      .mockImplementation(function (this: CachingIterableSource, maxBytes) {
+        callOrder.push("trimOutsideHotWindow");
+        realTrim.call(this, maxBytes);
+      });
+
+    try {
+      const iter = bufferedSource.messageIterator({
+        topics: mockTopicSelection("cam"),
+        start: { sec: 0, nsec: 0 },
+      });
+      await produced.wait();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(bufferedSource.isProducerDone()).toBe(true);
+
+      // Advance consumer #readHead to t=50s via drainBatch() after producer is done.
+      callOrder.length = 0;
+      const drained = bufferedSource.drainBatch({ sec: 50, nsec: 0 }, 10);
+      expect(drained).toHaveLength(4);
+
+      // Entering background mode MUST sync setCurrentReadHead(50s) BEFORE trimOutsideHotWindow().
+      bufferedSource.setBackgroundMode("background");
+      expect(callOrder).toEqual(["setCurrentReadHead:50", "trimOutsideHotWindow"]);
+      expect(
+        bufferedSource.readCachedRange({
+          topics: new Set(["cam"]),
+          start: { sec: 45, nsec: 0 },
+          end: { sec: 50, nsec: 0 },
+        }).complete,
+      ).toBe(true);
+
+      await iter.return?.();
+      await bufferedSource.terminate();
+    } finally {
+      setHeadSpy.mockRestore();
+      trimSpy.mockRestore();
+    }
   });
 });

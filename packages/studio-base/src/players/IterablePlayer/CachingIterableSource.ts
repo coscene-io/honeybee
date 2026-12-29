@@ -409,6 +409,10 @@ class CachingIterableSource<MessageType = unknown>
 
   #nextBlockId: bigint = BigInt(0);
   #evictableBlockCandidates: CacheBlock<MessageType>["id"][] = [];
+  // Primary cache blocks currently being populated by an in-flight #yieldSourceRange generator.
+  // Never evict these in trimOutsideHotWindow() or #maybePurgeCache() to prevent #totalSizeBytes
+  // leaks and detached-block writes when visibilitychange fires mid-stream.
+  #activeWriteBlocks = new Set<CacheBlock<MessageType>>();
   #spillStore?: IndexedDbMessageStore;
   #spillEnabled = true;
   #spillCacheOptions?: NonNullable<Options["spillCache"]>;
@@ -471,6 +475,7 @@ class CachingIterableSource<MessageType = unknown>
 
   async #terminateImpl(): Promise<void> {
     this.#cache.length = 0;
+    this.#activeWriteBlocks.clear();
     this.#preservedTopicCache.clear();
     this.#preservedSizeBytes = 0;
     this.#incompleteTopicRanges.clear();
@@ -1030,6 +1035,7 @@ class CachingIterableSource<MessageType = unknown>
     this.#cachedTopics = new Map(topics);
     const topicGeneration = ++this.#topicGeneration;
     this.#cache.length = 0;
+    this.#activeWriteBlocks.clear();
     this.#totalSizeBytes = 0;
     this.#incompleteTopicRanges.clear();
     this.#recomputeLoadedRangeCache({ immediate: true });
@@ -2200,6 +2206,15 @@ class CachingIterableSource<MessageType = unknown>
     let spillRangeContentRevision = spillRangeStore?.getContentRevision();
     let spillRangeWritesComplete = spillRangeStore != undefined;
     let block: CacheBlock<MessageType> | undefined;
+    const setActiveBlock = (nextBlock: CacheBlock<MessageType> | undefined) => {
+      if (block != undefined) {
+        this.#activeWriteBlocks.delete(block);
+      }
+      block = nextBlock;
+      if (block != undefined) {
+        this.#activeWriteBlocks.add(block);
+      }
+    };
 
     const pendingIterResults: PendingCacheItem<MessageType>[] = [];
     let pendingSpillMessages: PendingSpillMessage[] = [];
@@ -2207,7 +2222,7 @@ class CachingIterableSource<MessageType = unknown>
     const discardPendingIterResults = () => {
       if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
         for (const pendingItem of pendingIterResults) {
-          this.#totalSizeBytes -= pendingItem.memorySizeInBytes;
+          this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - pendingItem.memorySizeInBytes);
         }
       }
       pendingIterResults.length = 0;
@@ -2234,8 +2249,179 @@ class CachingIterableSource<MessageType = unknown>
     };
 
     try {
-      for await (const iterResult of sourceMessageIterator) {
-        if (isAborted(args.abortSignal)) {
+      try {
+        for await (const iterResult of sourceMessageIterator) {
+          if (isAborted(args.abortSignal)) {
+            if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+              this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+            }
+            discardPendingIterResults();
+            discardPendingSpillMessages();
+            return false;
+          }
+
+          // A newer iterator may have changed topics while this source was awaiting data. Continue
+          // serving the old iterator, but never let it repopulate the new topic generation's memory
+          // or spill cache (including an A -> B -> A switch with the same fingerprint).
+          if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
+            pendingIterResults.length = 0;
+            discardPendingSpillMessages();
+            setActiveBlock(undefined);
+            yield iterResult;
+            continue;
+          }
+
+          if (iterResult.type === "problem") {
+            sourceHadProblemInRange = true;
+          }
+          if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
+            sourceHadOmittedRange = true;
+            sourceHadProblemInRange = true;
+            this.#recomputeLoadedRangeCache();
+          }
+
+          // if there is no block, we make a new block
+          if (!block) {
+            const newBlock: CacheBlock<MessageType> = {
+              id: this.#nextBlockId++,
+              start: readHead,
+              end: readHead,
+              items: [],
+              size: 0,
+              lastAccess: Date.now(),
+            };
+
+            // Find where we need to insert our new block.
+            // It should come before any blocks with a start time > than new block start time.
+            const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) =>
+              toNanoSec(item.start),
+            );
+            this.#cache.splice(insertIndex, 0, newBlock);
+
+            setActiveBlock(newBlock);
+            this.#recomputeLoadedRangeCache({ immediate: true });
+          }
+
+          // When receiving a message event or stamp, we update our known time on the block to the
+          // stamp or receiveTime because we know we've received all the results up to this time
+          if (iterResult.type === "message-event" || iterResult.type === "stamp") {
+            const receiveTime =
+              iterResult.type === "stamp" ? iterResult.stamp : iterResult.msgEvent.receiveTime;
+            const receiveTimeNs = toNanoSec(receiveTime);
+
+            // There might be multiple messages at the same time, and since block end time
+            // is inclusive we only update the end time once we've moved to the next time
+            if (receiveTimeNs > lastTime) {
+              // write any pending messages to the block
+              for (const pendingItem of pendingIterResults) {
+                block!.items.push(pendingItem.cacheItem);
+                block!.size += pendingItem.memorySizeInBytes;
+              }
+
+              pendingIterResults.length = 0;
+
+              // update the last time this block was accessed
+              block!.lastAccess = Date.now();
+
+              // Set the end time to 1 nanosecond before the current receive time since we know we've
+              // read up to this receive time.
+              block!.end = subtract(receiveTime, { sec: 0, nsec: 1 });
+
+              lastTime = receiveTimeNs;
+              this.#recomputeLoadedRangeCache();
+            }
+          }
+
+          // Block is too big so we close it and will start a new one next loop
+          if (block!.size >= this.#maxBlockSizeBytes) {
+            // The new block starts right after our previous one
+            readHead = add(block!.end, { sec: 0, nsec: 1 });
+
+            // Will force creation of a new block on the next loop
+            setActiveBlock(undefined);
+          }
+
+          const sizeEstimates =
+            iterResult.type === "message-event"
+              ? estimateMessageSizes(iterResult.msgEvent)
+              : { memorySizeInBytes: 0, persistedSizeInBytes: 0 };
+          if (
+            this.#maybePurgeCache({
+              activeBlock: block,
+              sizeInBytes: sizeEstimates.memorySizeInBytes,
+            })
+          ) {
+            this.#recomputeLoadedRangeCache({ immediate: true });
+          }
+
+          // As we add items to pending we also consider them as part of the total size
+          this.#totalSizeBytes += sizeEstimates.memorySizeInBytes;
+
+          // Store the latest message in pending results and flush to the block when time moves forward
+          const pendingItem: PendingCacheItem<MessageType> = {
+            cacheItem: [lastTime, iterResult],
+            ...sizeEstimates,
+          };
+          pendingIterResults.push(pendingItem);
+          if (args.writeSpill && iterResult.type === "message-event") {
+            const estimatedBytes = pendingItem.persistedSizeInBytes;
+            if (
+              pendingSpillMessages.length > 0 &&
+              (pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
+                pendingSpillEstimatedBytes + estimatedBytes > MAX_SPILL_BYTES_PER_IDB_TRANSACTION)
+            ) {
+              await flushPendingSpillMessages();
+            }
+            pendingSpillMessages.push({
+              message: iterResult.msgEvent,
+              estimatedSizeInBytes: estimatedBytes,
+            });
+            pendingSpillEstimatedBytes += estimatedBytes;
+            if (
+              pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
+              pendingSpillEstimatedBytes >= MAX_SPILL_BYTES_PER_IDB_TRANSACTION
+            ) {
+              await flushPendingSpillMessages();
+            }
+          }
+
+          if (args.writeSpill && iterResult.type === "stamp") {
+            const spillRangeEnd =
+              compare(iterResult.stamp, args.end) > 0 ? args.end : iterResult.stamp;
+            if (!sourceHadProblemInRange && compare(spillRangeStart, spillRangeEnd) <= 0) {
+              await flushPendingSpillMessages();
+              if (spillRangeWritesComplete) {
+                await this.#recordSpillLoadedRange(
+                  spillRangeStart,
+                  spillRangeEnd,
+                  spillRangeStore,
+                  spillRangeContentRevision,
+                  args.topicGeneration,
+                  args.topicFingerprint,
+                );
+              }
+            }
+            sourceHadProblemInRange = false;
+            spillRangeStart = add(spillRangeEnd, { sec: 0, nsec: 1 });
+            spillRangeStore = this.#spillStore;
+            if (
+              spillRangeStore != undefined &&
+              !this.#isCurrentSpillContext(
+                spillRangeStore,
+                args.topicGeneration,
+                args.topicFingerprint,
+              )
+            ) {
+              spillRangeStore = undefined;
+            }
+            spillRangeContentRevision = spillRangeStore?.getContentRevision();
+            spillRangeWritesComplete = spillRangeStore != undefined;
+          }
+
+          yield iterResult;
+        }
+      } catch (error) {
+        if (isAborted(args.abortSignal) && isAbortError(error)) {
           if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
             this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
           }
@@ -2243,169 +2429,10 @@ class CachingIterableSource<MessageType = unknown>
           discardPendingSpillMessages();
           return false;
         }
-
-        // A newer iterator may have changed topics while this source was awaiting data. Continue
-        // serving the old iterator, but never let it repopulate the new topic generation's memory
-        // or spill cache (including an A -> B -> A switch with the same fingerprint).
-        if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
-          pendingIterResults.length = 0;
-          discardPendingSpillMessages();
-          block = undefined;
-          yield iterResult;
-          continue;
-        }
-
-        if (iterResult.type === "problem") {
-          sourceHadProblemInRange = true;
-        }
-        if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
-          sourceHadOmittedRange = true;
-          sourceHadProblemInRange = true;
-          this.#recomputeLoadedRangeCache();
-        }
-
-        // if there is no block, we make a new block
-        if (!block) {
-          const newBlock: CacheBlock<MessageType> = {
-            id: this.#nextBlockId++,
-            start: readHead,
-            end: readHead,
-            items: [],
-            size: 0,
-            lastAccess: Date.now(),
-          };
-
-          // Find where we need to insert our new block.
-          // It should come before any blocks with a start time > than new block start time.
-          const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) =>
-            toNanoSec(item.start),
-          );
-          this.#cache.splice(insertIndex, 0, newBlock);
-
-          block = newBlock;
-          this.#recomputeLoadedRangeCache({ immediate: true });
-        }
-
-        // When receiving a message event or stamp, we update our known time on the block to the
-        // stamp or receiveTime because we know we've received all the results up to this time
-        if (iterResult.type === "message-event" || iterResult.type === "stamp") {
-          const receiveTime =
-            iterResult.type === "stamp" ? iterResult.stamp : iterResult.msgEvent.receiveTime;
-          const receiveTimeNs = toNanoSec(receiveTime);
-
-          // There might be multiple messages at the same time, and since block end time
-          // is inclusive we only update the end time once we've moved to the next time
-          if (receiveTimeNs > lastTime) {
-            // write any pending messages to the block
-            for (const pendingItem of pendingIterResults) {
-              block.items.push(pendingItem.cacheItem);
-              block.size += pendingItem.memorySizeInBytes;
-            }
-
-            pendingIterResults.length = 0;
-
-            // update the last time this block was accessed
-            block.lastAccess = Date.now();
-
-            // Set the end time to 1 nanosecond before the current receive time since we know we've
-            // read up to this receive time.
-            block.end = subtract(receiveTime, { sec: 0, nsec: 1 });
-
-            lastTime = receiveTimeNs;
-            this.#recomputeLoadedRangeCache();
-          }
-        }
-
-        // Block is too big so we close it and will start a new one next loop
-        if (block.size >= this.#maxBlockSizeBytes) {
-          // The new block starts right after our previous one
-          readHead = add(block.end, { sec: 0, nsec: 1 });
-
-          // Will force creation of a new block on the next loop
-          block = undefined;
-        }
-
-        const sizeEstimates =
-          iterResult.type === "message-event"
-            ? estimateMessageSizes(iterResult.msgEvent)
-            : { memorySizeInBytes: 0, persistedSizeInBytes: 0 };
-        if (
-          this.#maybePurgeCache({
-            activeBlock: block,
-            sizeInBytes: sizeEstimates.memorySizeInBytes,
-          })
-        ) {
-          this.#recomputeLoadedRangeCache({ immediate: true });
-        }
-
-        // As we add items to pending we also consider them as part of the total size
-        this.#totalSizeBytes += sizeEstimates.memorySizeInBytes;
-
-        // Store the latest message in pending results and flush to the block when time moves forward
-        const pendingItem: PendingCacheItem<MessageType> = {
-          cacheItem: [lastTime, iterResult],
-          ...sizeEstimates,
-        };
-        pendingIterResults.push(pendingItem);
-        if (args.writeSpill && iterResult.type === "message-event") {
-          const estimatedBytes = pendingItem.persistedSizeInBytes;
-          if (
-            pendingSpillMessages.length > 0 &&
-            (pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
-              pendingSpillEstimatedBytes + estimatedBytes > MAX_SPILL_BYTES_PER_IDB_TRANSACTION)
-          ) {
-            await flushPendingSpillMessages();
-          }
-          pendingSpillMessages.push({
-            message: iterResult.msgEvent,
-            estimatedSizeInBytes: estimatedBytes,
-          });
-          pendingSpillEstimatedBytes += estimatedBytes;
-          if (
-            pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
-            pendingSpillEstimatedBytes >= MAX_SPILL_BYTES_PER_IDB_TRANSACTION
-          ) {
-            await flushPendingSpillMessages();
-          }
-        }
-
-        if (args.writeSpill && iterResult.type === "stamp") {
-          const spillRangeEnd =
-            compare(iterResult.stamp, args.end) > 0 ? args.end : iterResult.stamp;
-          if (!sourceHadProblemInRange && compare(spillRangeStart, spillRangeEnd) <= 0) {
-            await flushPendingSpillMessages();
-            if (spillRangeWritesComplete) {
-              await this.#recordSpillLoadedRange(
-                spillRangeStart,
-                spillRangeEnd,
-                spillRangeStore,
-                spillRangeContentRevision,
-                args.topicGeneration,
-                args.topicFingerprint,
-              );
-            }
-          }
-          sourceHadProblemInRange = false;
-          spillRangeStart = add(spillRangeEnd, { sec: 0, nsec: 1 });
-          spillRangeStore = this.#spillStore;
-          if (
-            spillRangeStore != undefined &&
-            !this.#isCurrentSpillContext(
-              spillRangeStore,
-              args.topicGeneration,
-              args.topicFingerprint,
-            )
-          ) {
-            spillRangeStore = undefined;
-          }
-          spillRangeContentRevision = spillRangeStore?.getContentRevision();
-          spillRangeWritesComplete = spillRangeStore != undefined;
-        }
-
-        yield iterResult;
+        throw error;
       }
-    } catch (error) {
-      if (isAborted(args.abortSignal) && isAbortError(error)) {
+
+      if (isAborted(args.abortSignal)) {
         if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
           this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
         }
@@ -2413,93 +2440,86 @@ class CachingIterableSource<MessageType = unknown>
         discardPendingSpillMessages();
         return false;
       }
-      throw error;
-    }
 
-    if (isAborted(args.abortSignal)) {
-      if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
-        this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+      if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
+        pendingIterResults.length = 0;
+        discardPendingSpillMessages();
+        return true;
       }
-      discardPendingIterResults();
-      discardPendingSpillMessages();
-      return false;
-    }
 
-    if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
-      pendingIterResults.length = 0;
-      discardPendingSpillMessages();
+      if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
+        sourceHadOmittedRange = true;
+        sourceHadProblemInRange = true;
+      }
+
+      if (!sourceHadOmittedRange) {
+        this.#clearIncompleteRange(args.topics, toNanoSec(args.start), toNanoSec(args.end));
+      }
+
+      // We've finished reading our source to the end, close out the block
+      if (block) {
+        block.end = args.end;
+
+        // update the last time this block was accessed
+        block.lastAccess = Date.now();
+
+        // write any pending messages to the block
+        for (const pendingItem of pendingIterResults) {
+          block.items.push(pendingItem.cacheItem);
+          block.size += pendingItem.memorySizeInBytes;
+        }
+
+        setActiveBlock(undefined);
+        this.#recomputeLoadedRangeCache({ immediate: true });
+      } else {
+        // We don't have a block after finishing our source. This can happen if the last
+        // thing we read in the source made our block be over size and we cycled to a new block.
+        // This can also happen if there were no messages in our source range.
+        //
+        // Since we never loop again we need to insert an empty block from the readHead
+        // to sourceReadEnd because we know there's nothing else in that range.
+        const newBlock: CacheBlock<MessageType> = {
+          id: this.#nextBlockId++,
+          start: readHead,
+          end: args.end,
+          items: pendingIterResults.map((item) => item.cacheItem),
+          size: 0,
+          lastAccess: Date.now(),
+        };
+
+        for (const pendingItem of pendingIterResults) {
+          newBlock.size += pendingItem.memorySizeInBytes;
+        }
+
+        // Find where we need to insert our new block.
+        // It should come before any blocks with a start time > than new block start time.
+        const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) => toNanoSec(item.start));
+        this.#cache.splice(insertIndex, 0, newBlock);
+
+        this.#recomputeLoadedRangeCache({ immediate: true });
+      }
+
+      if (args.writeSpill) {
+        await flushPendingSpillMessages();
+        if (
+          spillRangeWritesComplete &&
+          !sourceHadProblemInRange &&
+          compare(spillRangeStart, args.end) <= 0
+        ) {
+          await this.#recordSpillLoadedRange(
+            spillRangeStart,
+            args.end,
+            spillRangeStore,
+            spillRangeContentRevision,
+            args.topicGeneration,
+            args.topicFingerprint,
+          );
+        }
+      }
       return true;
+    } finally {
+      setActiveBlock(undefined);
     }
-
-    if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
-      sourceHadOmittedRange = true;
-      sourceHadProblemInRange = true;
-    }
-
-    if (!sourceHadOmittedRange) {
-      this.#clearIncompleteRange(args.topics, toNanoSec(args.start), toNanoSec(args.end));
-    }
-
-    // We've finished reading our source to the end, close out the block
-    if (block) {
-      block.end = args.end;
-
-      // update the last time this block was accessed
-      block.lastAccess = Date.now();
-
-      // write any pending messages to the block
-      for (const pendingItem of pendingIterResults) {
-        block.items.push(pendingItem.cacheItem);
-        block.size += pendingItem.memorySizeInBytes;
-      }
-
-      this.#recomputeLoadedRangeCache({ immediate: true });
-    } else {
-      // We don't have a block after finishing our source. This can happen if the last
-      // thing we read in the source made our block be over size and we cycled to a new block.
-      // This can also happen if there were no messages in our source range.
-      //
-      // Since we never loop again we need to insert an empty block from the readHead
-      // to sourceReadEnd because we know there's nothing else in that range.
-      const newBlock: CacheBlock<MessageType> = {
-        id: this.#nextBlockId++,
-        start: readHead,
-        end: args.end,
-        items: pendingIterResults.map((item) => item.cacheItem),
-        size: 0,
-        lastAccess: Date.now(),
-      };
-
-      for (const pendingItem of pendingIterResults) {
-        newBlock.size += pendingItem.memorySizeInBytes;
-      }
-
-      // Find where we need to insert our new block.
-      // It should come before any blocks with a start time > than new block start time.
-      const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) => toNanoSec(item.start));
-      this.#cache.splice(insertIndex, 0, newBlock);
-
-      this.#recomputeLoadedRangeCache({ immediate: true });
-    }
-
-    if (args.writeSpill) {
-      await flushPendingSpillMessages();
-      if (
-        spillRangeWritesComplete &&
-        !sourceHadProblemInRange &&
-        compare(spillRangeStart, args.end) <= 0
-      ) {
-        await this.#recordSpillLoadedRange(
-          spillRangeStart,
-          args.end,
-          spillRangeStore,
-          spillRangeContentRevision,
-          args.topicGeneration,
-          args.topicFingerprint,
-        );
-      }
-    }
-    return true;
   }
 
   public async *messageIterator(
@@ -3129,7 +3149,7 @@ class CachingIterableSource<MessageType = unknown>
         }
         const idx = this.#cache.findIndex((item) => item.id === blockId);
         const block = this.#cache[idx];
-        if (!block) {
+        if (!block || this.#activeWriteBlocks.has(block)) {
           continue;
         }
         const startNs = toNanoSec(block.start);
@@ -3144,7 +3164,7 @@ class CachingIterableSource<MessageType = unknown>
           // Candidates are sorted outside-hot-window first, so once we enter ±10s we stop.
           break;
         }
-        this.#totalSizeBytes -= block.size;
+        this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - block.size);
         this.#cache.splice(idx, 1);
         evictedPrimary = true;
       }
@@ -3301,10 +3321,10 @@ class CachingIterableSource<MessageType = unknown>
       const blockId = this.#evictableBlockCandidates.splice(0, 1)[0];
       const idx = this.#cache.findIndex((item) => item.id === blockId);
       const block = this.#cache[idx];
-      if (!block || block === activeBlock) {
+      if (!block || block === activeBlock || this.#activeWriteBlocks.has(block)) {
         continue;
       }
-      this.#totalSizeBytes -= block.size;
+      this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - block.size);
       this.#cache.splice(idx, 1);
       purgedAny = true;
     }

@@ -3805,4 +3805,112 @@ describe("CachingIterableSource", () => {
 
     await cachingSource.terminate();
   });
+
+  it("never evicts an active in-flight write block during trimOutsideHotWindow() and keeps getCacheSize() exact", async () => {
+    const source = new TestSource();
+    source.initialize = async () => ({
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 120, nsec: 0 },
+      topics: [],
+      topicStats: new Map(),
+      profile: undefined,
+      problems: [],
+      datatypes: new Map(),
+      publishersByTopic: new Map(),
+    });
+    const cachingSource = new CachingIterableSource(source, {
+      maxBlockSize: 500,
+      maxTotalSize: 2000,
+    });
+    await cachingSource.initialize();
+
+    // Load a distant completed cold block [10s..11s] (100B).
+    source.messageIterator = async function* () {
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "cam",
+          receiveTime: { sec: 10, nsec: 0 },
+          message: { sec: 10 },
+          sizeInBytes: 100,
+          schemaName: "foo",
+        },
+      };
+    };
+    for await (const _ of cachingSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 10, nsec: 0 },
+      end: { sec: 11, nsec: 0 },
+    })) {
+      void _;
+    }
+
+    // Now start streaming a NEW block [80s..82s] while currentReadHead is still at t=50s (>10s away!).
+    // Call trimOutsideHotWindow(0) mid-stream while the [80s..82s] block is actively being populated!
+    cachingSource.setCurrentReadHead({ sec: 50, nsec: 0 });
+    source.messageIterator = async function* () {
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "cam",
+          receiveTime: { sec: 80, nsec: 0 },
+          message: { sec: 80 },
+          sizeInBytes: 120,
+          schemaName: "foo",
+        },
+      };
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "cam",
+          receiveTime: { sec: 81, nsec: 0 },
+          message: { sec: 81 },
+          sizeInBytes: 130,
+          schemaName: "foo",
+        },
+      };
+    };
+
+    const iter = cachingSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 80, nsec: 0 },
+      end: { sec: 82, nsec: 0 },
+    });
+    const first = await iter.next();
+    expect(first.done).toBe(false);
+
+    // Move readHead to t=50s (>10s away from active [80s..82s] write block, so #findEvictableBlockCandidates
+    // includes both [10s..11s] and [80s..82s]): trimOutsideHotWindow(0) MUST evict completed [10s..11s]
+    // while protecting active [80s..82s] via #activeWriteBlocks!
+    cachingSource.setCurrentReadHead({ sec: 50, nsec: 0 });
+    cachingSource.trimOutsideHotWindow(0);
+
+    const second = await iter.next();
+    expect(second.done).toBe(false);
+    const done = await iter.next();
+    expect(done.done).toBe(true);
+
+    // Cold [10s..11s] was evicted; active [80s..82s] stayed intact with exact 250B size (0 leak!).
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["cam"]),
+        start: { sec: 10, nsec: 0 },
+        end: { sec: 11, nsec: 0 },
+      }).complete,
+    ).toBe(false);
+    const activeRange = cachingSource.readCachedRange({
+      topics: new Set(["cam"]),
+      start: { sec: 80, nsec: 0 },
+      end: { sec: 82, nsec: 0 },
+    });
+    expect(activeRange.complete).toBe(true);
+    expect(activeRange.messages).toHaveLength(2);
+    expect(cachingSource.getCacheSize()).toBe(250);
+
+    // Once finished, [80s..82s] is no longer an active write block and CAN be trimmed cleanly to 0B.
+    cachingSource.trimOutsideHotWindow(0);
+    expect(cachingSource.getCacheSize()).toBe(0);
+
+    await cachingSource.terminate();
+  });
 });

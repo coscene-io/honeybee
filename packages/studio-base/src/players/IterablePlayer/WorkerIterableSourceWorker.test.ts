@@ -767,4 +767,194 @@ describe("WorkerSerializedIterableSourceWorker", () => {
 
     await cursor.end();
   });
+
+  it("always exposes nextWithMeta/nextBatchWithMeta on WorkerIterableSourceWorker cursor outside DedicatedWorker without leaking Comlink.transfer", async () => {
+    const idrBytes = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
+    const source = new TestSource();
+    source.messageIterator = async function* () {
+      yield {
+        type: "message-event",
+        msgEvent: {
+          topic: "/cam0",
+          receiveTime: { sec: 1, nsec: 0 },
+          message: {
+            timestamp: { sec: 1, nsec: 0 },
+            frame_id: "cam0",
+            format: "h264",
+            data: idrBytes,
+          },
+          sizeInBytes: idrBytes.byteLength,
+          schemaName: "foxglove.CompressedVideo",
+        },
+      };
+    };
+
+    const transferMock = jest.mocked(Comlink.transfer);
+    transferMock.mockClear();
+
+    const worker = new WorkerIterableSourceWorker(source);
+    await worker.initialize();
+    const cursor = worker.getMessageCursor({ topics: mockTopicSelection("/cam0") });
+    const envelope = await cursor.nextBatchWithMeta(500);
+    expect(envelope?.results).toHaveLength(1);
+    expect(envelope?.nalScanMeta?.[0]?.isKeyframe).toBe(true);
+    // Outside a dedicated worker, Comlink.transfer must NOT be called (avoids transfer cache leaks).
+    expect(transferMock).not.toHaveBeenCalled();
+
+    await cursor.end();
+    await worker.terminate();
+  });
+
+  it("falls back to main-thread deserialization for duplicate/ambiguous topics and custom extra timestamp fields", async () => {
+    const idrPayload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
+    const schemaText = [
+      "builtin_interfaces/Time timestamp",
+      "string frame_id",
+      "uint8[] data",
+      "string format",
+      "================================================================================",
+      "MSG: builtin_interfaces/Time",
+      "int32 sec",
+      "uint32 nanosec",
+    ].join("\n");
+    const schemaData = new TextEncoder().encode(schemaText);
+
+    // Duplicate topic entry in initResult.topics (e.g. non-video followed by video) -> must disable
+    // worker prescan for that topic so DeserializingIterableSource's first-valid-wins is authoritative.
+    const dupSource: ISerializedIterableSource = {
+      sourceType: "serialized",
+      async initialize() {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 10, nsec: 0 },
+          topics: [
+            { name: "/dup_cam", schemaName: "std_msgs/String", messageEncoding: "json" },
+            {
+              name: "/dup_cam",
+              schemaName: "foxglove_msgs/msg/CompressedVideo",
+              messageEncoding: "cdr",
+              schemaEncoding: "ros2msg",
+              schemaData,
+            },
+          ],
+          topicStats: new Map(),
+          profile: undefined,
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      },
+      async *messageIterator() {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/dup_cam",
+            receiveTime: { sec: 1, nsec: 0 },
+            message: new Uint8Array([1, 2, 3, 4]),
+            sizeInBytes: 4,
+            schemaName: "foxglove_msgs/msg/CompressedVideo",
+          },
+        };
+      },
+      async getBackfillMessages() {
+        return [];
+      },
+    };
+
+    const dupWorker = new WorkerSerializedIterableSourceWorker(dupSource);
+    await dupWorker.initialize();
+    const dupCursor = dupWorker.getMessageCursor({ topics: mockTopicSelection("/dup_cam") });
+    const dupBatch = await dupCursor.nextBatchWithOmittedRanges(500);
+    expect(dupBatch?.videoHints).toBeUndefined();
+    await dupCursor.end();
+
+    // Custom schema with extra field on `timestamp` -> must NOT emit preDecoded (so extra field
+    // is never dropped on main thread), while still safely scanning nalMeta!
+    const customTimestampSchema = new TextEncoder().encode(
+      [
+        "foxglove_msgs/CustomTime timestamp",
+        "string frame_id",
+        "uint8[] data",
+        "string format",
+        "================================================================================",
+        "MSG: foxglove_msgs/CustomTime",
+        "int32 sec",
+        "uint32 nsec",
+        "uint32 extra_tag",
+      ].join("\n"),
+    );
+    const enc = new TextEncoder();
+    const parts: number[] = [0x00, 0x01, 0x00, 0x00];
+    const pushU32 = (v: number) => {
+      parts.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+    };
+    const align4 = () => {
+      while ((parts.length - 4) % 4 !== 0) {
+        parts.push(0);
+      }
+    };
+    pushU32(5); // sec
+    pushU32(100); // nsec
+    pushU32(999); // extra_tag
+    const frameBytes = enc.encode("cam_custom");
+    pushU32(frameBytes.length + 1);
+    parts.push(...frameBytes, 0);
+    align4();
+    pushU32(idrPayload.byteLength);
+    parts.push(...idrPayload);
+    align4();
+    const fmtBytes = enc.encode("h264");
+    pushU32(fmtBytes.length + 1);
+    parts.push(...fmtBytes, 0);
+    const customEncoded = new Uint8Array(parts);
+
+    const customSource: ISerializedIterableSource = {
+      sourceType: "serialized",
+      async initialize() {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 10, nsec: 0 },
+          topics: [
+            {
+              name: "/custom_cam",
+              schemaName: "foxglove_msgs/msg/CompressedVideo",
+              messageEncoding: "cdr",
+              schemaEncoding: "ros2msg",
+              schemaData: customTimestampSchema,
+            },
+          ],
+          topicStats: new Map(),
+          profile: undefined,
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      },
+      async *messageIterator() {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/custom_cam",
+            receiveTime: { sec: 5, nsec: 100 },
+            message: customEncoded,
+            sizeInBytes: customEncoded.byteLength,
+            schemaName: "foxglove_msgs/msg/CompressedVideo",
+          },
+        };
+      },
+      async getBackfillMessages() {
+        return [];
+      },
+    };
+
+    const customWorker = new WorkerSerializedIterableSourceWorker(customSource);
+    await customWorker.initialize();
+    const customCursor = customWorker.getMessageCursor({
+      topics: mockTopicSelection("/custom_cam"),
+    });
+    const customBatch = await customCursor.nextBatchWithOmittedRanges(500);
+    expect(customBatch?.videoHints?.[0]?.preDecoded).toBeUndefined();
+    expect(customBatch?.videoHints?.[0]?.nalMeta?.isKeyframe).toBe(true);
+    await customCursor.end();
+  });
 });

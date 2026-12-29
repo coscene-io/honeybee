@@ -538,5 +538,35 @@ describe("DeserializingIterableSources", () => {
       data: new Uint8Array([0x00, 0x00, 0x01, 0x65]),
     });
     expect(getNalScanMeta(fastOut[0])).toEqual(nalMeta);
+
+    // 3. Invalid negative dataLength in preDecoded falls back safely to standard deserialize.
+    const validJsonBuf = textEncoder.encode(JSON.stringify({ ok: 1 }));
+    source.messageIterator = async function* () {
+      const rawEvent: MessageEvent<Uint8Array> = {
+        topic: "json_topic",
+        receiveTime: { sec: 2, nsec: 0 },
+        message: validJsonBuf,
+        sizeInBytes: validJsonBuf.byteLength,
+        schemaName: "some_type",
+      };
+      attachPreDecodedCompressedVideo(rawEvent, {
+        timestamp: { sec: 2, nsec: 0 },
+        frame_id: "cam0",
+        format: "h264",
+        dataOffset: 0,
+        dataLength: -4,
+      });
+      yield { type: "message-event", msgEvent: rawEvent };
+    };
+    const fallbackOut: MessageEvent[] = [];
+    for await (const res of deser.messageIterator({
+      topics: new Map([["json_topic", { topic: "json_topic" }]]),
+    })) {
+      if (res.type === "message-event") {
+        fallbackOut.push(res.msgEvent);
+      }
+    }
+    expect(fallbackOut).toHaveLength(1);
+    expect(fallbackOut[0]!.message).toEqual({ ok: 1 });
   });
 });

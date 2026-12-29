@@ -248,6 +248,7 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
     if (
       preDecoded != undefined &&
       preDecoded.dataOffset >= 0 &&
+      preDecoded.dataLength >= 0 &&
       preDecoded.dataOffset + preDecoded.dataLength <= message.byteLength
     ) {
       const msg = {

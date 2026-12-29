@@ -34,16 +34,27 @@ export type ComlinkBackfillWithVideoHints = {
   videoHints?: (SerializedVideoWorkerHint | undefined)[];
 };
 
-function hasIntegerTime(value: unknown): value is { sec: number; nsec: number } {
+function hasStrictIntegerTime(value: unknown): value is { sec: number; nsec: number } {
   if (value == undefined || typeof value !== "object") {
     return false;
   }
-  const time = value as { sec?: unknown; nsec?: unknown };
+  const time = value as Record<string, unknown>;
+  let keyCount = 0;
+  for (const key in time) {
+    if (!Object.prototype.hasOwnProperty.call(time, key)) {
+      continue;
+    }
+    if (key !== "sec" && key !== "nsec") {
+      return false;
+    }
+    keyCount++;
+  }
   return (
-    typeof time.sec === "number" &&
-    typeof time.nsec === "number" &&
-    Number.isSafeInteger(time.sec) &&
-    Number.isSafeInteger(time.nsec)
+    keyCount === 2 &&
+    typeof time["sec"] === "number" &&
+    typeof time["nsec"] === "number" &&
+    Number.isSafeInteger(time["sec"]) &&
+    Number.isSafeInteger(time["nsec"])
   );
 }
 
@@ -76,7 +87,15 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
     const initResult = await this.#source.initialize();
     this.#videoDeserializersByTopic.clear();
     this.#hevcPpsMapByTopic.clear();
+    const seenTopics = new Set<string>();
     for (const topic of initResult.topics) {
+      // Fall back to main-thread DeserializingIterableSource if a topic appears multiple times
+      // (ambiguous/duplicate channels or schemas) so first-valid-entry-wins semantics stay exact.
+      if (seenTopics.has(topic.name)) {
+        this.#videoDeserializersByTopic.delete(topic.name);
+        continue;
+      }
+      seenTopics.add(topic.name);
       if (
         topic.schemaName == undefined ||
         !COMPRESSED_VIDEO_DATATYPES.has(topic.schemaName) ||
@@ -125,8 +144,17 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
       const frameId = decoded["frame_id"];
       const format = decoded["format"];
       const data = decoded["data"];
+      const validStrictTime = hasStrictIntegerTime(timestamp);
+      const validLooseTime =
+        validStrictTime ||
+        (timestamp != undefined &&
+          typeof timestamp === "object" &&
+          typeof (timestamp as { sec?: unknown }).sec === "number" &&
+          typeof (timestamp as { nsec?: unknown }).nsec === "number" &&
+          Number.isSafeInteger((timestamp as { sec: number }).sec) &&
+          Number.isSafeInteger((timestamp as { nsec: number }).nsec));
       if (
-        !hasIntegerTime(timestamp) ||
+        !validLooseTime ||
         typeof frameId !== "string" ||
         typeof format !== "string" ||
         !(data instanceof Uint8Array)
@@ -141,6 +169,7 @@ export class WorkerSerializedIterableSourceWorker implements ISerializedIterable
       let preDecoded: PreDecodedCompressedVideo | undefined;
       const raw = event.message;
       if (
+        validStrictTime &&
         isStandardCompressedVideoShape(decoded) &&
         data.buffer === raw.buffer &&
         data.byteOffset >= raw.byteOffset &&

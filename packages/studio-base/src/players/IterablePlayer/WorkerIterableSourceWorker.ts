@@ -273,6 +273,7 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
   readonly #cursor: IMessageCursor;
   readonly #maxBatchBytes: number;
   readonly #hevcPpsMapByTopic: Map<string, Map<number, number>>;
+  readonly #enableTransfer: boolean;
   #readQueue: Promise<unknown> = Promise.resolve();
   #ended = false;
 
@@ -280,10 +281,13 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
     cursor: IMessageCursor,
     maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES,
     hevcPpsMapByTopic = new Map<string, Map<number, number>>(),
+    // eslint-disable-next-line @coscene-io/no-boolean-parameters
+    enableTransfer = true,
   ) {
     this.#cursor = cursor;
     this.#maxBatchBytes = maxBatchBytes;
     this.#hevcPpsMapByTopic = hevcPpsMapByTopic;
+    this.#enableTransfer = enableTransfer;
   }
 
   async #enqueueRead<T>(operation: () => Promise<T>): Promise<T> {
@@ -307,6 +311,9 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
       if (next == undefined) {
         return next;
       }
+      if (!this.#enableTransfer) {
+        return next;
+      }
       const prepared = prepareTransferableResults([next]);
       const item = prepared.results[0]!;
       return prepared.transferables.length > 0
@@ -325,6 +332,9 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
         next.type === "message-event"
           ? scanDeserializedMessageEventNal(next.msgEvent, this.#hevcPpsMapByTopic)
           : undefined;
+      if (!this.#enableTransfer) {
+        return nalScanMeta != undefined ? { result: next, nalScanMeta } : { result: next };
+      }
       const prepared = prepareTransferableResults([next]);
       const item = prepared.results[0]!;
       const envelope: ComlinkNextWithNalMeta =
@@ -344,6 +354,9 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
       if (batch == undefined) {
         return batch;
       }
+      if (!this.#enableTransfer) {
+        return batch;
+      }
       const prepared = prepareTransferableResults(batch);
       return prepared.transferables.length > 0
         ? Comlink.transfer(prepared.results, prepared.transferables)
@@ -361,6 +374,9 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
         return undefined;
       }
       const nalScanMeta = buildResultsNalScanMeta(batch, this.#hevcPpsMapByTopic);
+      if (!this.#enableTransfer) {
+        return nalScanMeta != undefined ? { results: batch, nalScanMeta } : { results: batch };
+      }
       const prepared = prepareTransferableResults(batch);
       const envelope: ComlinkBatchWithNalMeta =
         nalScanMeta != undefined
@@ -376,6 +392,9 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
     return await this.#enqueueRead(async () => {
       const results = await this.#cursor.readUntil(end);
       if (results == undefined) {
+        return results;
+      }
+      if (!this.#enableTransfer) {
         return results;
       }
       const prepared = prepareTransferableResults(results);
@@ -450,6 +469,7 @@ export class WorkerIterableSourceWorker implements IIterableSource {
   }
 
   public async initialize(): Promise<Initalization> {
+    this.#hevcPpsMapByTopic.clear();
     return await this._source.initialize();
   }
 
@@ -505,16 +525,23 @@ export class WorkerIterableSourceWorker implements IIterableSource {
   public getMessageCursor(
     args: Omit<Immutable<MessageIteratorArgs>, "abortSignal">,
     abort?: AbortSignal,
-  ): IMessageCursor & Comlink.ProxyMarked {
+  ): SafeComlinkTransferCursor & Comlink.ProxyMarked {
     const iter = this._source.messageIterator({ ...args, abortSignal: abort });
     const baseCursor = new IteratorCursor(iter, abort);
-    const cursor = isDedicatedWorkerContext()
-      ? new SafeComlinkTransferCursor(baseCursor, undefined, this.#hevcPpsMapByTopic)
-      : baseCursor;
+    // Always wrap in SafeComlinkTransferCursor so Comlink proxies always expose nextWithMeta /
+    // nextBatchWithMeta (typeof comlinkProxy.anyProp === "function" even outside DedicatedWorker),
+    // while gating Comlink.transfer strictly on isDedicatedWorkerContext() to prevent leaks.
+    const cursor = new SafeComlinkTransferCursor(
+      baseCursor,
+      undefined,
+      this.#hevcPpsMapByTopic,
+      isDedicatedWorkerContext(),
+    );
     return Comlink.proxy(cursor);
   }
 
   public async terminate(): Promise<void> {
+    this.#hevcPpsMapByTopic.clear();
     await this._source.terminate?.();
   }
 }
