@@ -19,7 +19,12 @@ import * as MessageMemoryEstimation from "@foxglove/studio-base/players/messageM
 import { SubscribePayload, TopicSelection } from "@foxglove/studio-base/players/types";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
-import { CachingIterableSource } from "./CachingIterableSource";
+import {
+  CachingIterableSource,
+  DEFAULT_MAX_BLOCK_SIZE_BYTES,
+  DEFAULT_MAX_TOTAL_CACHE_SIZE_BYTES,
+  PLAYHEAD_HOT_WINDOW_NS,
+} from "./CachingIterableSource";
 import {
   GetBackfillMessagesArgs,
   IIterableSource,
@@ -27,6 +32,11 @@ import {
   IteratorResult,
   MessageIteratorArgs,
 } from "./IIterableSource";
+import {
+  attachNalScanMeta,
+  getNalScanMeta,
+  NAL_SCAN_META_SYMBOL,
+} from "./workerCursorBatchDuration";
 
 jest.mock("@foxglove/studio-base/players/messageMemoryEstimation", () => {
   const actual = jest.requireActual<typeof MessageMemoryEstimation>(
@@ -3232,7 +3242,7 @@ describe("CachingIterableSource", () => {
     }
   });
 
-  it("protects a ±15s hot window around readHead by evicting furthest blocks outside ±15s first", async () => {
+  it("protects a ±10s hot window around readHead by evicting furthest blocks outside ±10s first", async () => {
     const source = new TestSource();
     source.initialize = async () => ({
       start: { sec: 0, nsec: 0 },
@@ -3602,6 +3612,194 @@ describe("CachingIterableSource", () => {
         topics: new Set(["/slow"]),
         start: { sec: 2, nsec: 0 },
         end: { sec: 4, nsec: 0 },
+      }).complete,
+    ).toBe(true);
+
+    await cachingSource.terminate();
+  });
+
+  it("uses lean 16 GB Windows default caps (80 MiB total, 8 MiB block, ±10s hot window)", () => {
+    expect(DEFAULT_MAX_TOTAL_CACHE_SIZE_BYTES).toBe(80 * 1024 * 1024);
+    expect(DEFAULT_MAX_BLOCK_SIZE_BYTES).toBe(8 * 1024 * 1024);
+    expect(PLAYHEAD_HOT_WINDOW_NS).toBe(10_000_000_000n);
+  });
+
+  it("detaches oversized Uint8Array backing slabs in #preservedTopicCache and preserves NAL_SCAN_META_SYMBOL", async () => {
+    const source = new TestSource();
+    const cachingSource = new CachingIterableSource(source);
+    await cachingSource.initialize();
+
+    const oversizedSlab = new Uint8Array(4096);
+    oversizedSlab.set([1, 2, 3, 4], 100);
+    const tinyView = oversizedSlab.subarray(100, 104); // 4 B view inside 4096 B slab (> 4x!)
+
+    const compactBuffer = new Uint8Array(128);
+    compactBuffer.set([5, 6, 7, 8], 0);
+    const compactView = compactBuffer.subarray(0, 64); // 64 B view inside 128 B slab (<= 4x)
+
+    const nalMeta = {
+      nalFlags: 3,
+      isKeyframe: true,
+      mayNeedRewrite: false,
+      isDisposable: false,
+      hasConfig: false,
+      hasBFrames: false,
+      format: "h264" as const,
+      byteLength: 4,
+    };
+
+    source.messageIterator = async function* (args: MessageIteratorArgs) {
+      if (args.topics.has("/cam0")) {
+        const msgEvent: MessageEvent = {
+          topic: "/cam0",
+          receiveTime: { sec: 1, nsec: 0 },
+          message: {
+            format: "h264",
+            frame_id: "cam0",
+            timestamp: { sec: 1, nsec: 0 },
+            data: tinyView,
+          },
+          sizeInBytes: 128,
+          schemaName: "foxglove.CompressedVideo",
+        };
+        attachNalScanMeta(msgEvent, nalMeta);
+        yield { type: "message-event", msgEvent };
+
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam0",
+            receiveTime: { sec: 2, nsec: 0 },
+            message: {
+              format: "h264",
+              frame_id: "cam0",
+              timestamp: { sec: 2, nsec: 0 },
+              data: compactView,
+            },
+            sizeInBytes: 128,
+            schemaName: "foxglove.CompressedVideo",
+          },
+        };
+      }
+      if (args.topics.has("/ann")) {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/ann",
+            receiveTime: { sec: 1, nsec: 0 },
+            message: { ok: true },
+            sizeInBytes: 32,
+            schemaName: "foo",
+          },
+        };
+      }
+    };
+
+    // 1. Populate /cam0 into primary cache.
+    for await (const _ of cachingSource.messageIterator({
+      topics: mockTopicSelection("/cam0"),
+    })) {
+      void _;
+    }
+
+    // 2. Add /ann -> /cam0 is copied into #preservedTopicCache and served back on cache hit.
+    const preservedCam0: MessageEvent[] = [];
+    for await (const res of cachingSource.messageIterator({
+      topics: mockTopicSelection("/cam0", "/ann"),
+    })) {
+      if (res.type === "message-event" && res.msgEvent.topic === "/cam0") {
+        preservedCam0.push(res.msgEvent);
+      }
+    }
+
+    expect(preservedCam0).toHaveLength(2);
+    const detachedData = (preservedCam0[0]!.message as { data: Uint8Array }).data;
+    expect(detachedData).toEqual(new Uint8Array([1, 2, 3, 4]));
+    // Oversized 4096 B slab was detached to a tight 4 B backing ArrayBuffer!
+    expect(detachedData.buffer).not.toBe(oversizedSlab.buffer);
+    expect(detachedData.buffer.byteLength).toBe(4);
+    // Non-enumerable NAL_SCAN_META_SYMBOL survived detachment!
+    expect(getNalScanMeta(preservedCam0[0])).toEqual(nalMeta);
+    expect(Object.keys(preservedCam0[0]!)).not.toContain(NAL_SCAN_META_SYMBOL);
+
+    // Compact view (<= 4x ratio) kept its original buffer without extra copy.
+    const keptData = (preservedCam0[1]!.message as { data: Uint8Array }).data;
+    expect(keptData.buffer).toBe(compactBuffer.buffer);
+
+    await cachingSource.terminate();
+  });
+
+  it("trims cold blocks strictly outside the ±10s hot window on trimOutsideHotWindow()", async () => {
+    const source = new TestSource();
+    source.initialize = async () => ({
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 120, nsec: 0 },
+      topics: [],
+      topicStats: new Map(),
+      profile: undefined,
+      problems: [],
+      datatypes: new Map(),
+      publishersByTopic: new Map(),
+    });
+    const cachingSource = new CachingIterableSource(source, {
+      maxBlockSize: 100,
+      maxTotalSize: 1000,
+    });
+    await cachingSource.initialize();
+
+    const makeBlockSource = (sec: number) =>
+      async function* (): AsyncIterableIterator<Readonly<IteratorResult>> {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "cam",
+            receiveTime: { sec, nsec: 0 },
+            message: { sec },
+            sizeInBytes: 100,
+            schemaName: "foo",
+          },
+        };
+      };
+
+    // Load distant cold block [10s..11s], hot rewind block [45s..46s], and playhead block [50s..51s].
+    for (const [startSec, endSec] of [
+      [10, 11],
+      [45, 46],
+      [50, 51],
+    ] as const) {
+      source.messageIterator = makeBlockSource(startSec);
+      for await (const _ of cachingSource.messageIterator({
+        topics: mockTopicSelection("cam"),
+        start: { sec: startSec, nsec: 0 },
+        end: { sec: endSec, nsec: 0 },
+      })) {
+        void _;
+      }
+    }
+
+    cachingSource.setCurrentReadHead({ sec: 50, nsec: 0 });
+    cachingSource.trimOutsideHotWindow(150);
+
+    // Distant [10s..11s] (39s away) is evicted, while [45s..46s] (inside ±10s) and [50s..51s] stay!
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["cam"]),
+        start: { sec: 10, nsec: 0 },
+        end: { sec: 11, nsec: 0 },
+      }).complete,
+    ).toBe(false);
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["cam"]),
+        start: { sec: 45, nsec: 0 },
+        end: { sec: 46, nsec: 0 },
+      }).complete,
+    ).toBe(true);
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["cam"]),
+        start: { sec: 50, nsec: 0 },
+        end: { sec: 51, nsec: 0 },
       }).complete,
     ).toBe(true);
 

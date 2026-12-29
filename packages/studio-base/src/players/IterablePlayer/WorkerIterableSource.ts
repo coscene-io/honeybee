@@ -22,8 +22,11 @@ import type {
   IDeserializedIterableSource,
 } from "./IIterableSource";
 import { PrefetchingMessageCursor } from "./PrefetchingMessageCursor";
-import type { WorkerIterableSourceWorker } from "./WorkerIterableSourceWorker";
-import { computeWorkerCursorBatchDurationMs } from "./workerCursorBatchDuration";
+import type {
+  SafeComlinkTransferCursor,
+  WorkerIterableSourceWorker,
+} from "./WorkerIterableSourceWorker";
+import { attachNalScanMeta, computeWorkerCursorBatchDurationMs } from "./workerCursorBatchDuration";
 
 Comlink.transferHandlers.set("abortsignal", abortSignalTransferHandler);
 
@@ -155,8 +158,8 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
     try {
       for (;;) {
         // Scale worker cursor batch duration dynamically with playback speed (100ms at <=1x up to
-        // 1000ms at high speed, byte-capped at 4 MiB in the worker) paired with double-buffered
-        // prefetching at >1x to reduce Comlink RPC frequency 5x-10x during fast multi-camera review.
+        // 1000ms at high speed, byte-capped at 1 MiB in the worker) paired with bounded
+        // prefetching (<=2 MiB in-flight at >1x, <=1 MiB at 1x) to amortize Comlink RPC overhead.
         const batchDurationMs = computeWorkerCursorBatchDurationMs(this.#playbackSpeed);
         const results = await cursor.nextBatch(batchDurationMs);
         if (!results || results.length === 0) {
@@ -180,6 +183,20 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
     // to our worker getBackfillMessages call. Our installed Comlink handler for AbortSignal handles
     // making the abort signal available within the worker.
     const { abortSignal, ...rest } = args;
+    const remoteWithMeta: Partial<Comlink.Remote<WorkerIterableSourceWorker>> =
+      this.#sourceWorkerRemote;
+    if (typeof remoteWithMeta.getBackfillMessagesWithMeta === "function") {
+      const envelope = await remoteWithMeta.getBackfillMessagesWithMeta(rest, abortSignal);
+      if (envelope.nalScanMeta != undefined) {
+        for (let i = 0; i < envelope.events.length; i++) {
+          const meta = envelope.nalScanMeta[i];
+          if (meta != undefined) {
+            attachNalScanMeta(envelope.events[i]!, meta);
+          }
+        }
+      }
+      return envelope.events;
+    }
     return await this.#sourceWorkerRemote.getBackfillMessages(rest, abortSignal);
   }
 
@@ -202,11 +219,39 @@ export class WorkerIterableSource implements IDeserializedIterableSource {
     const cursor: IMessageCursor = {
       async next() {
         const messageCursor = await messageCursorPromise;
+        const maybeMetaCursor = messageCursor as unknown as Partial<SafeComlinkTransferCursor>;
+        if (typeof maybeMetaCursor.nextWithMeta === "function") {
+          const envelope = await maybeMetaCursor.nextWithMeta();
+          if (envelope == undefined || envelope.done === true) {
+            return undefined;
+          }
+          if (envelope.result?.type === "message-event" && envelope.nalScanMeta != undefined) {
+            attachNalScanMeta(envelope.result.msgEvent, envelope.nalScanMeta);
+          }
+          return envelope.result;
+        }
         return await messageCursor.next();
       },
 
       async nextBatch(durationMs: number) {
         const messageCursor = await messageCursorPromise;
+        const maybeMetaCursor = messageCursor as unknown as Partial<SafeComlinkTransferCursor>;
+        if (typeof maybeMetaCursor.nextBatchWithMeta === "function") {
+          const envelope = await maybeMetaCursor.nextBatchWithMeta(durationMs);
+          if (envelope == undefined || envelope.done === true) {
+            return undefined;
+          }
+          if (envelope.nalScanMeta != undefined) {
+            for (let i = 0; i < envelope.results.length; i++) {
+              const item = envelope.results[i];
+              const meta = envelope.nalScanMeta[i];
+              if (item?.type === "message-event" && meta != undefined) {
+                attachNalScanMeta(item.msgEvent, meta);
+              }
+            }
+          }
+          return envelope.results;
+        }
         return await messageCursor.nextBatch(durationMs);
       },
 

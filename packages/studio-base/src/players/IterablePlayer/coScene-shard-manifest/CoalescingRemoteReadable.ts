@@ -354,7 +354,8 @@ export type CoalescingRemoteReadableOptions = {
   maxCachedBytes?: number;
   /**
    * Enables double-buffered pipelined next-window prefetch when sequential reads pass 50% of the
-   * active streaming window. Defaults to `true`.
+   * active streaming window. Defaults to `false` to avoid duplicate worker Range buffers and
+   * over-fetching on 16 GB Windows iGPU machines.
    */
   enablePipelinedPrefetch?: boolean;
   /**
@@ -417,7 +418,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       options?.maxCachedBytes != undefined && Number.isFinite(options.maxCachedBytes)
         ? Math.max(0, Math.floor(options.maxCachedBytes))
         : 0;
-    this.#enablePipelinedPrefetch = options?.enablePipelinedPrefetch ?? true;
+    this.#enablePipelinedPrefetch = options?.enablePipelinedPrefetch ?? false;
     this.#prefetchMinWindowBytes =
       options?.prefetchMinWindowBytes != undefined &&
       Number.isFinite(options.prefetchMinWindowBytes)

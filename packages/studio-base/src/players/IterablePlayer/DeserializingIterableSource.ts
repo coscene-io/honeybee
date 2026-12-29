@@ -23,6 +23,8 @@ import {
 } from "@foxglove/studio-base/players/messageMemoryEstimation";
 import { SubscribePayload } from "@foxglove/studio-base/players/types";
 
+import { copyNalScanMeta, getPreDecodedCompressedVideo } from "./workerCursorBatchDuration";
+
 const log = Logger.getLogger(__filename);
 
 // Computes the subscription hash for a given topic & subscription payload pair.
@@ -239,6 +241,37 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       throw new Error(`Failed to find deserializer for topic ${topic}`);
     }
 
+    // Fast path: reuse worker-extracted CompressedVideo header + relative subarray slice without
+    // re-running protobuf/CDR deserialization or ArrayBufferView traversal on the main thread.
+    const preDecoded =
+      subscription.fields == undefined ? getPreDecodedCompressedVideo(rawMessageEvent) : undefined;
+    if (
+      preDecoded != undefined &&
+      preDecoded.dataOffset >= 0 &&
+      preDecoded.dataOffset + preDecoded.dataLength <= message.byteLength
+    ) {
+      const msg = {
+        timestamp: preDecoded.timestamp,
+        frame_id: preDecoded.frame_id,
+        format: preDecoded.format,
+        data: message.subarray(
+          preDecoded.dataOffset,
+          preDecoded.dataOffset + preDecoded.dataLength,
+        ),
+      };
+      let structureSize = this.#messageStructureSizeBySubHash[subscription.subscriptionHash];
+      if (structureSize == undefined) {
+        structureSize = estimateObjectStructureSize(msg);
+        this.#messageStructureSizeBySubHash[subscription.subscriptionHash] = structureSize;
+      }
+      const sizeInBytes = Math.max(message.byteLength, structureSize + preDecoded.dataLength);
+      return copyNalScanMeta(rawMessageEvent, {
+        ...rawMessageEvent,
+        message: msg,
+        sizeInBytes,
+      });
+    }
+
     const deserializedMessage = deserialize(message) as Record<string, unknown>;
     const msg = subscription.fields
       ? pickFields(deserializedMessage, subscription.fields)
@@ -260,10 +293,14 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       ? msgSizeEstimate
       : Math.max(message.byteLength, msgSizeEstimate);
 
-    return {
+    const result: MessageEvent = {
       ...rawMessageEvent,
       message: msg,
       sizeInBytes,
     };
+    if (subscription.fields == undefined) {
+      copyNalScanMeta(rawMessageEvent, result);
+    }
+    return result;
   }
 }

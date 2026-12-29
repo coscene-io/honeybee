@@ -22,6 +22,7 @@ import {
   IteratorResult,
   IIterableSource,
 } from "./IIterableSource";
+import { copyNalScanMeta } from "./workerCursorBatchDuration";
 
 // Local type for subscription with hash, using readonly fields to match Immutable<TopicSelection>
 type SubscriptionWithHash = {
@@ -191,10 +192,14 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
       ? msgSizeEstimate
       : Math.max(msgEvent.sizeInBytes, msgSizeEstimate);
 
-    return {
+    const result: MessageEvent = {
       ...msgEvent,
       message: slicedMessage,
       sizeInBytes,
     };
+    if (subscription.fields == undefined) {
+      copyNalScanMeta(msgEvent, result);
+    }
+    return result;
   }
 }

@@ -20,17 +20,20 @@ type PendingBatchResult<MessageType> =
   | { durationMs: number; status: "done" | "empty" }
   | { batch: IteratorResult<MessageType>[]; durationMs: number; status: "data" };
 
+/** Hard upper bound on concurrent prefetched worker batches (<= 2 MiB in-flight with 1 MiB batches). */
+export const MAX_PREFETCH_DEPTH = 2;
+
 export type PrefetchingMessageCursorOptions = {
   /**
-   * Number of `nextBatch` RPCs to keep in flight ahead of consumption. Defaults to `1`.
-   * Pass `2` (or a dynamic getter returning `2` at playback speed > 1x) for double-buffered
-   * pipelining across the worker boundary.
+   * Number of `nextBatch` RPCs to keep in flight ahead of consumption (clamped to `1..2`).
+   * Defaults to `1`. Pass `2` (or a dynamic getter returning `2` at playback speed > 1x) for
+   * bounded double-buffered pipelining across the worker boundary.
    */
   prefetchDepth?: number | (() => number);
 };
 
 /**
- * Wraps a message cursor and keeps 1..N nextBatch calls in flight.
+ * Wraps a message cursor and keeps 1..2 nextBatch calls in flight.
  *
  * Worker-backed cursors otherwise only start loading the next batch after the main thread asks for it.
  * Prefetching overlaps worker/network reads with main-thread processing of the current batch.
@@ -55,7 +58,7 @@ export class PrefetchingMessageCursor<
   #targetPrefetchDepth(): number {
     const raw =
       typeof this.#prefetchDepth === "function" ? this.#prefetchDepth() : this.#prefetchDepth;
-    return Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : 1;
+    return Number.isFinite(raw) ? Math.min(MAX_PREFETCH_DEPTH, Math.max(1, Math.floor(raw))) : 1;
   }
 
   public async next(): ReturnType<IMessageCursor<MessageType>["next"]> {

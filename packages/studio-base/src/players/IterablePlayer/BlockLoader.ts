@@ -29,9 +29,28 @@ import { IDeserializedIterableSource, MessageIteratorArgs } from "./IIterableSou
 const log = Log.getLogger(__filename);
 
 export const MEMORY_INFO_PRELOADED_MSGS = "Preloaded messages";
+export const DEFAULT_BLOCK_LOADER_CACHE_SIZE_BYTES = 1.0e9;
+export const LOW_MEMORY_BLOCK_LOADER_CACHE_SIZE_BYTES = 256 * 1024 * 1024; // 256 MiB
+
+/**
+ * Compute default full-preload budget safely for the host device.
+ * Chrome caps `navigator.deviceMemory` at `8` even on 16 GB Windows iGPU PCs where shared VRAM
+ * shares system RAM, so `<= 8 GiB` (or unknown) is capped to 256 MiB instead of 1 GiB.
+ */
+export function getDefaultBlockLoaderCacheSizeBytes(deviceMemoryGb?: number): number {
+  const mem =
+    deviceMemoryGb ??
+    (typeof navigator !== "undefined"
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+      : undefined);
+  if (mem == undefined || !Number.isFinite(mem) || mem <= 8) {
+    return LOW_MEMORY_BLOCK_LOADER_CACHE_SIZE_BYTES;
+  }
+  return DEFAULT_BLOCK_LOADER_CACHE_SIZE_BYTES;
+}
 
 type BlockLoaderArgs = {
-  cacheSizeBytes: number;
+  cacheSizeBytes?: number;
   source: IDeserializedIterableSource;
   start: Time;
   end: Time;
@@ -71,7 +90,7 @@ export class BlockLoader {
     this.#source = args.source;
     this.#start = args.start;
     this.#end = args.end;
-    this.#maxCacheSize = args.cacheSizeBytes;
+    this.#maxCacheSize = args.cacheSizeBytes ?? getDefaultBlockLoaderCacheSizeBytes();
     this.#problemManager = args.problemManager;
     this.#abortController = new AbortController();
 

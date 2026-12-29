@@ -98,6 +98,7 @@ class BufferedIterableSource<MessageType = unknown>
   #readAheadDuration: Time;
   #playbackSpeed = 1.0;
   #pausedPrefetchMode = false;
+  #backgroundMode = false;
 
   // The minimum duration to buffer before playback resumes
   #minReadAheadDuration: Time;
@@ -356,7 +357,7 @@ class BufferedIterableSource<MessageType = unknown>
   #computeEffectiveReadAheadDuration(): Time {
     const baseSec = toSec(this.#baseReadAheadDuration);
     const minSec = toSec(this.#minReadAheadDuration);
-    if (this.#pausedPrefetchMode) {
+    if (this.#pausedPrefetchMode || this.#backgroundMode) {
       return fromSec(Math.max(minSec, Math.min(PAUSED_PREFETCH_MAX_SEC, baseSec)));
     }
     const scaledSec =
@@ -364,6 +365,25 @@ class BufferedIterableSource<MessageType = unknown>
         ? baseSec
         : Math.max(minSec, Math.min(30, Math.max(2, baseSec * this.#playbackSpeed)));
     return fromSec(scaledSec);
+  }
+
+  /**
+   * Signal tab visibility changes (`"background"` when `document.hidden === true`).
+   * Caps producer read-ahead to a tight <=2s window and trims cold cache blocks outside the
+   * ±10s playhead hot window while hidden, restoring normal speed-scaled read-ahead when visible.
+   */
+  public setBackgroundMode(mode: "background" | "foreground"): void {
+    const hidden = mode === "background";
+    if (this.#backgroundMode === hidden) {
+      return;
+    }
+    this.#backgroundMode = hidden;
+    this.#readAheadDuration = this.#computeEffectiveReadAheadDuration();
+    if (hidden) {
+      this.#source.trimOutsideHotWindow();
+    } else if (!this.#pausedPrefetchMode) {
+      this.#writeSignal.notifyAll();
+    }
   }
 
   /**

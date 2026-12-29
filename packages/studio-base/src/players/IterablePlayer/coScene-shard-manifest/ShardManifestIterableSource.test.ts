@@ -12,7 +12,14 @@ import { Initalization } from "@foxglove/studio-base/players/IterablePlayer/IIte
 import { McapIndexedIterableSource } from "@foxglove/studio-base/players/IterablePlayer/Mcap/McapIndexedIterableSource";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
-import { ShardManifestIterableSource } from "./ShardManifestIterableSource";
+import {
+  MAX_PER_SHARD_LRU_CACHE_BYTES,
+  MIN_PER_SHARD_LRU_CACHE_BYTES,
+  SHARD_READ_AHEAD_MAX_BYTES,
+  SHARD_READ_AHEAD_SECONDS,
+  ShardManifestIterableSource,
+  TOTAL_SHARD_LRU_CACHE_BYTES,
+} from "./ShardManifestIterableSource";
 import { Manifest, ShardEntry } from "./manifest";
 
 jest.mock("@mcap/core", () => ({
@@ -880,5 +887,13 @@ describe("ShardManifestIterableSource", () => {
     ).toBe(true);
 
     await cachingSource.terminate();
+  });
+
+  it("caps shared shard Range LRU to 32 MiB ([4 MiB, 16 MiB]/shard) and read-ahead to 8s / 8 MiB", () => {
+    expect(TOTAL_SHARD_LRU_CACHE_BYTES).toBe(32 * 1024 * 1024);
+    expect(MIN_PER_SHARD_LRU_CACHE_BYTES).toBe(4 * 1024 * 1024);
+    expect(MAX_PER_SHARD_LRU_CACHE_BYTES).toBe(16 * 1024 * 1024);
+    expect(SHARD_READ_AHEAD_SECONDS).toBe(8);
+    expect(SHARD_READ_AHEAD_MAX_BYTES).toBe(8 * 1024 * 1024);
   });
 });

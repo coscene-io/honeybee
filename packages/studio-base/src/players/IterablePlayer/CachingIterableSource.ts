@@ -31,6 +31,7 @@ import {
   IteratorResult,
   MessageIteratorArgs,
 } from "./IIterableSource";
+import { copyNalScanMeta } from "./workerCursorBatchDuration";
 
 // CoScene
 
@@ -43,12 +44,51 @@ const MAX_SPILL_HYDRATION_BYTES = 64 * 1024 * 1024;
 const PLAYBACK_SPILL_HEARTBEAT_MS = 30 * 1000;
 const PLAYBACK_SPILL_OPERATION_TIMEOUT_MS = 5 * 1000;
 const PERSISTED_MESSAGE_INDEX_OVERHEAD_BYTES = 256;
-// Protect a ±15s hot window around the active playhead from eviction whenever colder blocks exist,
+// Default real-byte cache cap (80 MiB ~= 32s of 5x1080p video, 3x-4x more real timeline history
+// than pre-fix baseline's ~25 MiB while preventing 300-600 MiB RAM bloat on 16 GB Windows PCs).
+export const DEFAULT_MAX_TOTAL_CACHE_SIZE_BYTES = 80 * 1024 * 1024;
+// Finer 8 MiB block granularity (down from 50 MiB) eliminates 50 MiB eviction cliffs.
+export const DEFAULT_MAX_BLOCK_SIZE_BYTES = 8 * 1024 * 1024;
+// Protect a ±10s hot window around the active playhead from eviction whenever colder blocks exist,
 // preserving instant backward rewind / step-back / re-watch without network or decode stalls.
-const PLAYHEAD_HOT_WINDOW_NS = 15_000_000_000n;
+export const PLAYHEAD_HOT_WINDOW_NS = 10_000_000_000n;
 // Throttle high-frequency mid-stream loadedRangesChange notifications to ≤4 Hz so timeline UI
 // components do not re-render on every incoming video frame.
 const LOADED_RANGES_EMIT_THROTTLE_MS = 250;
+// Detach any preserved Uint8Array view whose backing ArrayBuffer is >4x larger than the view itself
+// so preserving a single topic never pins a 1-4 MiB multi-topic Comlink packSlab.
+const PRESERVED_SLAB_DETACH_RATIO = 4;
+
+function detachOversizedBinaryBacking<MessageType>(
+  msgEvent: MessageEvent<MessageType>,
+): MessageEvent<MessageType> {
+  const payload = msgEvent.message;
+  if (payload instanceof Uint8Array) {
+    if (payload.buffer.byteLength > payload.byteLength * PRESERVED_SLAB_DETACH_RATIO) {
+      return copyNalScanMeta(msgEvent, {
+        ...msgEvent,
+        message: payload.slice() as unknown as MessageType,
+      });
+    }
+    return msgEvent;
+  }
+  if (payload != undefined && typeof payload === "object" && "data" in payload) {
+    const data = (payload as { data?: unknown }).data;
+    if (
+      data instanceof Uint8Array &&
+      data.buffer.byteLength > data.byteLength * PRESERVED_SLAB_DETACH_RATIO
+    ) {
+      return copyNalScanMeta(msgEvent, {
+        ...msgEvent,
+        message: {
+          ...(payload as Record<string, unknown>),
+          data: data.slice(),
+        } as unknown as MessageType,
+      });
+    }
+  }
+  return msgEvent;
+}
 
 class PlaybackSpillOperationTimeoutError extends Error {
   public constructor(operation: string) {
@@ -392,8 +432,14 @@ class CachingIterableSource<MessageType = unknown>
     super();
 
     this.#source = source;
-    this.#maxTotalSizeBytes = validatedCacheSize(opt?.maxTotalSize ?? 629145600, "maxTotalSize"); // 600MB (was 1GB, reduced to mitigate OOM issues)
-    this.#maxBlockSizeBytes = validatedCacheSize(opt?.maxBlockSize ?? 52428800, "maxBlockSize"); // 50MB
+    this.#maxTotalSizeBytes = validatedCacheSize(
+      opt?.maxTotalSize ?? DEFAULT_MAX_TOTAL_CACHE_SIZE_BYTES,
+      "maxTotalSize",
+    );
+    this.#maxBlockSizeBytes = validatedCacheSize(
+      opt?.maxBlockSize ?? DEFAULT_MAX_BLOCK_SIZE_BYTES,
+      "maxBlockSize",
+    );
     this.#spillCacheOptions = opt?.spillCache;
   }
 
@@ -802,8 +848,9 @@ class CachingIterableSource<MessageType = unknown>
             bucket = [];
             itemsByTopic.set(topic, bucket);
           }
-          bucket.push([ts, iterResult.msgEvent]);
-          const itemSize = estimateMessageSizes(iterResult.msgEvent).memorySizeInBytes;
+          const preservedEvent = detachOversizedBinaryBacking(iterResult.msgEvent);
+          bucket.push([ts, preservedEvent]);
+          const itemSize = estimateMessageSizes(preservedEvent).memorySizeInBytes;
           sizeByTopic.set(topic, (sizeByTopic.get(topic) ?? 0) + itemSize);
         }
 
@@ -3038,6 +3085,80 @@ class CachingIterableSource<MessageType = unknown>
   }
 
   /**
+   * Proactively release cold blocks outside the ±10s playhead hot window (e.g. when the browser
+   * tab becomes hidden) while keeping the active read-ahead chain and ±10s hot window warm.
+   */
+  public trimOutsideHotWindow(maxRetainedBytes = Math.floor(this.#maxTotalSizeBytes / 2)): void {
+    const targetBytes = Math.max(0, maxRetainedBytes);
+    const readHeadNs = toNanoSec(this.#currentReadHead);
+    let evictedPrimary = false;
+
+    // 1. Shed preserved ranges outside the ±10s hot window first.
+    if (this.#preservedTopicCache.size > 0) {
+      for (const [topic, entry] of this.#preservedTopicCache) {
+        const kept: PreservedTopicRange<MessageType>[] = [];
+        for (const range of entry.ranges) {
+          const startNs = toNanoSec(range.start);
+          const endNs = toNanoSec(range.end);
+          const distNs =
+            endNs < readHeadNs
+              ? readHeadNs - endNs
+              : startNs > readHeadNs
+                ? startNs - readHeadNs
+                : 0n;
+          if (distNs > PLAYHEAD_HOT_WINDOW_NS) {
+            this.#preservedSizeBytes = Math.max(0, this.#preservedSizeBytes - range.sizeBytes);
+          } else {
+            kept.push(range);
+          }
+        }
+        if (kept.length === 0) {
+          this.#preservedTopicCache.delete(topic);
+        } else {
+          entry.ranges = kept;
+        }
+      }
+    }
+
+    // 2. If still above targetBytes, evict evictable primary blocks strictly outside ±10s.
+    if (this.#totalSizeBytes + this.#preservedSizeBytes > targetBytes && this.#cache.length > 0) {
+      const candidates = this.#findEvictableBlockCandidates(this.#currentReadHead);
+      for (const blockId of candidates) {
+        if (this.#totalSizeBytes + this.#preservedSizeBytes <= targetBytes) {
+          break;
+        }
+        const idx = this.#cache.findIndex((item) => item.id === blockId);
+        const block = this.#cache[idx];
+        if (!block) {
+          continue;
+        }
+        const startNs = toNanoSec(block.start);
+        const endNs = toNanoSec(block.end);
+        const distNs =
+          endNs < readHeadNs
+            ? readHeadNs - endNs
+            : startNs > readHeadNs
+              ? startNs - readHeadNs
+              : 0n;
+        if (distNs <= PLAYHEAD_HOT_WINDOW_NS) {
+          // Candidates are sorted outside-hot-window first, so once we enter ±10s we stop.
+          break;
+        }
+        this.#totalSizeBytes -= block.size;
+        this.#cache.splice(idx, 1);
+        evictedPrimary = true;
+      }
+    }
+
+    if (evictedPrimary) {
+      this.#evictableBlockCandidates = this.#findEvictableBlockCandidates(this.#currentReadHead);
+      if (this.#initResult != undefined) {
+        this.#recomputeLoadedRangeCache({ immediate: true });
+      }
+    }
+  }
+
+  /**
    * Checks if the current cache size allows reading more messages into the cache or if there are
    * blocks that can be evicted.
    * @returns True if more messages can be read, false otherwise.
@@ -3055,10 +3176,10 @@ class CachingIterableSource<MessageType = unknown>
    * Determines which cache blocks can be evicted. A cache block is evictable if it is NOT part of
    * the continuous forward block chain starting from the block containing `readHead`.
    *
-   * Eviction order protects a ±15s hot window around `readHead` so backward rewinds, re-watches,
+   * Eviction order protects a ±10s hot window around `readHead` so backward rewinds, re-watches,
    * and frame stepping stay cached in RAM:
-   *   1. Blocks strictly outside `[readHead - 15s, readHead + 15s]`, ordered furthest-from-readHead first.
-   *   2. Fallback: blocks inside the ±15s window (still excluding the active readHead forward chain),
+   *   1. Blocks strictly outside `[readHead - 10s, readHead + 10s]`, ordered furthest-from-readHead first.
+   *   2. Fallback: blocks inside the ±10s window (still excluding the active readHead forward chain),
    *      ordered furthest-from-readHead first.
    *
    * @param readHead current read head

@@ -108,11 +108,12 @@ function collectMessageIndexRanges(
 // Keep initial Range reads small so McapIndexedReader.Initialize only fetches
 // header, footer, and summary — never a multi-MB body before playback begins.
 const INIT_READ_AHEAD_BYTES = 4 * 1024;
-// Total shared Range LRU cache budget across active shard readers (192 MiB total, bounded per shard
-// to [16 MiB, 64 MiB]) so nearby seeks, step-backs, and multi-topic backfills hit RAM.
-const TOTAL_SHARD_LRU_CACHE_BYTES = 192 * 1024 * 1024;
-const MIN_PER_SHARD_LRU_CACHE_BYTES = 16 * 1024 * 1024;
-const MAX_PER_SHARD_LRU_CACHE_BYTES = 64 * 1024 * 1024;
+// Total shared Range LRU cache budget across active shard readers (32 MiB total, bounded per shard
+// to [4 MiB, 16 MiB]) so in-flight chunks, MessageIndex lookups, and local backfills hit RAM
+// without duplicating CachingIterableSource's 80 MiB decoded message cache.
+export const TOTAL_SHARD_LRU_CACHE_BYTES = 32 * 1024 * 1024;
+export const MIN_PER_SHARD_LRU_CACHE_BYTES = 4 * 1024 * 1024;
+export const MAX_PER_SHARD_LRU_CACHE_BYTES = 16 * 1024 * 1024;
 // Bounded wall-clock grace before bypassing a slow/throttled shard during multi-shard streaming
 // playback (`consumptionType === "partial"`). Well above healthy LAN/CDN RTTs and well below
 // the 250 ms visual stall threshold so healthy cameras sustain full playback speed with 0 stalls.
@@ -190,10 +191,13 @@ class OmittedRangeAccumulator {
 //      shard in one HTTP request. Avoids the chunking overhead for tiny
 //      files where streaming bytes-by-time-window doesn't pay off.
 //   2. Larger shards: fetch ~READ_AHEAD_SECONDS of playback per request,
-//      computed from the shard's average bitrate (sizeBytes / duration).
-const READ_AHEAD_SECONDS = 30;
+//      computed from the shard's average bitrate (sizeBytes / duration),
+//      capped at 8 MiB per shard to avoid 64 MiB active-window RAM bloat.
+export const SHARD_READ_AHEAD_SECONDS = 8;
+export const SHARD_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
+const READ_AHEAD_SECONDS = SHARD_READ_AHEAD_SECONDS;
 const READ_AHEAD_MIN_BYTES = 1 * 1024 * 1024; // 1 MiB
-const READ_AHEAD_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+const READ_AHEAD_MAX_BYTES = SHARD_READ_AHEAD_MAX_BYTES;
 const WHOLE_FILE_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 function readAheadBytesForShard(shard: ShardEntry): number {
@@ -521,7 +525,7 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
       initReadAhead,
       shard.sizeBytes,
       this.#terminateAbortController.signal,
-      { maxCachedBytes: cacheBytes },
+      { maxCachedBytes: cacheBytes, enablePipelinedPrefetch: false },
     );
     const maybeReadable = readable as Partial<CoalescingRemoteReadable>;
     if (openAbortSignal != undefined) {

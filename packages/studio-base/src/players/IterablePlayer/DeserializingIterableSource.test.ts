@@ -18,6 +18,11 @@ import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryE
 
 import { DeserializedSourceWrapper } from "./DeserializedSourceWrapper";
 import { DeserializingIterableSource } from "./DeserializingIterableSource";
+import {
+  attachNalScanMeta,
+  attachPreDecodedCompressedVideo,
+  getNalScanMeta,
+} from "./workerCursorBatchDuration";
 
 const textEncoder = new TextEncoder();
 
@@ -422,5 +427,116 @@ describe("DeserializingIterableSources", () => {
     expect(received[0]!.sizeInBytes).toBeLessThan(352_000);
     expect(received[1]!.sizeInBytes).toBeGreaterThanOrEqual(8_000);
     expect(received[1]!.sizeInBytes).toBeLessThan(10_000);
+  });
+
+  it("preserves Symbol.for('honeybee.nalScanMeta') across DeserializedSourceWrapper and uses preDecoded fast path in DeserializingIterableSource", async () => {
+    const nalMeta = {
+      nalFlags: 3,
+      isKeyframe: true,
+      mayNeedRewrite: false,
+      isDisposable: false,
+      hasConfig: false,
+      hasBFrames: false,
+      format: "h264" as const,
+      byteLength: 4,
+    };
+
+    // 1. DeserializedSourceWrapper preserves NAL_SCAN_META_SYMBOL when unsliced and omits when sliced.
+    const inner: IIterableSource = {
+      async initialize() {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 1, nsec: 0 },
+          topics: [{ name: "/cam0", schemaName: "foxglove.CompressedVideo" }],
+          topicStats: new Map(),
+          profile: undefined,
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      },
+      async *messageIterator() {
+        const msgEvent: MessageEvent = {
+          topic: "/cam0",
+          receiveTime: { sec: 0, nsec: 0 },
+          message: {
+            timestamp: { sec: 0, nsec: 0 },
+            frame_id: "cam0",
+            format: "h264",
+            data: new Uint8Array([1, 2, 3, 4]),
+          },
+          sizeInBytes: 4,
+          schemaName: "foxglove.CompressedVideo",
+        };
+        attachNalScanMeta(msgEvent, nalMeta);
+        yield { type: "message-event", msgEvent };
+      },
+      async getBackfillMessages() {
+        return [];
+      },
+    };
+    const wrapper = new DeserializedSourceWrapper(inner);
+    await wrapper.initialize();
+
+    const unsliced: MessageEvent[] = [];
+    for await (const res of wrapper.messageIterator({
+      topics: new Map([["/cam0", { topic: "/cam0" }]]),
+    })) {
+      if (res.type === "message-event") {
+        unsliced.push(res.msgEvent);
+      }
+    }
+    expect(getNalScanMeta(unsliced[0])).toEqual(nalMeta);
+
+    const sliced: MessageEvent[] = [];
+    for await (const res of wrapper.messageIterator({
+      topics: new Map([["/cam0", { topic: "/cam0", fields: ["format"] }]]),
+    })) {
+      if (res.type === "message-event") {
+        sliced.push(res.msgEvent);
+      }
+    }
+    expect(getNalScanMeta(sliced[0])).toBeUndefined();
+
+    // 2. DeserializingIterableSource uses preDecoded fast path without calling JSON.parse on valid hint.
+    const source = new TestSource();
+    const deser = new DeserializingIterableSource(source);
+    await deser.initialize();
+    const rawBuf = new Uint8Array([0xaa, 0xbb, 0x00, 0x00, 0x01, 0x65]);
+    source.messageIterator = async function* () {
+      const rawEvent: MessageEvent<Uint8Array> = {
+        topic: "json_topic",
+        receiveTime: { sec: 1, nsec: 0 },
+        message: rawBuf, // NOT valid JSON — proves fast path skipped JSON deserializer!
+        sizeInBytes: rawBuf.byteLength,
+        schemaName: "foxglove.CompressedVideo",
+      };
+      attachNalScanMeta(rawEvent, nalMeta);
+      attachPreDecodedCompressedVideo(rawEvent, {
+        timestamp: { sec: 1, nsec: 0 },
+        frame_id: "cam0",
+        format: "h264",
+        dataOffset: 2,
+        dataLength: 4,
+      });
+      yield { type: "message-event", msgEvent: rawEvent };
+    };
+
+    const fastOut: MessageEvent[] = [];
+    for await (const res of deser.messageIterator({
+      topics: new Map([["json_topic", { topic: "json_topic" }]]),
+    })) {
+      if (res.type === "message-event") {
+        fastOut.push(res.msgEvent);
+      }
+    }
+    expect(fastOut).toHaveLength(1);
+    expect(fastOut[0]!.message).toEqual({
+      timestamp: { sec: 1, nsec: 0 },
+      frame_id: "cam0",
+      format: "h264",
+      data: new Uint8Array([0x00, 0x00, 0x01, 0x65]),
+    });
+    expect(getNalScanMeta(fastOut[0])).toEqual(nalMeta);
   });
 });

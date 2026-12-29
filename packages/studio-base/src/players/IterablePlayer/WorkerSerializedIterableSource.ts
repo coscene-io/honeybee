@@ -23,7 +23,11 @@ import type {
 } from "./IIterableSource";
 import { PrefetchingMessageCursor } from "./PrefetchingMessageCursor";
 import type { WorkerSerializedIterableSourceWorker } from "./WorkerSerializedIterableSourceWorker";
-import { computeWorkerCursorBatchDurationMs } from "./workerCursorBatchDuration";
+import {
+  attachNalScanMeta,
+  attachPreDecodedCompressedVideo,
+  computeWorkerCursorBatchDurationMs,
+} from "./workerCursorBatchDuration";
 
 Comlink.transferHandlers.set("abortsignal", abortSignalTransferHandler);
 
@@ -184,6 +188,21 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
     // to our worker getBackfillMessages call. Our installed Comlink handler for AbortSignal handles
     // making the abort signal available within the worker.
     const { abortSignal, ...rest } = args;
+    const remoteWithHints: Partial<Comlink.Remote<WorkerSerializedIterableSourceWorker>> =
+      this.#sourceWorkerRemote;
+    if (typeof remoteWithHints.getBackfillMessagesWithVideoHints === "function") {
+      const envelope = await remoteWithHints.getBackfillMessagesWithVideoHints(rest, abortSignal);
+      if (envelope.videoHints != undefined) {
+        for (let i = 0; i < envelope.events.length; i++) {
+          const hint = envelope.videoHints[i];
+          if (hint != undefined) {
+            attachNalScanMeta(envelope.events[i]!, hint.nalMeta);
+            attachPreDecodedCompressedVideo(envelope.events[i]!, hint.preDecoded);
+          }
+        }
+      }
+      return envelope.events;
+    }
     return await this.#sourceWorkerRemote.getBackfillMessages(rest, abortSignal);
   }
 
@@ -237,6 +256,13 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
                 done: envelope.done === true,
               });
             }
+            if (envelope.result?.type === "message-event" && envelope.videoHint != undefined) {
+              attachNalScanMeta(envelope.result.msgEvent, envelope.videoHint.nalMeta);
+              attachPreDecodedCompressedVideo(
+                envelope.result.msgEvent,
+                envelope.videoHint.preDecoded,
+              );
+            }
             return envelope.done === true ? undefined : envelope.result;
           }
         }
@@ -261,6 +287,16 @@ export class WorkerSerializedIterableSource implements ISerializedIterableSource
                 ranges: envelope.omittedTopicRanges,
                 done: envelope.done === true,
               });
+            }
+            if (envelope.videoHints != undefined) {
+              for (let i = 0; i < envelope.results.length; i++) {
+                const item = envelope.results[i];
+                const hint = envelope.videoHints[i];
+                if (item?.type === "message-event" && hint != undefined) {
+                  attachNalScanMeta(item.msgEvent, hint.nalMeta);
+                  attachPreDecodedCompressedVideo(item.msgEvent, hint.preDecoded);
+                }
+              }
             }
             return envelope.done === true ? undefined : envelope.results;
           }

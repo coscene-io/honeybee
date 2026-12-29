@@ -27,6 +27,7 @@ import {
   HYBRID_RAW_FALLBACK_PROBLEM_ID,
   HybridDirectMiniMcapIterableSource,
   initialize as initializeHybridSource,
+  MINI_READABLE_MAX_CACHED_BYTES,
   rawFallbackProblemId,
   type HybridDirectMiniMcapWorkerCallbacks,
   type RawFallbackSourceHooks,
@@ -3377,5 +3378,9 @@ describe("HybridDirectMiniMcapIterableSource", () => {
       expect(req.end).toBeLessThan(chunk3End);
     }
     await sourceB.terminate();
+  });
+
+  it("caps worker Range LRU cache to 32 MiB for 16 GB Windows low-memory footprint", () => {
+    expect(MINI_READABLE_MAX_CACHED_BYTES).toBe(32 * 1024 * 1024);
   });
 });

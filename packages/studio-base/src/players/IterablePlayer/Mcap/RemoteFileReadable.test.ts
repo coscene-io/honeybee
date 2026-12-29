@@ -7,7 +7,7 @@
 
 import { FileReader, FileStream } from "@foxglove/studio-base/util/CachedFilelike";
 
-import { RemoteFileReadable } from "./RemoteFileReadable";
+import { DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES, RemoteFileReadable } from "./RemoteFileReadable";
 
 type ControlledStream = {
   stream: FileStream;
@@ -465,5 +465,9 @@ describe("RemoteFileReadable", () => {
     blockerReadable.dispose();
     readable.dispose();
     await Promise.allSettled(blockers);
+  });
+
+  it("uses a lean 48 MiB default Range LRU cache budget", () => {
+    expect(DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES).toBe(48 * 1024 * 1024);
   });
 });

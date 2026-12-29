@@ -47,11 +47,9 @@ const INIT_READ_AHEAD_BYTES = 4 * 1024;
 const PLAYBACK_READ_AHEAD_MIN_BYTES = 1 * 1024 * 1024; // 1 MiB
 const PLAYBACK_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
 // Bounded LRU budget (in addition to the active streaming window) for recently completed Range
-// windows (128 MiB holds ~40+ 3 MiB MCAP chunks, keeping minutes of multi-camera rewind history
-// hot in worker RAM). Paired with exact MessageIndex ranges and exact backfill/bounded-lookback
-// reads so multi-topic backfills, cross-chunk keyframe lookbacks, and nearby seeks reuse completed
-// bytes without redundant Range fetches.
-const MINI_READABLE_MAX_CACHED_BYTES = 128 * 1024 * 1024; // 128 MiB
+// windows (32 MiB covers active chunks, MessageIndex lookups, and local keyframe lookbacks without
+// duplicating CachingIterableSource's 80 MiB decoded message cache).
+export const MINI_READABLE_MAX_CACHED_BYTES = 32 * 1024 * 1024; // 32 MiB
 
 function collectMessageIndexRanges(
   chunkIndexes: readonly McapTypes.TypedMcapRecords["ChunkIndex"][],
@@ -800,6 +798,7 @@ export class HybridDirectMiniMcapIterableSource implements IDeserializedIterable
         refreshUrl: this.#refreshMiniUrl,
         contentRangeValidation: "strict",
         maxCachedBytes: MINI_READABLE_MAX_CACHED_BYTES,
+        enablePipelinedPrefetch: false,
       },
     );
     await miniReadable.open();

@@ -7,11 +7,14 @@
 import * as Comlink from "@coscene-io/comlink";
 
 import { add as addTime, compare } from "@foxglove/rostime";
-import { Time } from "@foxglove/studio";
+import { MessageEvent, Time } from "@foxglove/studio";
 
 import type { IMessageCursor, IteratorResult } from "./IIterableSource";
 import { prepareTransferableResults } from "./WorkerIterableSourceWorker";
-import { WORKER_CURSOR_MAX_BATCH_BYTES } from "./workerCursorBatchDuration";
+import {
+  type SerializedVideoWorkerHint,
+  WORKER_CURSOR_MAX_BATCH_BYTES,
+} from "./workerCursorBatchDuration";
 
 const TIME_ZERO = Object.freeze({ sec: 0, nsec: 0 });
 
@@ -24,12 +27,14 @@ export type OmittedTopicRange = {
 export type ComlinkBatchWithOmittedRanges<MessageType = Uint8Array> = {
   results: IteratorResult<MessageType>[];
   omittedTopicRanges?: OmittedTopicRange[];
+  videoHints?: (SerializedVideoWorkerHint | undefined)[];
   done?: boolean;
 };
 
 export type ComlinkNextWithOmittedRanges<MessageType = Uint8Array> = {
   result: IteratorResult<MessageType> | undefined;
   omittedTopicRanges?: OmittedTopicRange[];
+  videoHint?: SerializedVideoWorkerHint;
   done?: boolean;
 };
 
@@ -45,6 +50,9 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
   #cursor: IMessageCursor<Uint8Array>;
   readonly #maxBatchBytes: number;
   readonly #consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+  readonly #prescanVideoEvent?: (
+    event: MessageEvent<Uint8Array>,
+  ) => SerializedVideoWorkerHint | undefined;
   #readQueue: Promise<unknown> = Promise.resolve();
   #ended = false;
 
@@ -52,10 +60,12 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
     cursor: IMessageCursor<Uint8Array>,
     maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES,
     consumeOmittedTopicRanges?: () => OmittedTopicRange[],
+    prescanVideoEvent?: (event: MessageEvent<Uint8Array>) => SerializedVideoWorkerHint | undefined,
   ) {
     this.#cursor = cursor;
     this.#maxBatchBytes = maxBatchBytes;
     this.#consumeOmittedTopicRanges = consumeOmittedTopicRanges;
+    this.#prescanVideoEvent = prescanVideoEvent;
   }
 
   async #enqueueRead<T>(operation: () => Promise<T>): Promise<T> {
@@ -99,12 +109,17 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
         return undefined;
       }
 
+      const videoHint =
+        next.type === "message-event" && this.#prescanVideoEvent != undefined
+          ? this.#prescanVideoEvent(next.msgEvent)
+          : undefined;
       const prepared = prepareTransferableResults([next]);
       const item = prepared.results[0]!;
-      const envelope: ComlinkNextWithOmittedRanges =
-        omitted != undefined && omitted.length > 0
-          ? { result: item, omittedTopicRanges: omitted }
-          : { result: item };
+      const envelope: ComlinkNextWithOmittedRanges = {
+        result: item,
+        ...(omitted != undefined && omitted.length > 0 ? { omittedTopicRanges: omitted } : {}),
+        ...(videoHint != undefined ? { videoHint } : {}),
+      };
       return prepared.transferables.length > 0
         ? Comlink.transfer(envelope, prepared.transferables)
         : envelope;
@@ -144,11 +159,27 @@ class ComlinkTransferIteratorCursor implements IMessageCursor<Uint8Array> {
         return undefined;
       }
 
+      let videoHints: (SerializedVideoWorkerHint | undefined)[] | undefined;
+      if (this.#prescanVideoEvent != undefined) {
+        for (let i = 0; i < batch.length; i++) {
+          const item = batch[i]!;
+          if (item.type !== "message-event") {
+            continue;
+          }
+          const hint = this.#prescanVideoEvent(item.msgEvent);
+          if (hint != undefined) {
+            videoHints ??= new Array<SerializedVideoWorkerHint | undefined>(batch.length);
+            videoHints[i] = hint;
+          }
+        }
+      }
+
       const prepared = prepareTransferableResults(batch);
-      const envelope: ComlinkBatchWithOmittedRanges =
-        omitted != undefined && omitted.length > 0
-          ? { results: prepared.results, omittedTopicRanges: omitted }
-          : { results: prepared.results };
+      const envelope: ComlinkBatchWithOmittedRanges = {
+        results: prepared.results,
+        ...(omitted != undefined && omitted.length > 0 ? { omittedTopicRanges: omitted } : {}),
+        ...(videoHints != undefined ? { videoHints } : {}),
+      };
       return prepared.transferables.length > 0
         ? Comlink.transfer(envelope, prepared.transferables)
         : envelope;

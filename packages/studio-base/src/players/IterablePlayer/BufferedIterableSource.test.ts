@@ -924,4 +924,56 @@ describe("BufferedIterableSource", () => {
     await iter.return?.();
     await bufferedSource.terminate();
   });
+
+  it("tightens read-ahead to <=2s in background mode and restores on foreground without affecting paused mode", async () => {
+    const source = new TestSource();
+    const bufferedSource = new BufferedIterableSource(source, {
+      readAheadDuration: { sec: 10, nsec: 0 },
+      minReadAheadDuration: { sec: 0, nsec: 0 },
+    });
+    await bufferedSource.initialize();
+
+    let yieldedCount = 0;
+    let stopSignal = waiter(1);
+    const debounceStop = _.debounce(() => {
+      stopSignal.notify();
+    }, 100);
+
+    source.messageIterator = async function* messageIterator(
+      _args: MessageIteratorArgs,
+    ): AsyncIterableIterator<Readonly<IteratorResult>> {
+      for (let sec = 0; sec <= 10; sec++) {
+        yieldedCount++;
+        debounceStop();
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "cam",
+            receiveTime: { sec, nsec: 0 },
+            message: { sec },
+            sizeInBytes: 10,
+            schemaName: "foo",
+          },
+        };
+      }
+    };
+
+    bufferedSource.setBackgroundMode("background");
+    const iter = bufferedSource.messageIterator({
+      topics: mockTopicSelection("cam"),
+      start: { sec: 0, nsec: 0 },
+    });
+
+    await stopSignal.wait();
+    expect(yieldedCount).toBeLessThanOrEqual(4);
+
+    // Returning to foreground restores full 10s read-ahead immediately.
+    stopSignal = waiter(1);
+    bufferedSource.setBackgroundMode("foreground");
+    await stopSignal.wait();
+    expect(yieldedCount).toBe(11);
+
+    await iter.return?.();
+    await bufferedSource.terminate();
+  });
 });

@@ -17,7 +17,8 @@ import {
 } from "../coScene-shard-manifest/CoalescingRemoteReadable";
 
 const MAX_CACHE_ENTRIES = 2048;
-const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
+export const DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES = 48 * 1024 * 1024; // 48 MiB (lean worker Range LRU; CachingIterableSource caches decoded messages)
+const DEFAULT_CACHE_SIZE_IN_BYTES = DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES;
 const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
 
 function isSignalAborted(signal: AbortSignal): boolean {

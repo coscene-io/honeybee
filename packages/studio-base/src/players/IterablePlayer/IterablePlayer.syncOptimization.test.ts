@@ -20,7 +20,7 @@ import type {
   IteratorResult,
   MessageIteratorArgs,
 } from "./IIterableSource";
-import { IterablePlayer } from "./IterablePlayer";
+import { DEFAULT_PLAYBACK_CACHE_SIZE_BYTES, IterablePlayer } from "./IterablePlayer";
 
 const VIDEO_TOPIC = "/cam0";
 const ANNOTATION_TOPIC = "/annotations";
@@ -895,5 +895,50 @@ describe("IterablePlayer sync optimization & instant local stepping", () => {
 
     player.pausePlayback();
     await player.close();
+  });
+
+  it("caps playback cache size to 80 MiB for BOTH deserialized and serialized sources and handles document visibilitychange", async () => {
+    expect(DEFAULT_PLAYBACK_CACHE_SIZE_BYTES).toBe(80 * 1024 * 1024);
+
+    const timeline: MessageEvent[] = [videoFrame(0), videoFrame(33)];
+    const deserSource = new MultiTopicTestSource(timeline);
+    const backgroundSpy = jest.spyOn(BufferedIterableSource.prototype, "setBackgroundMode");
+    const origHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden");
+    let hidden = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hidden,
+    });
+
+    try {
+      const player = new IterablePlayer({
+        source: deserSource,
+        enablePreload: false,
+        sourceId: "deser-cache-cap-test",
+      });
+
+      hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(backgroundSpy).toHaveBeenCalledWith("background");
+
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(backgroundSpy).toHaveBeenCalledWith("foreground");
+
+      await player.close();
+
+      // Listener is detached on close().
+      backgroundSpy.mockClear();
+      hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(backgroundSpy).not.toHaveBeenCalled();
+    } finally {
+      backgroundSpy.mockRestore();
+      if (origHiddenDesc != undefined) {
+        Object.defineProperty(document, "hidden", origHiddenDesc);
+      } else {
+        delete (document as { hidden?: boolean }).hidden;
+      }
+    }
   });
 });

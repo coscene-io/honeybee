@@ -20,9 +20,64 @@ import type {
   MessageIteratorArgs,
 } from "./IIterableSource";
 import { IteratorCursor } from "./IteratorCursor";
-import { WORKER_CURSOR_MAX_BATCH_BYTES } from "./workerCursorBatchDuration";
+import {
+  type PreScannedNalMeta,
+  scanDeserializedMessageEventNal,
+  WORKER_CURSOR_MAX_BATCH_BYTES,
+} from "./workerCursorBatchDuration";
 
 const TIME_ZERO = Object.freeze({ sec: 0, nsec: 0 });
+
+export type ComlinkBatchWithNalMeta<MessageType = unknown> = {
+  results: IteratorResult<MessageType>[];
+  nalScanMeta?: (PreScannedNalMeta | undefined)[];
+  done?: boolean;
+};
+
+export type ComlinkNextWithNalMeta<MessageType = unknown> = {
+  result: IteratorResult<MessageType> | undefined;
+  nalScanMeta?: PreScannedNalMeta;
+  done?: boolean;
+};
+
+export type ComlinkBackfillWithNalMeta<MessageType = unknown> = {
+  events: MessageEvent<MessageType>[];
+  nalScanMeta?: (PreScannedNalMeta | undefined)[];
+};
+
+function buildResultsNalScanMeta(
+  results: readonly IteratorResult[],
+  hevcPpsMapByTopic: Map<string, Map<number, number>>,
+): (PreScannedNalMeta | undefined)[] | undefined {
+  let metaList: (PreScannedNalMeta | undefined)[] | undefined;
+  for (let i = 0; i < results.length; i++) {
+    const item = results[i]!;
+    if (item.type !== "message-event") {
+      continue;
+    }
+    const meta = scanDeserializedMessageEventNal(item.msgEvent, hevcPpsMapByTopic);
+    if (meta != undefined) {
+      metaList ??= new Array<PreScannedNalMeta | undefined>(results.length);
+      metaList[i] = meta;
+    }
+  }
+  return metaList;
+}
+
+function buildEventsNalScanMeta(
+  events: readonly MessageEvent[],
+  hevcPpsMapByTopic: Map<string, Map<number, number>>,
+): (PreScannedNalMeta | undefined)[] | undefined {
+  let metaList: (PreScannedNalMeta | undefined)[] | undefined;
+  for (let i = 0; i < events.length; i++) {
+    const meta = scanDeserializedMessageEventNal(events[i]!, hevcPpsMapByTopic);
+    if (meta != undefined) {
+      metaList ??= new Array<PreScannedNalMeta | undefined>(events.length);
+      metaList[i] = meta;
+    }
+  }
+  return metaList;
+}
 
 function isDedicatedWorkerContext(): boolean {
   return (
@@ -217,12 +272,18 @@ function estimateResultPayloadBytes(result: IteratorResult): number {
 export class SafeComlinkTransferCursor implements IMessageCursor {
   readonly #cursor: IMessageCursor;
   readonly #maxBatchBytes: number;
+  readonly #hevcPpsMapByTopic: Map<string, Map<number, number>>;
   #readQueue: Promise<unknown> = Promise.resolve();
   #ended = false;
 
-  public constructor(cursor: IMessageCursor, maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES) {
+  public constructor(
+    cursor: IMessageCursor,
+    maxBatchBytes = WORKER_CURSOR_MAX_BATCH_BYTES,
+    hevcPpsMapByTopic = new Map<string, Map<number, number>>(),
+  ) {
     this.#cursor = cursor;
     this.#maxBatchBytes = maxBatchBytes;
+    this.#hevcPpsMapByTopic = hevcPpsMapByTopic;
   }
 
   async #enqueueRead<T>(operation: () => Promise<T>): Promise<T> {
@@ -254,6 +315,26 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
     });
   }
 
+  public async nextWithMeta(): Promise<ComlinkNextWithNalMeta | undefined> {
+    return await this.#enqueueRead(async () => {
+      const next = await this.#cursor.next();
+      if (next == undefined) {
+        return undefined;
+      }
+      const nalScanMeta =
+        next.type === "message-event"
+          ? scanDeserializedMessageEventNal(next.msgEvent, this.#hevcPpsMapByTopic)
+          : undefined;
+      const prepared = prepareTransferableResults([next]);
+      const item = prepared.results[0]!;
+      const envelope: ComlinkNextWithNalMeta =
+        nalScanMeta != undefined ? { result: item, nalScanMeta } : { result: item };
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(envelope, prepared.transferables)
+        : envelope;
+    });
+  }
+
   public async nextBatch(durationMs: number): Promise<IteratorResult[] | undefined> {
     return await this.#enqueueRead(async () => {
       const batch =
@@ -267,6 +348,27 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
       return prepared.transferables.length > 0
         ? Comlink.transfer(prepared.results, prepared.transferables)
         : prepared.results;
+    });
+  }
+
+  public async nextBatchWithMeta(durationMs: number): Promise<ComlinkBatchWithNalMeta | undefined> {
+    return await this.#enqueueRead(async () => {
+      const batch =
+        this.#maxBatchBytes > 0
+          ? await this.#collectByteBoundedBatch(durationMs)
+          : await this.#cursor.nextBatch(durationMs);
+      if (batch == undefined) {
+        return undefined;
+      }
+      const nalScanMeta = buildResultsNalScanMeta(batch, this.#hevcPpsMapByTopic);
+      const prepared = prepareTransferableResults(batch);
+      const envelope: ComlinkBatchWithNalMeta =
+        nalScanMeta != undefined
+          ? { results: prepared.results, nalScanMeta }
+          : { results: prepared.results };
+      return prepared.transferables.length > 0
+        ? Comlink.transfer(envelope, prepared.transferables)
+        : envelope;
     });
   }
 
@@ -341,6 +443,7 @@ export class SafeComlinkTransferCursor implements IMessageCursor {
 
 export class WorkerIterableSourceWorker implements IIterableSource {
   protected _source: IIterableSource;
+  readonly #hevcPpsMapByTopic = new Map<string, Map<number, number>>();
 
   public constructor(source: IIterableSource) {
     this._source = source;
@@ -376,6 +479,29 @@ export class WorkerIterableSourceWorker implements IIterableSource {
     return messages;
   }
 
+  public async getBackfillMessagesWithMeta(
+    args: Omit<GetBackfillMessagesArgs, "abortSignal">,
+    abortSignal?: AbortSignal,
+  ): Promise<ComlinkBackfillWithNalMeta> {
+    const messages = await this._source.getBackfillMessages({
+      ...args,
+      abortSignal,
+    });
+    const nalScanMeta = buildEventsNalScanMeta(messages, this.#hevcPpsMapByTopic);
+    if (isDedicatedWorkerContext()) {
+      const prepared = prepareTransferableEvents(messages);
+      const envelope: ComlinkBackfillWithNalMeta =
+        nalScanMeta != undefined
+          ? { events: prepared.events, nalScanMeta }
+          : { events: prepared.events };
+      if (prepared.transferables.length > 0) {
+        return Comlink.transfer(envelope, prepared.transferables);
+      }
+      return envelope;
+    }
+    return nalScanMeta != undefined ? { events: messages, nalScanMeta } : { events: messages };
+  }
+
   public getMessageCursor(
     args: Omit<Immutable<MessageIteratorArgs>, "abortSignal">,
     abort?: AbortSignal,
@@ -383,7 +509,7 @@ export class WorkerIterableSourceWorker implements IIterableSource {
     const iter = this._source.messageIterator({ ...args, abortSignal: abort });
     const baseCursor = new IteratorCursor(iter, abort);
     const cursor = isDedicatedWorkerContext()
-      ? new SafeComlinkTransferCursor(baseCursor)
+      ? new SafeComlinkTransferCursor(baseCursor, undefined, this.#hevcPpsMapByTopic)
       : baseCursor;
     return Comlink.proxy(cursor);
   }

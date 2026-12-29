@@ -7,10 +7,12 @@
 
 import * as Comlink from "@coscene-io/comlink";
 
+import { NalFlags } from "@foxglove/den/video";
 import { MessageEvent } from "@foxglove/studio";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
 import { ComlinkTransferIteratorCursor } from "./ComlinkTransferIteratorCursor";
+import { DeserializingIterableSource } from "./DeserializingIterableSource";
 import {
   GetBackfillMessagesArgs,
   IIterableSource,
@@ -27,6 +29,11 @@ import {
   prepareTransferableResults,
 } from "./WorkerIterableSourceWorker";
 import { WorkerSerializedIterableSourceWorker } from "./WorkerSerializedIterableSourceWorker";
+import {
+  attachNalScanMeta,
+  attachPreDecodedCompressedVideo,
+  getNalScanMeta,
+} from "./workerCursorBatchDuration";
 
 jest.mock("@coscene-io/comlink", () => {
   const actual = jest.requireActual<typeof Comlink>("@coscene-io/comlink");
@@ -484,5 +491,280 @@ describe("WorkerSerializedIterableSourceWorker", () => {
     expect(c3Batch?.omittedTopicRanges).toBeUndefined();
     await expect(cursor3.nextBatchWithOmittedRanges(100)).resolves.toBeUndefined();
     await cursor3.end();
+  });
+
+  it("scans deserialized CompressedVideo NAL headers off main thread in SafeComlinkTransferCursor and getBackfillMessagesWithMeta", async () => {
+    const idrBytes = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
+    const refPBytes = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00]);
+    const dispBBytes = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x01, 0xa0, 0x00]);
+    const nonAnnexB = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+
+    const events: MessageEvent[] = [
+      {
+        topic: "/cam0",
+        receiveTime: { sec: 1, nsec: 0 },
+        message: {
+          timestamp: { sec: 1, nsec: 0 },
+          frame_id: "cam0",
+          format: "h264",
+          data: idrBytes,
+        },
+        sizeInBytes: idrBytes.byteLength,
+        schemaName: "foxglove.CompressedVideo",
+      },
+      {
+        topic: "/cam0",
+        receiveTime: { sec: 1, nsec: 33_000_000 },
+        message: {
+          timestamp: { sec: 1, nsec: 33_000_000 },
+          frame_id: "cam0",
+          format: "h264",
+          data: refPBytes,
+        },
+        sizeInBytes: refPBytes.byteLength,
+        schemaName: "foxglove.CompressedVideo",
+      },
+      {
+        topic: "/cam0",
+        receiveTime: { sec: 1, nsec: 66_000_000 },
+        message: {
+          timestamp: { sec: 1, nsec: 66_000_000 },
+          frame_id: "cam0",
+          format: "h264",
+          data: dispBBytes,
+        },
+        sizeInBytes: dispBBytes.byteLength,
+        schemaName: "foxglove.CompressedVideo",
+      },
+      {
+        topic: "/cam0",
+        receiveTime: { sec: 1, nsec: 99_000_000 },
+        message: {
+          timestamp: { sec: 1, nsec: 99_000_000 },
+          frame_id: "cam0",
+          format: "h264",
+          data: nonAnnexB,
+        },
+        sizeInBytes: nonAnnexB.byteLength,
+        schemaName: "foxglove.CompressedVideo",
+      },
+    ];
+
+    async function* gen(): AsyncIterableIterator<Readonly<IteratorResult>> {
+      for (const msgEvent of events) {
+        yield { type: "message-event", msgEvent };
+      }
+    }
+
+    const cursor = new SafeComlinkTransferCursor(new IteratorCursor(gen()));
+    const envelope = await cursor.nextBatchWithMeta(500);
+    expect(envelope?.results).toHaveLength(4);
+    expect(envelope?.nalScanMeta).toHaveLength(4);
+
+    // IDR keyframe
+    expect(envelope?.nalScanMeta?.[0]).toMatchObject({
+      isKeyframe: true,
+      isDisposable: false,
+      format: "h264",
+      byteLength: idrBytes.byteLength,
+    });
+    expect((envelope?.nalScanMeta?.[0]?.nalFlags ?? 0) & NalFlags.Keyframe).not.toBe(0);
+
+    // Reference P-frame
+    expect(envelope?.nalScanMeta?.[1]).toMatchObject({
+      isKeyframe: false,
+      isDisposable: false,
+      format: "h264",
+      byteLength: refPBytes.byteLength,
+    });
+
+    // Disposable non-ref B-frame
+    expect(envelope?.nalScanMeta?.[2]).toMatchObject({
+      isKeyframe: false,
+      isDisposable: true,
+      format: "h264",
+      byteLength: dispBBytes.byteLength,
+    });
+    expect((envelope?.nalScanMeta?.[2]?.nalFlags ?? 0) & NalFlags.IsBSlice).not.toBe(0);
+
+    // Non-Annex-B frame returns undefined so TopicVideoTrack falls back cleanly.
+    expect(envelope?.nalScanMeta?.[3]).toBeUndefined();
+
+    const source = new TestSource();
+    source.getBackfillMessages = async () => [events[0]!];
+    const worker = new WorkerIterableSourceWorker(source);
+    const backfill = await worker.getBackfillMessagesWithMeta({
+      topics: mockTopicSelection("/cam0"),
+      time: { sec: 1, nsec: 0 },
+    });
+    expect(backfill.events).toHaveLength(1);
+    expect(backfill.nalScanMeta?.[0]?.isKeyframe).toBe(true);
+  });
+
+  it("pre-decodes and NAL-scans serialized ROS2 CDR CompressedVideo in WorkerSerializedIterableSourceWorker across packSlab without payload copies", async () => {
+    // Encode a ROS2 CDR foxglove_msgs/msg/CompressedVideo message into a shared chunk slab.
+    const encodeCdrCompressedVideo = (
+      sec: number,
+      nsec: number,
+      frameId: string,
+      data: Uint8Array,
+      format: string,
+    ): Uint8Array => {
+      const enc = new TextEncoder();
+      const frameBytes = enc.encode(frameId);
+      const formatBytes = enc.encode(format);
+      const parts: number[] = [];
+      const pushU32 = (v: number) => {
+        parts.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+      };
+      const align4 = () => {
+        // CDR alignment is relative to the 4-byte encapsulation header.
+        while ((parts.length - 4) % 4 !== 0) {
+          parts.push(0);
+        }
+      };
+      // Encapsulation header: CDR_LE
+      parts.push(0x00, 0x01, 0x00, 0x00);
+      pushU32(sec);
+      pushU32(nsec);
+      pushU32(frameBytes.length + 1);
+      parts.push(...frameBytes, 0);
+      align4();
+      pushU32(data.byteLength);
+      parts.push(...data);
+      align4();
+      pushU32(formatBytes.length + 1);
+      parts.push(...formatBytes, 0);
+      return new Uint8Array(parts);
+    };
+
+    const idrPayload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
+    const encoded = encodeCdrCompressedVideo(12, 345_000_000, "cam_front", idrPayload, "h264");
+    // Place inside a larger chunk slab (byteOffset > 0) so ComlinkTransferIteratorCursor packs it!
+    const chunkSlab = new Uint8Array(encoded.byteLength + 32);
+    chunkSlab.set(encoded, 16);
+    const rawSubarray = chunkSlab.subarray(16, 16 + encoded.byteLength);
+
+    const schemaText = [
+      "builtin_interfaces/Time timestamp",
+      "string frame_id",
+      "uint8[] data",
+      "string format",
+      "================================================================================",
+      "MSG: builtin_interfaces/Time",
+      "int32 sec",
+      "uint32 nanosec",
+    ].join("\n");
+    const schemaData = new TextEncoder().encode(schemaText);
+
+    const serializedSource: ISerializedIterableSource = {
+      sourceType: "serialized",
+      async initialize() {
+        return {
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 20, nsec: 0 },
+          topics: [
+            {
+              name: "/cam_front",
+              schemaName: "foxglove_msgs/msg/CompressedVideo",
+              messageEncoding: "cdr",
+              schemaEncoding: "ros2msg",
+              schemaData,
+            },
+          ],
+          topicStats: new Map(),
+          profile: undefined,
+          problems: [],
+          datatypes: new Map(),
+          publishersByTopic: new Map(),
+        };
+      },
+      async *messageIterator() {
+        yield {
+          type: "message-event",
+          msgEvent: {
+            topic: "/cam_front",
+            receiveTime: { sec: 12, nsec: 345_000_000 },
+            message: rawSubarray,
+            sizeInBytes: rawSubarray.byteLength,
+            schemaName: "foxglove_msgs/msg/CompressedVideo",
+          },
+        };
+      },
+      async getBackfillMessages() {
+        return [];
+      },
+    };
+
+    const worker = new WorkerSerializedIterableSourceWorker(serializedSource);
+    const init = await worker.initialize();
+    const cursor = worker.getMessageCursor({ topics: mockTopicSelection("/cam_front") });
+    const envelope = await cursor.nextBatchWithOmittedRanges(500);
+    expect(envelope?.results).toHaveLength(1);
+    const hint = envelope?.videoHints?.[0];
+    expect(hint?.nalMeta).toMatchObject({
+      isKeyframe: true,
+      isDisposable: false,
+      format: "h264",
+      byteLength: idrPayload.byteLength,
+    });
+    expect(hint?.preDecoded).toMatchObject({
+      timestamp: { sec: 12, nsec: 345_000_000 },
+      frame_id: "cam_front",
+      format: "h264",
+      dataLength: idrPayload.byteLength,
+    });
+
+    // Simulate main-thread WorkerSerializedIterableSource attaching the hints onto the packed event
+    // and passing it through DeserializingIterableSource.
+    const packedResult = envelope!.results[0] as Extract<
+      IteratorResult<Uint8Array>,
+      { type: "message-event" }
+    >;
+    attachNalScanMeta(packedResult.msgEvent, hint?.nalMeta);
+    attachPreDecodedCompressedVideo(packedResult.msgEvent, hint?.preDecoded);
+
+    const passthroughSerialized: ISerializedIterableSource = {
+      sourceType: "serialized",
+      initialize: async () => init,
+      async *messageIterator() {
+        yield packedResult;
+      },
+      getBackfillMessages: async () => [],
+    };
+    const deser = new DeserializingIterableSource(passthroughSerialized);
+    await deser.initialize();
+    const out: MessageEvent[] = [];
+    for await (const res of deser.messageIterator({
+      topics: mockTopicSelection("/cam_front"),
+    })) {
+      if (res.type === "message-event") {
+        out.push(res.msgEvent);
+      }
+    }
+    expect(out).toHaveLength(1);
+    const msg = out[0]!.message as {
+      timestamp: { sec: number; nsec: number };
+      frame_id: string;
+      format: string;
+      data: Uint8Array;
+    };
+    expect(msg.timestamp).toEqual({ sec: 12, nsec: 345_000_000 });
+    expect(msg.frame_id).toBe("cam_front");
+    expect(msg.format).toBe("h264");
+    expect(msg.data).toEqual(idrPayload);
+    // Zero-copy subarray of the transferred packed message buffer!
+    expect(msg.data.buffer).toBe(packedResult.msgEvent.message.buffer);
+    // Non-enumerable Symbol.for("honeybee.nalScanMeta") survived all the way to the consumer!
+    expect(getNalScanMeta(out[0])).toEqual(hint?.nalMeta);
+    expect(Object.keys(out[0]!)).toEqual([
+      "topic",
+      "receiveTime",
+      "message",
+      "sizeInBytes",
+      "schemaName",
+    ]);
+
+    await cursor.end();
   });
 });

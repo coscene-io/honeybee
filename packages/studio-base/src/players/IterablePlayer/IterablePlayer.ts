@@ -59,7 +59,7 @@ import type {
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 import delay from "@foxglove/studio-base/util/delay";
 
-import { BlockLoader } from "./BlockLoader";
+import { BlockLoader, getDefaultBlockLoaderCacheSizeBytes } from "./BlockLoader";
 import { BufferedIterableSource } from "./BufferedIterableSource";
 import { DeserializingIterableSource } from "./DeserializingIterableSource";
 import {
@@ -71,10 +71,9 @@ import {
 
 const log = Log.getLogger(__filename);
 
-// Number of bytes that we aim to keep in the cache.
-// Setting this to higher than 1.5GB caused the renderer process to crash on linux.
-// See: https://github.com/foxglove/studio/pull/1733
-const DEFAULT_CACHE_SIZE_BYTES = 1.0e9;
+// Unified real-byte playback cache budget (80 MiB ~= 32s of 5x1080p video) applied to BOTH
+// serialized and deserialized sources so HybridDirectMiniMcap never falls through to 600 MiB.
+export const DEFAULT_PLAYBACK_CACHE_SIZE_BYTES = 80 * 1024 * 1024;
 
 // Amount to wait until panels have had the chance to subscribe to topics before
 // we start playback
@@ -290,6 +289,7 @@ export class IterablePlayer implements Player {
   #pendingCompleteTopicState = false;
   #localSeekGeneration = 0;
   #lastProgressUpdateMs = 0;
+  #visibilityChangeHandler?: () => void;
 
   /** Promise that settles after all player resources have finished closing. */
   public readonly isClosed: Promise<void>;
@@ -324,18 +324,28 @@ export class IterablePlayer implements Player {
       const slicingSource = new DeserializedSourceWrapper(source);
       this.#bufferImpl = new BufferedIterableSource(slicingSource, {
         readAheadDuration,
+        maxCacheSizeBytes: DEFAULT_PLAYBACK_CACHE_SIZE_BYTES,
         spillCache,
       });
     } else {
-      const MEGABYTE_IN_BYTES = 1024 * 1024;
       const deserializingSource = new DeserializingIterableSource(source);
       this.#bufferImpl = new BufferedIterableSource(deserializingSource, {
         readAheadDuration,
-        maxCacheSizeBytes: 300 * MEGABYTE_IN_BYTES,
+        maxCacheSizeBytes: DEFAULT_PLAYBACK_CACHE_SIZE_BYTES,
         spillCache,
       });
     }
     this.#bufferedSource = this.#bufferImpl;
+
+    if (typeof document !== "undefined") {
+      this.#visibilityChangeHandler = () => {
+        this.#bufferImpl.setBackgroundMode(document.hidden ? "background" : "foreground");
+      };
+      document.addEventListener("visibilitychange", this.#visibilityChangeHandler);
+      if (document.hidden) {
+        this.#bufferImpl.setBackgroundMode("background");
+      }
+    }
 
     this.#name = name;
     this.#urlParams = urlParams;
@@ -1562,7 +1572,7 @@ export class IterablePlayer implements Player {
           }
 
           this.#blockLoader = new BlockLoader({
-            cacheSizeBytes: DEFAULT_CACHE_SIZE_BYTES,
+            cacheSizeBytes: getDefaultBlockLoaderCacheSizeBytes(),
             source: blockLoaderSource,
             start: this.#start,
             end: this.#end,
@@ -3201,6 +3211,10 @@ export class IterablePlayer implements Player {
 
   async #closeImpl(): Promise<void> {
     this.#isPlaying = false;
+    if (typeof document !== "undefined" && this.#visibilityChangeHandler != undefined) {
+      document.removeEventListener("visibilitychange", this.#visibilityChangeHandler);
+      this.#visibilityChangeHandler = undefined;
+    }
     this.#pendingPlaybackResults = undefined;
     this.#clearLookaheadBuffer();
     this.#tickAbort?.abort();

@@ -1723,4 +1723,47 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("disables double-buffered pipelined prefetch by default to avoid duplicate buffers and over-fetching", async () => {
+    const fileData = new Uint8Array(64);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i;
+    }
+    const requestedRanges: string[] = [];
+    const originalFetch = global.fetch;
+
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      } as Response;
+    });
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://default-no-prefetch.example.com/stream.mcap",
+        16,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 64, prefetchMinWindowBytes: 16 },
+      );
+
+      // Sequential reads past 50% of Window 0 [0..16) MUST NOT launch a speculative Window 1 prefetch.
+      await expect(readable.read(0n, 4n)).resolves.toEqual(fileData.subarray(0, 4));
+      await expect(readable.read(8n, 4n)).resolves.toEqual(fileData.subarray(8, 12));
+      expect(requestedRanges).toEqual(["bytes=0-15"]);
+      readable.clearCache();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });
