@@ -67,6 +67,27 @@ describe("<PlaybackSpeedControls />", () => {
     expect(document.activeElement).toBe(selected);
   });
 
+  it("centers the current speed on every open, even if it is already visible", () => {
+    // jsdom has no layout. The 0.8× row starts at the bottom of the seven visible rows.
+    const height = jest.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(224);
+    const button = renderControls({ speed: 0.8 });
+    const openMenu = () => {
+      fireEvent.click(button);
+      return screen.getByRole("menu").parentElement!;
+    };
+
+    const paper = openMenu();
+    expect(paper.scrollTop).toBe(96);
+    fireEvent.scroll(paper, { target: { scrollTop: 0 } });
+    expect(paper.scrollTop).toBe(0);
+    fireEvent.keyDown(screen.getByRole("menuitemradio", { checked: true }), { key: "Escape" });
+    expect(openMenu().scrollTop).toBe(96);
+
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "5×" }));
+    height.mockReturnValue(160);
+    expect(openMenu().scrollTop).toBe(416);
+  });
+
   it("closes on selection and focuses the committed speed even when reopened immediately", () => {
     const button = renderControls();
     fireEvent.click(button);

@@ -115,6 +115,14 @@ function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element
           transformOrigin={{ vertical: "bottom", horizontal: "center" }}
           slotProps={{
             paper: { className: classes.menuPaper },
+            transition: {
+              onEntering: (paper) => {
+                // Focus alone can leave an already visible option at the edge of the menu.
+                const index = PLAYBACK_SPEED_OPTIONS.indexOf(speed);
+                const optionCenter = (index + 0.5) * OPTION_HEIGHT_PX;
+                paper.scrollTop = optionCenter - paper.clientHeight / 2;
+              },
+            },
             list: {
               id: menuId,
               "aria-label": label,
