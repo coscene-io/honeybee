@@ -76,7 +76,7 @@ export default function KeyListener(props: Props): ReactElement {
         // global shortcuts unless the region consumed them; when it stops propagation this
         // document listener never runs, and its own preventDefault is honoured here.
         if (
-          !inputOwnerPassesKey(target, event.key) ||
+          !inputOwnerPassesKey(event) ||
           (event.defaultPrevented && !preventedByKeyListener.has(event))
         ) {
           return;

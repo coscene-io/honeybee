@@ -22,7 +22,7 @@ import {
   registerWorkspaceSlot,
   type PlaybackStepOverride,
 } from "@foxglove/studio-base/context/WorkspaceSlots";
-import type { RealtimeHistoryState } from "@foxglove/studio-base/players/types";
+import { PlayerPresence, type RealtimeHistoryState } from "@foxglove/studio-base/players/types";
 import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
 import PlaybackInteractionStateProvider from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
@@ -117,9 +117,11 @@ let slots = createWorkspaceSlotsStore();
 
 function Wrapper({
   children,
+  presence,
   realtimeHistory,
   timelineHeight = 200,
 }: React.PropsWithChildren<{
+  presence?: PlayerPresence;
   realtimeHistory?: RealtimeHistoryState;
   timelineHeight?: number;
 }>): React.JSX.Element {
@@ -142,7 +144,10 @@ function Wrapper({
             >
               <WorkspaceSlotsProvider store={slots}>
                 <PlaybackInteractionStateProvider>
-                  <MockMessagePipelineProvider realtimeHistory={realtimeHistory}>
+                  <MockMessagePipelineProvider
+                    presence={presence}
+                    realtimeHistory={realtimeHistory}
+                  >
                     {children}
                     <SpeedObserver />
                     <TimelineHeightObserver />
@@ -277,37 +282,129 @@ describe("<PlaybackControls />", () => {
     expect(screen.getByTestId("playback-speed").textContent).toBe("1");
   });
 
-  it("keeps play controls enabled and lets spacebar preempt keyframe search", () => {
+  it("keeps play controls enabled and lets spacebar preempt keyframe search immediately", () => {
     const play = jest.fn();
+    const seek = jest.fn();
+    const startTime = { sec: 0, nsec: 0 };
+    const endTime = { sec: 1, nsec: 0 };
     const { container } = render(
       <Wrapper>
         <KeyframeSearchLock />
         <PlaybackControls
           isPlaying={false}
           repeatEnabled={false}
-          getTimeInfo={() => ({})}
+          getTimeInfo={() => ({ startTime, endTime, currentTime: endTime })}
           play={play}
           pause={jest.fn()}
+          seek={seek}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+    jest.mocked(console.warn).mockClear();
+
+    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Jump to start" }).disabled).toBe(
+      false,
+    );
+
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
+      );
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
+    });
+
+    expect(seek).toHaveBeenCalledWith(startTime);
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores repeated Spacebar keydown events", () => {
+    const play = jest.fn();
+    const pause = jest.fn();
+    const { rerender } = render(
+      <Wrapper>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={pause}
           seek={jest.fn()}
           enableRepeatPlayback={jest.fn()}
         />
       </Wrapper>,
     );
 
-    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(false);
-    jest.mocked(console.warn).mockClear();
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
+    });
+    expect(play).not.toHaveBeenCalled();
 
     act(() => {
       document.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          bubbles: true,
-          code: "Space",
-          key: " ",
-        }),
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
+      );
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
       );
     });
-
     expect(play).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <Wrapper>
+        <PlaybackControls
+          isPlaying
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={pause}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
+    });
+    expect(pause).not.toHaveBeenCalled();
+  });
+
+  it("disables controls and ignores Spacebar play/pause when player presence is ERROR", () => {
+    const play = jest.fn();
+    const pause = jest.fn();
+    const { container } = render(
+      <Wrapper presence={PlayerPresence.ERROR}>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={pause}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Jump to start" }).disabled).toBe(
+      true,
+    );
+
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
+      );
+    });
+    expect(play).not.toHaveBeenCalled();
+    expect(pause).not.toHaveBeenCalled();
   });
 
   it("does not own playback pause while keyframe search is active", () => {

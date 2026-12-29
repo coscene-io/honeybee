@@ -386,19 +386,26 @@ export default function PlaybackControls(props: {
     [pauseOnScrub, pause, seekIfAllowed],
   );
 
+  const startPlayback = useCallback(() => {
+    const { startTime: start, endTime: end, currentTime: current } = getTimeInfo();
+    // if we are at the end, we need to go back to start
+    if (current && end && start && compare(current, end) >= 0) {
+      seekIfAllowed(start);
+    }
+    play();
+  }, [getTimeInfo, seekIfAllowed, play]);
+
   const togglePlayPause = useCallback(() => {
+    if (presence === PlayerPresence.ERROR) {
+      return;
+    }
     pendingStepAnchorRef.current = undefined;
     if (isPlaying) {
       pause();
     } else {
-      const { startTime: start, endTime: end, currentTime: current } = getTimeInfo();
-      // if we are at the end, we need to go back to start
-      if (current && end && start && compare(current, end) >= 0) {
-        seekIfAllowed(start);
-      }
-      play();
+      startPlayback();
     }
-  }, [isPlaying, pause, getTimeInfo, seekIfAllowed, play]);
+  }, [presence, isPlaying, pause, startPlayback]);
 
   // Track SeekStep editing state for KeyListener management
   const [seekStepEditing, setSeekStepEditing] = useState(false);
@@ -532,7 +539,9 @@ export default function PlaybackControls(props: {
         ) {
           return false;
         }
-        togglePlayPause();
+        if (!event.repeat) {
+          togglePlayPause();
+        }
         return true;
       },
       ArrowLeft: (ev: KeyboardEvent) => {

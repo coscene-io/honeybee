@@ -5,11 +5,13 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import type { StoreApi } from "zustand";
 
+import { pinnedFirst, togglePin } from "./treePins";
+import type { TreePins } from "./treePins";
 import { useTreeState } from "./treeState";
 import type { TreeEnv } from "./treeState";
 import { useTreeIndex } from "./useTreeIndex";
@@ -18,11 +20,34 @@ import { segmentationErrorText } from "../../errors";
 import { useSegmentationHost } from "../../segmentationHostContext";
 import type { SegmentationStore } from "../../types";
 
+const emptyPins: ReadonlySet<string> = new Set();
+
+/** Keep the ordered array stable across playback so instancesByClass can reuse its index. */
+function usePinnedList<T extends { id: string }>(
+  recordId: string | undefined,
+  items: readonly T[] | undefined,
+) {
+  const [state, setState] = useState({ recordId, ids: emptyPins });
+  const ids = state.recordId === recordId ? state.ids : emptyPins;
+  const list = useMemo(() => pinnedFirst(items ?? [], ids), [items, ids]);
+  // Forget stale pins even if the user returns to the record or undoes a deletion.
+  if (state.recordId !== recordId || state.ids !== list.ids) {
+    setState({ recordId, ids: list.ids });
+  }
+  const toggle = (id: string) => {
+    setState((previous) => ({ recordId, ids: togglePin(previous.ids, id) }));
+  };
+  return { list, toggle };
+}
+
 export type TreeShell = {
   env: TreeEnv;
   hintId: string;
   collapsed: string[];
   setCollapsed: Dispatch<SetStateAction<string[]>>;
+  /** Temporary pins of the open record (memory only). */
+  pins: TreePins;
+  togglePinned: (type: "class" | "instance", id: string) => void;
   setSelecting: Dispatch<SetStateAction<boolean>>;
   error: string | undefined;
   setError: (message: string | undefined) => void;
@@ -52,6 +77,9 @@ export function useTreeShell({
   const locked = hardLocked || editLocked;
   const [selecting, setSelecting] = useState(false);
   const [collapsed, setCollapsed] = useState<string[]>([]);
+  const recordId = document?.record.id;
+  const classes = usePinnedList(recordId, document?.classes);
+  const instances = usePinnedList(recordId, document?.instances);
   const [error, setError] = useState<string>();
   const env: TreeEnv = {
     store,
@@ -85,6 +113,10 @@ export function useTreeShell({
     hintId,
     collapsed,
     setCollapsed,
+    pins: { classes: classes.list, instances: instances.list },
+    togglePinned: (type, id) => {
+      (type === "class" ? classes : instances).toggle(id);
+    },
     setSelecting,
     error,
     setError,

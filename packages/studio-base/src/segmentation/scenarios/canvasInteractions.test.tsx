@@ -292,9 +292,11 @@ it("uses a single composite Tab entry, constant 10.5px dots, no keyboard ring an
   // The selected point moves directly, with no Enter / point-editing step.
   fireEvent.keyDown(viewport, { key: "ArrowRight" });
   fireEvent.keyDown(viewport, { key: "ArrowRight" });
+  fireEvent.keyDown(viewport, { key: "ArrowUp" });
+  expect(points()[0]!.y).toBeCloseTo(original.y - 1 / 540);
   fireEvent.keyDown(viewport, { key: "ArrowDown", shiftKey: true });
   expect(points()[0]!.x).toBeCloseTo(original.x + 2 / 960);
-  expect(points()[0]!.y).toBeCloseTo(original.y + 10 / 540);
+  expect(points()[0]!.y).toBeCloseTo(original.y + 9 / 540);
   expect(core.getAttribute("data-selected")).toBe("true");
   fireEvent.keyDown(viewport, { key: "Escape" });
   const history = store.getState().stagedOperations.length;
