@@ -7,6 +7,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { signal } from "@foxglove/den/async";
+import * as denVideo from "@foxglove/den/video";
 import { fromMillis, fromNanoSec, fromSec, toNanoSec } from "@foxglove/rostime";
 import type { Immutable, MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
@@ -103,9 +104,11 @@ class MockPoolSession implements TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
+    optimizeForLatency?: boolean;
     cacheAllInGop?: boolean;
     cacheCopyMinReceiveTimeNs?: bigint;
     cacheRetainedFrames?: boolean;
+    cacheResizeWidth?: number;
     flushBFrames?: boolean;
   }> = [];
   public readonly resetEpochs: number[] = [];
@@ -139,9 +142,11 @@ class MockPoolSession implements TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
+    optimizeForLatency?: boolean;
     cacheAllInGop?: boolean;
     cacheCopyMinReceiveTimeNs?: bigint;
     cacheRetainedFrames?: boolean;
+    cacheResizeWidth?: number;
     flushBFrames?: boolean;
   }): void {
     this.submittedBatches.push(args);
@@ -152,6 +157,29 @@ class MockPoolSession implements TopicDecoderSession {
         this.emitItem(args.epoch, item);
       }
     }
+  }
+
+  public emitCachedBitmap(args: {
+    epoch: number;
+    frameSeq: number;
+    receiveTimeNs: bigint;
+    isKeyframe: boolean;
+    bitmap: ImageBitmap;
+    logicalWidth: number;
+    logicalHeight: number;
+  }): void {
+    this.#onEvent({
+      type: "cached-frame-bitmap",
+      epoch: args.epoch,
+      frameSeq: args.frameSeq,
+      receiveTimeNs: args.receiveTimeNs,
+      originalTimestampNs: args.receiveTimeNs,
+      isKeyframe: args.isKeyframe,
+      bitmap: args.bitmap,
+      logicalWidth: args.logicalWidth,
+      logicalHeight: args.logicalHeight,
+      byteSize: args.bitmap.width * args.bitmap.height * 4,
+    });
   }
 
   public emitItem(epoch: number, item: SubmitSlabItem): void {
@@ -3206,9 +3234,8 @@ describe("Track 2 100x Video Sync Redesign", () => {
         rafQueue.shift()!();
       }
 
-      // 1. Atomic rollback: force /cam1 reconstruct failure -> tryInstantSeek returns false with
-      // ZERO epoch change and ZERO leaked VideoFrames!
-      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      // 1. Atomic rollback while paused: force /cam1 reconstruct failure -> tryInstantSeek returns
+      // false with ZERO epoch change and ZERO leaked VideoFrames!
       const epochBeforeFail = coordinator.getEpoch();
       const liveBeforeFail = coordinator.getLiveVideoFramesCurrent();
       failCam1Reconstruct = true;
@@ -3216,7 +3243,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(coordinator.getEpoch()).toBe(epochBeforeFail);
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(liveBeforeFail);
 
-      // 2. Playing instant seek (Moment loop wrap while isPlaying=true): paints BOTH cams + updates onPresented!
+      // 2. Paused instant seek succeeds atomically across BOTH cams + updates onPresented!
       failCam1Reconstruct = false;
       presentedNs.length = 0;
       expect(coordinator.tryInstantSeek(fromSec(0.033))).toBe(true);
@@ -3226,6 +3253,12 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(paintedByCam.get("/cam0")!.at(-1)).toBe(33);
       expect(paintedByCam.get("/cam1")!.at(-1)).toBe(33);
       expect(presentedNs.at(-1)).toBe(33n * MS);
+
+      // 3. Starting playback (`isPlaying: true`) IMMEDIATELY purges DecodedFrameCache to 0 MiB!
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      expect(coordinator.getDecodedFrameCache().getL2Bytes()).toBe(0);
+      expect(coordinator.getDecodedFrameCache().getL2Count()).toBe(0);
+      expect(coordinator.tryInstantSeek(fromSec(0.033))).toBe(false);
 
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
@@ -3300,8 +3333,8 @@ describe("Track 2 100x Video Sync Redesign", () => {
         makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
       );
 
-      // 1. Cold seek to frame 30 (990ms): MUST use cacheAllInGop=false, cacheRetainedFrames=true
-      // (copies ONLY the 1 target frame, avoiding the 31-frame GPU readback storm!).
+      // 1. Cold seek to frame 30 (990ms) without backward stepping:
+      // ZERO cached copies (`cacheAllInGop=false, cacheRetainedFrames=false`) -> 0 MiB on normal pause!
       const ep1 = coordinator.onDiscontinuity("seek", 990n * MS);
       coordinator.onSeekBackfill(ep1, 990n * MS, gop.slice(0, 31));
       await flushMicrotasks(12);
@@ -3310,10 +3343,10 @@ describe("Track 2 100x Video Sync Redesign", () => {
       }
       const coldBatch = session.submittedBatches.at(-1)!;
       expect(coldBatch.cacheAllInGop).toBe(false);
-      expect(coldBatch.cacheRetainedFrames).toBe(true);
+      expect(coldBatch.cacheRetainedFrames).toBe(false);
 
-      // 2. Local backward step -1 to frame 29 (957ms) on L2 miss: triggers bounded trailing window
-      // (`retainAllInGop: true` with `cacheCopyMinReceiveTimeNs > 0n` so early prefix frames skip copyTo()!).
+      // 2. Local backward step -1 to frame 29 (957ms) on micro-ring miss: lazily triggers bounded
+      // trailing window (`cacheAllInGop: true`, `cacheResizeWidth: 640`, `cacheCopyMinReceiveTimeNs > 0n`)!
       session.forceReplayGopMiss = true;
       const ep2 = coordinator.onDiscontinuity("seek", 957n * MS);
       coordinator.onSeekBackfill(ep2, 957n * MS, gop.slice(0, 30));
@@ -3323,6 +3356,8 @@ describe("Track 2 100x Video Sync Redesign", () => {
       }
       const backwardBatch = session.submittedBatches.at(-1)!;
       expect(backwardBatch.cacheAllInGop).toBe(true);
+      expect(backwardBatch.cacheRetainedFrames).toBe(true);
+      expect(backwardBatch.cacheResizeWidth).toBe(640);
       expect(backwardBatch.cacheCopyMinReceiveTimeNs).toBeDefined();
       expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeGreaterThan(0n);
       expect(backwardBatch.cacheCopyMinReceiveTimeNs!).toBeLessThanOrEqual(957n * MS);
@@ -3947,8 +3982,9 @@ describe("Track 2 100x Video Sync Redesign", () => {
         expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
       }
 
-      // 3. Dense L2 loop replay (Tier-1 S4 small frames) with bounded ring (maxSlots=3):
-      // Even when ring fills to 3/3 slots, MUST NOT trigger phantom decoder resets or chunk submissions!
+      // 3. Zero-RAM Playback enforcement: startPlayback() purges DecodedFrameCache to 0 MiB
+      // and continuous 3x-5x playback submits ZERO cacheAllInGop / cacheRetainedFrames copies
+      // (0 VideoFrame.copyTo() D3D11 stalls!), while setting optimizeForLatency=false at >= 2x!
       {
         const pool = new MockDecodeWorkerPool();
         const rafQueue: Array<() => void> = [];
@@ -3972,7 +4008,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
           rafQueue.shift()!();
         }
         const cache = coordinator.getDecodedFrameCache();
-        for (let i = 10; i < gop.length; i++) {
+        for (let i = 10; i < 15; i++) {
           const recvNs = BigInt(i * 33) * MS;
           cache.putPlanes({
             topic: "/cam0",
@@ -3995,14 +4031,14 @@ describe("Track 2 100x Video Sync Redesign", () => {
             },
           });
         }
+        expect(cache.getL2Bytes()).toBeGreaterThan(0);
 
-        expect(coordinator.tryInstantSeek(fromSec(0.33))).toBe(true);
-        while (rafQueue.length > 0) {
-          rafQueue.shift()!();
-        }
-        const resetsBeforeDense = session.resetEpochs.length;
-        const batchesBeforeDense = session.submittedBatches.length;
+        const batchesBeforePlay = session.submittedBatches.length;
         coordinator.onPlaybackStateChange({ isPlaying: true, speed: 3 });
+        // Immediate purge to 0 MiB on startPlayback()!
+        expect(cache.getL2Bytes()).toBe(0);
+        expect(cache.getL2Count()).toBe(0);
+
         const playEp = coordinator.getEpoch();
         coordinator.pushLookaheadMessages({
           epoch: playEp,
@@ -4028,8 +4064,14 @@ describe("Track 2 100x Video Sync Redesign", () => {
             rafQueue.shift()!();
           }
         }
-        expect(session.resetEpochs.length).toBe(resetsBeforeDense);
-        expect(session.submittedBatches.length).toBe(batchesBeforeDense);
+        const playbackBatches = session.submittedBatches.slice(batchesBeforePlay);
+        expect(playbackBatches.length).toBeGreaterThan(0);
+        for (const batch of playbackBatches) {
+          expect(batch.cacheAllInGop).toBe(false);
+          expect(batch.cacheRetainedFrames).toBe(false);
+          expect(batch.optimizeForLatency).toBe(false);
+        }
+        expect(cache.getL2Bytes()).toBe(0);
         coordinator.dispose();
         expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
       }
@@ -4150,6 +4192,415 @@ describe("Track 2 100x Video Sync Redesign", () => {
       }
       expect(session.submittedBatches.length).toBe(batchesBeforeWarm);
       expect(paintedMs.at(-1)).toBe(3600);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("uses 30Hz multi-cam high-speed cadence (>= 3 cams @ >= 3x), caps 4-8 cams to 2 ring slots, and prunes IPPP dead GOP tails via 1.5-2.0s virtual target horizon", async () => {
+      const pool = new MockDecodeWorkerPool();
+      const rafQueue: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        isDocumentHidden: () => false,
+      });
+      coordinator.setAttachedToPlayer("attached");
+
+      // 1-2 cameras stay at 60Hz even at 5x; 3+ cameras at 1x-2x also stay at 60Hz.
+      coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+      coordinator.registerParticipant("p1", "/cam1", { mode: "imperative" });
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+      expect(coordinator.getLookaheadConfig().targetCommitIntervalMs).toBeCloseTo(1000 / 60, 1);
+      expect(coordinator.getLookaheadConfig().maxSlots).toBe(3);
+
+      // Register cameras 2..4 (total 5 visible cams):
+      // - lookaheadSlots drops 3 -> 2 (<= 10 live playing / <= 5 paused!)
+      // - 5x cadence immediately switches to 30Hz (33.3ms), cutting blits/IPC by 50%!
+      // - compressed-only lookahead horizon extends to >= 1500-2000ms for real Tier-1b pruning!
+      for (let c = 2; c < 5; c++) {
+        coordinator.registerParticipant(`p${c}`, `/cam${c}`, { mode: "imperative" });
+      }
+      const cfg5 = coordinator.getLookaheadConfig();
+      expect(cfg5.maxSlots).toBe(2);
+      expect(cfg5.targetCommitIntervalMs).toBeCloseTo(1000 / 30, 1);
+      expect(cfg5.maxWallAheadMs).toBeGreaterThanOrEqual(1_500);
+
+      // Dropping speed to 2x restores 60Hz!
+      coordinator.onSpeedChange(2);
+      expect(coordinator.getLookaheadConfig().targetCommitIntervalMs).toBeCloseTo(1000 / 60, 1);
+
+      // Back to 5x: run 3 full 1s IPPP GOPs (90 frames/cam = 450 frames total) and verify
+      // extended virtual-target Tier-1b prunes trailing unreferenced P-frames BEFORE decode()!
+      coordinator.onSpeedChange(5);
+      const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+      const stream: MessageEvent<CompressedVideo>[] = [];
+      for (let i = 0; i < 90; i++) {
+        const kind = i % 30 === 0 ? "key" : "ref-p";
+        for (let c = 0; c < 5; c++) {
+          stream.push(makePacket(`/cam${c}`, i * 33, kind));
+        }
+      }
+      coordinator.pushLookaheadMessages({
+        epoch: ep,
+        videoMessages: stream,
+        sourceWatermarkNs: 3000n * MS,
+        sourceExhausted: true,
+      });
+
+      const stepMs = Math.round((1000 / 30) * 5); // ~167ms @ 30Hz x 5x
+      let prevMs = 0;
+      for (let targetMs = 0; targetMs <= 2700; targetMs += stepMs) {
+        const prep = await coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: BigInt(prevMs) * MS,
+          proposedTargetTimeNs: BigInt(targetMs) * MS,
+          untilTimeNs: 3000n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        expect(prep.action).toBe("commit");
+        if (prep.action === "commit") {
+          coordinator.onPlayerStateDispatched(prep.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        prevMs = targetMs;
+      }
+
+      const cam0Submitted = pool.sessionsByTopic
+        .get("/cam0")!
+        .submittedBatches.flatMap((b) => b.items)
+        .filter((item) => item.receiveTimeNs < 2700n * MS).length;
+      // Total IPPP frames before 2700ms is 82; Tier-1b dead-GOP-tail pruning MUST skip trailing P-frames!
+      expect(cam0Submitted).toBeLessThan(76);
+      expect(coordinator.getLiveVideoFramesMax()).toBeLessThanOrEqual(15);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("smoothly adapts synchronized group effectiveSpeed under 5x multi-cam overload without choppy L3 slideshow while keeping all 5 cams in sync", async () => {
+      let nowMs = 1_000;
+      const diagnostics = new PlaybackDiagnostics();
+      const pool = new MockDecodeWorkerPool(() => nowMs);
+      const rafQueue: Array<() => void> = [];
+      const lastCommittedByCam = new Map<string, number>();
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        diagnostics,
+        now: () => nowMs,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+        config: { stallPolicy: "independent_bounded" },
+      });
+      coordinator.setAttachedToPlayer("attached");
+      for (let c = 0; c < 5; c++) {
+        const topic = `/cam${c}`;
+        coordinator.registerParticipant(`p${c}`, topic, {
+          mode: "imperative",
+          onImperativeCommit: (payload) => {
+            const slot = payload.slots.get(topic);
+            if (slot?.status === "ready") {
+              lastCommittedByCam.set(topic, Number(slot.receiveTimeNs / MS));
+            }
+          },
+        });
+      }
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+      const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+      const stream: MessageEvent<CompressedVideo>[] = [];
+      for (let i = 0; i < 120; i++) {
+        const kind = i % 30 === 0 ? "key" : "ref-p";
+        for (let c = 0; c < 5; c++) {
+          stream.push(makePacket(`/cam${c}`, i * 33, kind));
+        }
+      }
+      const sessions = Array.from({ length: 5 }, (_, c) => pool.sessionsByTopic.get(`/cam${c}`)!);
+      for (const s of sessions) {
+        s.holdOutput = true;
+      }
+      coordinator.pushLookaheadMessages({
+        epoch: ep,
+        videoMessages: stream,
+        sourceWatermarkNs: 4000n * MS,
+        sourceExhausted: true,
+      });
+
+      // Simulate low-spec 4-core CPU where ALL 5 cameras decode at ~2.5x (~13ms/frame -> 2.5x real-time)
+      // under 5x request: >= 2 cameras lag simultaneously, so group speed MUST glide smoothly down
+      // while keeping ALL 5 cameras strictly synchronized (0 desync isolation, 0 L3 keyframe slideshow)!
+      const speeds: number[] = [];
+      let cursorMs = 0;
+      const advanceFast = () => {
+        nowMs += 4;
+      };
+      const advanceSlow = () => {
+        nowMs += 13;
+      };
+      for (let step = 0; step < 6; step++) {
+        const nextMs = Math.min(3900, cursorMs + 167);
+        const prep = coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: BigInt(cursorMs) * MS,
+          proposedTargetTimeNs: BigInt(nextMs) * MS,
+          untilTimeNs: 4000n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        await flushMicrotasks(6);
+        // Simulate 3 fast-ish cams finishing slightly before 2 slow cams (classic 4-core contention),
+        // with each cam taking ~13ms per decoded frame (~2.5x sustainable throughput).
+        for (let c = 0; c < 3; c++) {
+          sessions[c]!.flushHeld(advanceFast);
+        }
+        nowMs += 20;
+        for (let c = 3; c < 5; c++) {
+          sessions[c]!.flushHeld(advanceSlow);
+        }
+        const res = await prep;
+        expect(res.action).toBe("commit");
+        if (res.action === "commit") {
+          speeds.push(res.effectiveSpeed);
+          coordinator.onPlayerStateDispatched(res.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        // ALL 5 cameras MUST have committed the EXACT same synchronized frame (0ms inter-cam spread)!
+        const uniqueFrames = new Set(lastCommittedByCam.values());
+        expect(uniqueFrames.size).toBe(1);
+        cursorMs = nextMs;
+      }
+
+      // Effective speed smoothly adapted below 5x without dropping into choppy L3 keyframe slideshow!
+      expect(coordinator.getEffectiveSpeed()).toBeLessThan(4.6);
+      expect(coordinator.getEffectiveSpeed()).toBeGreaterThan(1.5);
+      expect(coordinator.isSaturatedFastForwardActive()).toBe(false);
+      // Monotonically non-increasing during sustained overload.
+      for (let i = 1; i < speeds.length; i++) {
+        expect(speeds[i]!).toBeLessThanOrEqual(speeds[i - 1]! + 1e-6);
+      }
+
+      // Once headroom returns, effectiveSpeed smoothly recovers toward 5x!
+      for (const s of sessions) {
+        s.holdOutput = false;
+        s.flushHeld();
+      }
+      // Advance past THROUGHPUT_WINDOW_MS so stale overload samples expire and fresh fast decode
+      // samples drive smooth EWMA recovery!
+      nowMs += 1_600;
+      for (let step = 0; step < 20; step++) {
+        nowMs += 80;
+        const plannedNextNs = coordinator.planNextTarget({
+          fromTimeNs: BigInt(cursorMs) * MS,
+          untilTimeNs: 4000n * MS,
+          elapsedWallMs: 33.3,
+          targetSpeed: 5,
+        });
+        const prep = await coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: BigInt(cursorMs) * MS,
+          proposedTargetTimeNs: plannedNextNs,
+          untilTimeNs: 4000n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        if (prep.action === "commit") {
+          coordinator.onPlayerStateDispatched(prep.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        cursorMs = Number(plannedNextNs / MS);
+        if (cursorMs >= 3900) {
+          break;
+        }
+      }
+      expect(coordinator.getEffectiveSpeed()).toBeGreaterThan(speeds.at(-1)!);
+
+      coordinator.dispose();
+      expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("delivers borrowed GPU-downscaled previewBitmap on paused backward micro-ring hit, upgrades to full-res on 150ms settle, and purges to 0 MiB on play", async () => {
+      jest.useFakeTimers();
+      try {
+        const pool = new MockDecodeWorkerPool();
+        const rafQueue: Array<() => void> = [];
+        const commits: TopicPresentationSlot[] = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          isDocumentHidden: () => false,
+        });
+        coordinator.setAttachedToPlayer("attached");
+        coordinator.registerParticipant("p0", "/cam0", {
+          mode: "imperative",
+          onImperativeCommit: (payload) => {
+            const slot = payload.slots.get("/cam0");
+            if (slot != undefined) {
+              commits.push(slot);
+            }
+          },
+        });
+        const session = pool.sessionsByTopic.get("/cam0")!;
+
+        const gop = Array.from({ length: 5 }, (_, i) =>
+          makePacket("/cam0", i * 33, i === 0 ? "key" : "ref-p"),
+        );
+        const ep = coordinator.onDiscontinuity("seek", 132n * MS);
+        coordinator.onSeekBackfill(ep, 132n * MS, gop);
+        await flushMicrotasks(12);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+
+        // Simulate worker delivering a 640x360 downscaled paused micro-ring ImageBitmap for frame 99ms!
+        const bitmapClose = jest.fn();
+        const fakeBitmap = {
+          width: 640,
+          height: 360,
+          close: bitmapClose,
+        } as unknown as ImageBitmap;
+        session.emitCachedBitmap({
+          epoch: 1,
+          frameSeq: -1,
+          receiveTimeNs: 99n * MS,
+          isKeyframe: false,
+          bitmap: fakeBitmap,
+          logicalWidth: 1920,
+          logicalHeight: 1080,
+        });
+        expect(coordinator.getDecodedFrameCache().getL2Bytes()).toBe(640 * 360 * 4);
+
+        // Instant backward step -1 to 99ms emits borrowed previewBitmap with exact logical 1920x1080 dims!
+        commits.length = 0;
+        expect(coordinator.tryInstantSeek(fromNanoSec(99n * MS))).toBe(true);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        const previewSlot = commits.at(-1);
+        expect(previewSlot?.status).toBe("ready");
+        if (previewSlot?.status === "ready") {
+          expect(previewSlot.frame).toBeUndefined();
+          expect(previewSlot.previewBitmap).toBe(fakeBitmap);
+          expect(previewSlot.logicalWidth).toBe(1920);
+          expect(previewSlot.logicalHeight).toBe(1080);
+        }
+        // Borrowed previewBitmap MUST NOT be closed after imperative commit!
+        expect(bitmapClose).not.toHaveBeenCalled();
+
+        // After 150ms paused settle, track upgrades to native full-resolution VideoFrame via decodeSnapshot!
+        jest.advanceTimersByTime(150);
+        await flushMicrotasks(12);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        expect(session.snapshotCalls.length).toBeGreaterThanOrEqual(1);
+        const settledSlot = commits.at(-1);
+        expect(settledSlot?.status).toBe("ready");
+        if (settledSlot?.status === "ready") {
+          expect(settledSlot.frame).toBeDefined();
+          expect(settledSlot.previewBitmap).toBeUndefined();
+        }
+
+        // Starting playback immediately purges the micro-ring to 0 MiB and closes the ImageBitmap!
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+        expect(coordinator.getDecodedFrameCache().getL2Bytes()).toBe(0);
+        expect(bitmapClose).toHaveBeenCalledTimes(1);
+
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("releases live HW lease immediately on Tier-0 hidden panel and consumes off-main-thread Symbol.for('honeybee.nalScanMeta')", async () => {
+      const broker = new HardwareDecoderBroker({ defaultHwCap: 1 });
+      const pool = new (class extends MockDecodeWorkerPool {
+        public override readonly broker = broker;
+      })();
+      const coordinator = new SyncPresentationCoordinator({ decodePool: pool });
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p0", "/cam0", { mode: "imperative" });
+      coordinator.registerParticipant("p1", "/cam1", { mode: "imperative" });
+      coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+      const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+      // Attach off-main-thread Symbol.for("honeybee.nalScanMeta") on packets whose payload is NOT
+      // Annex-B (0xff bytes): if fastParseFrame re-ran scanNalFast it would reject the packet,
+      // proving it consumed the non-enumerable Symbol across normalizeInputEvent() without re-scanning!
+      const NAL_META = Symbol.for("honeybee.nalScanMeta");
+      const taggedPkt = (topic: string, ms: number, kind: "key" | "ref-p") => {
+        const nonAnnexBBytes = new Uint8Array([0xff, 0xfe, 0xfd, 0xfc, 0xfb]);
+        const pkt: MessageEvent<CompressedVideo> = {
+          topic,
+          schemaName: "foxglove.CompressedVideo",
+          receiveTime: fromNanoSec(BigInt(ms) * MS),
+          sizeInBytes: nonAnnexBBytes.byteLength,
+          message: {
+            timestamp: fromNanoSec(BigInt(ms) * MS),
+            frame_id: topic,
+            format: "h264",
+            data: nonAnnexBBytes,
+          },
+        };
+        Object.defineProperty(pkt, NAL_META, {
+          value: {
+            nalFlags: denVideo.NalFlags.AnnexB | (kind === "key" ? denVideo.NalFlags.Keyframe : 0),
+            isKeyframe: kind === "key",
+            mayNeedRewrite: false,
+            isDisposable: false,
+            hasConfig: false,
+            hasBFrames: false,
+            format: "h264",
+            byteLength: nonAnnexBBytes.byteLength,
+          },
+          enumerable: false,
+        });
+        return pkt;
+      };
+
+      coordinator.pushLookaheadMessages({
+        epoch: ep,
+        videoMessages: [taggedPkt("/cam0", 0, "key"), taggedPkt("/cam1", 0, "key")],
+        sourceWatermarkNs: 33n * MS,
+        sourceExhausted: false,
+      });
+
+      expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 1 });
+      const s0 = pool.sessionsByTopic.get("/cam0")!;
+      const s1 = pool.sessionsByTopic.get("/cam1")!;
+      expect(s0.submittedBatches.length).toBe(1);
+      expect(s0.submittedBatches[0]!.items[0]!.nalFlags).toBe(
+        denVideo.NalFlags.AnnexB | denVideo.NalFlags.Keyframe,
+      );
+
+      // Hide /cam0 (Tier-0): MUST immediately recreate decoder off HW + release broker HW lease!
+      coordinator.setParticipantViewport("p0", {
+        visible: false,
+        cssWidth: 0,
+        cssHeight: 0,
+        dpr: 1,
+      });
+      expect(s0.recreateEpochs.length).toBeGreaterThanOrEqual(1);
+      expect(broker.getStats().hwActive).toBe(0);
+
+      // Next GOP on visible /cam1 immediately promotes /cam1 from SW -> HW!
+      coordinator.pushLookaheadMessages({
+        epoch: ep,
+        videoMessages: [taggedPkt("/cam1", 1000, "key")],
+        sourceWatermarkNs: 1000n * MS,
+        sourceExhausted: false,
+      });
+      expect(s1.recreateEpochs.length).toBeGreaterThanOrEqual(1);
+      expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 1 });
 
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);

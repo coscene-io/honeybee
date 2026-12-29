@@ -15,6 +15,8 @@ export const FORMAT_MASK_HAS_PUBLISH_TIME_BIT = 1 << 1;
 export type PoolWorkerBootstrapMessage = {
   type: "init-port";
   port: MessagePort;
+  /** Per-worker GOP ring byte cap partitioned from the global 24 MiB pool budget. */
+  maxGopRingBytes?: number;
 };
 
 export type PoolWorkerInMessage =
@@ -39,9 +41,11 @@ export type PoolWorkerInMessage =
       flags: Uint16Array;
       retainMask: Uint8Array;
       formatMask: Uint8Array;
+      optimizeForLatency?: boolean;
       cacheAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
       cacheRetainedFrames?: boolean;
+      cacheResizeWidth?: number;
       flushBFrames?: boolean;
     }
   | {
@@ -69,9 +73,11 @@ export type PoolWorkerInMessage =
       epoch: number;
       targetReceiveTimeNs: bigint;
       hwAccel: HardwareAcceleration;
+      optimizeForLatency?: boolean;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
+      cacheResizeWidth?: number;
       burstEndReceiveTimeNs?: bigint;
       expectedPrefixCount?: number;
       flushBFrames?: boolean;

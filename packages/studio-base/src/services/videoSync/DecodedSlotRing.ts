@@ -13,7 +13,7 @@ import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRende
 import { closeVideoFrameSafe, type LiveVideoFrameTracker } from "./types";
 
 export const MIN_DECODED_SLOTS_PER_TRACK = 1;
-export const MAX_DECODED_SLOTS_PER_TRACK = 6;
+export const MAX_DECODED_SLOTS_PER_TRACK = 4;
 
 export type DecodedSlotEntry = {
   epoch: number;

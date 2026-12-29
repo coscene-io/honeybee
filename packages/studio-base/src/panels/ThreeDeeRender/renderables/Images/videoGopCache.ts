@@ -15,8 +15,11 @@ import { KeyframeTimeIndex } from "@foxglove/studio-base/services/videoSync/Keyf
 import { hasIntegerTime } from "@foxglove/studio-base/util/time";
 
 const VIDEO_FORMATS = new Set(["h264", "h265"]);
-export const DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-export const MIN_VIDEO_GOP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_VIDEO_GOP_CACHE_GLOBAL_BUDGET_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+export const MIN_VIDEO_GOP_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+/** Detach Uint8Array payload when backing ArrayBuffer (e.g. shared packSlab) exceeds 4x frame size. */
+const SLAB_DETACH_RATIO = 4;
 export const DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC = 20_000;
 export const VIDEO_LOOKBACK_WINDOWS_SEC = [1, 2, 5, 10, 20, 40, 60] as const;
 /**
@@ -86,8 +89,8 @@ type PerformanceWithMemory = Performance & {
 
 /**
  * Compute a heap-aware per-track GOP cache byte budget:
- * `clamp(16 MiB, min(64 MiB, 10% free JS heap), 64 MiB)` when `performance.memory` is exposed,
- * falling back to `DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES` (64 MiB).
+ * `clamp(4 MiB, min(32 MiB, 10% free JS heap), 32 MiB)` when `performance.memory` is exposed,
+ * falling back to `DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES` (32 MiB).
  */
 export function computeVideoGopCacheMaxBytes(
   perf: PerformanceWithMemory | undefined = typeof performance !== "undefined"
@@ -112,6 +115,22 @@ export function computeVideoGopCacheMaxBytes(
     MIN_VIDEO_GOP_CACHE_MAX_BYTES,
     Math.min(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES, tenPercentFree),
   );
+}
+
+/**
+ * Partition the shared 32 MiB global VideoGopCache budget cleanly across active camera tracks
+ * (`max(4 MiB, floor(32 MiB / activeTrackCount))`, clamped by heap-aware ceiling).
+ */
+export function computeSharedVideoGopCacheTrackBytes(
+  activeTrackCount: number,
+  perf?: PerformanceWithMemory,
+): number {
+  const count = Math.max(1, Math.trunc(activeTrackCount));
+  const globalCap = Math.min(
+    DEFAULT_VIDEO_GOP_CACHE_GLOBAL_BUDGET_BYTES,
+    computeVideoGopCacheMaxBytes(perf),
+  );
+  return Math.max(MIN_VIDEO_GOP_CACHE_MAX_BYTES, Math.floor(globalCap / count));
 }
 
 type CompressedVideoLike = {
@@ -255,7 +274,7 @@ export class VideoGopCache {
     MessageEvent,
     { isKeyframe: boolean; mayNeedRewrite: boolean; nalFlags?: number; hasBFrames?: boolean }
   >();
-  private readonly maxBytes: number;
+  private maxBytes: number;
   private readonly maxKeyframeIndexEntriesPerTopic: number;
   private totalByteSize = 0;
   private nextFrameInsertionOrder = 0;
@@ -264,9 +283,22 @@ export class VideoGopCache {
   public constructor(
     options: { maxBytes?: number; maxKeyframeIndexEntriesPerTopic?: number } = {},
   ) {
-    this.maxBytes = options.maxBytes ?? DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES;
+    this.maxBytes = Math.max(0, Math.trunc(options.maxBytes ?? DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES));
     this.maxKeyframeIndexEntriesPerTopic =
       options.maxKeyframeIndexEntriesPerTopic ?? DEFAULT_KEYFRAME_INDEX_MAX_ENTRIES_PER_TOPIC;
+  }
+
+  public getMaxBytes(): number {
+    return this.maxBytes;
+  }
+
+  /** Dynamically adjust the cache byte budget (e.g. when active camera count changes) and prune. */
+  public setMaxBytes(maxBytes: number): void {
+    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+      return;
+    }
+    this.maxBytes = Math.trunc(maxBytes);
+    this.pruneToBudget();
   }
 
   /** Retrieve cached parse metadata for a MessageEvent previously added to this cache. */
@@ -287,12 +319,16 @@ export class VideoGopCache {
     if (cachedFrame == undefined) {
       return false;
     }
-    this.frameMetaByMessage.set(msg, {
+    const meta = {
       isKeyframe: cachedFrame.isKeyframe,
       mayNeedRewrite: cachedFrame.mayNeedRewrite,
       nalFlags: preParsed?.nalFlags,
       hasBFrames: preParsed?.hasBFrames,
-    });
+    };
+    this.frameMetaByMessage.set(msg, meta);
+    if (cachedFrame.messageEvent !== msg) {
+      this.frameMetaByMessage.set(cachedFrame.messageEvent, meta);
+    }
     this.nextFrameInsertionOrder++;
 
     this.targetReceiveTimeNs = cachedFrame.receiveTimeNs;
@@ -366,12 +402,16 @@ export class VideoGopCache {
       if (frame == undefined) {
         continue;
       }
-      this.frameMetaByMessage.set(msg, {
+      const meta = {
         isKeyframe: frame.isKeyframe,
         mayNeedRewrite: frame.mayNeedRewrite,
         nalFlags: preParsed?.nalFlags,
         hasBFrames: preParsed?.hasBFrames,
-      });
+      };
+      this.frameMetaByMessage.set(msg, meta);
+      if (frame.messageEvent !== msg) {
+        this.frameMetaByMessage.set(frame.messageEvent, meta);
+      }
       this.nextFrameInsertionOrder++;
       this.recordKeyframe(frame);
       const frames = framesByTopic.get(msg.topic) ?? [];
@@ -1179,6 +1219,27 @@ function resolvePreParsedVideoFrameInfo(
   };
 }
 
+function detachOversizedSlabMessage(msg: MessageEvent, frame: CompressedVideoLike): MessageEvent {
+  const data = frame.data;
+  if (
+    !(data instanceof Uint8Array) ||
+    data.byteLength <= 0 ||
+    data.buffer.byteLength <= data.byteLength * SLAB_DETACH_RATIO
+  ) {
+    return msg;
+  }
+  // Detach from multi-topic / multi-frame worker packSlab so retaining a single video frame
+  // in VideoGopCache never pins a 1–4 MiB backing ArrayBuffer after source eviction.
+  const detachedData = data.slice();
+  return {
+    ...msg,
+    message: {
+      ...(msg.message as Record<string, unknown>),
+      data: detachedData,
+    },
+  };
+}
+
 function cachedVideoFrame(
   msg: MessageEvent,
   insertionOrder: number,
@@ -1191,8 +1252,9 @@ function cachedVideoFrame(
   if (frameInfo == undefined) {
     return undefined;
   }
+  const retainedEvent = detachOversizedSlabMessage(msg, frameInfo.frame);
   return {
-    messageEvent: msg,
+    messageEvent: retainedEvent,
     receiveTimeNs: toNanoSec(msg.receiveTime),
     publishTimeNs: toNanoSec(frameInfo.frame.timestamp),
     isKeyframe: frameInfo.isKeyframe,

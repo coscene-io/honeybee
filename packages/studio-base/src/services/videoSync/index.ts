@@ -10,6 +10,7 @@ export {
   DecodedFrameCache,
   DEFAULT_DECODED_CACHE_L1_MAX_BYTES,
   DEFAULT_DECODED_CACHE_L2_MAX_BYTES,
+  DEFAULT_PAUSED_IDLE_PURGE_MS,
   MIN_DECODED_CACHE_L2_MAX_BYTES,
   canCopyVideoFrameToPlanes,
   captureVideoFramePlanes,
@@ -17,7 +18,9 @@ export {
   reconstructVideoFrameFromPlanes,
   type DecodedFrameCacheCheckout,
   type DecodedFrameCacheEntry,
+  type DecodedFrameCacheMetadata,
   type DecodedFrameCacheOptions,
+  type DecodedFrameCachePreviewCheckout,
 } from "./DecodedFrameCache";
 export {
   DecodedSlotRing,

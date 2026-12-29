@@ -177,6 +177,21 @@ describe("VideoPlayer", () => {
     });
   });
 
+  it("honors optimizeForLatency=false option for continuous >= 2x non-B-frame throughput batching", async () => {
+    const player = new VideoPlayer();
+    await player.init(
+      { codec: "avc1.640028" },
+      { hardwareAcceleration: "prefer-hardware", optimizeForLatency: false },
+    );
+
+    const decoder = MockVideoDecoder.instances[0];
+    expect(decoder?.configuredConfig).toEqual({
+      codec: "avc1.640028",
+      optimizeForLatency: false,
+      hardwareAcceleration: "prefer-hardware",
+    });
+  });
+
   it("does not configure a decoder when reset interrupts initialization", async () => {
     let resolveSupport: ((result: VideoDecoderSupport) => void) | undefined;
     MockVideoDecoder.isConfigSupported.mockImplementationOnce(

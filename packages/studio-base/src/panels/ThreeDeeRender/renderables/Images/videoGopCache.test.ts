@@ -11,10 +11,12 @@ import { MessageEvent } from "@foxglove/studio";
 
 import { CompressedVideo } from "./ImageTypes";
 import {
+  DEFAULT_VIDEO_GOP_CACHE_GLOBAL_BUDGET_BYTES,
   DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES,
   MIN_VIDEO_GOP_CACHE_MAX_BYTES,
   VideoGopCache,
   buildVideoLookbackStarts,
+  computeSharedVideoGopCacheTrackBytes,
   computeVideoGopCacheMaxBytes,
 } from "./videoGopCache";
 
@@ -926,27 +928,75 @@ describe("VideoGopCache", () => {
     }
   });
 
-  it("computes heap-aware GOP cache byte budgets clamped to [16 MiB, 64 MiB]", () => {
+  it("computes heap-aware GOP cache byte budgets clamped to [4 MiB, 32 MiB] and partitions shared 32 MiB global budget", () => {
     const MiB = 1024 * 1024;
+    expect(DEFAULT_VIDEO_GOP_CACHE_GLOBAL_BUDGET_BYTES).toBe(32 * MiB);
+    expect(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES).toBe(32 * MiB);
+    expect(MIN_VIDEO_GOP_CACHE_MAX_BYTES).toBe(4 * MiB);
     expect(computeVideoGopCacheMaxBytes(undefined)).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
     expect(computeVideoGopCacheMaxBytes({} as Performance)).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
-    // Low free heap (50 MiB free -> 10% = 5 MiB -> clamped up to 16 MiB).
+    // Very low free heap (20 MiB free -> 10% = 2 MiB -> clamped up to 4 MiB).
     expect(
       computeVideoGopCacheMaxBytes({
-        memory: { jsHeapSizeLimit: 200 * MiB, usedJSHeapSize: 150 * MiB },
+        memory: { jsHeapSizeLimit: 200 * MiB, usedJSHeapSize: 180 * MiB },
       } as unknown as Performance),
     ).toBe(MIN_VIDEO_GOP_CACHE_MAX_BYTES);
-    // Mid free heap (320 MiB free -> 10% = 32 MiB).
+    // Mid free heap (160 MiB free -> 10% = 16 MiB).
     expect(
       computeVideoGopCacheMaxBytes({
-        memory: { jsHeapSizeLimit: 520 * MiB, usedJSHeapSize: 200 * MiB },
+        memory: { jsHeapSizeLimit: 360 * MiB, usedJSHeapSize: 200 * MiB },
       } as unknown as Performance),
-    ).toBe(32 * MiB);
-    // High free heap (2048 MiB free -> 10% = 204.8 MiB -> clamped down to 64 MiB).
+    ).toBe(16 * MiB);
+    // High free heap (2048 MiB free -> 10% = 204.8 MiB -> clamped down to 32 MiB).
     expect(
       computeVideoGopCacheMaxBytes({
         memory: { jsHeapSizeLimit: 4096 * MiB, usedJSHeapSize: 2048 * MiB },
       } as unknown as Performance),
     ).toBe(DEFAULT_VIDEO_GOP_CACHE_MAX_BYTES);
+
+    // Shared 32 MiB global budget across active tracks: max(4 MiB, floor(32 MiB / N))
+    expect(computeSharedVideoGopCacheTrackBytes(1)).toBe(32 * MiB);
+    expect(computeSharedVideoGopCacheTrackBytes(5)).toBe(Math.floor((32 * MiB) / 5));
+    expect(computeSharedVideoGopCacheTrackBytes(12)).toBe(4 * MiB);
+  });
+
+  it("detaches oversized packSlab Uint8Array views on retention and dynamically prunes on setMaxBytes while keeping KeyframeTimeIndex", () => {
+    const cache = new VideoGopCache({ maxBytes: 1024 });
+    // Simulate a 16-byte frame sliced from a 4 MiB shared multi-topic packSlab!
+    const hugeSlab = new Uint8Array(4 * 1024 * 1024);
+    hugeSlab.set(
+      [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09],
+      1024,
+    );
+    const slabBackedEvent: MessageEvent = {
+      topic: TOPIC,
+      schemaName: "foxglove.CompressedVideo",
+      receiveTime: t(10),
+      message: {
+        timestamp: t(100),
+        frame_id: "camera",
+        data: hugeSlab.subarray(1024, 1040),
+        format: "h264",
+      },
+      sizeInBytes: 16,
+    };
+
+    expect(cache.addFrame(slabBackedEvent)).toBe(true);
+    const retained = cache.framesForTopic(TOPIC)[0]!;
+    const retainedData = (retained.message as CompressedVideo).data;
+    // Backing buffer MUST be detached from the 4 MiB slab (exact 16-byte standalone buffer)!
+    expect(retainedData.buffer).not.toBe(hugeSlab.buffer);
+    expect(retainedData.buffer.byteLength).toBe(16);
+    expect(Array.from(retainedData)).toEqual(Array.from(hugeSlab.subarray(1024, 1040)));
+
+    // Add a second GOP and verify setMaxBytes dynamically prunes frames while keeping KeyframeTimeIndex!
+    cache.addFrame(h264Frame(20, 200, "key", 512));
+    cache.addFrame(h264Frame(30, 300, "key", 512));
+    cache.setMaxBytes(512);
+    expect(cache.getMaxBytes()).toBe(512);
+    expect(cache.byteSize()).toBeLessThanOrEqual(512);
+    // Lightweight KeyframeTimeIndex survives byte eviction!
+    expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(15))).toEqual(t(10));
+    expect(cache.nearestKeyframeReceiveTimeAtOrBefore(TOPIC, t(25))).toEqual(t(20));
   });
 });

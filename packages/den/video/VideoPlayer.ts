@@ -33,6 +33,13 @@ export type VideoPlayerInitOptions = {
    * Keeps `optimizeForLatency: false` so hardware decoders preserve POC display-order reordering.
    */
   hasBFrames?: boolean;
+  /**
+   * Override `VideoDecoderConfig.optimizeForLatency` for non-B-frame streams.
+   * Defaults to `true` (single-frame seek/step responsiveness). During continuous `>= 2x`
+   * non-B-frame playback, passing `false` enables GPU command batching in Windows
+   * MediaFoundation / D3D11VA for 30–50% higher peak HW throughput.
+   */
+  optimizeForLatency?: boolean;
 };
 
 export type QueuedVideoFrame<TMetadata> = {
@@ -375,11 +382,11 @@ export class VideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
       // Optimize for latency means we do not have to call flush() in every decode() call
       // See <https://github.com/w3c/webcodecs/issues/206>
       // When the stream declares B-frame reordering, keep optimizeForLatency=false so the
-      // decoder preserves full DPB picture reordering.
-      // When the stream declares B-frame reordering, keep optimizeForLatency=false so the
-      // decoder preserves full DPB picture reordering.
+      // decoder preserves full DPB picture reordering. During continuous >= 2x non-B-frame
+      // streaming, callers may also pass optimizeForLatency=false to unlock GPU command batching.
       const optimizeForLatency =
-        decoderConfig.optimizeForLatency ?? (options?.hasBFrames === true ? false : true);
+        decoderConfig.optimizeForLatency ??
+        (options?.hasBFrames === true ? false : (options?.optimizeForLatency ?? true));
       const latencyConfig: VideoDecoderConfig = { ...decoderConfig, optimizeForLatency };
       const preferredAcceleration =
         decoderConfig.hardwareAcceleration ?? options?.hardwareAcceleration ?? "prefer-hardware";

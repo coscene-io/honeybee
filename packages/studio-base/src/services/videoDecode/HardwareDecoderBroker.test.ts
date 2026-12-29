@@ -103,4 +103,28 @@ describe("HardwareDecoderBroker", () => {
     expect(broker.tryPromoteToHardware("/cam1")).toBe("prefer-hardware");
     expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 0 });
   });
+
+  it("releases live HW lease immediately on Tier-0 hidden panel teardown and handles silent throughput collapse", () => {
+    const broker = new HardwareDecoderBroker({ defaultHwCap: 2 });
+    expect(broker.acquireHint("/cam0", "h264", "visible")).toBe("prefer-hardware");
+    broker.markSubmitted("/cam0");
+    expect(broker.acquireHint("/cam1", "h264", "visible")).toBe("prefer-hardware");
+    broker.markSubmitted("/cam1");
+    expect(broker.acquireHint("/cam2", "h264", "visible")).toBe("prefer-software");
+    broker.markSubmitted("/cam2");
+
+    // Tier-0 hidden panel closes its decoder and calls releaseHardwareLease -> bumps generation & lets /cam2 promote!
+    const genBefore = broker.getHwSlotReleaseGeneration();
+    expect(broker.releaseHardwareLease("/cam0")).toBe(true);
+    expect(broker.getHwSlotReleaseGeneration()).toBeGreaterThan(genBefore);
+    expect(broker.canPromoteToHardware("/cam2")).toBe(true);
+    expect(broker.tryPromoteToHardware("/cam2")).toBe("prefer-hardware");
+    broker.markSubmitted("/cam2");
+    expect(broker.getStats()).toEqual({ hwActive: 2, hwCap: 2, swActive: 1 });
+
+    // Silent MediaFoundation SW fallback reports throughput collapse -> decrements hwCap and moves lease off HW.
+    expect(broker.reportThroughputCollapse("/cam1")).toBe(true);
+    expect(broker.getStats()).toEqual({ hwActive: 1, hwCap: 1, swActive: 2 });
+    expect(broker.acquireHint("/cam1", "h264", "hero")).toBe("prefer-software");
+  });
 });
