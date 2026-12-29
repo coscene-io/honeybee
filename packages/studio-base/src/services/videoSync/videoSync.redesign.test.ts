@@ -3369,7 +3369,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
 
-    it("represents the lower-rate camera after a warm step invalidates capture", async () => {
+    it("repaints both cameras together when the lower-rate camera has no new frame", async () => {
       const pool = new MockDecodeWorkerPool();
       const rafQueue: Array<() => void> = [];
       const coordinator = new SyncPresentationCoordinator({
@@ -3378,14 +3378,15 @@ describe("Track 2 100x Video Sync Redesign", () => {
         cancelRaf: () => {},
       });
       coordinator.setAttachedToPlayer("attached");
-      const painted: bigint[] = [];
-      for (const topic of ["/fast", "/slow"]) {
+      const slow: bigint[] = [];
+      const fast: bigint[] = [];
+      for (const topic of ["/slow", "/fast"]) {
         coordinator.registerParticipant(topic, topic, {
           mode: "imperative",
           onImperativeCommit: ({ slots }) => {
-            const slot = slots.get("/slow");
+            const slot = slots.get(topic);
             if (slot?.status === "ready" && slot.frame != undefined) {
-              painted.push(slot.receiveTimeNs);
+              (topic === "/fast" ? fast : slow).push(slot.receiveTimeNs);
             }
           },
         });
@@ -3399,7 +3400,8 @@ describe("Track 2 100x Video Sync Redesign", () => {
       while (rafQueue.length > 0) {
         rafQueue.shift()!();
       }
-      expect(painted).toEqual([0n]);
+      expect(slow).toEqual([0n]);
+      expect(fast).toEqual([0n]);
       expect(
         coordinator.tryWarmForwardStep(fromSec(0.033), [makePacket("/fast", 33, "ref-p")]),
       ).toBe(true);
@@ -3407,7 +3409,8 @@ describe("Track 2 100x Video Sync Redesign", () => {
       while (rafQueue.length > 0) {
         rafQueue.shift()!();
       }
-      expect(painted).toEqual([0n, 0n]);
+      expect(fast).toEqual([0n, 33_000_000n]);
+      expect(slow).toEqual([0n, 0n]);
       coordinator.dispose();
     });
 
@@ -3700,6 +3703,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
       const rafQueue: Array<() => void> = [];
       const presentedPtsMs: number[] = [];
       const presentedRecvMs: number[] = [];
+      let reorderedTargetNs: bigint | undefined;
       const coordinator = new SyncPresentationCoordinator({
         decodePool: pool,
         diagnostics,
@@ -3716,6 +3720,7 @@ describe("Track 2 100x Video Sync Redesign", () => {
           if (s?.status === "ready" && s.frame != undefined) {
             presentedPtsMs.push(Number(s.mediaTimeNs / MS));
             presentedRecvMs.push(Number(s.receiveTimeNs / MS));
+            reorderedTargetNs = s.reorderedTargetNs;
           }
         },
       });
@@ -3849,6 +3854,8 @@ describe("Track 2 100x Video Sync Redesign", () => {
       while (rafQueue.length > 0) {
         rafQueue.shift()!();
       }
+      expect(reorderedTargetNs).toBe(132n * MS);
+      expect(presentedRecvMs.at(-1)).toBe(33);
       expect(presentedPtsMs.at(-1)).toBe(99);
       const coldBfSubmitted = session.submittedBatches
         .slice(batchesBeforeColdBf)

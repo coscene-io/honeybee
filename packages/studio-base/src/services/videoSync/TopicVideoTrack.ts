@@ -2716,6 +2716,10 @@ export class TopicVideoTrack {
         skewMs,
         isCatchingUp: this.isolatedLagging ? true : undefined,
         lagMs: this.isolatedLagging ? skewMs : undefined,
+        reorderedTargetNs:
+          this.ptsReorderDetected && evaluation.isScrubPreview !== true && !this.isolatedLagging
+            ? targetTimeNs
+            : undefined,
         isScrubPreview: evaluation.isScrubPreview,
         onFrameClosed: checkedOut?.onFrameClosed,
       };

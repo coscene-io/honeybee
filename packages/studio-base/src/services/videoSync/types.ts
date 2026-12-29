@@ -180,6 +180,8 @@ export type TopicPresentationSlot =
       isCatchingUp?: boolean;
       /** Current causal lag behind target presentation time in ms when catching up. */
       lagMs?: number;
+      /** Exact target selected by presentation time when decode order differs. */
+      reorderedTargetNs?: bigint;
       /** True for transient Phase-1 rapid-scrub IDR previews awaiting Phase-2 exact refinement. */
       isScrubPreview?: boolean;
       onFrameClosed?: () => void;

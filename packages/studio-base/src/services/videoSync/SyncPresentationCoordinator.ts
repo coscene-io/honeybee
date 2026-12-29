@@ -854,10 +854,12 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.scheduler.resetAdaptation();
     this.resetAllTrackDegradation();
 
-    this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
+    // Tracks can synchronously report readiness. Publish this seek only once
+    // every track has advanced, even if the first camera has no new frame.
     for (const [track, prepared] of preparedByTrack.entries()) {
       track.commitPreparedWarmForwardStep(epoch, targetTimeNs, prepared);
     }
+    this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
     this.tryCommitPausedSeek();
     this.notifyWaiters();
     return true;

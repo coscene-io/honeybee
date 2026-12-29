@@ -73,6 +73,13 @@ import { TIMELINE_MIN_HEIGHT_PX } from "./constants";
 import { SHORTCUTS, ShortcutHint } from "./keyboardShortcuts";
 import { DIRECTION, jumpSeek } from "./sharedHelpers";
 
+const IMAGE_STEP_SCHEMAS = new Set([
+  ...COMPRESSED_VIDEO_DATATYPES,
+  ...COMPRESSED_IMAGE_DATATYPES,
+  ...RAW_IMAGE_DATATYPES,
+  ...IMAGE_ANNOTATIONS_DATATYPES,
+]);
+
 const TIMELINE_MAX_HEIGHT_RATIO = 0.8;
 const TIMELINE_MAX_HEIGHT_CSS = `${TIMELINE_MAX_HEIGHT_RATIO * 100}vh`;
 
@@ -474,22 +481,18 @@ export default function PlaybackControls(props: {
 
       // A seek returns only the latest message per topic. Preserve intermediate
       // updates (e.g. TF) unless all subscribers consume individual image frames.
-      const { subscriptions, sortedTopics } = getPipeline();
+      const { subscriptions, sortedTopics, playerState } = getPipeline();
       const sequential =
         playUntil != undefined &&
         subscriptions.some(({ topic }) => {
           const schema = sortedTopics.find((t) => t.name === topic)?.schemaName;
-          return (
-            schema == undefined ||
-            !(
-              COMPRESSED_VIDEO_DATATYPES.has(schema) ||
-              COMPRESSED_IMAGE_DATATYPES.has(schema) ||
-              RAW_IMAGE_DATATYPES.has(schema) ||
-              IMAGE_ANNOTATIONS_DATATYPES.has(schema)
-            )
-          );
+          return schema == undefined || !IMAGE_STEP_SCHEMAS.has(schema);
         });
-      const anchorTime = sequential ? currentTime : resolveStepBaseTime(currentTime);
+      // During a seek, the canvas can still show an older time. playUntil compares
+      // against the player's accepted time and rejects targets at or behind it.
+      const anchorTime = sequential
+        ? (playerState.activeData?.currentTime ?? currentTime)
+        : resolveStepBaseTime(currentTime);
       const targetTime = jumpSeek(DIRECTION.FORWARD, anchorTime, step.modifiers, effectiveSeekMs);
       const clampedTargetTime = clampTime(targetTime, start, end);
 

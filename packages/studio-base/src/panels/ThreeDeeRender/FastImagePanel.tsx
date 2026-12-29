@@ -804,6 +804,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   const playbackSpeedRef = useRef(1);
   const lastDisplayedMetaRef = useRef<FastImageFrameMeta | undefined>(undefined);
   const lastCommittedEpochRef = useRef<number | undefined>(undefined);
+  const reorderedFrameRef = useRef<
+    | {
+        epoch: number;
+        topic: string;
+        receiveTimeNs: bigint;
+        targetTimeNs: bigint;
+      }
+    | undefined
+  >(undefined);
   const lastRawImageEventRef = useRef<MessageEvent<RawImage | RosImage> | undefined>(undefined);
   const lastCompressedImageEventRef = useRef<MessageEvent<CompressedImage> | undefined>(undefined);
   const lastCompressedImageScaledRef = useRef(false);
@@ -1785,6 +1794,17 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       const handleFrameSlot = (
         readySlot: Extract<TopicPresentationSlot, { status: "ready" | "stale_source" }>,
       ) => {
+        reorderedFrameRef.current =
+          readySlot.status === "ready" &&
+          readySlot.reorderedTargetNs != undefined &&
+          (readySlot.frame != undefined || readySlot.unchanged === true)
+            ? {
+                epoch: payload.epoch,
+                topic,
+                receiveTimeNs: readySlot.receiveTimeNs,
+                targetTimeNs: readySlot.reorderedTargetNs,
+              }
+            : undefined;
         const previewMeta = readySlot as PreviewSlotMetadata;
         if (readySlot.frame == undefined) {
           const previewBitmap = previewMeta.previewBitmap;
@@ -3859,6 +3879,17 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
       },
       imageMetadata: captureMetadata,
       image: captureImage,
+      isReorderedFrame: (receiveTimeNs, targetTimeNs) => {
+        const frame = reorderedFrameRef.current;
+        return (
+          frame != undefined &&
+          frame.topic === latestSettingsRef.current.imageTopic &&
+          isTopicManagedNow(frame.topic) &&
+          frame.epoch === latestSyncCoordinatorRef.current?.getEpoch() &&
+          frame.receiveTimeNs === receiveTimeNs &&
+          frame.targetTimeNs === targetTimeNs
+        );
+      },
       bounds: () =>
         viewportRef.current?.getCanvasElement()?.getBoundingClientRect() ?? new DOMRect(),
       viewControls: {

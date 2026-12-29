@@ -620,6 +620,37 @@ it("uses the sparse presentation index and actual decoded first/last frame, with
   expect(testHost().session.getState().sourceReady).toBe(true);
 });
 
+it("edits a reordered video frame only for its confirmed paused target", async () => {
+  const f = fixture();
+  pipeline.playerState.activeData.messages = [
+    [0n, 0n],
+    [300_000_000n, 800_000_000n],
+    [900_000_000n, 1_100_000_000n],
+  ].map(([receiveNs, ptsNs]) => ({
+    topic: "/camera",
+    receiveTime: fromNanoSec(receiveNs!),
+    message: { timestamp: fromNanoSec(ptsNs!) },
+  })) as never;
+  const runtime = await open();
+  pipeline.playerState.activeData.currentTime = fromNanoSec(950_000_000n);
+  // The 900 ms reference packet is in the backfill, but its PTS is in the future.
+  f.setImage(300_000_000n, { timestamp: fromNanoSec(800_000_000n) });
+  f.bridge.publish(
+    testSources({
+      image: f.capture,
+      isReorderedFrame: (recv, target) => recv === 300_000_000n && target === 950_000_000n,
+    }),
+  );
+  f.event();
+  expect(testHost().session.getState().sourceReady).toBe(true);
+  expect(runtime.store.getState().currentFrameId).toBe(
+    runtime.store.getState().document?.frames[1]?.id,
+  );
+  pipeline.playerState.activeData.currentTime = fromNanoSec(980_000_000n);
+  f.event();
+  expect(testHost().session.getState().sourceReady).toBe(false);
+});
+
 it("gates delayed decoding and never relabels old pixels as the requested frame", async () => {
   const f = fixture();
   const runtime = await open();

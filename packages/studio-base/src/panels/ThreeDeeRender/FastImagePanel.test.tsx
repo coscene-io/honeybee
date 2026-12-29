@@ -1141,6 +1141,7 @@ describe("FastImagePanel", () => {
               event: makeCompressedVideoEvent("/cam0", 10),
               receiveTimeNs: 10_000_000_000n,
               mediaTimeNs: 10_000_000_000n,
+              reorderedTargetNs: 10_000_000_000n,
               skewMs: 0,
             },
           ],
@@ -1157,6 +1158,11 @@ describe("FastImagePanel", () => {
     expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
     expect(img!.encodeImageUrl()).toBe("data:image/png;base64,TEST");
     expect(viewport.encodeDataUrlSync).toHaveBeenCalledTimes(1);
+
+    expect(publishedSources!.isReorderedFrame?.(10_000_000_000n, 10_000_000_000n)).toBe(true);
+    expect(publishedSources!.isReorderedFrame?.(9_000_000_000n, 10_000_000_000n)).toBe(false);
+    harness.syncCoordinator.setEpoch(2);
+    expect(publishedSources!.isReorderedFrame?.(10_000_000_000n, 10_000_000_000n)).toBe(false);
 
     // Zero-sized canvas suppresses metadata.
     viewport.canvas.width = 0;

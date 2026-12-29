@@ -146,7 +146,7 @@ export type DecodedFrameCacheOptions = {
 
 /**
  * Compute dynamic paused micro-ring byte cap scaled by `navigator.deviceMemory`:
- * - `>= 8 GiB` (including 16 GB Windows laptops capped at 8 by Chrome) -> `20 MiB` hard cap
+ * - `>= 8 GiB` -> `20 MiB` hard cap
  * - `4 GiB` -> `16 MiB`
  * - `<= 2 GiB` -> `12 MiB`
  */
