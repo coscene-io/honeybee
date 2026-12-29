@@ -24,13 +24,38 @@ import type { Image as RosImage } from "../../ros";
 
 const log = Logger.getLogger(__filename);
 
-const MAX_POOLED_RAW_BUFFERS = 4;
+const MAX_POOLED_RAW_BUFFERS = 1;
+const RAW_SCRATCH_IDLE_MS = 5_000;
 const freeRawPixelBuffers: Uint8ClampedArray<ArrayBuffer>[] = [];
+let rawScratchIdleTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cancelRawScratchIdleRelease(): void {
+  if (rawScratchIdleTimer != undefined) {
+    clearTimeout(rawScratchIdleTimer);
+    rawScratchIdleTimer = undefined;
+  }
+}
+
+function scheduleRawScratchIdleRelease(): void {
+  cancelRawScratchIdleRelease();
+  if (freeRawPixelBuffers.length === 0) {
+    return;
+  }
+  rawScratchIdleTimer = setTimeout(() => {
+    rawScratchIdleTimer = undefined;
+    freeRawPixelBuffers.length = 0;
+  }, RAW_SCRATCH_IDLE_MS);
+  const timerWithUnref = rawScratchIdleTimer as unknown as { unref?: () => void };
+  if (typeof timerWithUnref.unref === "function") {
+    timerWithUnref.unref();
+  }
+}
 
 function acquireScratchRawPixels(byteLength: number): Uint8ClampedArray<ArrayBuffer> {
+  cancelRawScratchIdleRelease();
   for (let i = 0; i < freeRawPixelBuffers.length; i++) {
     const candidate = freeRawPixelBuffers[i]!;
-    if (candidate.byteLength >= byteLength) {
+    if (candidate.byteLength >= byteLength && candidate.byteLength <= byteLength * 4) {
       freeRawPixelBuffers.splice(i, 1);
       return candidate;
     }
@@ -44,6 +69,7 @@ function acquireScratchRawPixels(byteLength: number): Uint8ClampedArray<ArrayBuf
 function releaseScratchRawPixels(buffer: Uint8ClampedArray<ArrayBuffer>): void {
   if (freeRawPixelBuffers.length < MAX_POOLED_RAW_BUFFERS) {
     freeRawPixelBuffers.push(buffer);
+    scheduleRawScratchIdleRelease();
   }
 }
 

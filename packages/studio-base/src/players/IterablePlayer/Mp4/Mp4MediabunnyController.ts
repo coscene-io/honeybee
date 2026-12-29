@@ -18,12 +18,17 @@ import { RemoteMp4Readable } from "./RemoteMp4Readable";
 import type { RemoteVideoFrameProvider } from "./RemoteVideoFrameRegistry";
 
 const MAX_SEQUENTIAL_FRAME_GAP_NS = 2_000_000_000n;
-/** Keep at most 6 live HW VideoFrames cached per MP4 track to avoid exhausting GPU surface pools. */
-const MAX_LIVE_VIDEO_FRAMES = 6;
-/** Off-surface RAM decoded pixel cache budget per MP4 track (~40 1080p NV12 frames or ~90 720p). */
-const MAX_OFFSURFACE_CACHE_BYTES = 128 * 1024 * 1024;
+/** Keep at most 2 live HW VideoFrames cached per MP4 track to avoid exhausting GPU surface pools. */
+const MAX_LIVE_VIDEO_FRAMES = 2;
+/**
+ * Paused-only off-surface RAM decoded pixel cache budget per MP4 track (<= 16 MiB).
+ * Active forward playback uses 0 MiB and 0 VideoFrame.copyTo() readbacks.
+ */
+const MAX_PAUSED_OFFSURFACE_CACHE_BYTES = 16 * 1024 * 1024;
 /** Number of upcoming frames opportunistically prefetched after sequential forward reads. */
-const PREFETCH_AHEAD_FRAMES = 3;
+const PREFETCH_AHEAD_FRAMES = 1;
+/** Window for auto-detecting resumed sequential forward playback when setPlaybackActive is unused. */
+const PLAYBACK_FORWARD_RESUME_WINDOW_MS = 500;
 
 export type Mp4FrameIndexEntry = {
   timestampNs: bigint;
@@ -121,7 +126,11 @@ async function copyFrameOffSurface(
   }
   try {
     const byteSize = frame.allocationSize();
-    if (!Number.isFinite(byteSize) || byteSize <= 0 || byteSize > MAX_OFFSURFACE_CACHE_BYTES / 2) {
+    if (
+      !Number.isFinite(byteSize) ||
+      byteSize <= 0 ||
+      byteSize > MAX_PAUSED_OFFSURFACE_CACHE_BYTES
+    ) {
       return undefined;
     }
     const buffer = new Uint8Array(new ArrayBuffer(byteSize));
@@ -205,12 +214,24 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   #prefetchToken = 0;
   #prefetchPromise?: Promise<void>;
   #lastRequestedTimestampNs?: bigint;
+  #explicitPlaybackActive?: boolean;
+  #consecutiveForwardSteps = 0;
+  #lastForwardStepWallMs = 0;
+  #visibilityHandler?: () => void;
   #disposed = false;
 
   public constructor(url: string) {
     this.#readable = new RemoteMp4Readable(url, {
       cacheSizeInBytes: REMOTE_MP4_CACHE_SIZE_IN_BYTES,
     });
+    if (typeof document !== "undefined") {
+      this.#visibilityHandler = () => {
+        if (document.hidden || document.visibilityState === "hidden") {
+          this.#clearCache();
+        }
+      };
+      document.addEventListener("visibilitychange", this.#visibilityHandler);
+    }
   }
 
   public async initialize(): Promise<Mp4MediabunnyInfo> {
@@ -331,9 +352,32 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     });
   }
 
+  /**
+   * Explicitly switches playback mode: active playback enforces 0 MiB / 0 copyTo() off-surface
+   * caching and immediately purges any paused off-surface cache; paused mode enables up to
+   * 16 MiB/track of off-surface caching for interactive stepping.
+   */
+  // eslint-disable-next-line @coscene-io/no-boolean-parameters
+  public setPlaybackActive(isPlaying: boolean): void {
+    this.#explicitPlaybackActive = isPlaying;
+    if (isPlaying) {
+      this.#clearOffSurfaceCache();
+    }
+  }
+
   /** Number of cached decoded frames currently held (live + off-surface). */
   public getCachedFrameCount(): number {
     return this.#cache.size;
+  }
+
+  /** Number of live hardware VideoFrame surfaces currently retained in the cache. */
+  public getLiveFrameCount(): number {
+    return this.#liveFrameCount;
+  }
+
+  /** Current bytes held in the paused-only off-surface RAM cache (0 during playback). */
+  public getOffSurfaceCacheBytes(): number {
+    return this.#offSurfaceBytes;
   }
 
   #isDisposed(): boolean {
@@ -343,6 +387,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
   public async dispose(): Promise<void> {
     this.#disposed = true;
     this.#prefetchToken++;
+    if (this.#visibilityHandler != undefined && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.#visibilityHandler);
+      this.#visibilityHandler = undefined;
+    }
     const error = new Error("The remote MP4 decoder has been disposed");
     for (const request of this.#pendingFrameRequests.splice(0)) {
       request.reject(error);
@@ -361,7 +409,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     this.#info = undefined;
   }
 
-  async #getFrameInternal(timestampNs: bigint): Promise<VideoFrame> {
+  async #getFrameInternal(
+    timestampNs: bigint,
+    options: { allowOffSurface: boolean },
+  ): Promise<VideoFrame> {
     if (this.#disposed) {
       throw new Error("The remote MP4 decoder has been disposed");
     }
@@ -371,7 +422,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     }
 
     // 1. O(1) cache hit (instant backward stepping, scrubbing, and re-watch loops — 0 decodes!).
-    const cachedHit = this.#checkoutFromCache(timestampNs);
+    const cachedHit = await this.#checkoutFromCache(timestampNs, options);
     if (cachedHit != undefined) {
       return cachedHit;
     }
@@ -383,7 +434,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
       timestampNs >= this.#iteratorFrontierNs &&
       timestampNs - this.#iteratorFrontierNs <= MAX_SEQUENTIAL_FRAME_GAP_NS;
     if (canContinueSequentially) {
-      const streamed = await this.#advanceIteratorTo(timestampNs);
+      const streamed = await this.#advanceIteratorTo(timestampNs, options);
       if (streamed != undefined) {
         return streamed;
       }
@@ -406,7 +457,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     this.#frameIterator = this.#requireSink().samples(startSec, endSec);
     this.#iteratorFrontierNs = undefined;
 
-    const directHit = await this.#advanceIteratorTo(timestampNs);
+    const directHit = await this.#advanceIteratorTo(timestampNs, options);
     if (directHit != undefined) {
       return directHit;
     }
@@ -426,7 +477,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     const decodedFrame = sample.toVideoFrame();
     sample.close();
 
-    const stored = await this.#storeInCache(sampleTsNs, sampleDurNs, decodedFrame);
+    const stored = await this.#storeInCache(sampleTsNs, sampleDurNs, decodedFrame, options);
     const out = this.#cloneFromEntry(stored);
     if (out != undefined) {
       return out;
@@ -434,7 +485,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     throw new Error(`Failed to clone decoded MP4 frame at ${timestampNs}ns`);
   }
 
-  async #advanceIteratorTo(targetTimestampNs: bigint): Promise<VideoFrame | undefined> {
+  async #advanceIteratorTo(
+    targetTimestampNs: bigint,
+    options: { allowOffSurface: boolean },
+  ): Promise<VideoFrame | undefined> {
     const iterator = this.#frameIterator;
     if (!iterator) {
       return undefined;
@@ -462,7 +516,7 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
       }
       this.#iteratorFrontierNs = sampleTsNs;
 
-      const entry = await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame);
+      const entry = await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame, options);
       if (
         targetTimestampNs >= entry.timestampNs &&
         targetTimestampNs < entry.timestampNs + entry.durationNs
@@ -479,12 +533,13 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     if (matchedEntry != undefined) {
       return this.#cloneFromEntry(matchedEntry);
     }
-    return this.#checkoutFromCache(targetTimestampNs);
+    return await this.#checkoutFromCache(targetTimestampNs, options);
   }
 
   #scheduleForwardPrefetch(currentTimestampNs: bigint): void {
     if (
       this.#disposed ||
+      this.#explicitPlaybackActive === false ||
       this.#frameIterator == undefined ||
       this.#pendingFrameRequests.length > 0 ||
       this.#prefetchPromise != undefined
@@ -550,7 +605,9 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
             continue;
           }
           this.#iteratorFrontierNs = sampleTsNs;
-          await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame);
+          await this.#storeInCache(sampleTsNs, sampleDurNs, videoFrame, {
+            allowOffSurface: false,
+          });
           prefetched++;
         }
       } catch {
@@ -561,25 +618,51 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     })();
   }
 
-  #checkoutFromCache(timestampNs: bigint): VideoFrame | undefined {
-    // Fast exact-timestamp lookup first.
-    const exact = this.#cache.get(timestampNs);
-    if (exact != undefined) {
-      const frame = this.#cloneFromEntry(exact);
-      if (frame != undefined) {
-        this.#touchCacheEntry(exact);
-        return frame;
-      }
-    }
-    // Check covering interval [entry.timestampNs, entry.timestampNs + entry.durationNs).
-    for (const entry of this.#cache.values()) {
-      if (timestampNs >= entry.timestampNs && timestampNs < entry.timestampNs + entry.durationNs) {
-        const frame = this.#cloneFromEntry(entry);
-        if (frame != undefined) {
-          this.#touchCacheEntry(entry);
-          return frame;
+  async #checkoutFromCache(
+    timestampNs: bigint,
+    options: { allowOffSurface: boolean },
+  ): Promise<VideoFrame | undefined> {
+    let matched = this.#cache.get(timestampNs);
+    if (matched == undefined) {
+      // Check covering interval [entry.timestampNs, entry.timestampNs + entry.durationNs).
+      for (const entry of this.#cache.values()) {
+        if (
+          timestampNs >= entry.timestampNs &&
+          timestampNs < entry.timestampNs + entry.durationNs
+        ) {
+          matched = entry;
+          break;
         }
       }
+    }
+    if (matched == undefined) {
+      return undefined;
+    }
+    // If a playback-prefetched live frame is accessed while paused, capture its off-surface
+    // snapshot lazily (<= 16 MiB/track) so stepping past it still keeps it available for -1 step.
+    if (
+      options.allowOffSurface &&
+      matched.liveFrame != undefined &&
+      matched.offSurface == undefined
+    ) {
+      const offSurface = await copyFrameOffSurface(matched.liveFrame);
+      if (
+        !this.#isDisposed() &&
+        offSurface != undefined &&
+        this.#cache.get(matched.timestampNs) === matched
+      ) {
+        matched.offSurface = offSurface;
+        this.#offSurfaceBytes += offSurface.byteSize;
+        this.#evictCacheIfNeeded(matched.timestampNs);
+      }
+    }
+    if (this.#isDisposed()) {
+      return undefined;
+    }
+    const frame = this.#cloneFromEntry(matched);
+    if (frame != undefined) {
+      this.#touchCacheEntry(matched);
+      return frame;
     }
     return undefined;
   }
@@ -603,14 +686,15 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
     timestampNs: bigint,
     durationNs: bigint,
     frame: VideoFrame,
+    options: { allowOffSurface: boolean },
   ): Promise<CachedDecodedEntry> {
     const existing = this.#cache.get(timestampNs);
     if (existing != undefined) {
       this.#removeCacheEntry(existing);
     }
 
-    // Attempt off-surface pixel copy so older cached frames never pin scarce HW decoder surfaces.
-    const offSurface = await copyFrameOffSurface(frame);
+    // Only copy off-surface when paused/stepping backward (0 copyTo() readbacks during playback!).
+    const offSurface = options.allowOffSurface ? await copyFrameOffSurface(frame) : undefined;
     if (this.#isDisposed()) {
       closeVideoFrameSafe(frame);
       return {
@@ -677,10 +761,10 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
       }
     }
 
-    // 2. Enforce off-surface system RAM byte budget (LRU eviction).
-    if (this.#offSurfaceBytes > MAX_OFFSURFACE_CACHE_BYTES) {
+    // 2. Enforce paused-only off-surface system RAM byte budget (<= 16 MiB/track LRU eviction).
+    if (this.#offSurfaceBytes > MAX_PAUSED_OFFSURFACE_CACHE_BYTES) {
       for (const entry of [...this.#cache.values()]) {
-        if (this.#offSurfaceBytes <= MAX_OFFSURFACE_CACHE_BYTES) {
+        if (this.#offSurfaceBytes <= MAX_PAUSED_OFFSURFACE_CACHE_BYTES) {
           break;
         }
         if (entry.timestampNs === keepTimestampNs) {
@@ -689,6 +773,19 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
         this.#removeCacheEntry(entry);
       }
     }
+  }
+
+  #clearOffSurfaceCache(): void {
+    for (const [key, entry] of [...this.#cache.entries()]) {
+      if (entry.offSurface != undefined) {
+        this.#offSurfaceBytes = Math.max(0, this.#offSurfaceBytes - entry.offSurface.byteSize);
+        entry.offSurface = undefined;
+        if (entry.liveFrame == undefined) {
+          this.#cache.delete(key);
+        }
+      }
+    }
+    this.#offSurfaceBytes = 0;
   }
 
   #clearCache(): void {
@@ -738,10 +835,35 @@ export class Mp4MediabunnyController implements RemoteVideoFrameProvider {
         const isBackwardStep =
           this.#lastRequestedTimestampNs != undefined &&
           timestampNs < this.#lastRequestedTimestampNs;
+        const isForwardStep =
+          this.#lastRequestedTimestampNs != undefined &&
+          timestampNs > this.#lastRequestedTimestampNs;
         this.#lastRequestedTimestampNs = timestampNs;
 
+        if (isForwardStep) {
+          const nowMs = performance.now();
+          if (nowMs - this.#lastForwardStepWallMs <= PLAYBACK_FORWARD_RESUME_WINDOW_MS) {
+            this.#consecutiveForwardSteps++;
+          } else {
+            this.#consecutiveForwardSteps = 1;
+          }
+          this.#lastForwardStepWallMs = nowMs;
+          if (
+            this.#explicitPlaybackActive === true ||
+            (this.#explicitPlaybackActive == undefined && this.#consecutiveForwardSteps >= 2)
+          ) {
+            this.#clearOffSurfaceCache();
+          }
+        } else if (isBackwardStep) {
+          this.#consecutiveForwardSteps = 0;
+        }
+
+        const allowOffSurface =
+          this.#explicitPlaybackActive === false ||
+          (this.#explicitPlaybackActive == undefined && isBackwardStep);
+
         try {
-          const frame = await this.#getFrameInternal(timestampNs);
+          const frame = await this.#getFrameInternal(timestampNs, { allowOffSurface });
           lastProcessedTimestampNs = timestampNs;
           shouldPrefetchAfterIdle = !isBackwardStep;
           for (let index = 0; index < requests.length; index++) {

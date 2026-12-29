@@ -21,6 +21,7 @@ const log = Logger.getLogger(__filename);
  * GPU holds one plane texture per visible panel, never the cache.
  */
 export const MASK_PLANE_CACHE_BYTES = 96 * 1024 * 1024;
+export const LOW_MEMORY_MASK_PLANE_CACHE_BYTES = 48 * 1024 * 1024;
 
 /** Part of the budget prefetch may fill; the rest is headroom for the frames panels display. */
 const PREFETCH_BUDGET_SHARE = 0.75;
@@ -28,8 +29,19 @@ const PREFETCH_BUDGET_SHARE = 0.75;
 /** A failed build is retried after this long, at most MAX_BUILD_ATTEMPTS times in all. */
 const BUILD_RETRY_MS = 2000;
 const MAX_BUILD_ATTEMPTS = 3;
-const MIN_MASK_WORKERS = 2;
-const MAX_MASK_WORKERS = 4;
+const MIN_MASK_WORKERS = 1;
+const MAX_MASK_WORKERS = 2;
+
+function defaultMaskPlaneCacheBytes(): number {
+  const deviceMemory =
+    typeof navigator !== "undefined"
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+      : undefined;
+  if (deviceMemory == undefined || (Number.isFinite(deviceMemory) && deviceMemory <= 8)) {
+    return LOW_MEMORY_MASK_PLANE_CACHE_BYTES;
+  }
+  return MASK_PLANE_CACHE_BYTES;
+}
 
 function defaultMaxMaskWorkers(): number {
   const cores =
@@ -105,7 +117,7 @@ export class MaskPlaneCache {
 
   public constructor(
     private readonly createWorker: (() => Worker) | undefined,
-    private readonly budgetBytes = MASK_PLANE_CACHE_BYTES,
+    private readonly budgetBytes = defaultMaskPlaneCacheBytes(),
     private readonly now: () => number = () => performance.now(),
     maxWorkers?: number,
   ) {
@@ -115,6 +127,16 @@ export class MaskPlaneCache {
   /** Number of currently spawned mask plane workers in the pool. */
   public getWorkerPoolSize(): number {
     return this.#builders.length;
+  }
+
+  /** Maximum worker pool size configured for this cache. */
+  public getMaxWorkers(): number {
+    return this.#maxWorkers;
+  }
+
+  /** Byte budget configured for this cache. */
+  public getBudgetBytes(): number {
+    return this.budgetBytes;
   }
 
   /** A panel that draws from and prefetches into this cache. Returns the unregister function. */

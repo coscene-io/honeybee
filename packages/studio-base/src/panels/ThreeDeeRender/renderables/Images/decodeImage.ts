@@ -92,9 +92,9 @@ export async function decodeCompressedImageToBitmap(
   );
 }
 
-const DEFAULT_DECODED_BITMAP_CACHE_MAX_BYTES = 192 * 1024 * 1024;
-const LOW_MEMORY_DECODED_BITMAP_CACHE_MAX_BYTES = 96 * 1024 * 1024;
-const DEFAULT_DECODED_BITMAP_CACHE_MAX_ENTRIES = 512;
+export const DEFAULT_DECODED_BITMAP_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+export const LOW_MEMORY_DECODED_BITMAP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const DEFAULT_DECODED_BITMAP_CACHE_MAX_ENTRIES = 64;
 
 type CachedBitmapEntry = {
   key: string;
@@ -170,7 +170,7 @@ export class DecodedImageBitmapCache {
     );
     if (typeof document !== "undefined") {
       this.#visibilityHandler = () => {
-        if (document.visibilityState === "hidden") {
+        if (document.hidden || document.visibilityState === "hidden") {
           this.evictUnpinned();
         }
       };
@@ -281,6 +281,10 @@ export class DecodedImageBitmapCache {
       this.#visibilityHandler = undefined;
     }
     this.clear();
+  }
+
+  public getMaxBytes(): number {
+    return this.#maxBytes;
   }
 
   public getStats(): DecodedImageBitmapCacheStats {

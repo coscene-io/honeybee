@@ -10,8 +10,11 @@
 import { H264 } from "@foxglove/den/video";
 
 import { CompressedImageTypes, CompressedVideo } from "./ImageTypes";
+import { StillImageWorkerPool } from "./WorkerImageDecoder";
 import {
+  DEFAULT_DECODED_BITMAP_CACHE_MAX_BYTES,
   DecodedImageBitmapCache,
+  LOW_MEMORY_DECODED_BITMAP_CACHE_MAX_BYTES,
   decodeCompressedImageToBitmap,
   isCachedImageBitmap,
   isVideoKeyframe,
@@ -164,6 +167,70 @@ describe("DecodedImageBitmapCache", () => {
 
     cache.dispose();
     expect(first.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces lean 24 MiB default (16 MiB on <= 4 GiB) budget and evicts unpinned entries on document.hidden", () => {
+    const originalDeviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    try {
+      Object.defineProperty(navigator, "deviceMemory", { value: 8, configurable: true });
+      const standardCache = new DecodedImageBitmapCache();
+      expect(standardCache.getMaxBytes()).toBe(24 * 1024 * 1024);
+      expect(DEFAULT_DECODED_BITMAP_CACHE_MAX_BYTES).toBe(24 * 1024 * 1024);
+
+      const pinnedBmp = makeBitmap(16, 16);
+      const unpinnedBmp = makeBitmap(16, 16);
+      const k1 = DecodedImageBitmapCache.makeKey("/cam0", 1n);
+      const k2 = DecodedImageBitmapCache.makeKey("/cam0", 2n);
+      standardCache.set(k1, "/cam0", pinnedBmp.bitmap);
+      standardCache.set(k2, "/cam0", unpinnedBmp.bitmap);
+      standardCache.pin("panel-1", k1);
+
+      Object.defineProperty(document, "hidden", { value: true, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(unpinnedBmp.close).toHaveBeenCalledTimes(1);
+      expect(pinnedBmp.close).not.toHaveBeenCalled();
+      expect(standardCache.getStats().size).toBe(1);
+      standardCache.dispose();
+
+      Object.defineProperty(navigator, "deviceMemory", { value: 4, configurable: true });
+      const lowMemCache = new DecodedImageBitmapCache();
+      expect(lowMemCache.getMaxBytes()).toBe(16 * 1024 * 1024);
+      expect(LOW_MEMORY_DECODED_BITMAP_CACHE_MAX_BYTES).toBe(16 * 1024 * 1024);
+      lowMemCache.dispose();
+    } finally {
+      Object.defineProperty(navigator, "deviceMemory", {
+        value: originalDeviceMemory,
+        configurable: true,
+      });
+      if (originalHidden != undefined) {
+        Object.defineProperty(document, "hidden", originalHidden);
+      } else {
+        Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      }
+    }
+  });
+});
+
+describe("StillImageWorkerPool", () => {
+  it("caps default worker count at <= 2 even on high-core machines", () => {
+    const originalConcurrency = navigator.hardwareConcurrency;
+    try {
+      Object.defineProperty(navigator, "hardwareConcurrency", { value: 16, configurable: true });
+      const pool16 = new StillImageWorkerPool();
+      expect(pool16.getMaxWorkers()).toBe(2);
+      pool16.dispose();
+
+      Object.defineProperty(navigator, "hardwareConcurrency", { value: 2, configurable: true });
+      const pool2 = new StillImageWorkerPool();
+      expect(pool2.getMaxWorkers()).toBe(1);
+      pool2.dispose();
+    } finally {
+      Object.defineProperty(navigator, "hardwareConcurrency", {
+        value: originalConcurrency,
+        configurable: true,
+      });
+    }
   });
 });
 

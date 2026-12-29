@@ -337,14 +337,14 @@ describe("SharedImageCompositor", () => {
     compositor.dispose();
   });
 
-  it("pools textures for 8+ heterogeneous cameras without eviction thrashing", () => {
+  it("pools up to 6 heterogeneous cameras without thrashing and caps larger layouts strictly at 6 textures", () => {
     const gl = MockOffscreenCanvas.nextGl2!;
     const compositor = new SharedImageCompositor();
     const target = createTargetCtx();
 
-    // 8 distinct cameras with different resolutions / panel texture keys.
+    // 6 distinct cameras fit cleanly within the lean 6-texture iGPU cap (0 evictions).
     for (let round = 0; round < 3; round++) {
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 6; i++) {
         const w = 640 + i * 16;
         const h = 360 + i * 8;
         expect(
@@ -353,7 +353,7 @@ describe("SharedImageCompositor", () => {
               sourceWidth: w,
               sourceHeight: h,
               textureKey: `panel-${i}`,
-              activePanelCount: 8,
+              activePanelCount: 6,
             }),
             target.ctx,
           ),
@@ -361,13 +361,256 @@ describe("SharedImageCompositor", () => {
       }
     }
 
-    // Strictly 8 textures created (never evicted!) -> 8 texImage2D + 16 texSubImage2D!
-    expect(gl.createTexture).toHaveBeenCalledTimes(8);
+    expect(gl.createTexture).toHaveBeenCalledTimes(6);
     expect(gl.deleteTexture).not.toHaveBeenCalled();
-    expect(gl.texImage2D).toHaveBeenCalledTimes(8);
-    expect(gl.texSubImage2D).toHaveBeenCalledTimes(16);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(6);
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(12);
+
+    // Adding cameras 7 and 8 (activePanelCount: 8) MUST enforce the <= 6 iGPU texture cap via LRU eviction.
+    for (let i = 6; i < 8; i++) {
+      expect(
+        compositor.renderToCanvas2D(
+          makeRequest({
+            sourceWidth: 640 + i * 16,
+            sourceHeight: 360 + i * 8,
+            textureKey: `panel-${i}`,
+            activePanelCount: 8,
+          }),
+          target.ctx,
+        ),
+      ).toBe(true);
+    }
+    expect(gl.createTexture).toHaveBeenCalledTimes(8);
+    expect(gl.deleteTexture).toHaveBeenCalledTimes(2);
 
     compositor.dispose();
+  });
+
+  it("immediately disposes WebGL2 resources and releases glCanvas when async WebGPU becomes ready", async () => {
+    const originalVideoFrame = (globalThis as { VideoFrame?: unknown }).VideoFrame;
+    const originalNavigator = globalThis.navigator;
+
+    class MockVideoFrame {
+      public readonly displayWidth = 640;
+      public readonly displayHeight = 480;
+      public readonly codedWidth = 640;
+      public readonly codedHeight = 480;
+      public readonly close = jest.fn();
+    }
+
+    const loseContext = jest.fn();
+    const gl = createMockGl2();
+    const glWithExt = {
+      ...gl,
+      getExtension: jest.fn((name: string) =>
+        name === "WEBGL_lose_context" ? { loseContext } : undefined,
+      ),
+    };
+    const gpuSubmit = jest.fn();
+    const gpuImportExternalTexture = jest.fn(() => ({ external: true }));
+    const gpuCtx = {
+      configure: jest.fn(),
+      getCurrentTexture: jest.fn(() => ({ createView: jest.fn(() => ({})) })),
+    };
+    const gpuDevice = {
+      queue: { writeBuffer: jest.fn(), submit: gpuSubmit },
+      createShaderModule: jest.fn(() => ({})),
+      createRenderPipeline: jest.fn(() => ({ getBindGroupLayout: jest.fn(() => ({})) })),
+      createBuffer: jest.fn(() => ({ destroy: jest.fn() })),
+      createSampler: jest.fn(() => ({})),
+      createBindGroup: jest.fn(() => ({})),
+      importExternalTexture: gpuImportExternalTexture,
+      createCommandEncoder: jest.fn(() => ({
+        beginRenderPass: jest.fn(() => ({
+          setViewport: jest.fn(),
+          setScissorRect: jest.fn(),
+          setPipeline: jest.fn(),
+          setBindGroup: jest.fn(),
+          draw: jest.fn(),
+          end: jest.fn(),
+        })),
+        finish: jest.fn(() => ({})),
+      })),
+      destroy: jest.fn(),
+    };
+
+    let resolveAdapter!: (adapter: { requestDevice: () => Promise<typeof gpuDevice> }) => void;
+    const adapterPromise = new Promise<{ requestDevice: () => Promise<typeof gpuDevice> }>(
+      (resolve) => {
+        resolveAdapter = resolve;
+      },
+    );
+
+    const mockGetContext = jest.fn((contextId: string) => {
+      if (contextId === "webgl2") {
+        return glWithExt;
+      }
+      if (contextId === "webgpu") {
+        return gpuCtx;
+      }
+      return undefined;
+    });
+
+    class DualBackendOffscreenCanvas extends MockOffscreenCanvas {
+      public constructor(width: number, height: number) {
+        super(width, height);
+        this.getContext.mockImplementation(mockGetContext);
+      }
+    }
+
+    (globalThis as unknown as { VideoFrame: typeof MockVideoFrame }).VideoFrame = MockVideoFrame;
+    (
+      globalThis as unknown as { OffscreenCanvas: typeof DualBackendOffscreenCanvas }
+    ).OffscreenCanvas = DualBackendOffscreenCanvas;
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: jest.fn(async () => await adapterPromise),
+          getPreferredCanvasFormat: jest.fn(() => "bgra8unorm"),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      const compositor = new SharedImageCompositor();
+      const target = createTargetCtx();
+      const vf = new MockVideoFrame() as unknown as VideoFrame;
+
+      // Frame 1 while WebGPU adapter promise is pending falls back to WebGL2.
+      expect(compositor.renderToCanvas2D(makeRequest({ source: vf }), target.ctx)).toBe(true);
+      expect(compositor.getBackend()).toBe("webgl2");
+      expect(gl.createTexture).toHaveBeenCalledTimes(1);
+      const glCanvas = MockOffscreenCanvas.instances[0]!;
+      expect(glCanvas.width).toBe(320);
+      expect(glCanvas.height).toBe(240);
+
+      // Resolve WebGPU init -> MUST immediately dispose WebGL2 textures/program/VAO & shrink glCanvas to 0x0!
+      resolveAdapter({ requestDevice: async () => gpuDevice });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(compositor.getBackend()).toBe("webgpu");
+      expect(gl.deleteTexture).toHaveBeenCalledTimes(1);
+      expect(gl.deleteProgram).toHaveBeenCalledTimes(1);
+      expect(gl.deleteVertexArray).toHaveBeenCalledTimes(1);
+      expect(loseContext).toHaveBeenCalledTimes(1);
+      expect(glCanvas.width).toBe(0);
+      expect(glCanvas.height).toBe(0);
+
+      // Frame 2 renders zero-copy on WebGPU with ZERO additional WebGL2 calls!
+      gl.drawArrays.mockClear();
+      expect(compositor.renderToCanvas2D(makeRequest({ source: vf }), target.ctx)).toBe(true);
+      expect(gpuImportExternalTexture).toHaveBeenCalledTimes(1);
+      expect(gpuSubmit).toHaveBeenCalledTimes(1);
+      expect(gl.drawArrays).not.toHaveBeenCalled();
+
+      compositor.dispose();
+    } finally {
+      (globalThis as { VideoFrame?: unknown }).VideoFrame = originalVideoFrame;
+      Object.defineProperty(globalThis, "navigator", {
+        value: originalNavigator,
+        configurable: true,
+      });
+    }
+  });
+
+  it("shrinks both video and mask HWM canvases after 30 low-area draws and purges to 1x1 + 0 textures on document.hidden", () => {
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const visibilityListeners = new Set<() => void>();
+    const mockDoc = {
+      hidden: false,
+      visibilityState: "visible",
+      addEventListener: jest.fn((type: string, fn: () => void) => {
+        if (type === "visibilitychange") {
+          visibilityListeners.add(fn);
+        }
+      }),
+      removeEventListener: jest.fn((type: string, fn: () => void) => {
+        if (type === "visibilitychange") {
+          visibilityListeners.delete(fn);
+        }
+      }),
+    };
+    (globalThis as unknown as { document: typeof mockDoc }).document = mockDoc;
+
+    try {
+      const gl = MockOffscreenCanvas.nextGl2!;
+      const compositor = new SharedImageCompositor();
+      const target = createTargetCtx();
+      const model = new PinholeCameraModel(createFallbackCameraInfo(8, 8));
+      const maskReq = (targetWidth: number, targetHeight: number) => ({
+        geometryId: 1,
+        planes: {
+          width: 8,
+          height: 8,
+          slots: 1,
+          format: "R8UI" as const,
+          planes: [new Uint8Array(64).fill(1)],
+          areas: [64],
+          buildMs: 0.1,
+        },
+        style: {
+          colors: [[0, 1, 0]] as readonly (readonly [number, number, number])[],
+          visible: [true],
+          selected: [false],
+          opacity: 0.4,
+        },
+        sourceWidth: 8,
+        sourceHeight: 8,
+        targetWidth,
+        targetHeight,
+        frustum: { left: -0.5, right: 0.5, top: 0.5, bottom: -0.5 },
+        rotation: 0 as const,
+        cameraModel: model,
+        planeBounds: undefined,
+      });
+
+      // Grow both video HWM and mask HWM to 1000x1000.
+      expect(
+        compositor.renderToCanvas2D(
+          makeRequest({ targetWidth: 1000, targetHeight: 1000 }),
+          target.ctx,
+        ),
+      ).toBe(true);
+      expect(compositor.renderMaskToCanvas2D(maskReq(1000, 1000), target.ctx)).toBe(true);
+      const glCanvas = MockOffscreenCanvas.instances[0]!;
+      const maskCanvas = MockOffscreenCanvas.instances[1]!;
+      expect(glCanvas.width).toBe(1000);
+      expect(maskCanvas.width).toBe(1000);
+
+      // 30 consecutive low-area draws (< 25% of HWM area) shrink BOTH video and mask HWM canvases!
+      for (let i = 0; i < 30; i++) {
+        expect(
+          compositor.renderToCanvas2D(
+            makeRequest({ targetWidth: 200, targetHeight: 200 }),
+            target.ctx,
+          ),
+        ).toBe(true);
+        expect(compositor.renderMaskToCanvas2D(maskReq(200, 200), target.ctx)).toBe(true);
+      }
+      expect(glCanvas.width).toBe(200);
+      expect(glCanvas.height).toBe(200);
+      expect(maskCanvas.width).toBe(200);
+      expect(maskCanvas.height).toBe(200);
+
+      // Switching document to hidden immediately shrinks HWM canvases to 1x1 and deletes pooled textures!
+      gl.deleteTexture.mockClear();
+      mockDoc.hidden = true;
+      mockDoc.visibilityState = "hidden";
+      for (const listener of visibilityListeners) {
+        listener();
+      }
+      expect(glCanvas.width).toBe(1);
+      expect(glCanvas.height).toBe(1);
+      expect(maskCanvas.width).toBe(1);
+      expect(maskCanvas.height).toBe(1);
+      expect(gl.deleteTexture).toHaveBeenCalled();
+
+      compositor.dispose();
+      expect(visibilityListeners.size).toBe(0);
+    } finally {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
   });
 
   it("renders distorted segmentation mask bitplanes on a lazy alpha WebGL2 context without altering the video context", () => {

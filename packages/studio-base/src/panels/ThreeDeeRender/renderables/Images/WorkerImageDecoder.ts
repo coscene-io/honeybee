@@ -217,6 +217,8 @@ type PooledStillDecoder = {
   inFlight: number;
 };
 
+const MAX_STILL_IMAGE_WORKERS = 2;
+
 function defaultStillImagePoolSize(): number {
   const cores =
     typeof navigator !== "undefined" &&
@@ -224,7 +226,7 @@ function defaultStillImagePoolSize(): number {
     navigator.hardwareConcurrency > 0
       ? navigator.hardwareConcurrency
       : 4;
-  return Math.min(4, Math.max(2, Math.ceil(cores / 2)));
+  return Math.min(MAX_STILL_IMAGE_WORKERS, Math.max(1, Math.floor(cores / 2)));
 }
 
 /**
@@ -245,6 +247,10 @@ export class StillImageWorkerPool {
 
   public getWorkerCount(): number {
     return this.#slots.length;
+  }
+
+  public getMaxWorkers(): number {
+    return this.#maxWorkers;
   }
 
   public isWorkerAvailable(): boolean {

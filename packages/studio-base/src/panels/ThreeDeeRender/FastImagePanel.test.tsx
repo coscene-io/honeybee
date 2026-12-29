@@ -2289,7 +2289,7 @@ describe("FastImagePanel", () => {
     store.getState().syncCoordinator?.dispose();
   });
 
-  it("hits DecodedImageBitmapCache in O(1) on CompressedImage rewind/re-watch without re-decoding", async () => {
+  it("hits DecodedImageBitmapCache in O(1) on paused CompressedImage rewind/re-watch without re-decoding", async () => {
     const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
       typeof decodeCompressedImageToBitmap
     >;
@@ -2314,6 +2314,7 @@ describe("FastImagePanel", () => {
           type: "update-player-state",
           playerState: makePlayerState({
             currentTimeSec: sec,
+            isPlaying: false,
             topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
             messages: [
               {
@@ -2345,7 +2346,7 @@ describe("FastImagePanel", () => {
       });
       expect(decodeMock).toHaveBeenCalledTimes(2);
 
-      // Rewind back to t=1 -> MUST hit DecodedImageBitmapCache with 0 additional decodes!
+      // Rewind back to t=1 while paused -> MUST hit DecodedImageBitmapCache with 0 additional decodes!
       await act(async () => {
         emitJpeg(1);
         await Promise.resolve();
@@ -2356,6 +2357,109 @@ describe("FastImagePanel", () => {
         expect.objectContaining({ kind: "bitmap", bitmap: bitmaps.get(1) }),
         expect.objectContaining({ receiveTime: { sec: 1, nsec: 0 } }),
       );
+    } finally {
+      const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
+        "./renderables/Images/decodeImage",
+      );
+      decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
+    }
+  });
+
+  it("inserts 0 entries into DecodedImageBitmapCache during active playback and evicts unpinned paused bitmaps immediately on startPlayback", async () => {
+    const decodeMock = decodeCompressedImageToBitmap as jest.MockedFunction<
+      typeof decodeCompressedImageToBitmap
+    >;
+    decodeMock.mockReset();
+    const closeSpies = new Map<number, jest.Mock>();
+    decodeMock.mockImplementation(async (img) => {
+      const id = img.data[3] ?? 0;
+      const close = jest.fn();
+      closeSpies.set(id, close);
+      return { width: 320, height: 240, close };
+    });
+
+    try {
+      const harness = setupHarness({
+        config: { imageMode: { imageTopic: "/jpeg_cam" } },
+        topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+      });
+      const cache = getSharedDecodedImageBitmapCache();
+
+      const emitJpeg = (sec: number, mode: "playing" | "paused") => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: sec,
+            isPlaying: mode === "playing",
+            topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+            messages: [
+              {
+                topic: "/jpeg_cam",
+                schemaName: "foxglove.CompressedImage",
+                receiveTime: { sec, nsec: 0 },
+                sizeInBytes: 4,
+                message: {
+                  timestamp: { sec, nsec: 0 },
+                  frame_id: "cam0",
+                  data: new Uint8Array([0xff, 0xd8, 0xff, sec]),
+                  format: "jpeg",
+                },
+              },
+            ],
+          }),
+        });
+      };
+
+      // Active playback: 0 entries inserted into DecodedImageBitmapCache!
+      await act(async () => {
+        emitJpeg(1, "playing");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        emitJpeg(2, "playing");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cache.getStats().size).toBe(0);
+
+      // Paused stepping: frames ARE cached (t=3 unpinned once t=4 is displayed & pinned).
+      await act(async () => {
+        emitJpeg(3, "paused");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        emitJpeg(4, "paused");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cache.getStats().size).toBe(2);
+      expect(closeSpies.get(3)).not.toHaveBeenCalled();
+
+      // Transitioning paused -> playing immediately evicts unpinned paused entry (t=3)!
+      act(() => {
+        harness.store.getState().dispatch({
+          type: "update-player-state",
+          playerState: makePlayerState({
+            currentTimeSec: 4,
+            isPlaying: true,
+            topics: [{ name: "/jpeg_cam", schemaName: "foxglove.CompressedImage" }],
+            messages: [],
+          }),
+        });
+      });
+      expect(closeSpies.get(3)).toHaveBeenCalledTimes(1);
+      expect(cache.getStats().size).toBe(1);
+
+      // Next playing frame (t=5) replaces pinned t=4 and drops cache size all the way to 0!
+      await act(async () => {
+        emitJpeg(5, "playing");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(closeSpies.get(4)).toHaveBeenCalledTimes(1);
+      expect(cache.getStats().size).toBe(0);
     } finally {
       const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
         "./renderables/Images/decodeImage",
@@ -2581,9 +2685,11 @@ describe("FastImagePanel", () => {
       // early ahead of CompressedVideo peers -> 0 causal violations!).
       expect(viewport.presentFrame).not.toHaveBeenCalled();
 
-      // Staged cached bitmap MUST be pinned against shared cache eviction while awaiting vsync!
+      // Active playback MUST NOT insert new entries into DecodedImageBitmapCache (0 playback cache RAM),
+      // and evictUnpinned() MUST NOT close the staged playback bitmap awaiting vsync!
+      expect(getSharedDecodedImageBitmapCache().getStats().size).toBe(0);
       getSharedDecodedImageBitmapCache().evictUnpinned();
-      expect(getSharedDecodedImageBitmapCache().getStats().size).toBe(1);
+      expect(createdCloseSpies[0]).not.toHaveBeenCalled();
 
       // The exact instant SyncPresentationCoordinator commits sec=9 to presentedTimeStore,
       // /cam4/image blits synchronously with exact logical 1920x1080 dimensions and non-closed bitmap!
@@ -2620,6 +2726,7 @@ describe("FastImagePanel", () => {
         undefined,
       );
       expect(viewport.presentFrame).toHaveBeenCalledTimes(2);
+      expect(getSharedDecodedImageBitmapCache().getStats().size).toBe(1);
       storeSyncActiveSpy.mockRestore();
     } finally {
       const actual = jest.requireActual<typeof import("./renderables/Images/decodeImage")>(
@@ -2764,5 +2871,84 @@ describe("FastImagePanel", () => {
       );
       decodeMock.mockImplementation(actual.decodeCompressedImageToBitmap);
     }
+  });
+
+  it("presents borrowed paused micro-ring previewBitmap slots with logical dimensions and upgrades Download PNG via requestFullResSnapshot", async () => {
+    const onDownloadImage = jest.fn();
+    const harness = setupHarness({ onDownloadImage });
+    const viewport = harness.getViewport();
+
+    const previewClose = jest.fn();
+    const previewBitmap = {
+      width: 640,
+      height: 360,
+      close: previewClose,
+    } as unknown as ImageBitmap;
+    const fullResFrame = createMockVideoFrame(1920, 1080);
+    const onFullResClosed = jest.fn();
+    harness.syncCoordinator.requestFullResSnapshot.mockResolvedValueOnce({
+      frame: fullResFrame,
+      onFrameClosed: onFullResClosed,
+    });
+
+    act(() => {
+      harness.store.getState().dispatch({
+        type: "update-player-state",
+        playerState: makePlayerState({ currentTimeSec: 12, isPlaying: false }),
+      });
+      harness.syncCoordinator.emitCommit({
+        commitId: 5,
+        epoch: 1,
+        targetTimeNs: 12_000_000_000n,
+        isPlaying: false,
+        borrowedFrames: true,
+        slots: new Map([
+          [
+            "/cam0",
+            {
+              status: "ready",
+              previewBitmap,
+              logicalWidth: 1920,
+              logicalHeight: 1080,
+              frameSeq: 5,
+              event: makeCompressedVideoEvent("/cam0", 12),
+              receiveTimeNs: 12_000_000_000n,
+              mediaTimeNs: 12_000_000_000n,
+              skewMs: 0,
+            } as unknown as Parameters<
+              typeof harness.syncCoordinator.emitCommit
+            >[0]["slots"] extends ReadonlyMap<string, infer V>
+              ? V
+              : never,
+          ],
+        ]),
+      });
+    });
+
+    expect(viewport.presentFrame).toHaveBeenLastCalledWith(
+      {
+        kind: "bitmap",
+        bitmap: previewBitmap,
+        borrowed: true,
+        width: 1920,
+        height: 1080,
+      },
+      expect.objectContaining({ topic: "/cam0" }),
+    );
+    expect(previewClose).not.toHaveBeenCalled();
+
+    // Clicking Download PNG while a downscaled paused previewBitmap is displayed upgrades via requestFullResSnapshot.
+    const item = latestContextMenuGetItems!()[0]!;
+    await act(async () => {
+      await item.onclick!();
+    });
+    expect(harness.syncCoordinator.requestFullResSnapshot).toHaveBeenCalledWith(
+      "/cam0",
+      12_000_000_000n,
+    );
+    expect(viewport.exportPngBlob).toHaveBeenCalledWith(fullResFrame);
+    expect(fullResFrame.close).toHaveBeenCalledTimes(1);
+    expect(onFullResClosed).toHaveBeenCalledTimes(1);
+    expect(previewClose).not.toHaveBeenCalled();
   });
 });
