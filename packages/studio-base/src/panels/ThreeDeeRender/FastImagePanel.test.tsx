@@ -1200,14 +1200,18 @@ describe("FastImagePanel", () => {
       viewport.callbacks.onViewModifiedChange?.(true);
     });
     expect(screen.getByTestId("reset-view")).toBeTruthy();
+    const participant = harness.syncCoordinator.registerParticipant.mock.calls.at(-1)?.[2];
+    expect(participant?.preferReceiveTime?.()).toBe(false);
     let uncover = () => {};
     act(() => {
       uncover = bridge.coverPanel();
     });
+    expect(participant?.preferReceiveTime?.()).toBe(true);
     expect(screen.queryByTestId("reset-view")).toBeNull();
     act(() => {
       uncover();
     });
+    expect(participant?.preferReceiveTime?.()).toBe(false);
     expect(screen.getByTestId("reset-view")).toBeTruthy();
 
     harness.unmount();

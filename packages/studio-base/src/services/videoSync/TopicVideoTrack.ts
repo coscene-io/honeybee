@@ -243,6 +243,7 @@ export type TopicVideoTrackOptions = {
   decoderFactory?: StreamVideoDecoderFactory;
   decodePool?: IDecodeWorkerPool;
   now?: () => number;
+  preferReceiveTime?: () => boolean;
   onStateChange?: () => void;
 };
 
@@ -271,6 +272,7 @@ export class TopicVideoTrack {
   private readonly decoderFactory?: StreamVideoDecoderFactory;
   private readonly decodePool?: IDecodeWorkerPool;
   private readonly now: () => number;
+  private readonly preferReceiveTime?: () => boolean;
   private readonly onStateChange?: () => void;
 
   private readonly cache: VideoGopCache;
@@ -431,6 +433,7 @@ export class TopicVideoTrack {
         ? (options.decodePool ?? getSharedDecodeWorkerPool())
         : undefined;
     this.now = options.now ?? (() => performance.now());
+    this.preferReceiveTime = options.preferReceiveTime;
     this.onStateChange = options.onStateChange;
     this.cache = new VideoGopCache({
       maxBytes: options.gopCacheMaxBytes ?? computeVideoGopCacheMaxBytes(),
@@ -1152,6 +1155,12 @@ export class TopicVideoTrack {
     this.pumpToWorker();
   }
 
+  // A paused editor seeks by recording timestamp. Keep the PTS detection and
+  // decoder ordering intact so normal playback can resume in presentation order.
+  private usePresentationTime(): boolean {
+    return this.ptsReorderDetected && !(this.pausedMode && this.preferReceiveTime?.() === true);
+  }
+
   /**
    * Select the target-winning frame from a cached GOP prefix `<= targetTimeNs`.
    * On normal DTS==PTS streams this is O(1) (`cachedGop.at(-1)`). On PTS-reordered B-frame
@@ -1164,7 +1173,7 @@ export class TopicVideoTrack {
     if (cachedGop.length === 0) {
       return undefined;
     }
-    if (!this.ptsReorderDetected) {
+    if (!this.usePresentationTime()) {
       return cachedGop[cachedGop.length - 1] as MessageEvent<CompressedVideo>;
     }
     let best: MessageEvent<CompressedVideo> | undefined;
@@ -2357,7 +2366,7 @@ export class TopicVideoTrack {
     const hasActivePreview = this.hasLivePreviewForSeq(latest.frameSeq, latest.receiveTimeNs);
 
     if (isInRing || isAlreadyCommitted || hasActivePreview) {
-      const displayTimeNs = this.ptsReorderDetected
+      const displayTimeNs = this.usePresentationTime()
         ? latest.presentationTimeNs
         : latest.receiveTimeNs;
       const skewMs = Math.max(0, Number(targetTimeNs - displayTimeNs) / 1e6);
@@ -2717,7 +2726,7 @@ export class TopicVideoTrack {
         isCatchingUp: this.isolatedLagging ? true : undefined,
         lagMs: this.isolatedLagging ? skewMs : undefined,
         reorderedTargetNs:
-          this.ptsReorderDetected && evaluation.isScrubPreview !== true && !this.isolatedLagging
+          this.usePresentationTime() && evaluation.isScrubPreview !== true && !this.isolatedLagging
             ? targetTimeNs
             : undefined,
         isScrubPreview: evaluation.isScrubPreview,
@@ -4852,6 +4861,8 @@ export class TopicVideoTrack {
           }
           if (sliceHasPtsReorder) {
             this.enablePtsReorderMode();
+          }
+          if (this.usePresentationTime()) {
             let bestEv: MessageEvent<CompressedVideo> | undefined;
             let bestPresNs: bigint | undefined;
             for (const rawEv of framesToSubmit) {
@@ -5088,7 +5099,7 @@ export class TopicVideoTrack {
           // (and drop retention on future-PTS trailing P-frames while paused so only the true
           // presentation target is anchored and emitted!).
           let bestIdx = submitted.length - 1;
-          if (this.ptsReorderDetected && submitted.length > 1) {
+          if (this.usePresentationTime() && submitted.length > 1) {
             let bestPresNs: bigint | undefined;
             for (let i = 0; i < submitted.length; i++) {
               const rec = submitted[i]!.record;
@@ -5859,7 +5870,7 @@ export class TopicVideoTrack {
   }
 
   private findLatestKnownAtOrBefore(targetTimeNs: bigint): TrackChunkRecord | undefined {
-    if (this.ptsReorderDetected) {
+    if (this.usePresentationTime()) {
       // B-frame streams with PTS!=DTS: select the causally received frame (`receiveTimeNs <= targetTimeNs`)
       // with the GREATEST receive-clock-aligned `presentationTimeNs <= targetTimeNs` (and never regressing
       // below `lastCommitted.presentationTimeNs`), eliminating backward frame jumps with 0 causal violations!

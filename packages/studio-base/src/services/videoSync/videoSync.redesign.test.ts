@@ -3696,6 +3696,63 @@ describe("Track 2 100x Video Sync Redesign", () => {
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
 
+    it("selects the requested recording timestamp when stepping through reordered frames in the editor", async () => {
+      const pool = new MockDecodeWorkerPool();
+      let nowMs = 1000;
+      const rafQueue: Array<() => void> = [];
+      const coordinator = new SyncPresentationCoordinator({
+        decodePool: pool,
+        now: () => nowMs,
+        scheduleRaf: (cb) => rafQueue.push(cb),
+        cancelRaf: () => {},
+      });
+      const topic = "/cam";
+      const painted: number[] = [];
+      let editing = true;
+      coordinator.setAttachedToPlayer("attached");
+      coordinator.registerParticipant("p", topic, {
+        mode: "imperative",
+        preferReceiveTime: () => editing,
+        onImperativeCommit: ({ slots }) => {
+          const slot = slots.get(topic);
+          if (slot?.status === "ready" && slot.frame != undefined) {
+            painted.push(Number(slot.receiveTimeNs / MS));
+          }
+        },
+      });
+      const packets = [
+        makePacket(topic, 0, "key", 0),
+        makePacket(topic, 33, "ref-p", 99),
+        makePacket(topic, 66, "disp-b", 33),
+        makePacket(topic, 99, "disp-b", 66),
+        makePacket(topic, 132, "ref-p", 198),
+      ];
+      const seek = async (ms: number) => {
+        painted.length = 0;
+        nowMs += 200;
+        const target = BigInt(ms) * MS;
+        const epoch = coordinator.onDiscontinuity("seek", target);
+        coordinator.onSeekBackfill(epoch, target, packets.slice(0, ms / 33 + 1));
+        await flushMicrotasks(12);
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        return painted.at(-1);
+      };
+      for (const ms of [66, 99, 132, 99, 66, 33]) {
+        expect(await seek(ms)).toBe(ms);
+      }
+      painted.length = 0;
+      expect(coordinator.tryInstantSeek(fromSec(0.033))).toBe(true);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!();
+      }
+      expect(painted.at(-1)).toBe(33);
+      editing = false;
+      expect(await seek(132)).toBe(33);
+      coordinator.dispose();
+    });
+
     it("presents bf=2 B-frame streams in strictly monotonic PTS order with 0 backward jumps, 0 mid-stream resets, and exact cold/incremental B-frame seeks", async () => {
       let nowMs = 1_000;
       const diagnostics = new PlaybackDiagnostics();

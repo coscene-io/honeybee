@@ -93,6 +93,8 @@ type PanelParticipantRecord = {
   mode: "imperative" | "three-dee";
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
   onPausedFrameReady?: () => void;
+  /** Frame editors address recorded frames by receive time, including reordered B-frames. */
+  preferReceiveTime?: () => boolean;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   viewport: ParticipantViewportState;
 };
@@ -417,6 +419,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       mode: options?.mode ?? existing?.mode ?? "three-dee",
       onImperativeCommit: options?.onImperativeCommit ?? existing?.onImperativeCommit,
       onPausedFrameReady: options?.onPausedFrameReady ?? existing?.onPausedFrameReady,
+      preferReceiveTime: options?.preferReceiveTime ?? existing?.preferReceiveTime,
       onDirectCommit: options?.onDirectCommit ?? existing?.onDirectCommit,
       viewport: options?.initialViewport ?? existing?.viewport ?? DEFAULT_VIEWPORT,
     };
@@ -2172,6 +2175,15 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       decoderFactory: this.decoderFactory,
       decodePool: this.decodePool,
       now: this.now,
+      preferReceiveTime: () => {
+        for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+          const panel = this.participants.get(panelId);
+          if (panel?.viewport.visible === true && panel.preferReceiveTime?.() === true) {
+            return true;
+          }
+        }
+        return false;
+      },
       onStateChange: () => {
         this.notifyWaiters();
         this.tryCommitPausedSeek();

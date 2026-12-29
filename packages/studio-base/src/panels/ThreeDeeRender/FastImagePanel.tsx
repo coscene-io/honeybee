@@ -2605,6 +2605,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     syncCoordinator.registerParticipant(panelId, selectedImageTopic, {
       mode: "imperative",
       onImperativeCommit: handleImperativeCommit,
+      preferReceiveTime: () => latestSegmentationRef.current?.overlayCovers() === true,
       onPausedFrameReady: () => {
         const viewport = viewportRef.current;
         if (viewport instanceof FastImageViewport) {

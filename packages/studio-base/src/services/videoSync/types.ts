@@ -83,6 +83,8 @@ export type ParticipantRegistrationOptions = {
   diagnosticsPanelId?: string;
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
   onPausedFrameReady?: () => void;
+  /** Frame editors address recorded frames by receive time, including reordered B-frames. */
+  preferReceiveTime?: () => boolean;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   initialViewport?: ParticipantViewportState;
 };
