@@ -34,7 +34,9 @@ import type {
 
 const log = Logger.getLogger(__filename);
 
-const DEFAULT_MAX_GOP_RING_BYTES = 28 * 1024 * 1024;
+const DEFAULT_MAX_GOP_RING_BYTES = 8 * 1024 * 1024;
+const DEFAULT_CACHE_RESIZE_WIDTH = 640;
+const MIN_CACHE_RESIZE_WIDTH = 480;
 const DEFAULT_DIAGNOSTICS_FLUSH_MS = 250;
 const PROGRESS_COALESCE_INTERVAL_MS = 16;
 const PROGRESS_LOW_WATER_QUEUE = 2;
@@ -58,6 +60,66 @@ const DIRECT_RECONSTRUCTIBLE_PIXEL_FORMATS = new Set<VideoPixelFormat>([
   "BGRA",
   "BGRX",
 ]);
+
+function canCreateImageBitmap(): boolean {
+  return typeof createImageBitmap === "function";
+}
+
+async function captureDownscaledBitmap(
+  frame: VideoFrame,
+  preferredResizeWidth?: number,
+): Promise<
+  | {
+      bitmap: ImageBitmap;
+      logicalWidth: number;
+      logicalHeight: number;
+      byteSize: number;
+    }
+  | undefined
+> {
+  if (!canCreateImageBitmap()) {
+    return undefined;
+  }
+  const visibleRect = frame.visibleRect;
+  const codedWidth =
+    visibleRect != undefined && visibleRect.width > 0 ? visibleRect.width : frame.codedWidth;
+  const codedHeight =
+    visibleRect != undefined && visibleRect.height > 0 ? visibleRect.height : frame.codedHeight;
+  if (codedWidth <= 0 || codedHeight <= 0) {
+    return undefined;
+  }
+  const logicalWidth = frame.displayWidth > 0 ? frame.displayWidth : codedWidth;
+  const logicalHeight = frame.displayHeight > 0 ? frame.displayHeight : codedHeight;
+  const targetWidth = Math.min(
+    logicalWidth,
+    Math.max(
+      MIN_CACHE_RESIZE_WIDTH,
+      Math.trunc(preferredResizeWidth ?? DEFAULT_CACHE_RESIZE_WIDTH),
+    ),
+  );
+  try {
+    const bitmap =
+      targetWidth < logicalWidth
+        ? await createImageBitmap(frame, {
+            resizeWidth: targetWidth,
+            resizeQuality: "medium",
+          })
+        : await createImageBitmap(frame);
+    const outW = bitmap.width > 0 ? bitmap.width : targetWidth;
+    const outH =
+      bitmap.height > 0
+        ? bitmap.height
+        : Math.max(1, Math.round((logicalHeight * outW) / Math.max(1, logicalWidth)));
+    return {
+      bitmap,
+      logicalWidth,
+      logicalHeight,
+      byteSize: Math.max(1, outW * outH * 4),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 function canCopyVideoFrame(frame: VideoFrame): boolean {
   return (
@@ -167,6 +229,7 @@ type StreamChunkMeta = {
   submittedAtMs: number;
   isKeyframe: boolean;
   cacheMode: StreamChunkCacheMode;
+  cacheResizeWidth?: number;
 };
 
 type PendingRetainedTarget = {
@@ -538,6 +601,7 @@ class WorkerTopicSession {
 
   public streamHasBFrames: boolean | undefined;
   public activeHwAccel: HardwareAcceleration = "prefer-hardware";
+  public activeOptimizeForLatency: boolean | undefined;
   public activeFormat: "h264" | "h265" | undefined;
   public errorReportedInSubmit = false;
   public closed = false;
@@ -582,7 +646,8 @@ class WorkerTopicSession {
  */
 export class DecodePoolWorkerRuntime {
   private readonly sessions = new Map<number, WorkerTopicSession>();
-  private readonly maxGopRingBytes: number;
+  private readonly hasExplicitMaxGopRingBytes: boolean;
+  private maxGopRingBytes: number;
   private readonly diagnosticsFlushIntervalMs: number;
   private readonly createVideoPlayer: () => VideoPlayer;
   private readonly now: () => number;
@@ -592,6 +657,7 @@ export class DecodePoolWorkerRuntime {
   private totalGopRingBytes = 0;
 
   public constructor(options: DecodePoolWorkerRuntimeOptions = {}) {
+    this.hasExplicitMaxGopRingBytes = options.maxGopRingBytes != undefined;
     this.maxGopRingBytes = options.maxGopRingBytes ?? DEFAULT_MAX_GOP_RING_BYTES;
     this.diagnosticsFlushIntervalMs =
       options.diagnosticsFlushIntervalMs ?? DEFAULT_DIAGNOSTICS_FLUSH_MS;
@@ -599,9 +665,22 @@ export class DecodePoolWorkerRuntime {
     this.now = options.now ?? (() => performance.now());
   }
 
+  public getMaxGopRingBytes(): number {
+    return this.maxGopRingBytes;
+  }
+
   public handleBootstrapMessage(data: unknown): void {
     const msg = data as Partial<PoolWorkerBootstrapMessage> | undefined;
     if (msg?.type === "init-port" && msg.port != undefined) {
+      if (
+        !this.hasExplicitMaxGopRingBytes &&
+        typeof msg.maxGopRingBytes === "number" &&
+        Number.isFinite(msg.maxGopRingBytes) &&
+        msg.maxGopRingBytes > 0
+      ) {
+        this.maxGopRingBytes = Math.trunc(msg.maxGopRingBytes);
+        this.evictGopRingIfNeeded();
+      }
       this.attachPort(msg.port);
     }
   }
@@ -641,9 +720,11 @@ export class DecodePoolWorkerRuntime {
         break;
       case "replay-gop":
         this.enqueueReplayGop(msg.topicId, msg.epoch, msg.targetReceiveTimeNs, msg.hwAccel, {
+          optimizeForLatency: msg.optimizeForLatency,
           targetFrameSeq: msg.targetFrameSeq,
           retainAllInGop: msg.retainAllInGop,
           cacheCopyMinReceiveTimeNs: msg.cacheCopyMinReceiveTimeNs,
+          cacheResizeWidth: msg.cacheResizeWidth,
           burstEndReceiveTimeNs: msg.burstEndReceiveTimeNs,
           expectedPrefixCount: msg.expectedPrefixCount,
           flushBFrames: msg.flushBFrames,
@@ -726,10 +807,10 @@ export class DecodePoolWorkerRuntime {
       this.scheduleBFrameIdleFlush(session);
     }
 
-    // Optional non-blocking off-surface L2 capture for presented frame (never blocks presentation!).
+    // Optional non-blocking paused micro-ring capture for presented frame (never runs during playback!).
     if (
       metadata.cacheMode === "present-and-cache" &&
-      canCopyVideoFrame(frame) &&
+      (canCreateImageBitmap() || canCopyVideoFrame(frame)) &&
       session.activeCopyCount < MAX_CONCURRENT_WORKER_COPY_TO &&
       typeof frame.clone === "function"
     ) {
@@ -831,32 +912,64 @@ export class DecodePoolWorkerRuntime {
     frame: VideoFrame,
     metadata: StreamChunkMeta,
   ): void {
-    if (!canCopyVideoFrame(frame) || session.closed) {
+    const useBitmap = canCreateImageBitmap();
+    const useCopyTo = canCopyVideoFrame(frame);
+    if ((!useBitmap && !useCopyTo) || session.closed) {
       frame.close();
       return;
     }
     session.activeCopyCount++;
-    void copyVideoFrameToRawPlanes(frame)
-      .then((planes) => {
-        if (planes == undefined || session.closed || this.port == undefined) {
+    const run = async (): Promise<void> => {
+      // Primary path: GPU-downscaled display-resolution ImageBitmap (zero CPU D3D11 copyTo stall!).
+      if (useBitmap) {
+        const captured = await captureDownscaledBitmap(frame, metadata.cacheResizeWidth);
+        if (captured != undefined) {
+          if (session.closed || this.port == undefined) {
+            captured.bitmap.close();
+            return;
+          }
+          this.postEvent(
+            session.topicId,
+            {
+              type: "cached-frame-bitmap",
+              epoch: metadata.epoch,
+              frameSeq: metadata.frameSeq,
+              receiveTimeNs: metadata.receiveTimeNs,
+              originalTimestampNs: metadata.originalTimestampNs,
+              isKeyframe: metadata.isKeyframe,
+              bitmap: captured.bitmap,
+              logicalWidth: captured.logicalWidth,
+              logicalHeight: captured.logicalHeight,
+              byteSize: captured.byteSize,
+            },
+            [captured.bitmap],
+          );
           return;
         }
-        // Only post cached planes if the session is still open (note: cached decoded pixels for a
-        // receiveTimeNs remain valid across epochs too, so even a slightly trailing copy is valid!).
-        this.postEvent(
-          session.topicId,
-          {
-            type: "cached-frame-planes",
-            epoch: metadata.epoch,
-            frameSeq: metadata.frameSeq,
-            receiveTimeNs: metadata.receiveTimeNs,
-            originalTimestampNs: metadata.originalTimestampNs,
-            isKeyframe: metadata.isKeyframe,
-            planes,
-          },
-          [planes.buffer.buffer],
-        );
-      })
+      }
+      // Fallback ONLY in headless/Jest environments lacking createImageBitmap.
+      if (!useCopyTo) {
+        return;
+      }
+      const planes = await copyVideoFrameToRawPlanes(frame);
+      if (planes == undefined || session.closed || this.port == undefined) {
+        return;
+      }
+      this.postEvent(
+        session.topicId,
+        {
+          type: "cached-frame-planes",
+          epoch: metadata.epoch,
+          frameSeq: metadata.frameSeq,
+          receiveTimeNs: metadata.receiveTimeNs,
+          originalTimestampNs: metadata.originalTimestampNs,
+          isKeyframe: metadata.isKeyframe,
+          planes,
+        },
+        [planes.buffer.buffer],
+      );
+    };
+    void run()
       .catch(() => undefined)
       .finally(() => {
         frame.close();
@@ -1089,6 +1202,7 @@ export class DecodePoolWorkerRuntime {
       session.epoch = epoch;
     }
     session.activeHwAccel = hwAccel;
+    session.activeOptimizeForLatency = undefined;
     session.resetGeneration++;
     session.initPromise = undefined;
     session.lastSubmittedReceiveTimeNs = undefined;
@@ -1380,9 +1494,11 @@ export class DecodePoolWorkerRuntime {
       flags: callerFlags,
       retainMask,
       formatMask,
+      optimizeForLatency,
       cacheAllInGop = false,
       cacheCopyMinReceiveTimeNs,
       cacheRetainedFrames = false,
+      cacheResizeWidth,
       flushBFrames = false,
     } = msg;
 
@@ -1504,6 +1620,7 @@ export class DecodePoolWorkerRuntime {
                   prevType,
                   hwAccel,
                   enqueuedResetGen,
+                  { optimizeForLatency },
                 );
                 if (!ok || isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
                   return;
@@ -1572,6 +1689,30 @@ export class DecodePoolWorkerRuntime {
       }
 
       const chunkType: "key" | "delta" = isKey ? "key" : "delta";
+      // On clean idle keyframe boundaries carrying inline SPS/PPS config for non-B-frame streams,
+      // allow switching optimizeForLatency (e.g. paused true -> continuous >= 2x false for
+      // MediaFoundation GPU command batching). NEVER tear down on an SPS-less IDR!
+      if (
+        isKey &&
+        (nalFlags & NalFlags.HasSps) !== 0 &&
+        player.isInitialized() &&
+        session.streamHasBFrames !== true &&
+        optimizeForLatency != undefined &&
+        session.activeOptimizeForLatency !== optimizeForLatency &&
+        player.decodeQueueSize() === 0 &&
+        session.pendingRetainedTargets.size === 0
+      ) {
+        let hasInlineConfig = false;
+        try {
+          hasInlineConfig = getDecoderConfig(format, data) != undefined;
+        } catch {
+          hasInlineConfig = false;
+        }
+        if (hasInlineConfig) {
+          player.recreateDecoder({ preserveConfig: false });
+          session.activeOptimizeForLatency = undefined;
+        }
+      }
       if (!player.isInitialized()) {
         const initialized = await this.ensureSessionInitialized(
           session,
@@ -1581,6 +1722,7 @@ export class DecodePoolWorkerRuntime {
           chunkType,
           hwAccel,
           enqueuedResetGen,
+          { optimizeForLatency },
         );
         if (isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
           return;
@@ -1637,6 +1779,7 @@ export class DecodePoolWorkerRuntime {
         submittedAtMs,
         isKeyframe: isKey,
         cacheMode,
+        cacheResizeWidth,
       };
 
       session.workerBusyStartMs ??= submittedAtMs;
@@ -1743,6 +1886,7 @@ export class DecodePoolWorkerRuntime {
     chunkType: "key" | "delta",
     hwAccel: HardwareAcceleration,
     expectedResetGen: number,
+    options?: { optimizeForLatency?: boolean },
   ): Promise<boolean> {
     if (player.isInitialized()) {
       return true;
@@ -1767,11 +1911,18 @@ export class DecodePoolWorkerRuntime {
 
     const effectiveHwAccel = resolveEffectiveHwAccel(format, hwAccel);
     const hasBFrames = session.streamHasBFrames === true;
+    const effectiveOptimizeForLatency = hasBFrames ? false : (options?.optimizeForLatency ?? true);
 
     const promise = player
       .init(decoderConfig, {
         hardwareAcceleration: effectiveHwAccel,
         hasBFrames,
+        optimizeForLatency: effectiveOptimizeForLatency,
+      })
+      .then(() => {
+        if (!isSessionResetStale(session, expectedResetGen) && player.isInitialized()) {
+          session.activeOptimizeForLatency = effectiveOptimizeForLatency;
+        }
       })
       .catch((error: unknown) => {
         if (isSessionResetStale(session, expectedResetGen)) {
@@ -2089,9 +2240,11 @@ export class DecodePoolWorkerRuntime {
     targetReceiveTimeNs: bigint,
     hwAccel: HardwareAcceleration,
     options?: {
+      optimizeForLatency?: boolean;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
+      cacheResizeWidth?: number;
       burstEndReceiveTimeNs?: bigint;
       expectedPrefixCount?: number;
       flushBFrames?: boolean;
@@ -2124,9 +2277,11 @@ export class DecodePoolWorkerRuntime {
     hwAccel: HardwareAcceleration,
     enqueuedResetGen: number,
     options?: {
+      optimizeForLatency?: boolean;
       targetFrameSeq?: number;
       retainAllInGop?: boolean;
       cacheCopyMinReceiveTimeNs?: bigint;
+      cacheResizeWidth?: number;
       burstEndReceiveTimeNs?: bigint;
       expectedPrefixCount?: number;
       flushBFrames?: boolean;
@@ -2198,10 +2353,13 @@ export class DecodePoolWorkerRuntime {
 
     const player = this.ensureSessionPlayer(session);
     player.recreateDecoder({ preserveConfig: false });
+    session.activeOptimizeForLatency = undefined;
     session.lastSubmittedReceiveTimeNs = undefined;
 
     const retainAllInGop = options?.retainAllInGop === true;
     const cacheCopyMinReceiveTimeNs = options?.cacheCopyMinReceiveTimeNs;
+    const cacheResizeWidth = options?.cacheResizeWidth;
+    const optimizeForLatency = options?.optimizeForLatency ?? true;
     const flushBFrames = options?.flushBFrames === true;
     const endIdx = retainAllInGop ? prefix.length - 1 : targetIdx;
 
@@ -2221,6 +2379,7 @@ export class DecodePoolWorkerRuntime {
           chunkType,
           hwAccel,
           enqueuedResetGen,
+          { optimizeForLatency },
         );
         if (!ok || isSessionGenerationStale(session, epoch, enqueuedResetGen)) {
           return;
@@ -2246,12 +2405,14 @@ export class DecodePoolWorkerRuntime {
       // Only emit caller's current-epoch targetFrameSeq for the target chunk; non-target replay
       // chunks use sentinel -1 so stale old-epoch seqs can never evict current-epoch inflight items!
       const emittedFrameSeq = isTarget ? (options?.targetFrameSeq ?? chunk.frameSeq) : -1;
-      // Always capture the target frame off-surface on replayGop so repeated warm seeks hit L2!
-      const cacheMode: StreamChunkCacheMode = isTarget
-        ? "present-and-cache"
-        : shouldCopyNonTarget
-          ? "cache-only"
-          : "none";
+      // Populate paused micro-ring ONLY when explicitly requested (`retainAllInGop === true`).
+      const cacheMode: StreamChunkCacheMode = retainAllInGop
+        ? isTarget
+          ? "present-and-cache"
+          : shouldCopyNonTarget
+            ? "cache-only"
+            : "none"
+        : "none";
       const effectiveRetainOutput = isTarget || cacheMode === "cache-only";
       const submittedAtMs = this.now();
       const chunkMeta: StreamChunkMeta = {
@@ -2264,6 +2425,7 @@ export class DecodePoolWorkerRuntime {
         submittedAtMs,
         isKeyframe: isKey,
         cacheMode,
+        cacheResizeWidth,
       };
       if (emittedFrameSeq >= 0) {
         session.lastStreamFrameSeq = emittedFrameSeq;
@@ -2326,6 +2488,8 @@ export class DecodePoolWorkerRuntime {
     if (port == undefined) {
       if (event.type === "decoded-frame") {
         event.frame.close();
+      } else if (event.type === "cached-frame-bitmap") {
+        event.bitmap.close();
       }
       return;
     }
@@ -2339,6 +2503,8 @@ export class DecodePoolWorkerRuntime {
     } catch {
       if (event.type === "decoded-frame") {
         event.frame.close();
+      } else if (event.type === "cached-frame-bitmap") {
+        event.bitmap.close();
       }
     }
   }

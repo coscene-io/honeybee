@@ -102,6 +102,18 @@ export type TopicDecoderEvent =
       planes: RawDecodedFramePlanes;
     }
   | {
+      type: "cached-frame-bitmap";
+      epoch: number;
+      frameSeq: number;
+      receiveTimeNs: bigint;
+      originalTimestampNs: bigint;
+      isKeyframe: boolean;
+      bitmap: ImageBitmap;
+      logicalWidth: number;
+      logicalHeight: number;
+      byteSize: number;
+    }
+  | {
       type: "replay-gop-miss";
       epoch: number;
       targetReceiveTimeNs: bigint;
@@ -145,6 +157,16 @@ export interface IHardwareDecoderBroker {
   /** Return a completion callback to invoke once the worker has actually closed the decoder. */
   beginClose(topic: string): () => void;
   /**
+   * Release an active H.264 HW lease immediately when a Tier-0 hidden/scrolled-out panel closes
+   * its underlying decoder, allowing visible software-assigned cameras to promote cleanly to HW.
+   */
+  releaseHardwareLease?(topic: string): boolean;
+  /**
+   * Report sustained severe throughput collapse on an HW-leased track (silent Windows
+   * MediaFoundation SW fallback) so the broker decrements `hwCap` and avoids oversubscribing DXVA.
+   */
+  reportThroughputCollapse?(topic: string): boolean;
+  /**
    * Read-only check whether a previously software-assigned H.264 topic is eligible for
    * immediate promotion to an available HW decoder slot.
    */
@@ -166,12 +188,16 @@ export interface TopicDecoderSession {
     epoch: number;
     items: readonly SubmitSlabItem[];
     hwAccel: HardwareAcceleration;
-    /** Copy frames in this batch off-surface into `cached-frame-planes` (bounded by `cacheCopyMinReceiveTimeNs`). */
+    /** Override `VideoDecoderConfig.optimizeForLatency` (false for continuous >= 2x non-B-frame playback). */
+    optimizeForLatency?: boolean;
+    /** Copy frames in this batch off-surface into paused micro-ring (bounded by `cacheCopyMinReceiveTimeNs`). */
     cacheAllInGop?: boolean;
-    /** Lower bound timestamp for `cacheAllInGop` off-surface copies (skips `copyTo()` on early GOP prefix frames). */
+    /** Lower bound timestamp for `cacheAllInGop` micro-ring capture (skips early GOP prefix frames). */
     cacheCopyMinReceiveTimeNs?: bigint;
-    /** Non-blockingly capture retained outputs into `cached-frame-planes` for re-watch loops. */
+    /** Non-blockingly capture retained outputs into paused micro-ring. */
     cacheRetainedFrames?: boolean;
+    /** Preferred GPU-downscaled width for paused micro-ring ImageBitmap capture (default 640px). */
+    cacheResizeWidth?: number;
     /** Immediately flush B-frame reorder DPB at end of batch (paused exact seek; skips 60ms idle wait). */
     flushBFrames?: boolean;
   }): void;
@@ -193,12 +219,16 @@ export interface TopicDecoderSession {
     epoch: number;
     targetReceiveTimeNs: bigint;
     hwAccel: HardwareAcceleration;
+    /** Override `VideoDecoderConfig.optimizeForLatency` (default true for paused seek/step). */
+    optimizeForLatency?: boolean;
     /** Frame sequence number expected by caller for the target frame output. */
     targetFrameSeq?: number;
-    /** When true, materialize off-surface `cached-frame-planes` for decoded frames >= `cacheCopyMinReceiveTimeNs`. */
+    /** When true, materialize paused micro-ring entries for decoded frames >= `cacheCopyMinReceiveTimeNs`. */
     retainAllInGop?: boolean;
-    /** Lower bound timestamp for `retainAllInGop` off-surface copies (skips `copyTo()` on early GOP prefix frames). */
+    /** Lower bound timestamp for `retainAllInGop` micro-ring capture (skips early GOP prefix frames). */
     cacheCopyMinReceiveTimeNs?: bigint;
+    /** Preferred GPU-downscaled width for paused micro-ring ImageBitmap capture (default 640px). */
+    cacheResizeWidth?: number;
     /** Optional upper bound timestamp when burst-caching beyond `targetReceiveTimeNs` inside the GOP. */
     burstEndReceiveTimeNs?: bigint;
     /** Minimum expected prefix chunk count up to `targetReceiveTimeNs` (misses if worker GOP dropped disposable frames). */

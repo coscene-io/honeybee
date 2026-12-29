@@ -159,6 +159,16 @@ export type TopicPresentationSlot =
   | {
       status: "ready";
       frame?: VideoFrame;
+      /**
+       * Optional GPU-downscaled paused micro-ring preview ImageBitmap (<= 640px wide).
+       * BORROWED during `onImperativeCommit` when `borrowedFrames: true` — consumer MUST NOT close it!
+       * When `frame == undefined && previewBitmap != undefined`, render stretched to `logicalWidth x logicalHeight`.
+       */
+      previewBitmap?: ImageBitmap;
+      /** Full logical image width (e.g. 1920) when presenting a downscaled `previewBitmap`. */
+      logicalWidth?: number;
+      /** Full logical image height (e.g. 1080) when presenting a downscaled `previewBitmap`. */
+      logicalHeight?: number;
       unchanged?: boolean;
       frameSeq: number;
       event: MessageEvent<CompressedVideo>;
@@ -176,6 +186,15 @@ export type TopicPresentationSlot =
   | {
       status: "stale_source";
       frame?: VideoFrame;
+      /**
+       * Optional GPU-downscaled paused micro-ring preview ImageBitmap (<= 640px wide).
+       * BORROWED during `onImperativeCommit` when `borrowedFrames: true` — consumer MUST NOT close it!
+       */
+      previewBitmap?: ImageBitmap;
+      /** Full logical image width (e.g. 1920) when presenting a downscaled `previewBitmap`. */
+      logicalWidth?: number;
+      /** Full logical image height (e.g. 1080) when presenting a downscaled `previewBitmap`. */
+      logicalHeight?: number;
       unchanged?: boolean;
       frameSeq: number;
       event: MessageEvent<CompressedVideo>;

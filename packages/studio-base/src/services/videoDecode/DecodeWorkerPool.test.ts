@@ -8,7 +8,12 @@
 import { NalFlags, VideoPlayer } from "@foxglove/den/video";
 
 import { DecodePoolWorkerRuntime } from "./DecodePoolWorkerRuntime";
-import { DecodeWorkerPool } from "./DecodeWorkerPool";
+import {
+  DEFAULT_GLOBAL_GOP_RING_BYTES,
+  DecodeWorkerPool,
+  computeWorkerGopRingBytes,
+  defaultMaxWorkers,
+} from "./DecodeWorkerPool";
 import { HardwareDecoderBroker } from "./HardwareDecoderBroker";
 import type { TopicDecoderEvent } from "./types";
 
@@ -1372,6 +1377,212 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     expect(decoded).toHaveLength(1);
     expect(decoded[0]!.frameSeq).toBe(4);
     decoded[0]!.frame.close();
+
+    pool.dispose();
+  });
+
+  it("uses lean worker cap min(4, max(2, ceil(cores/2))) and partitions 24 MiB global GOP ring across workers", () => {
+    expect(defaultMaxWorkers(2)).toBe(2);
+    expect(defaultMaxWorkers(4)).toBe(2);
+    expect(defaultMaxWorkers(6)).toBe(3);
+    expect(defaultMaxWorkers(8)).toBe(4);
+    expect(defaultMaxWorkers(16)).toBe(4);
+
+    expect(DEFAULT_GLOBAL_GOP_RING_BYTES).toBe(24 * 1024 * 1024);
+    expect(computeWorkerGopRingBytes(2)).toBe(12 * 1024 * 1024);
+    expect(computeWorkerGopRingBytes(3)).toBe(8 * 1024 * 1024);
+    expect(computeWorkerGopRingBytes(4)).toBe(6 * 1024 * 1024);
+
+    // Pool without explicit per-runtime override propagates partitioned 24 MiB / maxWorkers budget via init-port!
+    const pool = createPool({ maxWorkers: 4 });
+    pool.openSession("/cam0", () => {});
+    expect(runtimes).toHaveLength(1);
+    expect(runtimes[0]!.getMaxGopRingBytes()).toBe(6 * 1024 * 1024);
+    pool.dispose();
+  });
+
+  it("prefers GPU-downscaled ImageBitmap micro-ring capture (0 copyTo!) and emits 0 copies on replayGop(retainAllInGop=false)", async () => {
+    const origCreateImageBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    const closeBitmapSpy = jest.fn();
+    const createBitmapSpy = jest.fn(async (_src: unknown, opts?: { resizeWidth?: number }) => {
+      const w = opts?.resizeWidth ?? 1920;
+      const h = Math.round((1080 * w) / 1920);
+      return { width: w, height: h, close: closeBitmapSpy };
+    });
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = createBitmapSpy;
+
+    try {
+      const pool = createPool({ maxWorkers: 1 });
+      const events: TopicDecoderEvent[] = [];
+      const session = pool.openSession("/cam_bm", (ev) => events.push(ev));
+
+      // 1. Seed GOP with cacheAllInGop=false (normal playback/cold seek) -> ZERO createImageBitmap calls!
+      session.submitBatch({
+        epoch: 1,
+        hwAccel: "prefer-hardware",
+        optimizeForLatency: false,
+        items: [
+          {
+            frameSeq: 1,
+            receiveTimeNs: 100_000_000n,
+            publishTimeNs: 100_000_000n,
+            format: "h264",
+            data: H264_NON_LL_KEY,
+            nalFlags: 0,
+            retainOutput: true,
+            gopId: 1,
+          },
+          {
+            frameSeq: 2,
+            receiveTimeNs: 133_000_000n,
+            publishTimeNs: 133_000_000n,
+            format: "h264",
+            data: H264_P_FRAME,
+            nalFlags: 0,
+            retainOutput: true,
+            gopId: 1,
+          },
+        ],
+      });
+      await flushMicrotasks();
+      const dec0 = MockVideoDecoder.instances[0]!;
+      expect(dec0.configuredConfig?.optimizeForLatency).toBe(false);
+      dec0.emitOutput(1);
+      dec0.emitOutput(2);
+      await flushMicrotasks();
+      expect(createBitmapSpy).not.toHaveBeenCalled();
+
+      // 2. replayGop with retainAllInGop=false -> STILL zero createImageBitmap calls and optimizeForLatency=true!
+      session.replayGop!({
+        epoch: 2,
+        targetReceiveTimeNs: 133_000_000n,
+        hwAccel: "prefer-hardware",
+        optimizeForLatency: true,
+        targetFrameSeq: 10,
+        retainAllInGop: false,
+      });
+      await flushMicrotasks();
+      const dec1 = MockVideoDecoder.instances[1]!;
+      expect(dec1.configuredConfig?.optimizeForLatency).toBe(true);
+      dec1.emitOutput(3);
+      dec1.emitOutput(4);
+      await flushMicrotasks();
+      expect(createBitmapSpy).not.toHaveBeenCalled();
+
+      // 3. replayGop with retainAllInGop=true (paused backward step) -> GPU-downscaled 640px ImageBitmap!
+      session.replayGop!({
+        epoch: 3,
+        targetReceiveTimeNs: 133_000_000n,
+        hwAccel: "prefer-hardware",
+        optimizeForLatency: true,
+        targetFrameSeq: 20,
+        retainAllInGop: true,
+        cacheCopyMinReceiveTimeNs: 100_000_000n,
+        cacheResizeWidth: 640,
+      });
+      await flushMicrotasks();
+      const dec2 = MockVideoDecoder.instances[2]!;
+      dec2.emitOutput(5);
+      dec2.emitOutput(6);
+      await flushMicrotasks();
+      expect(createBitmapSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ resizeWidth: 640 }),
+      );
+      const bmEvents = events.filter(
+        (e): e is Extract<TopicDecoderEvent, { type: "cached-frame-bitmap" }> =>
+          e.type === "cached-frame-bitmap",
+      );
+      expect(bmEvents.length).toBeGreaterThanOrEqual(1);
+      expect(bmEvents[0]!.logicalWidth).toBe(1920);
+      expect(bmEvents[0]!.logicalHeight).toBe(1080);
+      expect(bmEvents[0]!.bitmap.width).toBe(640);
+      expect(bmEvents[0]!.bitmap.height).toBe(360);
+
+      pool.dispose();
+    } finally {
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCreateImageBitmap;
+    }
+  });
+
+  it("never tears down a live decoder for optimizeForLatency switch on SPS-less IDRs, but switches cleanly on IDRs carrying inline SPS/PPS", async () => {
+    const H264_SPS_LESS_IDR = new Uint8Array([0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_idr_switch", (ev) => events.push(ev));
+
+    // 1. Initialize with optimizeForLatency=true using GOP 0 keyframe (carries SPS+PPS+IDR).
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      optimizeForLatency: true,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    const dec0 = MockVideoDecoder.instances[0]!;
+    expect(dec0.configuredConfig?.optimizeForLatency).toBe(true);
+    dec0.emitOutput(1);
+    await flushMicrotasks();
+
+    // 2. Submit an SPS-less IDR with optimizeForLatency=false -> MUST NOT recreate/close dec0!
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      optimizeForLatency: false,
+      items: [
+        {
+          frameSeq: 2,
+          receiveTimeNs: 1_000_000_000n,
+          publishTimeNs: 1_000_000_000n,
+          format: "h264",
+          data: H264_SPS_LESS_IDR,
+          nalFlags: NalFlags.AnnexB | NalFlags.Keyframe,
+          retainOutput: true,
+          gopId: 2,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(MockVideoDecoder.instances).toHaveLength(1);
+    expect(dec0.state).toBe("configured");
+    expect(dec0.chunks).toHaveLength(2);
+    dec0.emitOutput(2);
+    await flushMicrotasks();
+
+    // 3. Submit an IDR WITH inline SPS+PPS and optimizeForLatency=false -> cleanly switches to dec1!
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      optimizeForLatency: false,
+      items: [
+        {
+          frameSeq: 3,
+          receiveTimeNs: 2_000_000_000n,
+          publishTimeNs: 2_000_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 3,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(MockVideoDecoder.instances).toHaveLength(2);
+    const dec1 = MockVideoDecoder.instances[1]!;
+    expect(dec1.configuredConfig?.optimizeForLatency).toBe(false);
+    dec1.emitOutput(3);
 
     pool.dispose();
   });

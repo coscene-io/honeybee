@@ -13,12 +13,18 @@ const CADENCE_STEPS_MS = [1000 / 60, 1000 / 30, 50] as const;
 const BASE_MAX_MEDIA_STEP_MS = 250;
 const ABSOLUTE_MAX_MEDIA_STEP_MS = 1200;
 const MIN_LOOKAHEAD_MEDIA_MS = 150;
-const BASE_MAX_LOOKAHEAD_MEDIA_MS = 1500;
-const ABSOLUTE_MAX_LOOKAHEAD_MEDIA_MS = 6000;
+/** Minimum compressed-only lookahead horizon at >= 2x so Tier-1b sees upcoming GOP keyframes (0 extra GPU surfaces!). */
+const HIGH_SPEED_MIN_PRUNING_HORIZON_MS = 1_500;
+const HIGH_SPEED_DEFAULT_PRUNING_HORIZON_MS = 2_000;
+const BASE_MAX_LOOKAHEAD_MEDIA_MS = 2_000;
+const ABSOLUTE_MAX_LOOKAHEAD_MEDIA_MS = 6_000;
+const MAX_VIRTUAL_PRUNING_TARGETS = 32;
 const EWMA_ALPHA_DOWN = 0.25;
 const EWMA_ALPHA_UP = 0.14;
 const RECOVERY_HYSTERESIS_MS = 300;
 const CADENCE_RECOVERY_HYSTERESIS_MS = 1000;
+const MULTI_CAM_30HZ_MIN_TRACKS = 3;
+const MULTI_CAM_30HZ_MIN_SPEED = 3;
 
 export function computeEffectiveMaxSkewMs(
   baseMaxSkewMs: number,
@@ -41,11 +47,18 @@ export type SchedulerTickObservation = {
   minThroughputRatio: number | undefined;
   commitWallMs: number;
   hadGroupHold: boolean;
+  /**
+   * True when group-wide decode saturation is detected across multiple visible cameras
+   * (e.g. >= 2 cameras stalling or majority below targetSpeed on low-spec 4-core/SW-decode PCs).
+   * Guides smooth EWMA `effectiveSpeed` reduction while keeping all cameras strictly synchronized!
+   */
+  groupDecodeSaturated?: boolean;
   nowMs: number;
 };
 
 /**
- * Coordinates planned presentation timestamps [T_1 .. T_K], presentation cadence widening,
+ * Coordinates planned presentation timestamps [T_1 .. T_K], compressed-only virtual pruning
+ * targets across a 1.5–2.0s lookahead horizon, multi-cam high-speed 30Hz presentation cadence,
  * and smooth group-wide asymmetric EWMA speed adaptation under sustained hardware overload.
  */
 export class PresentationScheduler {
@@ -53,14 +66,19 @@ export class PresentationScheduler {
   private effectiveSpeed = 1.0;
   private degradedReason: PlaybackDegradedReason | undefined;
   private cadenceIndex = 0;
+  private visibleTrackCount = 1;
   private healthyBufferSinceMs: number | undefined;
   private fastCommitSinceMs: number | undefined;
   private readonly lookaheadWallMs: number;
   private lookaheadSlots: number;
 
-  public constructor(options: { lookaheadWallMs?: number; lookaheadSlots?: number } = {}) {
+  public constructor(
+    options: { lookaheadWallMs?: number; lookaheadSlots?: number; visibleTrackCount?: number } = {},
+  ) {
     this.lookaheadWallMs = options.lookaheadWallMs ?? 250;
     this.lookaheadSlots = Math.max(1, Math.min(6, Math.trunc(options.lookaheadSlots ?? 3)));
+    this.visibleTrackCount = Math.max(1, Math.trunc(options.visibleTrackCount ?? 1));
+    this.cadenceIndex = this.getMinCadenceIndex();
   }
 
   public getTargetSpeed(): number {
@@ -83,6 +101,22 @@ export class PresentationScheduler {
     return this.lookaheadSlots;
   }
 
+  public getVisibleTrackCount(): number {
+    return this.visibleTrackCount;
+  }
+
+  public setVisibleTrackCount(count: number): void {
+    if (!Number.isFinite(count)) {
+      return;
+    }
+    this.visibleTrackCount = Math.max(1, Math.trunc(count));
+    const minCadence = this.getMinCadenceIndex();
+    if (this.cadenceIndex < minCadence) {
+      this.cadenceIndex = minCadence;
+      this.fastCommitSinceMs = undefined;
+    }
+  }
+
   public setLookaheadSlots(slots: number): void {
     if (!Number.isFinite(slots)) {
       return;
@@ -97,8 +131,9 @@ export class PresentationScheduler {
     this.degradedReason = undefined;
     this.healthyBufferSinceMs = undefined;
     this.fastCommitSinceMs = undefined;
-    // Start high-speed playback at 60Hz cadence (fast machines stay 60Hz; constrained machines widen smoothly).
-    this.cadenceIndex = 0;
+    // Start multi-cam high-speed playback (>= 3 visible cams @ >= 3x) at 30Hz (33.3ms),
+    // immediately cutting D3D11/Canvas2D blits & MessagePort traffic by 50% while keeping 1-2 cams or 1x-2x at 60Hz!
+    this.cadenceIndex = this.getMinCadenceIndex();
   }
 
   public resetAdaptation(): void {
@@ -106,7 +141,7 @@ export class PresentationScheduler {
     this.degradedReason = undefined;
     this.healthyBufferSinceMs = undefined;
     this.fastCommitSinceMs = undefined;
-    this.cadenceIndex = 0;
+    this.cadenceIndex = this.getMinCadenceIndex();
   }
 
   /**
@@ -125,21 +160,29 @@ export class PresentationScheduler {
   }
 
   /**
-   * Compute lookahead media horizon W_media, scaling cleanly for high speeds (up to 6s at 16x)
-   * so pre-decode dead-GOP pruning can see upcoming keyframes across multiple GOPs.
+   * Compute compressed-only lookahead media horizon W_media.
+   * At >= 2x speed, guarantees a >= 1.5–2.0s compressed lookahead horizon (0 extra VideoFrame
+   * surfaces!) so Tier-1b dead-GOP-tail pruning sees upcoming keyframes across full 1s–2s GOPs!
    */
   public computeLookaheadMediaMs(): number {
     const maxHorizonMs = Math.max(
       BASE_MAX_LOOKAHEAD_MEDIA_MS,
-      Math.min(ABSOLUTE_MAX_LOOKAHEAD_MEDIA_MS, Math.ceil(this.effectiveSpeed * 350)),
+      Math.min(ABSOLUTE_MAX_LOOKAHEAD_MEDIA_MS, Math.ceil(this.effectiveSpeed * 400)),
     );
     const raw = this.lookaheadWallMs * this.effectiveSpeed;
-    return Math.max(MIN_LOOKAHEAD_MEDIA_MS, Math.min(maxHorizonMs, raw));
+    const highSpeedFloor =
+      this.targetSpeed >= 2
+        ? Math.min(
+            HIGH_SPEED_DEFAULT_PRUNING_HORIZON_MS,
+            Math.max(HIGH_SPEED_MIN_PRUNING_HORIZON_MS, Math.ceil(this.effectiveSpeed * 400)),
+          )
+        : MIN_LOOKAHEAD_MEDIA_MS;
+    return Math.max(highSpeedFloor, Math.min(maxHorizonMs, raw));
   }
 
   /**
    * Generate the upcoming `K` planned presentation target timestamps [T_1, T_2, ..., T_K]
-   * starting at `firstTargetNs` and clamped to `untilTimeNs`.
+   * starting at `firstTargetNs` and clamped to `untilTimeNs` (bounded by `DecodedSlotRing` slots).
    */
   public planTargets(
     firstTargetNs: bigint,
@@ -162,33 +205,95 @@ export class PresentationScheduler {
   }
 
   /**
-   * Stage 1: widen presentation cadence (16.7 -> 33.3 -> 50ms) to cut GPU upload/React load while preserving speed.
-   * Stage 2: smoothly slow group effectiveSpeed via asymmetric EWMA when sustained decode throughput < targetSpeed.
+   * Project compressed-only virtual target timestamps across a 1.5–2.0s pruning horizon
+   * (decoupled from `DecodedSlotRing` `maxSlots = 2` -> ZERO extra GPU surfaces!).
+   * Always begins with the exact `plannedTargets` prefix so Tier-1b dead-GOP-tail pruning
+   * aligns 100% with upcoming presentation timestamps.
+   */
+  public planVirtualPruningTargets(
+    plannedTargets: readonly bigint[],
+    untilTimeNs: bigint,
+    horizonMs?: number,
+  ): bigint[] {
+    if (plannedTargets.length === 0) {
+      return [];
+    }
+    const targets = [...plannedTargets];
+    const firstTargetNs = targets[0]!;
+    const effectiveHorizonMs =
+      horizonMs ??
+      Math.max(
+        this.targetSpeed >= 2 ? HIGH_SPEED_MIN_PRUNING_HORIZON_MS : 500,
+        Math.min(HIGH_SPEED_DEFAULT_PRUNING_HORIZON_MS, this.computeLookaheadMediaMs()),
+      );
+    const horizonEndRaw = firstTargetNs + BigInt(Math.max(1, Math.round(effectiveHorizonMs * 1e6)));
+    const horizonEndNs = horizonEndRaw <= untilTimeNs ? horizonEndRaw : untilTimeNs;
+    const stepNs = BigInt(Math.max(1, Math.round(this.computeMediaStepMs() * 1e6)));
+
+    let cursor = targets[targets.length - 1]!;
+    while (cursor < horizonEndNs && targets.length < MAX_VIRTUAL_PRUNING_TARGETS) {
+      const next = cursor + stepNs;
+      cursor = next <= horizonEndNs ? next : horizonEndNs;
+      targets.push(cursor);
+    }
+    return targets;
+  }
+
+  /**
+   * Stage 1: widen presentation cadence (60Hz -> 30Hz -> 20Hz) to cut GPU blits and maximize
+   * Tier-1b dead-GOP-tail pruning while preserving fluid motion.
+   * Stage 2: smoothly glide group `effectiveSpeed` via asymmetric EWMA when sustained group-wide
+   * decode throughput < targetSpeed so ALL cameras & timeline stay strictly synchronized with
+   * fluid non-keyframe motion and 0 stalls!
    */
   public observeTick(obs: SchedulerTickObservation): void {
-    const { minReadySlots, minThroughputRatio, commitWallMs, hadGroupHold, nowMs } = obs;
+    const {
+      minReadySlots,
+      minThroughputRatio,
+      commitWallMs,
+      hadGroupHold,
+      groupDecodeSaturated = false,
+      nowMs,
+    } = obs;
+
+    const minCadenceIndex = this.getMinCadenceIndex();
+    if (this.cadenceIndex < minCadenceIndex) {
+      this.cadenceIndex = minCadenceIndex;
+    }
 
     // Fill-ratio-aware readiness threshold:
-    // - lookaheadSlots >= 3 (1-4 cams) -> >= 2 ready future slots
-    // - lookaheadSlots == 2 (5-12 cams) -> >= 1 ready future slot (eliminates 5+ cam recovery deadlock!)
-    // - lookaheadSlots == 1 (13+ cams) -> >= 1 ready future slot (eliminates 13+ cam impossible >= 2!)
+    // - lookaheadSlots >= 3 (1-3 cams) -> >= 2 ready future slots
+    // - lookaheadSlots == 2 (4-8 cams) -> >= 1 ready future slot (eliminates 4+ cam recovery deadlock!)
+    // - lookaheadSlots == 1 (9+ cams) -> >= 1 ready future slot
     const healthySlotThreshold = Math.min(2, Math.max(1, this.lookaheadSlots - 1));
 
-    // Stage 1: Cadence widening at high speed when commit wall time exceeds budget.
+    // Stage 1: Cadence widening at high speed.
+    // - On commit wall pressure (blit/render bottleneck), widen 60Hz -> 30Hz -> 20Hz.
+    // - On group decode pressure while at 60Hz, widen 60Hz -> 30Hz immediately (50% fewer blits + tail pruning).
+    // - While at 30Hz under decode pressure, prefer smooth EWMA effectiveSpeed at 30fps (fluid >= 24fps!)
+    //   and only widen 30Hz -> 20Hz if effectiveSpeed is already severely compressed (< 0.5 * targetSpeed)
+    //   or commitWallMs itself exceeds budget.
     const currentInterval = this.getTargetCommitIntervalMs();
-    if (
+    const blitOverBudget =
       this.targetSpeed > 1 &&
       commitWallMs > currentInterval * 1.25 &&
-      (minThroughputRatio == undefined || minThroughputRatio >= this.targetSpeed * 0.85)
-    ) {
+      (minThroughputRatio == undefined || minThroughputRatio >= this.targetSpeed * 0.85);
+    const decodeNeedsWiderCadence =
+      this.targetSpeed > 1 &&
+      (hadGroupHold || groupDecodeSaturated) &&
+      (this.cadenceIndex === 0 ||
+        (this.cadenceIndex === 1 && this.effectiveSpeed < this.targetSpeed * 0.5));
+
+    if (blitOverBudget || decodeNeedsWiderCadence) {
       if (this.cadenceIndex < CADENCE_STEPS_MS.length - 1) {
         this.cadenceIndex++;
       }
       this.fastCommitSinceMs = undefined;
     } else if (
-      this.cadenceIndex > 0 &&
+      this.cadenceIndex > minCadenceIndex &&
       commitWallMs < 14 &&
       !hadGroupHold &&
+      !groupDecodeSaturated &&
       minReadySlots >= healthySlotThreshold
     ) {
       this.fastCommitSinceMs ??= nowMs;
@@ -200,45 +305,44 @@ export class PresentationScheduler {
       this.fastCommitSinceMs = undefined;
     }
 
-    // Stage 2: Asymmetric EWMA speed adaptation.
-    // The estimated decode rate includes time spent delivering worker callbacks. A thin
-    // lookahead queue alone does not mean the current presentation missed its deadline.
-    if (minReadySlots < healthySlotThreshold || hadGroupHold) {
+    // Stage 2: Smooth group-wide asymmetric EWMA speed adaptation.
+    if (minReadySlots < healthySlotThreshold || hadGroupHold || groupDecodeSaturated) {
       this.healthyBufferSinceMs = undefined;
     }
 
     const minSpeedFloor = Math.min(0.25, this.targetSpeed);
-    if (
-      hadGroupHold &&
+    const hasMeasuredThroughput =
       minThroughputRatio != undefined &&
       Number.isFinite(minThroughputRatio) &&
-      minThroughputRatio > 0
-    ) {
-      const sustainable = Math.max(minSpeedFloor, Math.min(this.targetSpeed, minThroughputRatio));
-      if (sustainable < this.effectiveSpeed) {
+      minThroughputRatio > 0;
+
+    if (hadGroupHold || groupDecodeSaturated) {
+      const sustainable = hasMeasuredThroughput
+        ? Math.max(minSpeedFloor, Math.min(this.targetSpeed, minThroughputRatio))
+        : undefined;
+      if (sustainable != undefined && sustainable < this.effectiveSpeed) {
         this.effectiveSpeed =
           this.effectiveSpeed * (1 - EWMA_ALPHA_DOWN) + sustainable * EWMA_ALPHA_DOWN;
         this.effectiveSpeed = Math.max(
           minSpeedFloor,
           Math.min(this.targetSpeed, this.effectiveSpeed),
         );
+      } else if (groupDecodeSaturated && this.targetSpeed > 1) {
+        // Group-wide stall before throughput samples warm up (or bursty ratio slightly above effectiveSpeed):
+        // gently ease down 10% per saturated tick so cameras stay smoothly synced without stalling.
+        this.effectiveSpeed = Math.max(minSpeedFloor, this.effectiveSpeed * 0.9);
       }
       this.degradedReason =
         this.effectiveSpeed < this.targetSpeed * 0.92 ? "decode_throughput" : undefined;
       return;
     }
 
-    if (
-      minReadySlots >= healthySlotThreshold &&
-      !hadGroupHold &&
-      this.effectiveSpeed < this.targetSpeed
-    ) {
+    if (minReadySlots >= healthySlotThreshold && this.effectiveSpeed < this.targetSpeed) {
       this.healthyBufferSinceMs ??= nowMs;
       if (nowMs - this.healthyBufferSinceMs >= RECOVERY_HYSTERESIS_MS) {
-        const cap =
-          minThroughputRatio != undefined && Number.isFinite(minThroughputRatio)
-            ? Math.min(this.targetSpeed, Math.max(minSpeedFloor, minThroughputRatio))
-            : this.targetSpeed;
+        const cap = hasMeasuredThroughput
+          ? Math.min(this.targetSpeed, Math.max(minSpeedFloor, minThroughputRatio))
+          : this.targetSpeed;
         const targetUp = Math.min(this.targetSpeed, cap);
         if (targetUp > this.effectiveSpeed) {
           this.effectiveSpeed =
@@ -252,5 +356,12 @@ export class PresentationScheduler {
     } else if (this.effectiveSpeed >= this.targetSpeed * 0.97) {
       this.degradedReason = undefined;
     }
+  }
+
+  private getMinCadenceIndex(): number {
+    return this.visibleTrackCount >= MULTI_CAM_30HZ_MIN_TRACKS &&
+      this.targetSpeed >= MULTI_CAM_30HZ_MIN_SPEED
+      ? 1
+      : 0;
   }
 }

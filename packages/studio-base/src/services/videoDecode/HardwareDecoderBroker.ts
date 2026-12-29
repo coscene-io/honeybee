@@ -10,6 +10,7 @@
 import type { DecoderPriority, IHardwareDecoderBroker } from "./types";
 
 const DEFAULT_MACOS_HW_CAP = 12;
+const DEFAULT_WINDOWS_HW_CAP = 6;
 const DEFAULT_OTHER_HW_CAP = 8;
 
 const PRIORITY_RANK: Record<DecoderPriority, number> = {
@@ -40,6 +41,9 @@ function detectDefaultHwCap(): number {
     const ua = `${navigator.platform} ${navigator.userAgent}`;
     if (/mac|darwin/i.test(ua)) {
       return DEFAULT_MACOS_HW_CAP;
+    }
+    if (/win/i.test(ua)) {
+      return DEFAULT_WINDOWS_HW_CAP;
     }
   }
   return DEFAULT_OTHER_HW_CAP;
@@ -207,6 +211,45 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
       this.closingHw = Math.max(0, this.closingHw - 1);
       this.hwSlotReleaseGen++;
     };
+  }
+
+  /**
+   * Release a live H.264 HW lease immediately after the caller has closed/recreated the
+   * underlying worker decoder (e.g. Tier-0 hidden/scrolled-out panel), allowing visible
+   * software-fallback tracks to promote cleanly to HW at their next GOP boundary.
+   */
+  public releaseHardwareLease(topic: string): boolean {
+    const lease = this.leases.get(topic);
+    if (lease?.format !== "h264" || !lease.usesHwSlot) {
+      return false;
+    }
+    lease.usesHwSlot = false;
+    lease.submitted = false;
+    lease.assigned = "prefer-software";
+    this.hwSlotReleaseGen++;
+    return true;
+  }
+
+  /**
+   * Record sustained severe throughput collapse on an HW-leased track (typical of silent
+   * Windows MediaFoundation/DXVA software fallback without QuotaExceededError). Decrements
+   * `hwCap` (floor 1) and marks the lease off HW so the broker avoids oversubscribing DXVA.
+   */
+  public reportThroughputCollapse(topic: string): boolean {
+    const lease = this.leases.get(topic);
+    if (lease?.format !== "h264" || !lease.usesHwSlot) {
+      return false;
+    }
+    const hwActiveBefore = this.countHwActive();
+    if (hwActiveBefore > 1) {
+      this.hwCap = Math.max(1, Math.min(this.hwCap - 1, hwActiveBefore - 1));
+    }
+    lease.usesHwSlot = false;
+    lease.submitted = false;
+    lease.quotaDowngraded = true;
+    lease.assigned = "prefer-software";
+    this.hwSlotReleaseGen++;
+    return true;
   }
 
   public getHwSlotReleaseGeneration(): number {
