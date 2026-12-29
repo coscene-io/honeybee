@@ -37,6 +37,8 @@ export type PanelStats = {
   staleSourceCount: number;
   bufferUnderrunCount: number;
   droppedNonPresentedCount: number;
+  isCatchingUp?: boolean;
+  lagMs?: number;
   lastSuccessSequence?: number;
   lastAttemptSequence?: number;
   samples: number[];
@@ -58,6 +60,8 @@ export type SyncPanelMetricsSnapshot = Readonly<{
   staleSourceCount: number;
   bufferUnderrunCount: number;
   droppedNonPresentedCount: number;
+  isCatchingUp?: boolean;
+  lagMs?: number;
 }>;
 
 export type PlaybackSyncMetricsSnapshot = Readonly<{
@@ -80,6 +84,11 @@ export type PlaybackSyncMetricsSnapshot = Readonly<{
   barrierTimeoutDrops: number;
   liveVideoFramesCurrent: number;
   liveVideoFramesMax: number;
+  totalChunksSubmitted: number;
+  totalFramesDecoded: number;
+  gopCacheHits: number;
+  gopCacheMisses: number;
+  decodedFrameCacheHits: number;
   mediaTimeSpreadP95Ms: number | undefined;
   mediaTimeSpreadMaxMs: number | undefined;
   cameraSkewP50Ms: number | undefined;
@@ -131,6 +140,11 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
   public barrierTimeoutDrops = 0;
   public liveVideoFramesCurrent = 0;
   public liveVideoFramesMax = 0;
+  public totalChunksSubmitted = 0;
+  public totalFramesDecoded = 0;
+  public gopCacheHits = 0;
+  public gopCacheMisses = 0;
+  public decodedFrameCacheHits = 0;
   public mbps?: number;
   public buffering = false;
   readonly #commitGapMsSamples = new RollingNumberRing(ROLLING_METRIC_LIMIT);
@@ -289,6 +303,8 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
       staleSource?: boolean;
       missingBeforeFirst?: boolean;
       recovering?: boolean;
+      isCatchingUp?: boolean;
+      lagMs?: number;
     }[];
   }): void {
     const nowMs = args.nowMs ?? performance.now();
@@ -306,6 +322,8 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
 
     for (const entry of args.panelSkews ?? []) {
       const panel = this.panel(entry.panelId, entry.topic);
+      panel.isCatchingUp = entry.isCatchingUp === true ? true : undefined;
+      panel.lagMs = entry.lagMs;
       if (entry.causalViolation === true) {
         this.causalViolationCount++;
       }
@@ -395,6 +413,32 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
     }
   }
 
+  public recordChunksSubmitted(count: number): void {
+    if (count > 0) {
+      this.totalChunksSubmitted += count;
+    }
+  }
+
+  public recordFramesDecoded(count: number): void {
+    if (count > 0) {
+      this.totalFramesDecoded += count;
+    }
+  }
+
+  public recordGopCacheLookup(outcome: "hit" | "miss"): void {
+    if (outcome === "hit") {
+      this.gopCacheHits++;
+    } else {
+      this.gopCacheMisses++;
+    }
+  }
+
+  public recordDecodedFrameCacheHit(count = 1): void {
+    if (count > 0) {
+      this.decodedFrameCacheHits += count;
+    }
+  }
+
   public getSyncMetricsSnapshot(): PlaybackSyncMetricsSnapshot {
     const panels: SyncPanelMetricsSnapshot[] = [];
     for (const panel of this.panels.values()) {
@@ -413,6 +457,8 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
         staleSourceCount: panel.staleSourceCount,
         bufferUnderrunCount: panel.bufferUnderrunCount,
         droppedNonPresentedCount: panel.droppedNonPresentedCount,
+        isCatchingUp: panel.isCatchingUp,
+        lagMs: panel.lagMs,
       });
     }
     return {
@@ -435,6 +481,11 @@ export class PlaybackDiagnostics extends VideoDiagnostics {
       barrierTimeoutDrops: this.barrierTimeoutDrops,
       liveVideoFramesCurrent: this.liveVideoFramesCurrent,
       liveVideoFramesMax: this.liveVideoFramesMax,
+      totalChunksSubmitted: this.totalChunksSubmitted,
+      totalFramesDecoded: this.totalFramesDecoded,
+      gopCacheHits: this.gopCacheHits,
+      gopCacheMisses: this.gopCacheMisses,
+      decodedFrameCacheHits: this.decodedFrameCacheHits,
       mediaTimeSpreadP95Ms: this.#mediaTimeSpreadMsSamples.percentile(0.95),
       mediaTimeSpreadMaxMs: this.#mediaTimeSpreadMsSamples.max(),
       cameraSkewP50Ms: this.#allCameraSkewSamplesMs.percentile(0.5),

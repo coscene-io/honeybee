@@ -10,8 +10,8 @@ import * as Comlink from "@coscene-io/comlink";
 import { ComlinkWrap } from "@foxglove/den/worker";
 import { RawImage } from "@foxglove/schemas";
 
-import type { CompressedVideo } from "./ImageTypes";
-import { decodeRawImage, RawImageOptions } from "./decodeImage";
+import type { CompressedImageTypes, CompressedVideo } from "./ImageTypes";
+import { decodeCompressedImageToBitmap, decodeRawImage, RawImageOptions } from "./decodeImage";
 import { Image as RosImage } from "../../ros";
 
 export type VideoFrameMetadata = {
@@ -128,16 +128,51 @@ export class WorkerImageDecoder {
   }
 
   /**
-   * decode raw image, raw image will be large, the cost of decoding raw image is much less
-   * than the cost of worker transmission, so decode raw image directly in the main thread
+   * Decodes a RawImage off the main thread in the worker when Web Workers are available,
+   * falling back cleanly to synchronous main-thread decoding in non-Worker environments (tests).
    */
   public async decode(
     image: RosImage | RawImage,
     options: Partial<RawImageOptions>,
   ): Promise<ImageData> {
+    if (typeof Worker !== "undefined") {
+      return await this.#remote.decodeRawImage(image, options);
+    }
     const result = new ImageData(image.width, image.height);
     decodeRawImage(image, options, result.data);
     return result;
+  }
+
+  /**
+   * Decodes a RawImage off the main thread into a transferable GPU `ImageBitmap` (reusing a
+   * pooled worker scratch buffer to avoid per-frame `new ImageData` churn), falling back cleanly
+   * to `ImageData` when Workers or `createImageBitmap` are unavailable.
+   */
+  public async decodeRawToBitmap(
+    image: RosImage | RawImage,
+    options: Partial<RawImageOptions>,
+  ): Promise<ImageBitmap | ImageData> {
+    if (typeof Worker !== "undefined") {
+      return await this.#remote.decodeRawImageToBitmap(image, options);
+    }
+    const result = new ImageData(image.width, image.height);
+    decodeRawImage(image, options, result.data);
+    return result;
+  }
+
+  /**
+   * Decodes a CompressedImage (JPEG/PNG/WebP) off the main thread in the worker and transfers
+   * the resulting GPU `ImageBitmap` zero-copy back to the main thread.
+   */
+  public async decodeCompressedImage(
+    image: CompressedImageTypes,
+    resizeWidth?: number,
+  ): Promise<ImageBitmap> {
+    if (typeof Worker !== "undefined") {
+      const bytes = image.data instanceof Uint8Array ? image.data : Uint8Array.from(image.data);
+      return await this.#remote.decodeCompressedImage(bytes, image.format, resizeWidth);
+    }
+    return await decodeCompressedImageToBitmap(image, resizeWidth);
   }
 
   public async decodeVideoFrames(args: DecodeVideoFramesArgs): Promise<DecodeVideoFramesResult> {
@@ -175,4 +210,136 @@ export class WorkerImageDecoder {
   public terminate(): void {
     this.#dispose();
   }
+}
+
+type PooledStillDecoder = {
+  decoder: WorkerImageDecoder;
+  inFlight: number;
+};
+
+const MAX_STILL_IMAGE_WORKERS = 2;
+
+function defaultStillImagePoolSize(): number {
+  const cores =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency > 0
+      ? navigator.hardwareConcurrency
+      : 4;
+  return Math.min(MAX_STILL_IMAGE_WORKERS, Math.max(1, Math.floor(cores / 2)));
+}
+
+/**
+ * Shared pool of `WorkerImageDecoder` workers for offloading `CompressedImage` (JPEG/PNG/WebP)
+ * and `RawImage` decoding across multiple camera panels without blocking the main thread.
+ * Falls back transparently to main-thread decoding when `Worker` is unavailable.
+ */
+export class StillImageWorkerPool {
+  readonly #maxWorkers: number;
+  readonly #createDecoder: () => WorkerImageDecoder;
+  readonly #slots: PooledStillDecoder[] = [];
+  #workerUnavailable = false;
+
+  public constructor(options?: { maxWorkers?: number; createDecoder?: () => WorkerImageDecoder }) {
+    this.#maxWorkers = Math.max(1, Math.trunc(options?.maxWorkers ?? defaultStillImagePoolSize()));
+    this.#createDecoder = options?.createDecoder ?? (() => new WorkerImageDecoder());
+  }
+
+  public getWorkerCount(): number {
+    return this.#slots.length;
+  }
+
+  public getMaxWorkers(): number {
+    return this.#maxWorkers;
+  }
+
+  public isWorkerAvailable(): boolean {
+    return !this.#workerUnavailable && typeof Worker !== "undefined";
+  }
+
+  public async decodeCompressedImage(
+    image: CompressedImageTypes,
+    resizeWidth?: number,
+  ): Promise<ImageBitmap> {
+    const slot = this.#acquireSlot();
+    if (slot == undefined) {
+      return await decodeCompressedImageToBitmap(image, resizeWidth);
+    }
+    slot.inFlight++;
+    try {
+      return await slot.decoder.decodeCompressedImage(image, resizeWidth);
+    } finally {
+      slot.inFlight = Math.max(0, slot.inFlight - 1);
+    }
+  }
+
+  public async decodeRawToBitmap(
+    image: RosImage | RawImage,
+    options: Partial<RawImageOptions>,
+  ): Promise<ImageBitmap | ImageData> {
+    const slot = this.#acquireSlot();
+    if (slot == undefined) {
+      const result = new ImageData(image.width, image.height);
+      decodeRawImage(image, options, result.data);
+      return result;
+    }
+    slot.inFlight++;
+    try {
+      return await slot.decoder.decodeRawToBitmap(image, options);
+    } finally {
+      slot.inFlight = Math.max(0, slot.inFlight - 1);
+    }
+  }
+
+  public dispose(): void {
+    for (const slot of this.#slots) {
+      slot.decoder.terminate();
+    }
+    this.#slots.length = 0;
+  }
+
+  #acquireSlot(): PooledStillDecoder | undefined {
+    if (this.#workerUnavailable || typeof Worker === "undefined") {
+      return undefined;
+    }
+    for (const slot of this.#slots) {
+      if (slot.inFlight === 0) {
+        return slot;
+      }
+    }
+    if (this.#slots.length < this.#maxWorkers) {
+      try {
+        const slot: PooledStillDecoder = {
+          decoder: this.#createDecoder(),
+          inFlight: 0,
+        };
+        this.#slots.push(slot);
+        return slot;
+      } catch {
+        if (this.#slots.length === 0) {
+          this.#workerUnavailable = true;
+          return undefined;
+        }
+      }
+    }
+    let best = this.#slots[0]!;
+    for (let i = 1; i < this.#slots.length; i++) {
+      if (this.#slots[i]!.inFlight < best.inFlight) {
+        best = this.#slots[i]!;
+      }
+    }
+    return best;
+  }
+}
+
+let sharedStillImageWorkerPool: StillImageWorkerPool | undefined;
+
+export function getSharedStillImageWorkerPool(): StillImageWorkerPool {
+  sharedStillImageWorkerPool ??= new StillImageWorkerPool();
+  return sharedStillImageWorkerPool;
+}
+
+export function resetSharedStillImageWorkerPool(): void {
+  sharedStillImageWorkerPool?.dispose();
+  sharedStillImageWorkerPool = undefined;
 }

@@ -30,8 +30,17 @@ export type MultiTopicRangeReaderFn = (args: {
 export type AcquireKeyframeSearchLockFn = () => () => void;
 
 export type SkewPolicy = "mark_stale" | "clear_on_stale";
-export type StallPolicy = "hold_group" | "degrade_stalled_panel";
+export type StallPolicy = "independent_bounded" | "hold_group" | "degrade_stalled_panel";
 export type HighSpeedDecodePolicy = "adaptive" | "strict";
+/**
+ * Per-track 4-level adaptive decode degradation ladder (isolated per camera, with mandatory
+ * GOP-boundary auto-recovery so no camera ever locks permanently to keyframes):
+ * - 0: Full exact decode (strict policy).
+ * - 1: Lossless pre-decode pruning (Tier-1a disposable drop + Tier-1b dead GOP-tail skip).
+ * - 2: Per-track sub-GOP cadence / tail pruning (preserves intra-GOP non-keyframe motion).
+ * - 3: Temporary per-track keyframe-aligned fast-forward with mandatory periodic probe recovery.
+ */
+export type TrackDegradationLevel = 0 | 1 | 2 | 3;
 
 export type ParticipantViewportState = Readonly<{
   /** False when offscreen (IntersectionObserver), inactive Tab (TabVisibilityContext), 0x0 collapsed, or document hidden. */
@@ -73,6 +82,9 @@ export type ParticipantRegistrationOptions = {
   /** The panel to report diagnostics under. Default: the participant id. */
   diagnosticsPanelId?: string;
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
+  onPausedFrameReady?: () => void;
+  /** Frame editors address recorded frames by receive time, including reordered B-frames. */
+  preferReceiveTime?: () => boolean;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   initialViewport?: ParticipantViewportState;
 };
@@ -150,17 +162,44 @@ export type TopicPresentationSlot =
   | {
       status: "ready";
       frame?: VideoFrame;
+      /**
+       * Optional GPU-downscaled paused micro-ring preview ImageBitmap (<= 640px wide).
+       * BORROWED during `onImperativeCommit` when `borrowedFrames: true` — consumer MUST NOT close it!
+       * When `frame == undefined && previewBitmap != undefined`, render stretched to `logicalWidth x logicalHeight`.
+       */
+      previewBitmap?: ImageBitmap;
+      /** Full logical image width (e.g. 1920) when presenting a downscaled `previewBitmap`. */
+      logicalWidth?: number;
+      /** Full logical image height (e.g. 1080) when presenting a downscaled `previewBitmap`. */
+      logicalHeight?: number;
       unchanged?: boolean;
       frameSeq: number;
       event: MessageEvent<CompressedVideo>;
       receiveTimeNs: bigint;
       mediaTimeNs: bigint;
       skewMs: number;
+      /** True while a single slow camera is catching up asynchronously under independent_bounded. */
+      isCatchingUp?: boolean;
+      /** Current causal lag behind target presentation time in ms when catching up. */
+      lagMs?: number;
+      /** Exact target selected by presentation time when decode order differs. */
+      reorderedTargetNs?: bigint;
+      /** True for transient Phase-1 rapid-scrub IDR previews awaiting Phase-2 exact refinement. */
+      isScrubPreview?: boolean;
       onFrameClosed?: () => void;
     }
   | {
       status: "stale_source";
       frame?: VideoFrame;
+      /**
+       * Optional GPU-downscaled paused micro-ring preview ImageBitmap (<= 640px wide).
+       * BORROWED during `onImperativeCommit` when `borrowedFrames: true` — consumer MUST NOT close it!
+       */
+      previewBitmap?: ImageBitmap;
+      /** Full logical image width (e.g. 1920) when presenting a downscaled `previewBitmap`. */
+      logicalWidth?: number;
+      /** Full logical image height (e.g. 1080) when presenting a downscaled `previewBitmap`. */
+      logicalHeight?: number;
       unchanged?: boolean;
       frameSeq: number;
       event: MessageEvent<CompressedVideo>;
@@ -170,12 +209,20 @@ export type TopicPresentationSlot =
       reason: "source_gap" | "after_last_frame";
       streamEnded: boolean;
       clearDisplay: boolean;
+      isCatchingUp?: boolean;
+      lagMs?: number;
       onFrameClosed?: () => void;
     }
   | { status: "no_frame_before_t" }
   | { status: "waiting_keyframe" }
   | { status: "decoder_recovering"; reason?: string }
-  | { status: "decoder_stalled"; lastCommittedReceiveTimeNs?: bigint; stallDurationMs: number }
+  | {
+      status: "decoder_stalled";
+      lastCommittedReceiveTimeNs?: bigint;
+      stallDurationMs: number;
+      isCatchingUp?: boolean;
+      lagMs?: number;
+    }
   | { status: "error"; error: string };
 
 export type TrackRuntimeState =
@@ -197,6 +244,7 @@ export type PlaybackSyncState = {
 
 export interface PlaybackSyncBridge {
   isActive(): boolean;
+  getEpoch?(): number;
   getManagedVideoTopics(): ReadonlySet<string>;
   getLookaheadConfig(): LookaheadConfig;
   setExcludedTopics?(topics: ReadonlySet<string>): void;
@@ -209,6 +257,25 @@ export interface PlaybackSyncBridge {
   ): void;
   onSpeedChange(speed: PlaybackSpeed): { needsRewind: boolean };
   onPlaybackStateChange(state: PlaybackSyncState): void;
+  /**
+   * Attempt an instant O(1) zero-decode seek directly from DecodedFrameCache / warm track state.
+   * Returns `true` when all visible tracks hit and committed atomically, allowing IterablePlayer
+   * to bypass destructive iterator teardown.
+   */
+  tryInstantSeek?(targetTime: Time): boolean;
+  /**
+   * Attempt a 1-delta warm intra-GOP forward step directly from main-thread cached compressed
+   * messages in `(prevCurrentTime, targetTime]` (0 decoder resets, 0 backfill worker RPCs).
+   * Returns `true` iff every visible track accepted the step atomically; `false` with zero mutation.
+   */
+  tryWarmForwardStep?(
+    targetTime: Time,
+    deltaVideoMessages: readonly MessageEvent<CompressedVideo>[],
+  ): boolean;
+  /** Toggle paused interactive caching mode (enables GOP burst caching; purges L1 on resume). */
+  setPausedMode?(paused: boolean): void;
+  /** Flush any pending rapid-scrub delta refinement or B-frame drain to exact target frame. */
+  flushExactPausedFrame?(): Promise<void>;
   /**
    * Select the next planned presentation target time `T_k` aligned with the tracks' retained
    * lookahead schedule so wall-clock jitter never lands on a non-retained intermediate P-frame.

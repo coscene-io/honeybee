@@ -10,9 +10,10 @@
 import { createContext } from "react";
 
 import Logger from "@foxglove/log";
-import { compare, type Time } from "@foxglove/rostime";
+import { compare, toNanoSec, type Time } from "@foxglove/rostime";
 import type { MessageEvent } from "@foxglove/studio";
 import type { CompressedVideo } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
+import { computeSharedVideoGopCacheTrackBytes } from "@foxglove/studio-base/panels/ThreeDeeRender/renderables/Images/videoGopCache";
 import type { PlaybackSpeed } from "@foxglove/studio-base/players/types";
 import type { PlaybackDiagnostics } from "@foxglove/studio-base/services/playbackDiagnostics";
 import { playbackPerformanceMetrics } from "@foxglove/studio-base/services/playbackPerformanceTelemetry";
@@ -22,11 +23,14 @@ import type {
 } from "@foxglove/studio-base/services/videoDecode";
 import delay from "@foxglove/studio-base/util/delay";
 
+import { DecodedFrameCache, type DecodedFrameCacheOptions } from "./DecodedFrameCache";
 import { PresentationScheduler } from "./PresentationScheduler";
 import {
   TopicVideoTrack,
   type CoalescedRangeRequestFn,
   type CoalescedRangeResult,
+  type PreparedInstantSeek,
+  type PreparedWarmForwardStep,
 } from "./TopicVideoTrack";
 import {
   LOOKBACK_RANGE_READ_TIMEOUT_MS,
@@ -67,6 +71,13 @@ export type {
 const log = Logger.getLogger(__filename);
 
 const STALLED_PANEL_DEGRADE_THRESHOLD_MS = 100;
+const INDEPENDENT_BOUNDED_GRACE_MS = 16;
+const MULTI_CAM_DECODE_CHECK_MS = 8;
+/** Sticky hysteresis preventing rolling single-cam desync under shared low-spec CPU/SW decode saturation. */
+const GROUP_DECODE_BOUND_HYSTERESIS_MS = 1_500;
+/** Rolling window counting distinct visible tracks that missed the 16ms decode grace window. */
+const RECENT_DECODE_MISS_WINDOW_MS = 500;
+const COALESCED_WINDOW_TOLERANCE_NS = 1_500_000_000n;
 const RAPID_SCRUB_INTERVAL_MS = 80;
 const THUMBNAIL_MAX_DIMENSION_PX = 320;
 const DEFAULT_VIEWPORT: ParticipantViewportState = Object.freeze({
@@ -81,6 +92,9 @@ type PanelParticipantRecord = {
   diagnosticsPanelId: string;
   mode: "imperative" | "three-dee";
   onImperativeCommit?: (payload: ImperativeCommitPayload) => void;
+  onPausedFrameReady?: () => void;
+  /** Frame editors address recorded frames by receive time, including reordered B-frames. */
+  preferReceiveTime?: () => boolean;
   onDirectCommit?: (meta: DirectCommitMeta) => void;
   viewport: ParticipantViewportState;
 };
@@ -106,6 +120,7 @@ type PendingCommit = {
   dispatched: boolean;
   settled: boolean;
   flushScheduled: boolean;
+  hasScrubPreview: boolean;
   barrierTimer?: ReturnType<typeof setTimeout>;
   flushTimer?: ReturnType<typeof setTimeout>;
   flushRafId?: number;
@@ -133,6 +148,7 @@ type CoalescedRangeBatch = {
 
 export type SyncPresentationCoordinatorOptions = {
   config?: Partial<SyncCoordinatorConfig>;
+  decodedFrameCacheOptions?: DecodedFrameCacheOptions;
   onPresented?: (timeNs: bigint) => void;
   diagnostics?: PlaybackDiagnostics;
   startTimeNs?: () => bigint | undefined;
@@ -145,6 +161,8 @@ export type SyncPresentationCoordinatorOptions = {
   scheduleRaf?: (cb: () => void) => number;
   cancelRaf?: (id: number) => void;
   isDocumentHidden?: () => boolean;
+  /** Optional logical CPU core count override (defaults to `navigator.hardwareConcurrency ?? 4`). */
+  hardwareConcurrency?: number;
 };
 
 /**
@@ -167,12 +185,15 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private readonly isDocumentHidden: () => boolean;
 
   private readonly tracker: LiveVideoFrameTracker;
+  private readonly decodedFrameCache: DecodedFrameCache;
   private readonly scheduler: PresentationScheduler;
+  private visibilityChangeListener: (() => void) | undefined;
 
   private readonly tracks = new Map<string, TopicVideoTrack>();
   private readonly topicSubscribers = new Map<string, Set<string>>();
   private readonly panelTopics = new Map<string, Set<string>>();
   private readonly participants = new Map<string, PanelParticipantRecord>();
+  private readonly independentImagePanels = new Set<string>();
   /** `${panelId}\0${topic}` -> last presented frameSeq on that panel */
   private readonly panelLastFrameSeq = new Map<string, number>();
 
@@ -192,9 +213,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private pausedSeekTimer?: ReturnType<typeof setTimeout>;
   private plannedTargetsNs: bigint[] = [];
   private targetRemainderNs = 0n;
-  private saturationConsecutiveTicks = 0;
-  private saturatedFastForwardActive = false;
-  private saturatedAtVisibleCount = 0;
+  private groupDecodeBoundUntilMs = 0;
+  private lastImperativeFlushWallMs = 0;
+  private readonly recentDecodeMissAtMs = new Map<string, number>();
 
   private readonly pendingCommits = new Map<number, PendingCommit>();
   private readonly cancelledCommitIds = new Set<number>();
@@ -225,10 +246,24 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.tracker = new LiveVideoFrameTracker((current) => {
       this.diagnostics?.updateLiveVideoFrames(current);
     });
+    this.decodedFrameCache = new DecodedFrameCache({
+      ...options.decodedFrameCacheOptions,
+      tracker: this.tracker,
+    });
+    this.decodedFrameCache.setPausedMode("paused");
     this.scheduler = new PresentationScheduler({
       lookaheadWallMs: this.config.lookaheadWallMs,
       lookaheadSlots: this.config.lookaheadSlots,
+      hardwareConcurrency: options.hardwareConcurrency,
     });
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.visibilityChangeListener = () => {
+        if (this.isDocumentHidden()) {
+          this.decodedFrameCache.onDocumentHidden();
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityChangeListener);
+    }
     if (this.diagnostics != undefined) {
       this.diagnostics.syncPipelineEnabled = this.config.enabled;
     }
@@ -258,8 +293,17 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return this.scheduler.getDegradedReason();
   }
 
+  public getDecodedFrameCache(): DecodedFrameCache {
+    return this.decodedFrameCache;
+  }
+
   public isSaturatedFastForwardActive(): boolean {
-    return this.saturatedFastForwardActive;
+    for (const track of this.tracks.values()) {
+      if (track.isVisible() && track.getDegradationLevel() === 3) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public setAttachedToPlayer(state: "attached" | "detached"): void {
@@ -273,10 +317,12 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     } else if (!attached) {
       this.abortActiveCoalescedRanges();
       this.clearPausedSeek();
+      this.resetGroupDecodeBoundState();
       this.cancelAllPendingCommits();
       for (const topic of [...this.tracks.keys()]) {
         this.disposeTrack(topic);
       }
+      this.decodedFrameCache.clear();
     }
   }
 
@@ -309,7 +355,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.diagnostics.syncPipelineEnabled = this.config.enabled && this.attachedToPlayer;
     }
     if (this.config.highSpeedDecodePolicy === "strict") {
-      this.setSaturatedFastForwardAll("disabled");
+      this.resetAllTrackDegradation();
     }
     for (const track of this.tracks.values()) {
       track.updateConfig(this.config);
@@ -321,6 +367,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       for (const topic of [...this.tracks.keys()]) {
         this.disposeTrack(topic);
       }
+      this.decodedFrameCache.clear();
     } else if (!prevEnabled && this.config.enabled) {
       this.ensureTracksForSubscribers();
     }
@@ -353,6 +400,16 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     return false;
   }
 
+  /** Independent image decoders cannot skip to the group's next video target atomically. */
+  public registerIndependentImagePanel(panelId: string): () => void {
+    this.independentImagePanels.add(panelId);
+    this.syncSchedulerVisibleTrackCount();
+    return () => {
+      this.independentImagePanels.delete(panelId);
+      this.syncSchedulerVisibleTrackCount();
+    };
+  }
+
   /**
    * Register a panel viewing one or more compressed-video topics (refcounted per topic).
    * Accepts either a single topic string (legacy/3D) or a readonly string[] (FastImagePanel).
@@ -372,6 +429,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       diagnosticsPanelId: options?.diagnosticsPanelId ?? existing?.diagnosticsPanelId ?? panelId,
       mode: options?.mode ?? existing?.mode ?? "three-dee",
       onImperativeCommit: options?.onImperativeCommit ?? existing?.onImperativeCommit,
+      onPausedFrameReady: options?.onPausedFrameReady ?? existing?.onPausedFrameReady,
+      preferReceiveTime: options?.preferReceiveTime ?? existing?.preferReceiveTime,
       onDirectCommit: options?.onDirectCommit ?? existing?.onDirectCommit,
       viewport: options?.initialViewport ?? existing?.viewport ?? DEFAULT_VIEWPORT,
     };
@@ -441,6 +500,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           // immediately rather than staying blank on `unchanged: true`!
           track.ensureHydratedForLateJoin(this.lastKnownTimeNs);
         }
+      } else if (this.excludedTopics.has(topic)) {
+        this.syncSchedulerVisibleTrackCount();
       }
     }
   }
@@ -637,6 +698,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     this.abortActiveCoalescedRanges();
     this.clearPausedSeek();
+    this.resetGroupDecodeBoundState();
     this.plannedTargetsNs = [];
     this.targetRemainderNs = 0n;
     this.panelLastFrameSeq.clear();
@@ -644,7 +706,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.diagnostics?.resetSyncCommitClock();
     if (reason === "seek" || reason === "repeat" || reason === "reset-iterator") {
       this.scheduler.resetAdaptation();
-      this.setSaturatedFastForwardAll("disabled");
+      this.resetAllTrackDegradation();
     }
 
     for (const track of this.tracks.values()) {
@@ -673,15 +735,271 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     this.notifyWaiters();
   }
 
+  /**
+   * O(1) instant seek backed by `DecodedFrameCache` / warm ring / paused frame.
+   * Atomically pre-checks out frames for ALL visible tracks before mutating any state:
+   * - If ANY visible track misses or fails checkout, rolls back all checked-out frames and returns
+   *   `false` with ZERO side effects.
+   * - When all visible tracks succeed, commits immediately in BOTH paused and playing modes with
+   *   ZERO decoder resets, ZERO worker IPC, and ZERO network reads, returning `true`.
+   */
+  public tryInstantSeek(targetTime: Time): boolean {
+    if (this.disposed || !this.isActive()) {
+      return false;
+    }
+    const targetTimeNs = toNanoSec(targetTime);
+    const preparedByTrack = new Map<TopicVideoTrack, PreparedInstantSeek>();
+
+    // Phase 1: Pure pre-checkout across all tracks (atomic rollback on any miss/failure!).
+    for (const track of this.tracks.values()) {
+      if (!track.canInstantSeek(targetTimeNs)) {
+        for (const p of preparedByTrack.values()) {
+          p.release();
+        }
+        return false;
+      }
+      const prepared = track.prepareInstantSeek(targetTimeNs);
+      if (prepared == undefined) {
+        for (const p of preparedByTrack.values()) {
+          p.release();
+        }
+        return false;
+      }
+      preparedByTrack.set(track, prepared);
+    }
+
+    // Phase 2: All tracks guaranteed ready -> commit state atomically (cannot fail).
+    this.epoch++;
+    const epoch = this.epoch;
+    this.lastKnownTimeNs = targetTimeNs;
+    this.abortActiveCoalescedRanges();
+    this.clearPausedSeek();
+    this.resetGroupDecodeBoundState();
+    this.plannedTargetsNs = [];
+    this.targetRemainderNs = 0n;
+    this.panelLastFrameSeq.clear();
+    this.cancelAllPendingCommits();
+    this.diagnostics?.resetSyncCommitClock();
+    this.scheduler.resetAdaptation();
+    this.resetAllTrackDegradation();
+
+    for (const [track, prepared] of preparedByTrack.entries()) {
+      track.commitPreparedInstantSeek(epoch, targetTimeNs, prepared);
+    }
+
+    // Phase 3: Schedule immediate atomic presentation in BOTH paused and playing modes!
+    if (this.tracks.size > 0) {
+      if (!this.isPlaying) {
+        this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
+        this.tryCommitPausedSeek();
+      } else {
+        const commitId = this.buildAtomicCommit({
+          targetTimeNs,
+          untilTimeNs: targetTimeNs,
+          epoch,
+          nowMs: this.now(),
+          commitWallMs: 0,
+          hadGroupHold: false,
+          stalledTopics: EMPTY_TOPIC_SET,
+        });
+        this.dispatchImmediateCommit(commitId, targetTimeNs, "seek");
+      }
+    }
+    this.notifyWaiters();
+    return true;
+  }
+
+  /**
+   * Attempt a 1-delta warm intra-GOP forward step directly from main-thread RAM cached compressed
+   * messages in `(prevCurrentTime, targetTime]` (0 decoder resets, 0 backfill worker RPCs).
+   * Atomic all-or-nothing across all visible tracks: returns `false` with zero mutation if any
+   * visible track cannot satisfy warmly.
+   */
+  public tryWarmForwardStep(
+    targetTime: Time,
+    deltaVideoMessages: readonly MessageEvent<CompressedVideo>[],
+  ): boolean {
+    if (this.disposed || !this.isActive() || this.isPlaying) {
+      return false;
+    }
+    const targetTimeNs = toNanoSec(targetTime);
+
+    let byTopic: Map<string, MessageEvent<CompressedVideo>[]> | undefined;
+    if (deltaVideoMessages.length > 0) {
+      byTopic = new Map();
+      for (const msg of deltaVideoMessages) {
+        if (!this.tracks.has(msg.topic)) {
+          continue;
+        }
+        let bucket = byTopic.get(msg.topic);
+        if (bucket == undefined) {
+          bucket = [];
+          byTopic.set(msg.topic, bucket);
+        }
+        bucket.push(msg);
+      }
+    }
+
+    // Phase 1: Pure validation + atomic pre-checkout across ALL visible tracks (zero side effects on failure!).
+    const preparedByTrack = new Map<TopicVideoTrack, PreparedWarmForwardStep>();
+    for (const [topic, track] of this.tracks.entries()) {
+      const topicDeltas = byTopic?.get(topic) ?? EMPTY_VIDEO_MESSAGES;
+      const prepared = track.prepareWarmForwardStep(targetTimeNs, topicDeltas);
+      if (prepared == undefined) {
+        for (const prev of preparedByTrack.values()) {
+          prev.release();
+        }
+        return false;
+      }
+      preparedByTrack.set(track, prepared);
+    }
+
+    // Phase 2: All tracks validated & pre-checked-out -> advance epoch and commit atomically!
+    this.epoch++;
+    const epoch = this.epoch;
+    this.lastKnownTimeNs = targetTimeNs;
+    this.abortActiveCoalescedRanges();
+    this.clearPausedSeek();
+    this.resetGroupDecodeBoundState();
+    this.plannedTargetsNs = [];
+    this.targetRemainderNs = 0n;
+    // A seek invalidates capture in every panel, including cameras between two samples.
+    this.panelLastFrameSeq.clear();
+    this.cancelAllPendingCommits();
+    this.diagnostics?.resetSyncCommitClock();
+    this.scheduler.resetAdaptation();
+    this.resetAllTrackDegradation();
+
+    // Tracks can synchronously report readiness. Publish this seek only once
+    // every track has advanced, even if the first camera has no new frame.
+    for (const [track, prepared] of preparedByTrack.entries()) {
+      track.commitPreparedWarmForwardStep(epoch, targetTimeNs, prepared);
+    }
+    this.pausedSeek = { epoch, targetTimeNs, source: "seek", committed: false };
+    this.tryCommitPausedSeek();
+    this.notifyWaiters();
+    return true;
+  }
+
+  /**
+   * Toggle paused mode across the shared `DecodedFrameCache` and all tracks.
+   * Paused mode enables bounded GOP-window frame caching for O(1) stepping/scrubbing;
+   * resuming immediately purges excess paused L1 surfaces.
+   */
+  // eslint-disable-next-line @coscene-io/no-boolean-parameters -- Cross-workstream PlaybackSyncBridge contract
+  public setPausedMode(paused: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    const mode = paused ? "paused" : "playing";
+    this.decodedFrameCache.setPausedMode(mode);
+    for (const track of this.tracks.values()) {
+      track.setPausedMode(mode);
+    }
+  }
+
+  /**
+   * Ensure any pending rapid-scrub Phase-2 delta refinement or B-frame paused drain finishes to
+   * the exact target frame and settles its presentation commit (0ms wait when already exact).
+   */
+  public async flushExactPausedFrame(): Promise<void> {
+    if (this.disposed || !this.isActive() || this.isPlaying) {
+      return;
+    }
+    const startEpoch = this.epoch;
+    let hadPendingRefinement = false;
+    for (const track of this.tracks.values()) {
+      if (track.hasPendingScrubRefinement()) {
+        hadPendingRefinement = true;
+      }
+      track.flushPendingScrubRefinement();
+    }
+
+    const targetTimeNs = this.lastKnownTimeNs;
+    if (targetTimeNs == undefined) {
+      return;
+    }
+
+    if (hadPendingRefinement || this.pausedSeek == undefined) {
+      this.pausedSeek = {
+        epoch: startEpoch,
+        targetTimeNs,
+        source: "seek",
+        committed: false,
+      };
+    } else if (this.pausedSeek.committed) {
+      for (const track of this.tracks.values()) {
+        if (
+          track.isVisible() &&
+          (track.getInflightCount() > 0 || track.getState() === "SEEK_RECOVERING")
+        ) {
+          this.pausedSeek.committed = false;
+          break;
+        }
+      }
+    }
+    this.tryCommitPausedSeek();
+
+    const deadlineMs = this.now() + Math.max(this.config.hardDecoderHangMs, 2_000);
+    const abortController = new AbortController();
+    const isStillPaused = (): boolean =>
+      !this.disposed && !this.isPlaying && this.epoch === startEpoch;
+    while (isStillPaused()) {
+      const nowMs = this.now();
+      let allSettled = true;
+      for (const track of this.tracks.values()) {
+        if (!track.isVisible()) {
+          continue;
+        }
+        const evalAt = track.evaluateAtTarget(targetTimeNs, this.config.skewPolicy, nowMs);
+        if (
+          !evalAt.ready ||
+          evalAt.isScrubPreview === true ||
+          (evalAt.status === "decoder_recovering" && track.getInflightCount() > 0) ||
+          track.hasPendingScrubRefinement() ||
+          track.getState() === "SEEK_RECOVERING"
+        ) {
+          allSettled = false;
+          break;
+        }
+      }
+      if (allSettled) {
+        this.tryCommitPausedSeek();
+        break;
+      }
+      if (nowMs >= deadlineMs) {
+        break;
+      }
+      await this.waitForTrackEventOrTimeout(
+        Math.min(50, Math.max(1, deadlineMs - nowMs)),
+        abortController.signal,
+      );
+    }
+
+    while (isStillPaused()) {
+      this.tryCommitPausedSeek();
+      if (this.pendingCommits.size === 0) {
+        break;
+      }
+      const activeCommits = [...this.pendingCommits.keys()];
+      for (const commitId of activeCommits) {
+        await this.awaitCommitSettled(commitId);
+      }
+    }
+  }
+
   public onSpeedChange(speed: PlaybackSpeed): { needsRewind: boolean } {
     const prevSpeed = this.scheduler.getTargetSpeed();
     this.scheduler.setTargetSpeed(speed);
+    this.resetGroupDecodeBoundState();
     this.plannedTargetsNs = [];
     this.targetRemainderNs = 0n;
     this.diagnostics?.resetSyncCommitClock();
 
-    if (speed < 4) {
-      this.setSaturatedFastForwardAll("disabled");
+    if (speed < 3) {
+      this.resetAllTrackDegradation();
+    } else if (speed < 4) {
+      this.demoteL3Tracks();
     }
 
     let needsRewind = false;
@@ -709,6 +1027,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.scheduler.setTargetSpeed(speed);
     }
     if (isPlaying && !wasPlaying) {
+      this.setPausedMode(false);
+      this.resetGroupDecodeBoundState();
       this.targetRemainderNs = 0n;
       this.lastSeekDiscontinuityAtMs = undefined;
       this.clearPausedSeek();
@@ -725,7 +1045,12 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         videoPanelCount: this.panelTopics.size,
       });
     } else if (!isPlaying && wasPlaying) {
-      this.setSaturatedFastForwardAll("disabled");
+      this.setPausedMode(true);
+      this.resetAllTrackDegradation();
+      this.resetGroupDecodeBoundState();
+      if (state.pausedAtTimeNs != undefined) {
+        this.lastKnownTimeNs = state.pausedAtTimeNs;
+      }
       for (const track of this.tracks.values()) {
         track.flushDiagnostics();
       }
@@ -746,7 +1071,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       }
       for (const [topic, track] of this.tracks.entries()) {
         if (!tracksWithPendingPausedFrame.has(topic)) {
-          track.hydratePausedFrame(state.pausedAtTimeNs);
+          track.hydratePausedFrame(state.pausedAtTimeNs, () => {
+            for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+              this.participants.get(panelId)?.onPausedFrameReady?.();
+            }
+          });
         }
       }
       this.diagnostics?.resetSyncCommitClock();
@@ -766,10 +1095,13 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     if (targetSpeed !== this.scheduler.getTargetSpeed()) {
       this.scheduler.setTargetSpeed(targetSpeed);
+      this.resetGroupDecodeBoundState();
       this.plannedTargetsNs = [];
       this.targetRemainderNs = 0n;
-      if (targetSpeed < 4) {
-        this.setSaturatedFastForwardAll("disabled");
+      if (targetSpeed < 3) {
+        this.resetAllTrackDegradation();
+      } else if (targetSpeed < 4) {
+        this.demoteL3Tracks();
       }
     }
 
@@ -782,8 +1114,20 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       planned = this.extendPlannedTargets(planned, untilTimeNs, stepNs);
     }
     this.plannedTargetsNs = planned;
+    const pruningTargets = this.scheduler.planVirtualPruningTargets(planned, untilTimeNs);
     for (const track of this.tracks.values()) {
-      track.setPlannedTargets(planned);
+      track.setPlannedTargets(planned, pruningTargets);
+    }
+
+    // While decode-bound under low-spec CPU/SW load, advance strictly one smooth planned slot per
+    // tick (never banking remainder or jumping multiple slots to "catch up" wall time after a group
+    // hold, which would double decode work per tick and amplify stalls!).
+    if (
+      (this.scheduler.getVisibleTrackCount() >= 2 && this.now() < this.groupDecodeBoundUntilMs) ||
+      this.scheduler.getDegradedReason() === "decode_throughput"
+    ) {
+      this.targetRemainderNs = 0n;
+      return planned[0]!;
     }
 
     const effectiveSpeed = this.scheduler.getEffectiveSpeed();
@@ -882,8 +1226,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     if (targetSpeed !== this.scheduler.getTargetSpeed()) {
       this.scheduler.setTargetSpeed(targetSpeed);
-      if (targetSpeed < 4) {
-        this.setSaturatedFastForwardAll("disabled");
+      this.resetGroupDecodeBoundState();
+      if (targetSpeed < 3) {
+        this.resetAllTrackDegradation();
+      } else if (targetSpeed < 4) {
+        this.demoteL3Tracks();
       }
     }
 
@@ -894,29 +1241,99 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         ? this.extendPlannedTargets(preserved, untilTimeNs, stepNs)
         : this.scheduler.planTargets(targetTimeNs, untilTimeNs);
     this.plannedTargetsNs = plannedTargets;
+    const pruningTargets = this.scheduler.planVirtualPruningTargets(plannedTargets, untilTimeNs);
     for (const track of this.tracks.values()) {
-      track.setPlannedTargets(plannedTargets);
+      track.setPlannedTargets(plannedTargets, pruningTargets);
     }
 
     const waitStartMs = this.now();
     let hadGroupHold = false;
+    let groupDecodeSaturated = false;
     let recordedUnderrun = false;
     let bufferingNotified = false;
     let lastLaggingTopic: string | undefined;
+    let brokeOnIsolatedLagging = false;
+    let hadActiveDecodingWait = false;
+    const stalledTopics = new Set<string>();
+    const stalledDecodingTopics = new Set<string>();
+    const activeDecodingTracksSeen = new Map<string, TopicVideoTrack>();
+    const isIndependentBounded = this.config.stallPolicy === "independent_bounded";
     const isStillCurrent = (): boolean => !this.disposed && !signal.aborted && epoch === this.epoch;
 
     try {
       while (isStillCurrent()) {
         const nowMs = this.now();
-        let allReady = true;
+        const elapsedMs = nowMs - waitStartMs;
+        let allActiveReady = true;
+        let allTracksReady = true;
+        let visibleCount = 0;
+        let readyVisibleCount = 0;
+        let lowThroughputActiveVisibleCount = 0;
         let laggingTopic: string | undefined;
         let maxStallMs = 0;
         let earliestHangWakeMs = Number.POSITIVE_INFINITY;
+        const unreadyActiveDecodingTracks: TopicVideoTrack[] = [];
+        const unreadyActiveSourceBehindTracks: TopicVideoTrack[] = [];
+        const alreadyIsolatedDecodingTracks: TopicVideoTrack[] = [];
+        const alreadyIsolatedSourceBehindTracks: TopicVideoTrack[] = [];
+        const currentEffectiveSpeed = this.scheduler.getEffectiveSpeed();
+        const throughputThreshold = Math.max(targetSpeed, currentEffectiveSpeed) * 0.85;
 
         for (const [topic, track] of this.tracks.entries()) {
+          const isVisible = track.isVisible();
+          const isAlreadyIsolated = isIndependentBounded && track.isIsolatedLagging();
+          if (isVisible) {
+            visibleCount++;
+            if (!isAlreadyIsolated) {
+              const ratio = track.getDecodeThroughputRatio(nowMs);
+              if (ratio != undefined && ratio < throughputThreshold) {
+                lowThroughputActiveVisibleCount++;
+              }
+            }
+          }
           const evaluation = track.evaluateAtTarget(targetTimeNs, this.config.skewPolicy, nowMs);
-          if (!evaluation.ready) {
-            allReady = false;
+          if (evaluation.ready) {
+            if (isVisible) {
+              readyVisibleCount++;
+            }
+            // Re-join any previously isolated lagging camera atomically as soon as it catches up!
+            if (track.isIsolatedLagging()) {
+              track.setIsolatedLagging("normal");
+            }
+          } else {
+            allTracksReady = false;
+            const isDecodingWait = evaluation.reason === "decoding";
+            if (isVisible) {
+              stalledTopics.add(topic);
+            }
+            if (isAlreadyIsolated) {
+              if (isVisible) {
+                if (track.getIsolationReason() === "source_behind") {
+                  alreadyIsolatedSourceBehindTracks.push(track);
+                } else {
+                  alreadyIsolatedDecodingTracks.push(track);
+                }
+              }
+              continue;
+            }
+            allActiveReady = false;
+            if (isVisible) {
+              if (isDecodingWait) {
+                hadActiveDecodingWait = true;
+                activeDecodingTracksSeen.set(topic, track);
+                unreadyActiveDecodingTracks.push(track);
+                // Track ONLY real wait time inside preparePresentation (never lookahead submittedAtMs
+                // age or transient decodeQueueSize at elapsedMs=0ms, which can fire on healthy 60Hz cams!).
+                if (elapsedMs >= MULTI_CAM_DECODE_CHECK_MS) {
+                  stalledDecodingTopics.add(topic);
+                }
+                if (elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS) {
+                  this.recentDecodeMissAtMs.set(topic, nowMs);
+                }
+              } else {
+                unreadyActiveSourceBehindTracks.push(track);
+              }
+            }
             if (evaluation.stallDurationMs >= maxStallMs) {
               maxStallMs = evaluation.stallDurationMs;
               laggingTopic = topic;
@@ -930,19 +1347,137 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           }
         }
 
-        if (allReady) {
+        // If an active non-isolated peer actually misses the full 16ms grace while another camera is
+        // already isolated for decoding, credit that isolated track too so rolling multi-cam decode
+        // contention latches groupDecodeBound and pulls both back into strict lockstep!
+        if (
+          elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS &&
+          unreadyActiveDecodingTracks.length > 0 &&
+          alreadyIsolatedDecodingTracks.length > 0
+        ) {
+          for (const isolatedTrack of alreadyIsolatedDecodingTracks) {
+            this.recentDecodeMissAtMs.set(isolatedTrack.topic, nowMs);
+          }
+        }
+
+        // Expire rolling decode grace-miss records outside the 500ms window.
+        for (const [topic, missedAt] of this.recentDecodeMissAtMs.entries()) {
+          if (nowMs - missedAt > RECENT_DECODE_MISS_WINDOW_MS) {
+            this.recentDecodeMissAtMs.delete(topic);
+          }
+        }
+
+        const totalSourceBehindCount =
+          unreadyActiveSourceBehindTracks.length + alreadyIsolatedSourceBehindTracks.length;
+
+        // Latch sticky groupDecodeBound (1500ms hysteresis) ONLY on genuine multi-cam decode contention:
+        // - >= 2 non-isolated active cameras still waiting on decode at elapsedMs >= 8ms, OR
+        // - >= 2 distinct tracks missing the full 16ms decode grace within 500ms, OR
+        // - >= 2 non-isolated visible cameras below 85% targetSpeed while an active decode wait occurred.
+        // Preserves healthy >8-core 60Hz 4x-5x speed AND single-cam S3a/S3b isolation!
+        const multiCamSimultaneousDecode =
+          unreadyActiveDecodingTracks.length >= 2 && elapsedMs >= MULTI_CAM_DECODE_CHECK_MS;
+        const multiCamRollingDecodeMiss = this.recentDecodeMissAtMs.size >= 2;
+        const multiCamLowThroughput =
+          targetSpeed >= 2 &&
+          lowThroughputActiveVisibleCount >= 2 &&
+          (unreadyActiveDecodingTracks.length > 0 || hadActiveDecodingWait);
+        const multiCamStalledDecoding = stalledDecodingTopics.size >= 2;
+        if (
+          visibleCount >= 2 &&
+          (multiCamSimultaneousDecode ||
+            multiCamRollingDecodeMiss ||
+            multiCamLowThroughput ||
+            multiCamStalledDecoding)
+        ) {
+          this.groupDecodeBoundUntilMs = Math.max(
+            this.groupDecodeBoundUntilMs,
+            nowMs + GROUP_DECODE_BOUND_HYSTERESIS_MS,
+          );
+        }
+
+        const isGroupDecodeBound = visibleCount >= 2 && nowMs < this.groupDecodeBoundUntilMs;
+        const isGroupSourceBehind = visibleCount >= 2 && totalSourceBehindCount >= 2;
+
+        // While groupDecodeBound is active, NEVER allow decode-bound tracks to remain isolated and
+        // drift apart — clear decoding isolation so all decode-bound cameras stay in strict lockstep!
+        if (isGroupDecodeBound && alreadyIsolatedDecodingTracks.length > 0) {
+          for (const track of alreadyIsolatedDecodingTracks) {
+            track.setIsolatedLagging("normal");
+            unreadyActiveDecodingTracks.push(track);
+          }
+          alreadyIsolatedDecodingTracks.length = 0;
+          allActiveReady = false;
+        }
+        // Under global network throttling (>= 2 cameras source_behind, e.g. S2), hold all cameras together!
+        if (isGroupSourceBehind && alreadyIsolatedSourceBehindTracks.length > 0) {
+          for (const track of alreadyIsolatedSourceBehindTracks) {
+            track.setIsolatedLagging("normal");
+            unreadyActiveSourceBehindTracks.push(track);
+          }
+          alreadyIsolatedSourceBehindTracks.length = 0;
+          allActiveReady = false;
+        }
+
+        if (
+          isGroupDecodeBound &&
+          elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS &&
+          unreadyActiveDecodingTracks.length > 0
+        ) {
+          groupDecodeSaturated = true;
+        }
+
+        if (allTracksReady) {
+          break;
+        }
+        if (isIndependentBounded && allActiveReady) {
+          brokeOnIsolatedLagging = true;
           break;
         }
         lastLaggingTopic = laggingTopic;
 
+        // Under "independent_bounded":
+        // 1. Single "source_behind" camera (S3a throttled network shard): isolate cleanly even if
+        //    the remaining healthy cameras are decode-paced together (0ms network stall!).
+        // 2. Single "decoding" camera (S3b single slow 4K camera): isolate ONLY when the group is
+        //    NOT decode-bound (!isGroupDecodeBound), guaranteeing 0 rolling desync under CPU/SW load!
+        const canIsolateSingleSourceBehind =
+          isIndependentBounded &&
+          !isGroupSourceBehind &&
+          unreadyActiveSourceBehindTracks.length === 1 &&
+          alreadyIsolatedSourceBehindTracks.length === 0 &&
+          unreadyActiveDecodingTracks.length === 0 &&
+          readyVisibleCount > 0;
+        const canIsolateSingleDecoding =
+          isIndependentBounded &&
+          !isGroupDecodeBound &&
+          !isGroupSourceBehind &&
+          unreadyActiveDecodingTracks.length === 1 &&
+          unreadyActiveSourceBehindTracks.length === 0 &&
+          alreadyIsolatedDecodingTracks.length === 0 &&
+          alreadyIsolatedSourceBehindTracks.length === 0 &&
+          readyVisibleCount > 0;
+
+        if (
+          (canIsolateSingleSourceBehind || canIsolateSingleDecoding) &&
+          elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS
+        ) {
+          if (canIsolateSingleSourceBehind) {
+            unreadyActiveSourceBehindTracks[0]!.setIsolatedLagging("isolated", "source_behind");
+          } else {
+            unreadyActiveDecodingTracks[0]!.setIsolatedLagging("isolated", "decoding");
+          }
+          brokeOnIsolatedLagging = true;
+          break;
+        }
+
         if (
           this.config.stallPolicy === "degrade_stalled_panel" &&
-          nowMs - waitStartMs >= STALLED_PANEL_DEGRADE_THRESHOLD_MS
+          elapsedMs >= STALLED_PANEL_DEGRADE_THRESHOLD_MS
         ) {
           break;
         }
 
-        const elapsedMs = nowMs - waitStartMs;
         if (elapsedMs >= 16) {
           hadGroupHold = true;
           if (!recordedUnderrun) {
@@ -957,7 +1492,16 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         }
 
         let wakeDelayMs = 50;
-        if (!bufferingNotified) {
+        if (canIsolateSingleSourceBehind || canIsolateSingleDecoding) {
+          wakeDelayMs = Math.max(1, INDEPENDENT_BOUNDED_GRACE_MS - elapsedMs);
+        } else if (
+          isIndependentBounded &&
+          !isGroupDecodeBound &&
+          unreadyActiveDecodingTracks.length >= 2 &&
+          elapsedMs < MULTI_CAM_DECODE_CHECK_MS
+        ) {
+          wakeDelayMs = Math.max(1, MULTI_CAM_DECODE_CHECK_MS - elapsedMs);
+        } else if (!bufferingNotified) {
           wakeDelayMs = Math.max(1, this.config.groupHoldNoticeMs - elapsedMs);
         } else if (Number.isFinite(earliestHangWakeMs)) {
           wakeDelayMs = Math.max(1, Math.min(250, earliestHangWakeMs - nowMs));
@@ -977,12 +1521,33 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     const commitNowMs = this.now();
     const waitElapsedMs = Math.max(0, commitNowMs - waitStartMs);
-    if (lastLaggingTopic != undefined && waitElapsedMs >= 16) {
+    if (!brokeOnIsolatedLagging && lastLaggingTopic != undefined && waitElapsedMs >= 16) {
       hadGroupHold = true;
       if (!recordedUnderrun) {
         recordedUnderrun = true;
         this.diagnostics?.recordBufferUnderrun(lastLaggingTopic);
         playbackPerformanceMetrics.recordPlaybackWindowUnderrun();
+      }
+    }
+    // If the group actually held >= 16ms and >= 2 non-isolated cameras genuinely waited >= 8ms
+    // (either observed at elapsedMs >= 8ms OR decoded at >= waitStartMs + 8ms before waking all-ready),
+    // latch sticky groupDecodeBound & mark group decode saturation without blaming 1ms fast peers!
+    if (!brokeOnIsolatedLagging && waitElapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS) {
+      const confirmedStalled = new Set<string>(stalledDecodingTopics);
+      for (const [topic, track] of activeDecodingTracksSeen.entries()) {
+        if (track.getLastDecodedAtMs() - waitStartMs >= MULTI_CAM_DECODE_CHECK_MS) {
+          confirmedStalled.add(topic);
+        }
+      }
+      if (confirmedStalled.size >= 2) {
+        groupDecodeSaturated = true;
+        this.groupDecodeBoundUntilMs = Math.max(
+          this.groupDecodeBoundUntilMs,
+          commitNowMs + GROUP_DECODE_BOUND_HYSTERESIS_MS,
+        );
+        for (const topic of confirmedStalled) {
+          this.recentDecodeMissAtMs.set(topic, commitNowMs);
+        }
       }
     }
     const holdDurationMs = hadGroupHold ? waitElapsedMs : 0;
@@ -991,13 +1556,22 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       playbackPerformanceMetrics.recordPlaybackWindowGroupStall(holdDurationMs);
     }
 
+    // Pass real commit wall latency (max of prepare wait and prior imperative blit wall time) so
+    // high-core reactive 60Hz <-> 30Hz (> 8ms / < 5ms) responds to real 8-15ms load in production!
+    const reactiveCommitWallMs = brokeOnIsolatedLagging
+      ? 0
+      : Math.max(waitElapsedMs, this.lastImperativeFlushWallMs);
+    this.lastImperativeFlushWallMs = 0;
+
     const commitId = this.buildAtomicCommit({
       targetTimeNs,
       untilTimeNs,
       epoch,
       nowMs: commitNowMs,
-      commitWallMs: holdDurationMs,
+      commitWallMs: reactiveCommitWallMs,
       hadGroupHold,
+      groupDecodeSaturated,
+      stalledTopics,
     });
 
     const nextStepNs = BigInt(Math.max(1, Math.round(this.scheduler.computeMediaStepMs() * 1e6)));
@@ -1016,8 +1590,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     this.plannedTargetsNs = nextPlanned;
     if (nextPlanned.length > 0) {
+      const nextPruningTargets = this.scheduler.planVirtualPruningTargets(nextPlanned, untilTimeNs);
       for (const track of this.tracks.values()) {
-        track.setPlannedTargets(nextPlanned);
+        track.setPlannedTargets(nextPlanned, nextPruningTargets);
       }
     }
 
@@ -1240,18 +1815,29 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
     this.disposed = true;
+    if (
+      this.visibilityChangeListener != undefined &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", this.visibilityChangeListener);
+      this.visibilityChangeListener = undefined;
+    }
     this.abortActiveCoalescedRanges();
     this.clearPausedSeek();
+    this.resetGroupDecodeBoundState();
     this.plannedTargetsNs = [];
     this.targetRemainderNs = 0n;
     this.cancelAllPendingCommits();
     for (const track of this.tracks.values()) {
       track.dispose();
     }
+    this.decodedFrameCache.dispose();
     this.tracks.clear();
     this.topicSubscribers.clear();
     this.panelTopics.clear();
     this.participants.clear();
+    this.independentImagePanels.clear();
     this.panelLastFrameSeq.clear();
     this.notifyWaiters();
   }
@@ -1308,10 +1894,49 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
 
+    // Partition waiters into buckets whose [start, end] windows sit within 2s of each other so a
+    // single camera needing a wide 20s lookback NEVER delays fast cameras with a 1s IDR lookback!
+    const sorted = [...batch.waiters].sort((a, b) => compare(a.start, b.start));
+    const buckets: CoalescedRangeWaiter[][] = [];
+    for (const waiter of sorted) {
+      const startNs = toNanoSec(waiter.start);
+      const endNs = toNanoSec(waiter.end);
+      let placed = false;
+      for (const bucket of buckets) {
+        const anchor = bucket[0]!;
+        const anchorStartNs = toNanoSec(anchor.start);
+        const anchorEndNs = toNanoSec(anchor.end);
+        const startDiff =
+          startNs >= anchorStartNs ? startNs - anchorStartNs : anchorStartNs - startNs;
+        const endDiff = endNs >= anchorEndNs ? endNs - anchorEndNs : anchorEndNs - endNs;
+        if (
+          startDiff <= COALESCED_WINDOW_TOLERANCE_NS &&
+          endDiff <= COALESCED_WINDOW_TOLERANCE_NS
+        ) {
+          bucket.push(waiter);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        buckets.push([waiter]);
+      }
+    }
+
+    for (const bucketWaiters of buckets) {
+      this.dispatchCoalescedRangeBucket(reader, batch.epoch, bucketWaiters);
+    }
+  }
+
+  private dispatchCoalescedRangeBucket(
+    reader: MultiTopicRangeReaderFn,
+    batchEpoch: number,
+    waiters: readonly CoalescedRangeWaiter[],
+  ): void {
     const topicsSet = new Set<string>();
-    let minStart = batch.waiters[0]!.start;
-    let maxEnd = batch.waiters[0]!.end;
-    for (const waiter of batch.waiters) {
+    let minStart = waiters[0]!.start;
+    let maxEnd = waiters[0]!.end;
+    for (const waiter of waiters) {
       topicsSet.add(waiter.topic);
       if (compare(waiter.start, minStart) < 0) {
         minStart = waiter.start;
@@ -1331,9 +1956,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           messages == undefined ||
           messages === "timeout" ||
           this.disposed ||
-          batch.epoch !== this.epoch
+          batchEpoch !== this.epoch
         ) {
-          for (const waiter of batch.waiters) {
+          for (const waiter of waiters) {
             waiter.resolve(messages === "timeout" ? "timeout" : undefined);
           }
           return;
@@ -1347,7 +1972,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           }
           bucket.push(msg);
         }
-        for (const waiter of batch.waiters) {
+        for (const waiter of waiters) {
           const allForTopic = byTopic.get(waiter.topic);
           if (allForTopic == undefined || allForTopic.length === 0) {
             waiter.resolve([]);
@@ -1362,7 +1987,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         }
       })
       .catch(() => {
-        for (const waiter of batch.waiters) {
+        for (const waiter of waiters) {
           waiter.resolve(undefined);
         }
       });
@@ -1424,6 +2049,9 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private syncTopicVisibility(topic: string): boolean {
     const track = this.tracks.get(topic);
     if (track == undefined) {
+      if (this.excludedTopics.has(topic)) {
+        this.syncSchedulerVisibleTrackCount();
+      }
       return false;
     }
     const subscribers = this.topicSubscribers.get(topic);
@@ -1453,118 +2081,107 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         : maxDim > 0 && maxDim < THUMBNAIL_MAX_DIMENSION_PX
           ? "thumbnail"
           : "visible";
-    return track.setVisibilityAndPriority({ visible: anyVisible, priority });
+    const changed = track.setVisibilityAndPriority({ visible: anyVisible, priority });
+    this.syncSchedulerVisibleTrackCount();
+    return changed;
+  }
+
+  private syncSchedulerVisibleTrackCount(): void {
+    let visibleCount = 0;
+    for (const track of this.tracks.values()) {
+      if (track.isVisible()) {
+        visibleCount++;
+      }
+    }
+    // Script outputs can have a CompressedVideo schema but use an independent decoder.
+    let independentImageCount = this.independentImagePanels.size;
+    for (const topic of this.excludedTopics) {
+      for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+        if (this.participants.get(panelId)?.viewport.visible === true) {
+          independentImageCount++;
+        }
+      }
+    }
+    this.scheduler.setVisibleTrackCount(Math.max(1, visibleCount), independentImageCount);
   }
 
   private rebalanceDynamicRingSlots(): void {
     const trackCount = this.tracks.size;
     const configured = this.config.lookaheadSlots;
-    // Dynamic GPU surface cap by active camera count:
-    // 1-4 -> configured (default 3), 5-12 -> min(configured, 2) (<= 24 peak), 13+ -> 1 (<= 18 peak).
+    // Lean iGPU surface cap by active camera count (<= 10 live playing / <= 5 paused for 5 cams!):
+    // 1-3 -> min(configured, 3) (<= 9), 4-8 -> min(configured, 2) (<= 10-16), 9+ -> 1.
     const dynamicCap =
-      trackCount <= 4 ? configured : trackCount <= 12 ? Math.min(configured, 2) : 1;
+      trackCount <= 3 ? Math.min(configured, 3) : trackCount <= 8 ? Math.min(configured, 2) : 1;
+    const perTrackGopBytes = computeSharedVideoGopCacheTrackBytes(Math.max(1, trackCount));
     this.scheduler.setLookaheadSlots(dynamicCap);
+    this.syncSchedulerVisibleTrackCount();
+    this.decodedFrameCache.setActiveCameraCount(Math.max(1, trackCount));
     for (const track of this.tracks.values()) {
       track.setRingMaxSlots(dynamicCap);
+      track.setGopCacheMaxBytes(perTrackGopBytes);
     }
   }
 
-  private setSaturatedFastForwardAll(mode: "enabled" | "disabled", visibleCount = 0): void {
-    const effective = mode === "enabled" && this.config.highSpeedDecodePolicy !== "strict";
-    const turnedOn = effective && !this.saturatedFastForwardActive;
-    this.saturatedFastForwardActive = effective;
-    if (!effective) {
-      this.saturationConsecutiveTicks = 0;
-      this.saturatedAtVisibleCount = 0;
-    } else if (turnedOn) {
-      this.saturatedAtVisibleCount = visibleCount;
-      // Relieve EWMA degradation immediately when Tier-3 switches to keyframe-aligned FF so
-      // 12ch 16x rebounds cleanly to targetSpeed instead of lingering at degraded speed.
-      this.scheduler.resetAdaptation();
-    }
-    const trackMode = effective ? "enabled" : "disabled";
+  private resetGroupDecodeBoundState(): void {
+    this.groupDecodeBoundUntilMs = 0;
+    this.lastImperativeFlushWallMs = 0;
+    this.recentDecodeMissAtMs.clear();
+  }
+
+  private resetAllTrackDegradation(): void {
     for (const track of this.tracks.values()) {
-      track.setSaturatedFastForward(trackMode);
+      track.resetDegradation();
     }
   }
 
-  private updateSaturatedFastForward(args: {
+  private demoteL3Tracks(): void {
+    for (const track of this.tracks.values()) {
+      if (track.getDegradationLevel() === 3) {
+        track.setSaturatedFastForward("disabled");
+      }
+    }
+  }
+
+  private updatePerTrackDegradation(args: {
     nowMs: number;
-    hadGroupHold: boolean;
-    minThroughputRatio: number | undefined;
+    stalledTopics: ReadonlySet<string>;
   }): void {
-    const { nowMs, hadGroupHold, minThroughputRatio } = args;
+    const { nowMs, stalledTopics } = args;
     const targetSpeed = this.scheduler.getTargetSpeed();
-    let visibleCount = 0;
-    let anyBFrames = false;
-    for (const track of this.tracks.values()) {
-      if (track.isVisible()) {
-        visibleCount++;
-        if (track.hasBFrames()) {
-          anyBFrames = true;
-        }
-      }
-    }
+    const effectiveSpeed = this.scheduler.getEffectiveSpeed();
+    const degradedByThroughput =
+      this.scheduler.getDegradedReason() === "decode_throughput" &&
+      effectiveSpeed < targetSpeed * 0.88;
 
-    if (
-      this.config.highSpeedDecodePolicy === "strict" ||
-      !this.isPlaying ||
-      targetSpeed < 4 ||
-      visibleCount < 2
-    ) {
-      if (this.saturatedFastForwardActive) {
-        this.setSaturatedFastForwardAll("disabled");
-      }
-      return;
-    }
-
-    // Hysteresis latch: once Tier-3 proved this (speed, visibleCount) regime exceeds HW decode
-    // capacity, stay latched (no flip-flop oscillation!) until speed slows, playback pauses,
-    // a seek occurs, or visible camera count drops below the saturated count.
-    if (this.saturatedFastForwardActive) {
-      if (visibleCount < this.saturatedAtVisibleCount) {
-        this.setSaturatedFastForwardAll("disabled");
-      }
-      return;
-    }
-
-    let totalRequiredFps = 0;
-    let totalMeasuredFps = 0;
-    let measuredTrackCount = 0;
-    for (const track of this.tracks.values()) {
+    let anyEnteredL3 = false;
+    let allVisibleHealthyOrL3 = true;
+    for (const [topic, track] of this.tracks.entries()) {
       if (!track.isVisible()) {
         continue;
       }
-      const sourceHz = track.getEstimatedFrequencyHz() ?? 30;
-      totalRequiredFps += sourceHz * targetSpeed;
-      const measured = track.getMeasuredDecodeFps(nowMs);
-      if (measured != undefined && Number.isFinite(measured) && measured > 0) {
-        totalMeasuredFps += measured;
-        measuredTrackCount++;
+      const prevLevel = track.getDegradationLevel();
+      const hadTrackStall = stalledTopics.has(topic) || track.isIsolatedLagging();
+      track.evaluateDegradationAndRecovery({
+        nowMs,
+        targetSpeed,
+        effectiveSpeed,
+        isPlaying: this.isPlaying,
+        hadTrackStall,
+        degradedByThroughput,
+      });
+      const nextLevel = track.getDegradationLevel();
+      if (prevLevel < 3 && nextLevel === 3) {
+        anyEnteredL3 = true;
+      }
+      if (hadTrackStall && nextLevel < 3) {
+        allVisibleHealthyOrL3 = false;
       }
     }
 
-    const degradedByThroughput =
-      this.scheduler.getDegradedReason() === "decode_throughput" &&
-      this.scheduler.getEffectiveSpeed() < targetSpeed * 0.88;
-    const aggregateBudgetExceeded =
-      measuredTrackCount >= 2 && totalMeasuredFps > 0 && totalRequiredFps > 1.5 * totalMeasuredFps;
-    const throughputUnsustainable =
-      minThroughputRatio == undefined || minThroughputRatio < targetSpeed * 0.88;
-
-    // On B-frame streams, the 2-frame DPB reorder buffer keeps inflight >= 2 across idle rAF
-    // gaps, biasing `getMeasuredDecodeFps()` downward toward commit cadence. Only latch Tier-3
-    // on B-frame streams when actual EWMA throughput is degraded!
-    if (
-      degradedByThroughput ||
-      (!anyBFrames && hadGroupHold && aggregateBudgetExceeded && throughputUnsustainable)
-    ) {
-      this.saturationConsecutiveTicks++;
-      if (this.saturationConsecutiveTicks >= 2) {
-        this.setSaturatedFastForwardAll("enabled", visibleCount);
-      }
-    } else if (!hadGroupHold && !aggregateBudgetExceeded) {
-      this.saturationConsecutiveTicks = 0;
+    // Only reset EWMA adaptation on L3 escape at ultra-high speeds (>= 8x); at 3x-5x preserve
+    // gentle synchronized EWMA effectiveSpeed!
+    if (anyEnteredL3 && allVisibleHealthyOrL3 && targetSpeed >= 8) {
+      this.scheduler.resetAdaptation();
     }
   }
 
@@ -1573,6 +2190,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       topic,
       config: this.config,
       tracker: this.tracker,
+      decodedFrameCache: this.decodedFrameCache,
+      gopCacheMaxBytes: computeSharedVideoGopCacheTrackBytes(this.tracks.size + 1),
       initialCoordinatorEpoch: this.epoch,
       diagnostics: this.diagnostics,
       startTimeNs: this.startTimeNs,
@@ -1582,15 +2201,24 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       decoderFactory: this.decoderFactory,
       decodePool: this.decodePool,
       now: this.now,
+      preferReceiveTime: () => {
+        for (const panelId of this.topicSubscribers.get(topic) ?? []) {
+          const panel = this.participants.get(panelId);
+          if (panel?.viewport.visible === true && panel.preferReceiveTime?.() === true) {
+            return true;
+          }
+        }
+        return false;
+      },
       onStateChange: () => {
         this.notifyWaiters();
         this.tryCommitPausedSeek();
       },
     });
+    track.setPausedMode(this.isPlaying ? "playing" : "paused");
     if (this.plannedTargetsNs.length > 0) {
       track.setPlannedTargets(this.plannedTargetsNs);
     }
-    track.setSaturatedFastForward(this.saturatedFastForwardActive ? "enabled" : "disabled");
     this.tracks.set(topic, track);
     this.syncTopicVisibility(topic);
     return track;
@@ -1739,13 +2367,22 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       nowMs,
       commitWallMs: 0,
       hadGroupHold: false,
+      stalledTopics: EMPTY_TOPIC_SET,
     });
+    this.dispatchImmediateCommit(commitId, seek.targetTimeNs, seek.source);
+  }
+
+  private dispatchImmediateCommit(
+    commitId: number,
+    targetTimeNs: bigint,
+    source: "seek" | "late-join" | "reveal",
+  ): void {
     const commit = this.pendingCommits.get(commitId);
     if (commit == undefined) {
       return;
     }
 
-    // Zero-React paused seek fast-path: if all participants are imperative, flush in 1 shared rAF!
+    // Zero-React seek fast-path: if all participants are imperative, flush in 1 shared rAF!
     if (commit.retainedExpectedParticipants.size === 0) {
       commit.dispatched = true;
       this.latestDispatchedCommitId = commitId;
@@ -1753,7 +2390,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       return;
     }
 
-    const requiresDidSeek = seek.source === "seek";
+    const requiresDidSeek = source === "seek";
     if (requiresDidSeek) {
       commit.dispatched = true;
       this.latestDispatchedCommitId = commitId;
@@ -1765,7 +2402,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       const cb = this.participants.get(panelId)?.onDirectCommit;
       if (cb != undefined) {
         try {
-          cb({ commitId, targetTimeNs: seek.targetTimeNs, requiresDidSeek });
+          cb({ commitId, targetTimeNs, requiresDidSeek });
         } catch (error) {
           log.error(`Direct seek commit callback failed for panel ${panelId}:`, error);
           this.abortParticipantCommit(panelId, commitId);
@@ -1783,8 +2420,19 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     nowMs: number;
     commitWallMs: number;
     hadGroupHold: boolean;
+    groupDecodeSaturated?: boolean;
+    stalledTopics: ReadonlySet<string>;
   }): number {
-    const { targetTimeNs, untilTimeNs, epoch, nowMs, commitWallMs, hadGroupHold } = args;
+    const {
+      targetTimeNs,
+      untilTimeNs,
+      epoch,
+      nowMs,
+      commitWallMs,
+      hadGroupHold,
+      groupDecodeSaturated = false,
+      stalledTopics,
+    } = args;
     if (this.pendingCommits.size > 0) {
       this.cancelAllPendingCommits();
     }
@@ -1804,9 +2452,12 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       staleSource?: boolean;
       missingBeforeFirst?: boolean;
       recovering?: boolean;
+      isCatchingUp?: boolean;
+      lagMs?: number;
     }> = [];
     const skewMsValues: number[] = [];
     let staleCount = 0;
+    let hasScrubPreview = false;
     let minMediaNs: bigint | undefined;
     let maxMediaNs: bigint | undefined;
 
@@ -1832,12 +2483,25 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
             maxMediaNs = slot.mediaTimeNs;
           }
         }
+        if (slot.status === "ready" && slot.isScrubPreview === true) {
+          hasScrubPreview = true;
+        }
         panelSkews.push({
           panelId,
           topic,
           skewMs: slot.skewMs,
           causalViolation,
           staleSource: isStale,
+          isCatchingUp: slot.status === "ready" ? slot.isCatchingUp : undefined,
+          lagMs: slot.status === "ready" ? slot.lagMs : undefined,
+        });
+      } else if (slot.status === "decoder_stalled") {
+        panelSkews.push({
+          panelId,
+          topic,
+          skewMs: Number.NaN,
+          isCatchingUp: slot.isCatchingUp,
+          lagMs: slot.lagMs ?? slot.stallDurationMs,
         });
       } else if (slot.status === "no_frame_before_t") {
         panelSkews.push({
@@ -1940,9 +2604,21 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     let minReadySlots = Number.POSITIVE_INFINITY;
     let minThroughputRatio: number | undefined;
+    let hasNonIsolatedVisible = false;
+    for (const track of this.tracks.values()) {
+      if (track.isVisible() && !track.isIsolatedLagging()) {
+        hasNonIsolatedVisible = true;
+        break;
+      }
+    }
     if (upcomingTargets.length > 0) {
       for (const track of this.tracks.values()) {
         if (!track.isVisible()) {
+          continue;
+        }
+        // Under "independent_bounded", a single isolated slow camera NEVER pulls down global
+        // effectiveSpeed — UNLESS group-wide decode saturation is active across >= 2 cameras!
+        if (!groupDecodeSaturated && hasNonIsolatedVisible && track.isIsolatedLagging()) {
           continue;
         }
         const ready = track.countReadyPlannedSlots(upcomingTargets);
@@ -1964,9 +2640,10 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       minThroughputRatio,
       commitWallMs,
       hadGroupHold,
+      groupDecodeSaturated,
       nowMs,
     });
-    this.updateSaturatedFastForward({ nowMs, hadGroupHold, minThroughputRatio });
+    this.updatePerTrackDegradation({ nowMs, stalledTopics });
 
     const mediaTimeSpreadMs =
       minMediaNs != undefined && maxMediaNs != undefined
@@ -2002,6 +2679,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       dispatched: false,
       settled: false,
       flushScheduled: false,
+      hasScrubPreview,
     };
     this.pendingCommits.set(commitId, commit);
     return commitId;
@@ -2062,7 +2740,6 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       this.latestDispatchedCommitId = undefined;
     }
 
-    // Close any unclaimed retained ("three-dee") VideoFrames so leaked GPU surfaces are impossible.
     for (const panelSlots of commit.slotsByPanel.values()) {
       for (const slot of panelSlots.values()) {
         closeSlotFrameIfPresent(slot);
@@ -2072,6 +2749,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     // 1. Execute all imperative ("FastImagePanel") blits synchronously back-to-back with borrowed VideoFrames!
     if (commit.sharedImperativeSlotsByTopic.size > 0) {
+      const flushStartMs = this.now();
       const slotsByImperativePanel = new Map<string, Map<string, TopicPresentationSlot>>();
       for (const [topic, shared] of commit.sharedImperativeSlotsByTopic.entries()) {
         for (const panelId of shared.panelIds) {
@@ -2104,6 +2782,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           this.recordPanelPresentedSeq(panelId, topic, slot);
         }
       }
+      this.lastImperativeFlushWallMs = Math.max(0, this.now() - flushStartMs);
     }
 
     // 2. Execute all retained ("three-dee") panel draws synchronously in the EXACT same compositor frame!
@@ -2135,7 +2814,11 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     }
     commit.sharedImperativeSlotsByTopic.clear();
 
-    this.onPresented?.(commit.targetTimeNs);
+    // Never report a transient Phase-1 rapid-scrub IDR preview as settled `targetTimeNs`; wait
+    // until Phase-2 exact delta refinement paints!
+    if (!commit.hasScrubPreview) {
+      this.onPresented?.(commit.targetTimeNs);
+    }
     this.resolveCommitSettledWaiters(commit);
     if (this.pausedSeek != undefined) {
       this.tryCommitPausedSeek();
@@ -2291,6 +2974,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 }
 
 const EMPTY_VIDEO_MESSAGES: readonly MessageEvent<CompressedVideo>[] = [];
+const EMPTY_TOPIC_SET: ReadonlySet<string> = new Set();
 
 function panelTopicKey(panelId: string, topic: string): string {
   return `${panelId}\0${topic}`;

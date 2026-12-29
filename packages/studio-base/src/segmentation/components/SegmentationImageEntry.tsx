@@ -1049,7 +1049,12 @@ export function SegmentationImageEntry({
     }
     const matchesClock =
       imageReceiveNs <= currentTimeNs &&
-      (latestReceiveNs == undefined || latestReceiveNs === imageReceiveNs);
+      (latestReceiveNs == undefined ||
+        latestReceiveNs === imageReceiveNs ||
+        // A later reference packet can have a future PTS. Only the renderer can
+        // confirm which native frame was committed for the paused seek.
+        (!data.isPlaying &&
+          bridge.sources()?.isReorderedFrame?.(imageReceiveNs, currentTimeNs) === true));
     const video = state.document?.videos.find((item) => item.id === binding.videoId);
     const durationSecNow = Number(toNanoSec(data.endTime) - toNanoSec(data.startTime)) / 1e9;
     const videoMetadataNeedsUpdate =

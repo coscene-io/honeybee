@@ -7,11 +7,23 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import type { MessageEvent } from "@foxglove/studio";
+import {
+  createSegmentationMaskOverlay,
+  type SegmentationPanelBridge,
+} from "@foxglove/studio-base/segmentation/imageSource";
+import { encodeCounts } from "@foxglove/studio-base/segmentation/maskCodec";
+import { MaskPlaneCache } from "@foxglove/studio-base/segmentation/maskOverlay/maskPlaneCache";
 
 import { FastImageViewport } from "./FastImageViewport";
 import { disposeSharedImageCompositor } from "./SharedImageCompositor";
-import type { FastImageFrameMeta, FastImageViewSettings, ParticipantViewportState } from "./types";
+import type {
+  FastImageFrameMeta,
+  FastImageViewSettings,
+  NormalizedAnnotations,
+  ParticipantViewportState,
+} from "./types";
 import type { AnyImage } from "../renderables/Images/ImageTypes";
+import { DecodedImageBitmapCache } from "../renderables/Images/decodeImage";
 
 class MockVideoFrame {
   public readonly displayWidth: number;
@@ -596,47 +608,335 @@ describe("FastImageViewport", () => {
     viewport.dispose();
   });
 
-  it("redraws the displayed frame across a camera gap and releases only its own handles", async () => {
+  it("waits for native pixels on pause before exporting a zoomed segmentation image", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(320);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(180);
+    const onFramePresented = jest.fn();
+    const viewport = new FastImageViewport({ onFramePresented });
+    viewport.mount(container);
+    viewport.setPlaybackActive(true, 5, 3);
+    viewport.presentFrame(
+      {
+        kind: "video-frame",
+        borrowed: true,
+        frame: new MockVideoFrame(1280, 720) as unknown as VideoFrame,
+        width: 1280,
+        height: 720,
+      },
+      makeMeta(),
+    );
+    viewport.setPlaybackActive(false, 5, 3);
+    viewport.zoomAt(2, 100, 100);
+    expect(viewport.encodeDataUrlSync()).toBe("");
+    onFramePresented.mockClear();
+    viewport.setPausedFrameProvider(() => ({
+      frame: new MockVideoFrame(1280, 720) as unknown as VideoFrame,
+    }));
+    viewport.refreshPausedFrame();
+    expect(onFramePresented).toHaveBeenCalledTimes(1);
+    expect(viewport.encodeDataUrlSync()).toBe("data:image/png;base64,1280x720");
+    viewport.dispose();
+  });
+
+  it("performs zero VideoFrame.clone() calls during active playback and lazily acquires a paused frame on demand", async () => {
     const container = document.createElement("div");
     jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
     jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
     const viewport = new FastImageViewport();
     viewport.mount(container);
     const ctx = contextsByCanvas.get(viewport.getCanvasElement()!)!;
+
+    const pausedOwned = new MockVideoFrame(1280, 720);
+    const onPausedClosed = jest.fn();
+    const pausedProvider = jest.fn(() => ({
+      frame: pausedOwned as unknown as VideoFrame,
+      onFrameClosed: onPausedClosed,
+    }));
+    viewport.setPausedFrameProvider(pausedProvider);
+
+    // Active playback: borrowed VideoFrames MUST NEVER call frame.clone()!
     viewport.setPlaybackActive(true, 8, 4);
-    const present = () => {
-      const incoming = new MockVideoFrame(1280, 720);
-      const owned = new MockVideoFrame(1280, 720);
-      jest.spyOn(incoming, "clone").mockReturnValue(owned);
-      viewport.presentFrame(
-        {
-          kind: "video-frame",
-          borrowed: true,
-          frame: incoming as unknown as VideoFrame,
-          width: 1280,
-          height: 720,
-        },
-        makeMeta(),
-      );
-      expect(incoming.close).not.toHaveBeenCalled();
-      incoming.close(); // The coordinator releases its borrowed handle after the shared blit.
-      return owned;
-    };
-    const first = present();
-    const displayed = present(); // exercises the cached draw path, same dimensions
+    const incoming1 = new MockVideoFrame(1280, 720);
+    const cloneSpy1 = jest.spyOn(incoming1, "clone");
+    viewport.presentFrame(
+      {
+        kind: "video-frame",
+        borrowed: true,
+        frame: incoming1 as unknown as VideoFrame,
+        width: 1280,
+        height: 720,
+      },
+      makeMeta("/cam/front", 1),
+    );
+    expect(cloneSpy1).not.toHaveBeenCalled();
+    expect(incoming1.close).not.toHaveBeenCalled();
+    expect(viewport.hasRetainedFrame()).toBe(false);
+
+    const incoming2 = new MockVideoFrame(1280, 720);
+    const cloneSpy2 = jest.spyOn(incoming2, "clone");
+    viewport.presentFrame(
+      {
+        kind: "video-frame",
+        borrowed: true,
+        frame: incoming2 as unknown as VideoFrame,
+        width: 1280,
+        height: 720,
+      },
+      makeMeta("/cam/front", 2),
+    );
+    expect(cloneSpy2).not.toHaveBeenCalled();
+    expect(viewport.hasRetainedFrame()).toBe(false);
+
+    // Transition to pause -> DPR snaps from 1 to 2, triggering lazy pausedFrameProvider once!
+    viewport.setPlaybackActive(false, 8, 4);
+    expect(pausedProvider).toHaveBeenCalledTimes(1);
+    expect(viewport.hasRetainedFrame()).toBe(true);
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(pausedOwned, 0, 0);
+
+    // Pan/zoom/settings redraw using the retained paused frame without re-calling provider
     viewport.zoomAt(2, 320, 180);
     viewport.panBy(20, -15);
     viewport.setSettings(makeSettings({ rotation: 90, flipHorizontal: true }));
-    expect(ctx.drawImage).toHaveBeenLastCalledWith(displayed, 0, 0);
-    expect(first.close).toHaveBeenCalledTimes(1);
-    viewport.setPlaybackActive(false, 8, 4);
+    expect(pausedProvider).toHaveBeenCalledTimes(1);
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(pausedOwned, 0, 0);
+
     await viewport.exportPngBlob();
     expect(toBlobSpy.mock.instances[0]).toMatchObject({ width: 720, height: 1280 });
+
+    // Resuming playback immediately releases the borrowed-cloned paused surface (0 pinned surfaces!)
+    viewport.setPlaybackActive(true, 8, 4);
+    expect(pausedOwned.close).toHaveBeenCalledTimes(1);
+    expect(onPausedClosed).toHaveBeenCalledTimes(1);
+    expect(viewport.hasRetainedFrame()).toBe(false);
+
+    // Seek invalidation blocks capture and rejects export until next frame paints
     viewport.invalidateForSeek();
-    expect(displayed.close).toHaveBeenCalledTimes(1);
     await expect(viewport.exportPngBlob()).rejects.toThrow();
     viewport.dispose();
-    expect(displayed.close).toHaveBeenCalledTimes(1);
+    expect(pausedOwned.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("never closes ImageBitmaps owned by DecodedImageBitmapCache on frame replacement or dispose", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+    const cache = new DecodedImageBitmapCache({ maxBytes: 10 * 1024 * 1024 });
+    const close1 = jest.fn();
+    const close2 = jest.fn();
+    const bmp1 = { width: 320, height: 240, close: close1 } as unknown as ImageBitmap;
+    const bmp2 = { width: 320, height: 240, close: close2 } as unknown as ImageBitmap;
+    const key1 = DecodedImageBitmapCache.makeKey("/cam/jpeg", 1n);
+    const key2 = DecodedImageBitmapCache.makeKey("/cam/jpeg", 2n);
+    cache.set(key1, "/cam/jpeg", bmp1);
+    cache.set(key2, "/cam/jpeg", bmp2);
+
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+    viewport.presentFrame(
+      { kind: "bitmap", bitmap: bmp1, width: 320, height: 240 },
+      makeMeta("/cam/jpeg", 1),
+    );
+    viewport.presentFrame(
+      { kind: "bitmap", bitmap: bmp2, width: 320, height: 240 },
+      makeMeta("/cam/jpeg", 2),
+    );
+    viewport.dispose();
+
+    // Neither cached bitmap may be closed by viewport replacement/dispose!
+    expect(close1).not.toHaveBeenCalled();
+    expect(close2).not.toHaveBeenCalled();
+
+    // Cache disposal closes them cleanly.
+    cache.dispose();
+    expect(close1).toHaveBeenCalledTimes(1);
+    expect(close2).toHaveBeenCalledTimes(1);
+  });
+
+  it("stages annotations atomically and flushes them synchronously with presentFrame or flushStagedAnnotations", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+
+    const canvases = container.querySelectorAll("canvas");
+    expect(canvases).toHaveLength(2);
+    const annCtx = contextsByCanvas.get(canvases[1]!)!;
+    annCtx.clearRect.mockClear();
+
+    const annotations = new Map<string, NormalizedAnnotations>([
+      [
+        "/cam/ann",
+        {
+          annotations: [
+            {
+              type: "circle",
+              stamp: { sec: 1, nsec: 0 },
+              messagePath: ["circles", 0],
+              position: { x: 100, y: 100 },
+              radius: 10,
+              thickness: 2,
+              outlineColor: { r: 1, g: 0, b: 0, a: 1 },
+              fillColor: undefined,
+            },
+          ],
+          originalMessage: makeMeta().event as unknown as NormalizedAnnotations["originalMessage"],
+        },
+      ],
+    ]);
+
+    // Staging does NOT paint immediately.
+    viewport.stageAnnotations(annotations);
+    expect(annCtx.clearRect).not.toHaveBeenCalled();
+
+    // Painting the video frame flushes staged annotations synchronously in the same call!
+    const frame = new MockVideoFrame(640, 360);
+    viewport.presentFrame(
+      {
+        kind: "video-frame",
+        frame: frame as unknown as VideoFrame,
+        borrowed: true,
+        width: 640,
+        height: 360,
+      },
+      makeMeta("/cam/front", 1),
+    );
+    expect(annCtx.clearRect).toHaveBeenCalledTimes(1);
+    expect(annCtx.arc).toHaveBeenCalledTimes(1);
+
+    // Clearing via stageAnnotations + flushStagedAnnotations works for unchanged video commits.
+    annCtx.clearRect.mockClear();
+    viewport.stageAnnotations(new Map());
+    expect(annCtx.clearRect).not.toHaveBeenCalled();
+    viewport.flushStagedAnnotations();
+    expect(annCtx.clearRect).toHaveBeenCalledTimes(1);
+
+    viewport.dispose();
+  });
+
+  it("renders 2D segmentation mask bitplanes natively on canvas[2] (zIndex 1) without altering canvas[0] or canvas[1]", async () => {
+    const originalImageData = (globalThis as { ImageData?: unknown }).ImageData;
+    if (typeof globalThis.ImageData === "undefined") {
+      class PolyfillImageData {
+        public readonly width: number;
+        public readonly height: number;
+        public readonly data: Uint8ClampedArray;
+        public constructor(w: number, h: number) {
+          this.width = w;
+          this.height = h;
+          this.data = new Uint8ClampedArray(w * h * 4);
+        }
+      }
+      (globalThis as unknown as { ImageData: typeof PolyfillImageData }).ImageData =
+        PolyfillImageData;
+    }
+
+    const maskCache = new MaskPlaneCache(undefined);
+    const maskOverlay = createSegmentationMaskOverlay();
+    const bridge = {
+      maskOverlay,
+      maskPlanes: {
+        get: () => maskCache,
+        dispose: () => {
+          maskCache.dispose();
+        },
+      },
+    } as unknown as SegmentationPanelBridge;
+
+    try {
+      const container = document.createElement("div");
+      jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+      jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+      const viewport = new FastImageViewport();
+      viewport.mount(container);
+      viewport.setSegmentationMaskBridge(bridge);
+
+      const meta = makeMeta("/cam/front", 10);
+      const logTimeNs = (10n * 1_000_000_000n + 500n).toString();
+      const counts = encodeCounts([0, 4 * 4]);
+      const ready = new Promise<void>((resolve) => maskCache.onReady(resolve));
+
+      maskOverlay.set({
+        frame: (topic, timeNs) =>
+          topic === "/cam/front" && timeNs === logTimeNs
+            ? {
+                geometry: {
+                  id: 7,
+                  topic: "/cam/front",
+                  logTimeNs,
+                  width: 4,
+                  height: 4,
+                  instanceIds: ["inst-1"],
+                  counts: [counts],
+                },
+                style: {
+                  colors: [[1, 0, 0]],
+                  visible: [true],
+                  selected: [false],
+                  opacity: 0.5,
+                },
+              }
+            : undefined,
+        upcoming: () => [],
+      });
+
+      const frame = new MockVideoFrame(4, 4);
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          frame: frame as unknown as VideoFrame,
+          borrowed: true,
+          width: 4,
+          height: 4,
+        },
+        meta,
+      );
+
+      // Wait for async mask plane build -> triggers onReady -> mounts canvas[2] and draws mask!
+      await ready;
+      const canvases = container.querySelectorAll("canvas");
+      expect(canvases).toHaveLength(3);
+      expect(canvases[0]!.style.zIndex).toBe("0");
+      expect(canvases[1]!.style.zIndex).toBe("2");
+      expect(canvases[2]!.dataset.testid).toBe("fast-image-mask-canvas");
+      expect(canvases[2]!.style.zIndex).toBe("1");
+
+      const maskCtx = contextsByCanvas.get(canvases[2]!)!;
+      expect(maskCtx.drawImage).toHaveBeenCalledTimes(1);
+
+      viewport.dispose();
+    } finally {
+      maskCache.dispose();
+      (globalThis as { ImageData?: unknown }).ImageData = originalImageData;
+    }
+  });
+
+  it("scales playback-downscaled ImageBitmaps into full logical source coordinates while preserving native metadata", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+    const ctx = contextsByCanvas.get(viewport.getCanvasElement()!)!;
+
+    const scaledBitmap = { width: 640, height: 360, close: jest.fn() } as unknown as ImageBitmap;
+    viewport.presentFrame(
+      { kind: "bitmap", bitmap: scaledBitmap, width: 1920, height: 1080 },
+      makeMeta("/cam4/image", 1),
+    );
+
+    // Draws 640x360 bitmap stretched into logical 1920x1080 space (so annotations & CameraInfo stay exact!).
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(scaledBitmap, 0, 0, 1920, 1080);
+    expect(viewport.getDisplayedMetadata()).toEqual(
+      expect.objectContaining({ imageWidth: 1920, imageHeight: 1080, topic: "/cam4/image" }),
+    );
+
+    viewport.dispose();
   });
 
   it("preserves full native resolution for pillarboxed 4:3 images and uses full Retina backing store when zoomed >1.5x", () => {
@@ -732,5 +1032,220 @@ describe("FastImageViewport", () => {
     expect(ctx.fillRect).toHaveBeenCalledTimes(1);
 
     viewport.dispose();
+  });
+
+  it("caps effectiveDpr at >= 2 panels during playback on 150% DPI displays, requests 2d without desynchronized, and snaps back on pause or zoom >1.5x", () => {
+    Object.defineProperty(window, "devicePixelRatio", {
+      value: 1.5,
+      configurable: true,
+    });
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+
+    // Must request { alpha: false } WITHOUT desynchronized: true (avoids multi-swapchain overhead on Windows D3D11).
+    expect(getContextSpy).toHaveBeenCalledWith("2d", { alpha: false });
+    expect(getContextSpy).not.toHaveBeenCalledWith(
+      "2d",
+      expect.objectContaining({ desynchronized: true }),
+    );
+
+    // Single panel at 1x speed preserves full 1.5x DPI.
+    viewport.setPlaybackActive(true, 1, 1);
+    expect(viewport.getEffectiveDpr()).toBe(1.5);
+
+    // >= 2 panels at 1x speed caps effectiveDpr to 1.0 (55% fewer rasterized pixels on 150% DPI Windows laptops!).
+    viewport.setPlaybackActive(true, 2, 1);
+    expect(viewport.getEffectiveDpr()).toBe(1);
+    viewport.setPlaybackActive(true, 4, 1);
+    expect(viewport.getEffectiveDpr()).toBe(1);
+
+    // Zooming > 1.5x immediately snaps back to full 1.5x DPI.
+    viewport.zoomAt(2.0, 320, 180);
+    expect(viewport.getEffectiveDpr()).toBe(1.5);
+
+    // Resetting zoom & pausing immediately snaps back to full 1.5x DPI.
+    viewport.resetView();
+    viewport.setPlaybackActive(false, 2, 1);
+    expect(viewport.getEffectiveDpr()).toBe(1.5);
+
+    viewport.dispose();
+  });
+
+  it("rasterizes undistorted 2D masks at viewport backing size during playback, full-res on pause, and releases raster resources after 2s idle or document.hidden", async () => {
+    const originalImageData = (globalThis as { ImageData?: unknown }).ImageData;
+    const allocatedImageDataSizes: Array<{ width: number; height: number }> = [];
+    class TrackedImageData {
+      public readonly width: number;
+      public readonly height: number;
+      public readonly data: Uint8ClampedArray;
+      public constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+        this.data = new Uint8ClampedArray(w * h * 4);
+        allocatedImageDataSizes.push({ width: w, height: h });
+      }
+    }
+    (globalThis as unknown as { ImageData: typeof TrackedImageData }).ImageData = TrackedImageData;
+
+    const maskCache = new MaskPlaneCache(undefined);
+    const maskOverlay = createSegmentationMaskOverlay();
+    const bridge = {
+      maskOverlay,
+      maskPlanes: {
+        get: () => maskCache,
+        dispose: () => {
+          maskCache.dispose();
+        },
+      },
+    } as unknown as SegmentationPanelBridge;
+
+    try {
+      const container = document.createElement("div");
+      jest.spyOn(container, "clientWidth", "get").mockReturnValue(320);
+      jest.spyOn(container, "clientHeight", "get").mockReturnValue(180);
+
+      const viewport = new FastImageViewport();
+      viewport.mount(container);
+      viewport.setSegmentationMaskBridge(bridge);
+      viewport.setPlaybackActive(true, 4, 1); // effectiveDpr = 1 -> backing 320x180
+
+      const meta = makeMeta("/cam/front", 10);
+      const logTimeNs = (10n * 1_000_000_000n + 500n).toString();
+      const counts = encodeCounts([0, 640 * 360]);
+      let showMask = true;
+      const ready = new Promise<void>((resolve) => maskCache.onReady(resolve));
+
+      maskOverlay.set({
+        frame: (topic, timeNs) =>
+          showMask && topic === "/cam/front" && timeNs === logTimeNs
+            ? {
+                geometry: {
+                  id: 11,
+                  topic: "/cam/front",
+                  logTimeNs,
+                  width: 640,
+                  height: 360,
+                  instanceIds: ["inst-1"],
+                  counts: [counts],
+                },
+                style: {
+                  colors: [[0, 1, 0]],
+                  visible: [true],
+                  selected: [false],
+                  opacity: 0.5,
+                },
+              }
+            : undefined,
+        upcoming: () => [],
+      });
+
+      const frame = new MockVideoFrame(640, 360);
+      viewport.presentFrame(
+        {
+          kind: "video-frame",
+          frame: frame as unknown as VideoFrame,
+          borrowed: true,
+          width: 640,
+          height: 360,
+        },
+        meta,
+      );
+      await ready;
+
+      // During playback on 320x180 backing store, mask rasterizes at 320x180 (NOT full 640x360!).
+      expect(allocatedImageDataSizes).toEqual([{ width: 320, height: 180 }]);
+
+      // Pausing immediately upgrades mask raster to full native 640x360!
+      viewport.setPlaybackActive(false, 4, 1);
+      expect(allocatedImageDataSizes.at(-1)).toEqual({ width: 640, height: 360 });
+
+      // Clear mask and verify 2s idle timer releases maskRasterCanvas/ImageData cleanly.
+      jest.useFakeTimers();
+      try {
+        showMask = false;
+        maskOverlay.invalidate();
+        const allocCountBeforeIdle = allocatedImageDataSizes.length;
+        jest.advanceTimersByTime(2_000);
+
+        // Showing the exact same mask again MUST re-allocate ImageData (proving idle release freed it!).
+        showMask = true;
+        maskOverlay.invalidate();
+        expect(allocatedImageDataSizes.length).toBe(allocCountBeforeIdle + 1);
+
+        // Switching document.hidden immediately releases maskRasterCanvas/ImageData too!
+        const allocCountBeforeHidden = allocatedImageDataSizes.length;
+        Object.defineProperty(document, "hidden", { value: true, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "hidden", { value: false, configurable: true });
+
+        maskOverlay.invalidate();
+        expect(allocatedImageDataSizes.length).toBe(allocCountBeforeHidden + 1);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      viewport.dispose();
+    } finally {
+      maskCache.dispose();
+      (globalThis as { ImageData?: unknown }).ImageData = originalImageData;
+    }
+  });
+
+  it("supports borrowed downscaled ImageBitmaps with logical dimensions without closing them and falls back to pausedFrameProvider if evicted", () => {
+    const container = document.createElement("div");
+    jest.spyOn(container, "clientWidth", "get").mockReturnValue(640);
+    jest.spyOn(container, "clientHeight", "get").mockReturnValue(360);
+
+    const viewport = new FastImageViewport();
+    viewport.mount(container);
+    const ctx = contextsByCanvas.get(viewport.getCanvasElement()!)!;
+
+    const pausedFullRes = new MockVideoFrame(1920, 1080);
+    const pausedProvider = jest.fn(() => ({
+      frame: pausedFullRes as unknown as VideoFrame,
+    }));
+    viewport.setPausedFrameProvider(pausedProvider);
+    viewport.setPlaybackActive(false, 2, 1);
+
+    const borrowedClose = jest.fn();
+    const borrowedPreview = {
+      width: 640,
+      height: 360,
+      close: borrowedClose,
+    } as unknown as ImageBitmap;
+
+    viewport.presentFrame(
+      {
+        kind: "bitmap",
+        bitmap: borrowedPreview,
+        borrowed: true,
+        width: 1920,
+        height: 1080,
+      },
+      makeMeta("/cam/front", 5),
+    );
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(borrowedPreview, 0, 0, 1920, 1080);
+    expect(viewport.getDisplayedMetadata()).toEqual(
+      expect.objectContaining({ imageWidth: 1920, imageHeight: 1080 }),
+    );
+    expect(borrowedClose).not.toHaveBeenCalled();
+
+    // If coordinator later closes/purges the borrowed preview bitmap (width becomes 0),
+    // paused zoom transparently upgrades via pausedFrameProvider instead of throwing!
+    (borrowedPreview as { width: number }).width = 0;
+    (borrowedPreview as { height: number }).height = 0;
+    viewport.zoomAt(2.0, 320, 180);
+    expect(pausedProvider).toHaveBeenCalledTimes(1);
+    expect(ctx.drawImage).toHaveBeenLastCalledWith(pausedFullRes, 0, 0);
+    expect(borrowedClose).not.toHaveBeenCalled();
+
+    // Resuming playback or disposing viewport NEVER closes a borrowed bitmap.
+    viewport.setPlaybackActive(true, 2, 1);
+    viewport.dispose();
+    expect(borrowedClose).not.toHaveBeenCalled();
   });
 });

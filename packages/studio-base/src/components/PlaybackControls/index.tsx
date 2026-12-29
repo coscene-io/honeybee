@@ -49,10 +49,6 @@ import PlaybackSpeedControls from "@foxglove/studio-base/components/PlaybackSpee
 import Stack from "@foxglove/studio-base/components/Stack";
 import { stepPlaybackSpeed } from "@foxglove/studio-base/components/playbackSpeed";
 import { CoreDataStore, useCoreData } from "@foxglove/studio-base/context/CoreDataContext";
-import {
-  selectIsKeyframeSearchActive,
-  usePlaybackInteractionState,
-} from "@foxglove/studio-base/context/PlaybackInteractionStateContext";
 import { usePlayerSelection } from "@foxglove/studio-base/context/PlayerSelectionContext";
 import {
   WorkspaceContextStore,
@@ -61,6 +57,12 @@ import {
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
 import { useWorkspaceSlotValues } from "@foxglove/studio-base/context/WorkspaceSlots";
 import { useAppConfigurationValue } from "@foxglove/studio-base/hooks/useAppConfigurationValue";
+import {
+  COMPRESSED_IMAGE_DATATYPES,
+  COMPRESSED_VIDEO_DATATYPES,
+  IMAGE_ANNOTATIONS_DATATYPES,
+  RAW_IMAGE_DATATYPES,
+} from "@foxglove/studio-base/panels/ThreeDeeRender/foxglove";
 import { Player, PlayerPresence } from "@foxglove/studio-base/players/types";
 
 import PlaybackTimeDisplay from "./PlaybackTimeDisplay";
@@ -70,6 +72,13 @@ import { TIMELINE_TOOLBAR_HEIGHT_PX } from "./TimelineToolbar";
 import { TIMELINE_MIN_HEIGHT_PX } from "./constants";
 import { SHORTCUTS, ShortcutHint } from "./keyboardShortcuts";
 import { DIRECTION, jumpSeek } from "./sharedHelpers";
+
+const IMAGE_STEP_SCHEMAS = new Set([
+  ...COMPRESSED_VIDEO_DATATYPES,
+  ...COMPRESSED_IMAGE_DATATYPES,
+  ...RAW_IMAGE_DATATYPES,
+  ...IMAGE_ANNOTATIONS_DATATYPES,
+]);
 
 const TIMELINE_MAX_HEIGHT_RATIO = 0.8;
 const TIMELINE_MAX_HEIGHT_CSS = `${TIMELINE_MAX_HEIGHT_RATIO * 100}vh`;
@@ -162,9 +171,6 @@ const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackCont
 const selectTimelineHeight = (store: WorkspaceContextStore) =>
   store.playbackControls.timelineHeight;
 const selectUrlState = (ctx: MessagePipelineContext) => ctx.playerState.urlState;
-const selectPlayerId = (ctx: MessagePipelineContext) => ctx.playerState.playerId;
-const selectSeekSequence = (ctx: MessagePipelineContext) =>
-  ctx.playerState.activeData?.acceptedSeek?.sequence;
 const selectRealtimeHistory = (ctx: MessagePipelineContext) => ctx.playerState.realtimeHistory;
 const selectDataSource = (store: CoreDataStore) => store.dataSource;
 
@@ -214,7 +220,6 @@ export default function PlaybackControls(props: {
   const getPipeline = useMessagePipelineGetter();
   const presence = useMessagePipeline(selectPresence);
   const urlState = useMessagePipeline(selectUrlState);
-  const isKeyframeSearchActive = usePlaybackInteractionState(selectIsKeyframeSearchActive);
 
   const dataSource = useCoreData(selectDataSource);
   const { selectRecent } = usePlayerSelection();
@@ -309,42 +314,89 @@ export default function PlaybackControls(props: {
     }
   }, [repeat, repeatEnabled, enableRepeatPlayback]);
 
-  // A Play pressed while a keyframe search holds playback (a seek backfill, an Image panel
-  // rebuilding its video track) is not dropped: it starts playback once the search ends. Pressing
-  // again before then takes it back.
-  const playerId = useMessagePipeline(selectPlayerId);
-  // A backfill can change lastSeekTime while completing the very seek we are waiting for.
-  const seekSequence = useMessagePipeline(selectSeekSequence);
-  const pendingPlayRef = useRef<{ playerId: string; seekSequence: number | undefined } | undefined>(
-    undefined,
-  );
   const seekGeneration = useRef(0);
+  // Accumulate rapid consecutive ArrowLeft/ArrowRight steps before the player paints the
+  // updated presentedTime so fast frame stepping never drops keypresses.
+  const pendingStepAnchorRef = useRef<
+    | {
+        playerId: string;
+        baseCurrentTime: Time;
+        baseLastSeekTime: number | undefined;
+        targetTime: Time;
+        expiresAtMs: number;
+      }
+    | undefined
+  >(undefined);
+
   const seekIfAllowed = useCallback(
     (seekTo: Time) => {
-      if (isKeyframeSearchActive) {
-        return;
-      }
-      pendingPlayRef.current = undefined;
+      pendingStepAnchorRef.current = undefined;
       seekGeneration.current++;
       seek(seekTo);
     },
-    [isKeyframeSearchActive, seek],
+    [seek],
+  );
+
+  const resolveStepBaseTime = useCallback(
+    (currentTime: Time): Time => {
+      const pending = pendingStepAnchorRef.current;
+      if (pending == undefined) {
+        return currentTime;
+      }
+      const livePlayerState = getPipeline().playerState;
+      const liveActiveData = livePlayerState.activeData;
+      const liveLastSeekTime = liveActiveData?.lastSeekTime;
+      const isSameOrOwnSeek =
+        liveLastSeekTime === pending.baseLastSeekTime ||
+        (liveActiveData != undefined &&
+          (areEqual(liveActiveData.currentTime, pending.targetTime) ||
+            (liveActiveData.acceptedSeek != undefined &&
+              areEqual(liveActiveData.acceptedSeek.target, pending.targetTime))));
+      if (
+        pending.playerId === livePlayerState.playerId &&
+        areEqual(pending.baseCurrentTime, currentTime) &&
+        isSameOrOwnSeek &&
+        performance.now() < pending.expiresAtMs
+      ) {
+        return pending.targetTime;
+      }
+      pendingStepAnchorRef.current = undefined;
+      return currentTime;
+    },
+    [getPipeline],
+  );
+
+  const seekStepTo = useCallback(
+    (baseCurrentTime: Time, targetTime: Time) => {
+      const playerId = getPipeline().playerState.playerId;
+      seekGeneration.current++;
+      seek(targetTime);
+      // Capture lastSeekTime AFTER invoking seek() so synchronous instant seeks do not immediately
+      // invalidate our own pending step anchor before presentedTimeStore paints on the next rAF.
+      const postSeekPlayerState = getPipeline().playerState;
+      pendingStepAnchorRef.current = {
+        playerId: postSeekPlayerState.playerId || playerId,
+        baseCurrentTime,
+        baseLastSeekTime: postSeekPlayerState.activeData?.lastSeekTime,
+        targetTime,
+        expiresAtMs: performance.now() + 250,
+      };
+    },
+    [getPipeline, seek],
   );
 
   const pauseOnScrub = useWorkspaceSlotValues("pauseOnScrub");
   const scrub = useCallback(
     (time: Time) => {
-      if (!isKeyframeSearchActive) {
-        if (pauseOnScrub.length > 0) {
-          for (const cancel of pauseOnScrub) {
-            cancel();
-          }
-          pause();
+      if (pauseOnScrub.length > 0) {
+        for (const cancel of pauseOnScrub) {
+          cancel();
         }
-        seekIfAllowed(time);
+        pause();
       }
+      seekIfAllowed(time);
     },
-    [pauseOnScrub, isKeyframeSearchActive, pause, seekIfAllowed],
+    [pauseOnScrub, pause, seekIfAllowed],
   );
 
   const startPlayback = useCallback(() => {
@@ -360,40 +412,13 @@ export default function PlaybackControls(props: {
     if (presence === PlayerPresence.ERROR) {
       return;
     }
-    if (isKeyframeSearchActive) {
-      if (!isPlaying) {
-        pendingPlayRef.current = pendingPlayRef.current ? undefined : { playerId, seekSequence };
-      }
-      return;
-    }
-    pendingPlayRef.current = undefined;
-
+    pendingStepAnchorRef.current = undefined;
     if (isPlaying) {
       pause();
     } else {
       startPlayback();
     }
-  }, [isKeyframeSearchActive, isPlaying, pause, startPlayback, presence, playerId, seekSequence]);
-  useEffect(() => {
-    const pending = pendingPlayRef.current;
-    if (!pending) {
-      return;
-    }
-    // Validate before consuming even if the player change and unlock render together.
-    if (
-      pending.playerId !== playerId ||
-      pending.seekSequence !== seekSequence ||
-      presence === PlayerPresence.ERROR ||
-      isPlaying
-    ) {
-      pendingPlayRef.current = undefined;
-      return;
-    }
-    if (!isKeyframeSearchActive) {
-      pendingPlayRef.current = undefined;
-      startPlayback();
-    }
-  }, [isKeyframeSearchActive, isPlaying, startPlayback, presence, playerId, seekSequence]);
+  }, [presence, isPlaying, pause, startPlayback]);
 
   // Track SeekStep editing state for KeyListener management
   const [seekStepEditing, setSeekStepEditing] = useState(false);
@@ -445,10 +470,6 @@ export default function PlaybackControls(props: {
 
   const seekForwardAction = useCallback(
     (ev?: KeyboardEvent) => {
-      if (isKeyframeSearchActive) {
-        return;
-      }
-
       const { currentTime, startTime: start, endTime: end } = getTimeInfo();
       if (!currentTime || !start || !end) {
         return;
@@ -458,38 +479,48 @@ export default function PlaybackControls(props: {
         return;
       }
 
-      // If playUntil is available, we prefer to use that rather than seek, which performs a jump
-      // seek.
-      //
-      // Playing forward up to the desired seek time will play all messages to the panels which
-      // mirrors the behavior panels would expect when playing without stepping. This behavior is
-      // important for some message types which convey state information.
-      //
-      // i.e. Skipping coordinate frame messages may result in incorrectly rendered markers or
-      // missing markers altogther.
-      const targetTime = jumpSeek(DIRECTION.FORWARD, currentTime, step.modifiers, effectiveSeekMs);
+      // A seek returns only the latest message per topic. Preserve intermediate
+      // updates (e.g. TF) unless all subscribers consume individual image frames.
+      const { subscriptions, sortedTopics, playerState } = getPipeline();
+      const sequential =
+        playUntil != undefined &&
+        subscriptions.some(({ topic }) => {
+          const schema = sortedTopics.find((t) => t.name === topic)?.schemaName;
+          return schema == undefined || !IMAGE_STEP_SCHEMAS.has(schema);
+        });
+      // During a seek, the canvas can still show an older time. playUntil compares
+      // against the player's accepted time and rejects targets at or behind it.
+      const anchorTime = sequential
+        ? (playerState.activeData?.currentTime ?? currentTime)
+        : resolveStepBaseTime(currentTime);
+      const targetTime = jumpSeek(DIRECTION.FORWARD, anchorTime, step.modifiers, effectiveSeekMs);
       const clampedTargetTime = clampTime(targetTime, start, end);
 
-      if (areEqual(clampedTargetTime, currentTime)) {
+      if (areEqual(clampedTargetTime, anchorTime)) {
         return;
       }
 
-      if (playUntil) {
+      if (sequential) {
+        pendingStepAnchorRef.current = undefined;
         playUntil(clampedTargetTime);
       } else {
-        seekIfAllowed(clampedTargetTime);
+        seekStepTo(currentTime, clampedTargetTime);
       }
     },
-    [isKeyframeSearchActive, getTimeInfo, playUntil, seekIfAllowed, effectiveSeekMs, overrideStep],
+    [
+      getPipeline,
+      getTimeInfo,
+      effectiveSeekMs,
+      overrideStep,
+      resolveStepBaseTime,
+      seekStepTo,
+      playUntil,
+    ],
   );
 
   const seekBackwardAction = useCallback(
     (ev?: KeyboardEvent) => {
-      if (isKeyframeSearchActive) {
-        return;
-      }
-
-      const { currentTime } = getTimeInfo();
+      const { currentTime, startTime: start, endTime: end } = getTimeInfo();
       if (!currentTime) {
         return;
       }
@@ -497,30 +528,34 @@ export default function PlaybackControls(props: {
       if (step.handled) {
         return;
       }
-      seekIfAllowed(jumpSeek(DIRECTION.BACKWARD, currentTime, step.modifiers, effectiveSeekMs));
+      const anchorTime = resolveStepBaseTime(currentTime);
+      const rawTargetTime = jumpSeek(
+        DIRECTION.BACKWARD,
+        anchorTime,
+        step.modifiers,
+        effectiveSeekMs,
+      );
+      const targetTime = start && end ? clampTime(rawTargetTime, start, end) : rawTargetTime;
+      if (areEqual(targetTime, anchorTime)) {
+        return;
+      }
+      seekStepTo(currentTime, targetTime);
     },
-    [isKeyframeSearchActive, getTimeInfo, seekIfAllowed, effectiveSeekMs, overrideStep],
+    [getTimeInfo, effectiveSeekMs, overrideStep, resolveStepBaseTime, seekStepTo],
   );
 
   const seekToStartAction = useCallback(() => {
-    if (isKeyframeSearchActive) {
-      return;
-    }
     const { startTime: start } = getTimeInfo();
     if (start) {
       seekIfAllowed(start);
     }
-  }, [isKeyframeSearchActive, getTimeInfo, seekIfAllowed]);
+  }, [getTimeInfo, seekIfAllowed]);
 
   const adjustPlaybackSpeed = useCallback(
     (direction: "decrease" | "increase") => {
-      if (isKeyframeSearchActive) {
-        return;
-      }
-
       setSpeed(stepPlaybackSpeed(playbackSpeed, direction));
     },
-    [isKeyframeSearchActive, playbackSpeed, setSpeed],
+    [playbackSpeed, setSpeed],
   );
 
   const hasPlaybackSpeedModifier = useCallback(
@@ -593,7 +628,7 @@ export default function PlaybackControls(props: {
     ],
   );
 
-  const disableControls = presence === PlayerPresence.ERROR || isKeyframeSearchActive;
+  const disableControls = presence === PlayerPresence.ERROR;
   const seekBackwardLabel = playbackStep?.backwardLabel ?? t("seekBackward", { ns: "general" });
   const seekForwardLabel = playbackStep?.forwardLabel ?? t("seekForward", { ns: "general" });
 
@@ -661,9 +696,7 @@ export default function PlaybackControls(props: {
                 }}
               />
               <HoverableIconButton
-                disabled={
-                  presence === PlayerPresence.ERROR || (isKeyframeSearchActive && isPlaying)
-                }
+                disabled={disableControls}
                 size="small"
                 id="play-pause-button"
                 aria-label={

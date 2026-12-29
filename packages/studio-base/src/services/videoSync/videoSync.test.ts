@@ -271,6 +271,132 @@ describe("videoSync pipeline", () => {
       expect(scheduler.getDegradedReason()).toBeUndefined();
     });
 
+    it("widens 5x group steps before slowing down and recovers when the group is ready", () => {
+      const scheduler = new PresentationScheduler({
+        hardwareConcurrency: 4,
+        visibleTrackCount: 5,
+        lookaheadSlots: 2,
+      });
+      scheduler.setTargetSpeed(5);
+      let nowMs = 0;
+      const tick = (load: "busy" | "ready") => {
+        const busy = load === "busy";
+        nowMs += busy ? 68 : 50;
+        scheduler.observeTick({
+          nowMs,
+          commitWallMs: busy ? 47 : 5,
+          minThroughputRatio: busy ? 3.5 : 7,
+          minReadySlots: busy ? 0 : 1,
+          hadGroupHold: busy,
+          groupDecodeSaturated: busy,
+        });
+      };
+
+      // A single slow commit should neither shrink the time step nor cut the rate.
+      tick("busy");
+      tick("ready");
+      expect(scheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 30);
+      expect(scheduler.getEffectiveSpeed()).toBe(5);
+      tick("busy");
+      tick("busy");
+      expect(scheduler.computeMediaStepMs()).toBeCloseTo(250);
+      tick("busy");
+      tick("busy");
+      expect(scheduler.computeMediaStepMs()).toBeCloseTo(1000 / 3);
+      expect(scheduler.getEffectiveSpeed()).toBe(5);
+      expect(scheduler.planTargets(0n, 2000n * MS)).toEqual([0n, 333333333n]);
+      expect(scheduler.planTargets(0n, 100n * MS)).toEqual([0n, 100n * MS]);
+
+      for (let i = 0; i < 45; i++) {
+        tick("ready");
+      }
+      expect(scheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 30);
+    });
+
+    it("handles alternating long stalls and recovers with only one decoded slot", () => {
+      const scheduler = new PresentationScheduler({
+        hardwareConcurrency: 4,
+        visibleTrackCount: 9,
+        lookaheadSlots: 1,
+      });
+      scheduler.setTargetSpeed(5);
+      let nowMs = 0;
+      const tick = (load: "stalled" | "ready") => {
+        const stalled = load === "stalled";
+        nowMs += stalled ? 80 : 50;
+        scheduler.observeTick({
+          nowMs,
+          commitWallMs: stalled ? 80 : 4,
+          minThroughputRatio: stalled ? 2.5 : 7,
+          minReadySlots: 0,
+          hadGroupHold: stalled,
+          groupDecodeSaturated: stalled,
+        });
+      };
+      for (let i = 0; i < 3; i++) {
+        tick("stalled");
+        tick("ready");
+      }
+      expect(scheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 15);
+      expect(scheduler.getEffectiveSpeed()).toBeLessThan(5);
+      for (let i = 0; i < 50; i++) {
+        tick("ready");
+      }
+      expect(scheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 30);
+      expect(scheduler.getEffectiveSpeed()).toBe(5);
+    });
+
+    it("counts visible script videos as independent images when switching tabs", () => {
+      const coordinator = new SyncPresentationCoordinator();
+      const update = jest.spyOn(PresentationScheduler.prototype, "setVisibleTrackCount");
+      try {
+        coordinator.setExcludedTopics(["/script"]);
+        coordinator.registerParticipant("p", "/script");
+        expect(update).toHaveBeenLastCalledWith(1, 1);
+        const viewport = { cssWidth: 640, cssHeight: 360, dpr: 1 };
+        coordinator.setParticipantViewport("p", { ...viewport, visible: false });
+        expect(update).toHaveBeenLastCalledWith(1, 0);
+        coordinator.setParticipantViewport("p", { ...viewport, visible: true });
+        expect(update).toHaveBeenLastCalledWith(1, 1);
+        coordinator.unregisterParticipant("p");
+        expect(update).toHaveBeenLastCalledWith(1, 0);
+      } finally {
+        update.mockRestore();
+        coordinator.dispose();
+      }
+    });
+
+    it("only applies the 15 Hz fallback to 5x playback with at least three synchronized cameras", () => {
+      const scheduler = new PresentationScheduler({ hardwareConcurrency: 8, visibleTrackCount: 5 });
+      const drawSlowly = () => {
+        for (let i = 0; i < 8; i++) {
+          scheduler.observeTick({
+            nowMs: i * 65,
+            commitWallMs: 46,
+            minThroughputRatio: 6,
+            minReadySlots: 0,
+            hadGroupHold: false,
+          });
+        }
+      };
+      scheduler.setTargetSpeed(5);
+      drawSlowly();
+      expect(scheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 15);
+      scheduler.setVisibleTrackCount(2);
+      expect(scheduler.getTargetCommitIntervalMs()).toBe(50);
+      drawSlowly();
+      expect(scheduler.getTargetCommitIntervalMs()).toBe(50);
+      scheduler.setVisibleTrackCount(5, 1);
+      drawSlowly();
+      expect(scheduler.getTargetCommitIntervalMs()).toBe(50);
+      scheduler.setVisibleTrackCount(5);
+      drawSlowly();
+      expect(scheduler.getTargetCommitIntervalMs()).toBeCloseTo(1000 / 15);
+      scheduler.setTargetSpeed(3);
+      drawSlowly();
+      expect(scheduler.getTargetCommitIntervalMs()).toBe(50);
+    });
+
     it("computes adaptive effectiveMaxSkewMs and smoothly adapts 5x overload without oscillation", () => {
       expect(computeEffectiveMaxSkewMs(100, 30)).toBe(100);
       expect(computeEffectiveMaxSkewMs(100, 10)).toBe(250);
@@ -1211,15 +1337,15 @@ describe("videoSync pipeline", () => {
       });
       await flushMicrotasks();
 
-      // Paused seek with keyframe in backfill -> fires direct commit + releases seek lock!
+      // Paused seek with keyframe in backfill -> fires direct commit WITHOUT locking UI controls!
       const seekEpoch = coordinator.onDiscontinuity("seek", 100n * MS);
-      expect(lockAcquireCount).toBe(1);
+      expect(lockAcquireCount).toBe(0);
       coordinator.onSeekBackfill(seekEpoch, 100n * MS, [
         makeH264Event("/cam0", 66, "key"),
         makeH264Event("/cam0", 99, "delta"),
       ]);
       await flushMicrotasks(16);
-      expect(lockReleaseCount).toBe(1);
+      expect(lockReleaseCount).toBe(0);
       expect(directCommits.length).toBe(1);
 
       // Wait for hidden-tab 10ms fallback flush to settle commit.
@@ -1868,6 +1994,54 @@ describe("videoSync pipeline", () => {
       coordinator2.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
       expect(coordinator2.getLiveVideoFramesCurrent()).toBe(0);
+    });
+
+    it("recovers speed and 60Hz cadence cleanly for 5-12 cameras (lookaheadSlots=2) and 13+ cameras (lookaheadSlots=1)", () => {
+      for (const lookaheadSlots of [2, 1]) {
+        const scheduler = new PresentationScheduler({ lookaheadSlots, lookaheadWallMs: 250 });
+        scheduler.setTargetSpeed(5);
+
+        // Stage 1: Simulate commit wall pressure widening cadence while decode throughput is fine.
+        scheduler.observeTick({
+          minReadySlots: lookaheadSlots,
+          minThroughputRatio: 6.0,
+          commitWallMs: 40,
+          hadGroupHold: false,
+          nowMs: 900,
+        });
+        expect(scheduler.getTargetCommitIntervalMs()).toBeGreaterThan(20);
+
+        // Stage 2: Simulate transient decode pressure dropping effective speed.
+        scheduler.observeTick({
+          minReadySlots: 0,
+          minThroughputRatio: 2.0,
+          commitWallMs: 80,
+          hadGroupHold: true,
+          nowMs: 1000,
+        });
+        scheduler.observeTick({
+          minReadySlots: 0,
+          minThroughputRatio: 2.0,
+          commitWallMs: 80,
+          hadGroupHold: true,
+          nowMs: 1100,
+        });
+        expect(scheduler.getEffectiveSpeed()).toBeLessThan(4.5);
+
+        // Once pressure clears, ring fills to its actual capacity (`lookaheadSlots` = 1 or 2).
+        for (let t = 1200; t <= 4500; t += 100) {
+          scheduler.observeTick({
+            minReadySlots: lookaheadSlots,
+            minThroughputRatio: 8.0,
+            commitWallMs: 0,
+            hadGroupHold: false,
+            nowMs: t,
+          });
+        }
+        expect(scheduler.getEffectiveSpeed()).toBe(5);
+        expect(scheduler.getDegradedReason()).toBeUndefined();
+        expect(scheduler.getTargetCommitIntervalMs()).toBeLessThan(20);
+      }
     });
   });
 });

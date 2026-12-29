@@ -44,6 +44,7 @@ export type CheckedOutFrame = {
  */
 export class DecodedSlotRing {
   private maxSlots: number;
+  private presentationOrderMode: "seq" | "pts" = "seq";
   private readonly entries: DecodedSlotEntry[] = [];
   private readonly tracker: LiveVideoFrameTracker;
   private readonly onEvicted?: (frameSeq: number) => void;
@@ -71,6 +72,10 @@ export class DecodedSlotRing {
     this.evictToCapacity();
   }
 
+  public setPresentationOrderMode(mode: "seq" | "pts"): void {
+    this.presentationOrderMode = mode;
+  }
+
   /** Insert a newly decoded frame (caller must already have incremented tracker.acquired()). */
   public insert(entry: DecodedSlotEntry): void {
     const existingIdx = this.entries.findIndex((item) => item.frameSeq === entry.frameSeq);
@@ -96,6 +101,10 @@ export class DecodedSlotRing {
 
   public getByFrameSeq(frameSeq: number): DecodedSlotEntry | undefined {
     return this.entries.find((entry) => entry.frameSeq === frameSeq);
+  }
+
+  public findByReceiveTimeNs(receiveTimeNs: bigint): DecodedSlotEntry | undefined {
+    return this.entries.find((entry) => entry.receiveTimeNs === receiveTimeNs);
   }
 
   public latestFrameSeq(): number | undefined {
@@ -143,6 +152,22 @@ export class DecodedSlotRing {
     }
   }
 
+  /**
+   * Close and remove all entries with `originalTimestampNs < minOriginalTimestampNs`.
+   * Used on B-frame streams where decode order (`frameSeq`) diverges from presentation order (`PTS`)
+   * so committing an earlier-PTS B-frame never evicts a future-PTS reference P-frame!
+   */
+  public pruneBeforeTimestamp(minOriginalTimestampNs: bigint): void {
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      if (this.entries[i]!.originalTimestampNs < minOriginalTimestampNs) {
+        const [removed] = this.entries.splice(i, 1);
+        if (removed != undefined) {
+          this.closeEntry(removed);
+        }
+      }
+    }
+  }
+
   /** Close and remove every frame in the ring. */
   public clear(): void {
     while (this.entries.length > 0) {
@@ -153,9 +178,24 @@ export class DecodedSlotRing {
 
   private evictToCapacity(): void {
     while (this.entries.length > this.maxSlots) {
-      const evicted = this.entries.shift()!;
-      this.closeEntry(evicted);
-      this.onEvicted?.(evicted.frameSeq);
+      let evictIdx = 0;
+      if (this.presentationOrderMode === "pts") {
+        // Evict the oldest presentation timestamp (smallest originalTimestampNs) so future-PTS
+        // B-frame reference frames (e.g. P3 before B1/B2) survive until presented!
+        let minTs = this.entries[0]!.originalTimestampNs;
+        for (let i = 1; i < this.entries.length; i++) {
+          const ts = this.entries[i]!.originalTimestampNs;
+          if (ts < minTs) {
+            minTs = ts;
+            evictIdx = i;
+          }
+        }
+      }
+      const [evicted] = this.entries.splice(evictIdx, 1);
+      if (evicted != undefined) {
+        this.closeEntry(evicted);
+        this.onEvicted?.(evicted.frameSeq);
+      }
     }
   }
 

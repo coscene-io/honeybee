@@ -61,6 +61,8 @@ export type SegmentationRendererSources = {
   imageMetadata: () => SegmentationImageMetadata | undefined;
   /** The displayed image; its PNG is encoded only when asked for. */
   image: SegmentationImageSource;
+  /** Confirm that a reordered video frame was selected for this exact paused target. */
+  isReorderedFrame?: (receiveTimeNs: bigint, targetTimeNs: bigint) => boolean;
   viewControls: SegmentationViewControls;
   /** Where the renderer draws, in client coordinates. */
   bounds: () => DOMRectReadOnly;

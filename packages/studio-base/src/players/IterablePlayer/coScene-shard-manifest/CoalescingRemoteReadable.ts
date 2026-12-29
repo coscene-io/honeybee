@@ -68,6 +68,7 @@ type ActiveFetch = {
   waiters: FetchWaiter[];
   error?: unknown;
   done: boolean;
+  promoteSlot?: () => void;
 };
 
 type CompletedWindow = {
@@ -88,6 +89,216 @@ type ActiveUrlRefresh = {
 
 export const DEFAULT_REFRESH_URL_TIMEOUT_MS = 10_000;
 const MAX_EXACT_RANGE_EXPAND_BYTES = 1024n * 1024n; // 1 MiB
+const DEFAULT_PREFETCH_MIN_WINDOW_BYTES = 64 * 1024; // 64 KiB
+const DEFAULT_MAX_CONCURRENT_PER_ORIGIN = 6;
+const MAX_PREFETCH_CONCURRENT_PER_ORIGIN = 4;
+const DEFAULT_SLOW_THROUGHPUT_BYTES_PER_SEC = 512 * 1024; // 512 KiB/s
+const THROUGHPUT_MIN_SAMPLE_BYTES = 64 * 1024; // 64 KiB
+const THROUGHPUT_MIN_SAMPLE_MS = 100;
+
+type SlotPriority = "demand" | "prefetch";
+
+export type GrantedSlot = {
+  release: () => void;
+  promoteToDemand: () => void;
+};
+
+export type SlotAcquisition = {
+  promise: Promise<GrantedSlot>;
+  promoteToDemand: () => void;
+};
+
+type QueuedSlotWaiter = {
+  priority: SlotPriority;
+  resolve: (slot: GrantedSlot) => void;
+  reject: (error: unknown) => void;
+  cleanup: () => void;
+};
+
+class OriginConcurrencyLimiter {
+  readonly #maxConcurrent: number;
+  readonly #maxPrefetchConcurrent: number;
+  #activeTotal = 0;
+  #activePrefetch = 0;
+  #demandQueue: QueuedSlotWaiter[] = [];
+  #prefetchQueue: QueuedSlotWaiter[] = [];
+
+  public constructor(
+    maxConcurrent = DEFAULT_MAX_CONCURRENT_PER_ORIGIN,
+    maxPrefetchConcurrent = MAX_PREFETCH_CONCURRENT_PER_ORIGIN,
+  ) {
+    this.#maxConcurrent = maxConcurrent;
+    this.#maxPrefetchConcurrent = Math.min(maxConcurrent, maxPrefetchConcurrent);
+  }
+
+  public tryAcquireSync(priority: SlotPriority): GrantedSlot | undefined {
+    if (priority === "demand") {
+      if (this.#activeTotal < this.#maxConcurrent) {
+        return this.#grantSlot("demand");
+      }
+      return undefined;
+    }
+    if (
+      this.#demandQueue.length === 0 &&
+      this.#activeTotal < this.#maxConcurrent &&
+      this.#activePrefetch < this.#maxPrefetchConcurrent
+    ) {
+      return this.#grantSlot("prefetch");
+    }
+    return undefined;
+  }
+
+  public acquireHandle(priority: SlotPriority, signal?: AbortSignal): SlotAcquisition {
+    if (isAborted(signal)) {
+      return {
+        promise: Promise.reject(abortError()),
+        promoteToDemand: () => {},
+      };
+    }
+    const syncSlot = this.tryAcquireSync(priority);
+    if (syncSlot != undefined) {
+      return {
+        promise: Promise.resolve(syncSlot),
+        promoteToDemand: () => {
+          syncSlot.promoteToDemand();
+        },
+      };
+    }
+
+    let settled = false;
+    let grantedSlot: GrantedSlot | undefined;
+    let waiterRef: QueuedSlotWaiter | undefined;
+
+    const promise = new Promise<GrantedSlot>((resolve, reject) => {
+      const queue = priority === "demand" ? this.#demandQueue : this.#prefetchQueue;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (signal != undefined && onAbort != undefined) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+      };
+      const waiter: QueuedSlotWaiter = {
+        priority,
+        resolve: (slot) => {
+          settled = true;
+          grantedSlot = slot;
+          cleanup();
+          resolve(slot);
+        },
+        reject: (err) => {
+          settled = true;
+          cleanup();
+          reject(asError(err));
+        },
+        cleanup,
+      };
+      waiterRef = waiter;
+      if (signal != undefined) {
+        onAbort = () => {
+          const activeQueue =
+            waiter.priority === "demand" ? this.#demandQueue : this.#prefetchQueue;
+          const idx = activeQueue.indexOf(waiter);
+          if (idx >= 0) {
+            activeQueue.splice(idx, 1);
+          }
+          waiter.reject(abortError());
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      queue.push(waiter);
+    });
+
+    const promoteToDemand = () => {
+      if (grantedSlot != undefined) {
+        grantedSlot.promoteToDemand();
+        return;
+      }
+      if (settled || waiterRef == undefined || waiterRef.priority === "demand") {
+        return;
+      }
+      const idx = this.#prefetchQueue.indexOf(waiterRef);
+      if (idx >= 0) {
+        this.#prefetchQueue.splice(idx, 1);
+        waiterRef.priority = "demand";
+        this.#demandQueue.push(waiterRef);
+        this.#drainQueues();
+      }
+    };
+
+    return { promise, promoteToDemand };
+  }
+
+  public async acquire(priority: SlotPriority, signal?: AbortSignal): Promise<GrantedSlot> {
+    return await this.acquireHandle(priority, signal).promise;
+  }
+
+  #grantSlot(initialPriority: SlotPriority): GrantedSlot {
+    this.#activeTotal++;
+    let currentPriority = initialPriority;
+    if (currentPriority === "prefetch") {
+      this.#activePrefetch++;
+    }
+    let released = false;
+    return {
+      release: () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        this.#activeTotal--;
+        if (currentPriority === "prefetch") {
+          this.#activePrefetch--;
+        }
+        this.#drainQueues();
+      },
+      promoteToDemand: () => {
+        if (released || currentPriority === "demand") {
+          return;
+        }
+        currentPriority = "demand";
+        this.#activePrefetch--;
+        this.#drainQueues();
+      },
+    };
+  }
+
+  #drainQueues(): void {
+    while (this.#activeTotal < this.#maxConcurrent) {
+      if (this.#demandQueue.length > 0) {
+        const next = this.#demandQueue.shift()!;
+        next.resolve(this.#grantSlot("demand"));
+        continue;
+      }
+      if (this.#prefetchQueue.length > 0 && this.#activePrefetch < this.#maxPrefetchConcurrent) {
+        const next = this.#prefetchQueue.shift()!;
+        next.resolve(this.#grantSlot("prefetch"));
+        continue;
+      }
+      break;
+    }
+  }
+}
+
+const originLimiters = new Map<string, OriginConcurrencyLimiter>();
+
+function getOriginKey(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "default";
+  }
+}
+
+export function getOriginConcurrencyLimiter(url: string): OriginConcurrencyLimiter {
+  const key = getOriginKey(url);
+  let limiter = originLimiters.get(key);
+  if (!limiter) {
+    limiter = new OriginConcurrencyLimiter();
+    originLimiters.set(key, limiter);
+  }
+  return limiter;
+}
 
 export type ExactByteRange = {
   start: bigint;
@@ -141,6 +352,25 @@ export type CoalescingRemoteReadableOptions = {
    * retained).
    */
   maxCachedBytes?: number;
+  /**
+   * Enables double-buffered pipelined next-window prefetch when sequential reads pass 50% of the
+   * active streaming window. Defaults to `false` to avoid duplicate worker Range buffers and
+   * over-fetching on 16 GB Windows iGPU machines.
+   */
+  enablePipelinedPrefetch?: boolean;
+  /**
+   * Minimum active streaming window byte size required before triggering pipelined prefetch
+   * (avoids speculative fetches on tiny init probes). Defaults to 64 KiB.
+   */
+  prefetchMinWindowBytes?: number;
+  /**
+   * Body transfer throughput threshold (bytes/sec, excluding RTT) below which this readable is
+   * treated as bandwidth-starved: speculative multi-MiB read-ahead is clamped to exact requested
+   * chunk reads and background pipelined prefetch is disabled so a throttled shard does not hold
+   * long-running Range streams or waste bandwidth on stale data. Defaults to 512 KiB/s (`0`
+   * disables adaptive slow-link clamping).
+   */
+  slowThroughputBytesPerSec?: number;
 };
 
 export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingReadOptions> {
@@ -148,16 +378,23 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
   #readAhead: bigint;
   #fileSize: bigint;
   #abortSignal?: AbortSignal;
+  #temporaryAbortSignal?: AbortSignal;
   #refreshUrl?: (signal: AbortSignal) => Promise<string>;
   #refreshUrlTimeoutMs: number;
   #contentRangeValidation: "strict" | "if-present";
   #maxCachedBytes: number;
+  #enablePipelinedPrefetch: boolean;
+  #prefetchMinWindowBytes: number;
+  #slowThroughputBytesPerSec: number;
+  #observedBytesPerSec?: number;
   #cachedBytes = 0;
   #completedWindows: CompletedWindow[] = [];
   #exactReadRanges: ExactByteRange[] = [];
   #refreshGeneration = 0;
   #activeRefresh?: ActiveUrlRefresh;
   #active?: ActiveFetch;
+  #activeSequentialHits = 0;
+  #prefetch?: ActiveFetch;
   #supersededFetches = new Set<ActiveFetch>();
 
   public constructor(
@@ -181,6 +418,44 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       options?.maxCachedBytes != undefined && Number.isFinite(options.maxCachedBytes)
         ? Math.max(0, Math.floor(options.maxCachedBytes))
         : 0;
+    this.#enablePipelinedPrefetch = options?.enablePipelinedPrefetch ?? false;
+    this.#prefetchMinWindowBytes =
+      options?.prefetchMinWindowBytes != undefined &&
+      Number.isFinite(options.prefetchMinWindowBytes)
+        ? Math.max(1, Math.floor(options.prefetchMinWindowBytes))
+        : DEFAULT_PREFETCH_MIN_WINDOW_BYTES;
+    this.#slowThroughputBytesPerSec =
+      options?.slowThroughputBytesPerSec != undefined &&
+      Number.isFinite(options.slowThroughputBytesPerSec)
+        ? Math.max(0, Math.floor(options.slowThroughputBytesPerSec))
+        : DEFAULT_SLOW_THROUGHPUT_BYTES_PER_SEC;
+  }
+
+  public isSlowLink(): boolean {
+    return (
+      this.#slowThroughputBytesPerSec > 0 &&
+      this.#observedBytesPerSec != undefined &&
+      this.#observedBytesPerSec < this.#slowThroughputBytesPerSec
+    );
+  }
+
+  #recordThroughputSample(bytesPerSec: number): void {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+      return;
+    }
+    this.#observedBytesPerSec =
+      this.#observedBytesPerSec == undefined
+        ? bytesPerSec
+        : this.#observedBytesPerSec * 0.5 + bytesPerSec * 0.5;
+  }
+
+  /**
+   * Attaches or clears a temporary abort signal (e.g. during lazy `McapIndexedReader.Initialize()`
+   * where the caller cannot pass per-read `CoalescingReadOptions`). Clearing it keeps the readable
+   * persistent across future seeks and iterators.
+   */
+  public setTemporaryAbortSignal(signal: AbortSignal | undefined): void {
+    this.#temporaryAbortSignal = signal;
   }
 
   public setReadAheadBytes(readAheadBytes: number): void {
@@ -219,6 +494,8 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
   public clearCache(): void {
     this.#completedWindows = [];
     this.#cachedBytes = 0;
+    this.#activeSequentialHits = 0;
+    this.#abortPrefetch();
     const active = this.#active;
     if (active?.waiters.length === 0) {
       if (!active.done) {
@@ -234,6 +511,66 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
     }
   }
 
+  #abortPrefetch(): void {
+    const prefetch = this.#prefetch;
+    if (prefetch == undefined) {
+      return;
+    }
+    this.#prefetch = undefined;
+    if (!prefetch.done && prefetch.waiters.length === 0) {
+      prefetch.abortController.abort();
+    }
+  }
+
+  #maybeStartPrefetch(
+    active: ActiveFetch,
+    neededBytes: number,
+    fileSize: bigint,
+    options: CoalescingReadOptions | undefined,
+  ): void {
+    if (
+      !this.#enablePipelinedPrefetch ||
+      this.isSlowLink() ||
+      this.#readAhead <= 0n ||
+      options?.maxReadAheadBytes === 0 ||
+      options?.readAheadEndOffset != undefined ||
+      active.buffer.byteLength < this.#prefetchMinWindowBytes ||
+      this.#activeSequentialHits < 2 ||
+      neededBytes < active.buffer.byteLength / 2 ||
+      active.end >= fileSize ||
+      isAborted(this.#abortSignal) ||
+      isAborted(this.#temporaryAbortSignal)
+    ) {
+      return;
+    }
+
+    const nextOffset = active.end;
+    if (
+      this.#prefetch != undefined &&
+      this.#prefetch.error == undefined &&
+      !this.#prefetch.abortController.signal.aborted &&
+      this.#prefetch.offset === nextOffset
+    ) {
+      return;
+    }
+
+    // Do not prefetch if the next byte is already covered by LRU or is an exact-only index range.
+    if (
+      this.#findCompletedWindow(nextOffset, 1n) != undefined ||
+      this.#findExactReadRange(nextOffset, 1n) != undefined
+    ) {
+      return;
+    }
+
+    const { fetchOffset, fetchSize } = this.#computeFetchRange(nextOffset, 1n, fileSize, undefined);
+    if (fetchSize <= 0n || fetchOffset !== nextOffset) {
+      return;
+    }
+
+    this.#abortPrefetch();
+    this.#prefetch = this.#startStreamingFetch(fetchOffset, fetchSize, "prefetch");
+  }
+
   public async open(): Promise<void> {
     return;
   }
@@ -247,7 +584,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
     size: bigint,
     options?: CoalescingReadOptions,
   ): Promise<Uint8Array> {
-    const readAbortSignal = options?.abortSignal;
+    const readAbortSignal = options?.abortSignal ?? this.#temporaryAbortSignal;
     if (isAborted(this.#abortSignal) || isAborted(readAbortSignal)) {
       throw abortError();
     }
@@ -282,6 +619,8 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       const localStart = Number(offset - active.offset);
       const neededBytes = localStart + Number(size);
       if (active.done || active.bytesDownloaded >= neededBytes) {
+        this.#activeSequentialHits++;
+        this.#maybeStartPrefetch(active, neededBytes, fileSize, options);
         return active.buffer.subarray(localStart, neededBytes);
       }
     }
@@ -297,6 +636,8 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
     if (activeCovers) {
       const localStart = Number(offset - active.offset);
       const neededBytes = localStart + Number(size);
+      this.#activeSequentialHits++;
+      this.#maybeStartPrefetch(active, neededBytes, fileSize, options);
       await this.#waitForFetchBytes(active, neededBytes, readAbortSignal);
       if (isAborted(this.#abortSignal) || isAborted(readAbortSignal)) {
         throw abortError();
@@ -304,10 +645,62 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       return active.buffer.subarray(localStart, neededBytes);
     }
 
-    // Miss: start a new streaming range fetch. Retain a completed previous window in the bounded
-    // LRU cache when enabled; if the previous fetch is only filling read-ahead in the background
-    // with no waiters, abort it immediately; if another read() is actively waiting on it, mark it
-    // superseded so it stays alive only until its remaining waiters settle and then aborts.
+    // 4. Promote an in-flight or completed pipelined #prefetch window if it covers this read!
+    const prefetch = this.#prefetch;
+    const prefetchCovers =
+      prefetch != undefined &&
+      prefetch.error == undefined &&
+      !prefetch.abortController.signal.aborted &&
+      offset >= prefetch.offset &&
+      offset + size <= prefetch.end;
+    if (prefetchCovers) {
+      if (active != undefined) {
+        if (active.done && active.error == undefined && !active.abortController.signal.aborted) {
+          this.#cacheCompletedWindow(active);
+        } else if (!active.done) {
+          if (active.waiters.length === 0) {
+            active.abortController.abort();
+          } else {
+            this.#supersededFetches.add(active);
+          }
+        }
+      }
+      this.#prefetch = undefined;
+      this.#active = prefetch;
+      this.#activeSequentialHits = 1;
+      // Promote any queued or active prefetch concurrency slot to demand priority immediately so
+      // 5+ cameras never stall behind MAX_PREFETCH_CONCURRENT_PER_ORIGIN while demand slots are free.
+      prefetch.promoteSlot?.();
+      const localStart = Number(offset - prefetch.offset);
+      const neededBytes = localStart + Number(size);
+      if (!prefetch.done && prefetch.bytesDownloaded < neededBytes) {
+        await this.#waitForFetchBytes(prefetch, neededBytes, readAbortSignal);
+        if (isAborted(this.#abortSignal) || isAborted(readAbortSignal)) {
+          throw abortError();
+        }
+      }
+      return prefetch.buffer.subarray(localStart, neededBytes);
+    }
+
+    // Miss: cancel any unwaited speculative prefetch immediately so cold seeks never contend with
+    // stale background downloads (retaining a completed prefetch window in LRU if enabled).
+    if (prefetch != undefined) {
+      if (
+        prefetch.done &&
+        prefetch.error == undefined &&
+        !prefetch.abortController.signal.aborted
+      ) {
+        this.#cacheCompletedWindow(prefetch);
+        this.#prefetch = undefined;
+      } else {
+        this.#abortPrefetch();
+      }
+    }
+
+    // Retain a completed previous active window in the bounded LRU cache when enabled; if the
+    // previous fetch is only filling read-ahead in the background with no waiters, abort it
+    // immediately; if another read() is actively waiting on it, mark it superseded so it stays
+    // alive only until its remaining waiters settle and then aborts.
     if (active != undefined) {
       if (active.done && active.error == undefined && !active.abortController.signal.aborted) {
         this.#cacheCompletedWindow(active);
@@ -325,8 +718,9 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
 
     const { fetchOffset, fetchSize } = this.#computeFetchRange(offset, size, fileSize, options);
 
-    const next = this.#startStreamingFetch(fetchOffset, fetchSize);
+    const next = this.#startStreamingFetch(fetchOffset, fetchSize, "demand");
     this.#active = next;
+    this.#activeSequentialHits = 1;
 
     const localStart = Number(offset - fetchOffset);
     const neededBytes = localStart + Number(size);
@@ -381,7 +775,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       return { fetchOffset: offset, fetchSize: size };
     }
 
-    let effectiveReadAhead = this.#readAhead;
+    let effectiveReadAhead = this.isSlowLink() ? 0n : this.#readAhead;
     if (options?.maxReadAheadBytes != undefined && Number.isFinite(options.maxReadAheadBytes)) {
       const cap = BigInt(Math.max(0, Math.floor(options.maxReadAheadBytes)));
       if (cap < effectiveReadAhead) {
@@ -565,7 +959,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
     });
   }
 
-  #startStreamingFetch(offset: bigint, size: bigint): ActiveFetch {
+  #startStreamingFetch(offset: bigint, size: bigint, priority: SlotPriority): ActiveFetch {
     const sizeNum = Number(size);
     const buffer = new Uint8Array(sizeNum);
     const abortController = new AbortController();
@@ -608,6 +1002,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       sizeNum,
       rangeMode,
       contentRangeValidation: this.#contentRangeValidation,
+      priority,
       signal: abortController.signal,
       state,
       onWaitersChanged: () => {
@@ -618,7 +1013,7 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
       },
       onComplete: () => {
         this.#supersededFetches.delete(state);
-        if (this.#active !== state) {
+        if (this.#active !== state && this.#prefetch !== state) {
           this.#cacheCompletedWindow(state);
         }
       },
@@ -627,6 +1022,12 @@ export class CoalescingRemoteReadable implements McapTypes.IReadable<CoalescingR
         if (this.#active === state) {
           this.#active = undefined;
         }
+        if (this.#prefetch === state) {
+          this.#prefetch = undefined;
+        }
+      },
+      onThroughputSample: (bytesPerSec: number) => {
+        this.#recordThroughputSample(bytesPerSec);
       },
     });
     return state;
@@ -886,11 +1287,13 @@ type RunFetchArgs = {
   sizeNum: number;
   rangeMode: "partial" | "full";
   contentRangeValidation: "strict" | "if-present";
+  priority: SlotPriority;
   signal: AbortSignal;
   state: ActiveFetch;
   onWaitersChanged: () => void;
   onComplete: () => void;
   onFailure: () => void;
+  onThroughputSample: (bytesPerSec: number) => void;
 };
 
 function cancelBodyBestEffort(body: Response["body"] | undefined): void {
@@ -921,13 +1324,16 @@ async function runFetch({
   sizeNum,
   rangeMode,
   contentRangeValidation,
+  priority,
   signal,
   state,
   onWaitersChanged,
   onComplete,
   onFailure,
+  onThroughputSample,
 }: RunFetchArgs): Promise<void> {
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let grantedSlot: GrantedSlot | undefined;
   const onFetchAbort = () => {
     cleanupExternalAbortListener(state);
     if (state.error == undefined && !state.done) {
@@ -936,6 +1342,8 @@ async function runFetch({
       notifyWaiters(state);
     }
     cancelReaderBestEffort(activeReader);
+    grantedSlot?.release();
+    grantedSlot = undefined;
   };
   if (isAborted(signal)) {
     onFetchAbort();
@@ -944,6 +1352,23 @@ async function runFetch({
   signal.addEventListener("abort", onFetchAbort, { once: true });
 
   try {
+    const limiter = getOriginConcurrencyLimiter(getUrl());
+    // Acquire synchronously when a slot is available so demand reads issue fetch() immediately
+    // with zero extra microtask hop.
+    const syncSlot = limiter.tryAcquireSync(priority);
+    if (syncSlot != undefined) {
+      grantedSlot = syncSlot;
+      state.promoteSlot = () => {
+        syncSlot.promoteToDemand();
+      };
+    } else {
+      const acquisition = limiter.acquireHandle(priority, signal);
+      state.promoteSlot = acquisition.promoteToDemand;
+      grantedSlot = await acquisition.promise;
+    }
+    if (isAborted(signal)) {
+      throw abortError();
+    }
     let url = getUrl();
     let resp: Response | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1008,6 +1433,7 @@ async function runFetch({
         throw err;
       }
     }
+    const headersReceivedMs = performance.now();
     const body = resp.body;
     if (body == undefined) {
       // Some environments don't expose a body stream; fall back to
@@ -1022,6 +1448,10 @@ async function runFetch({
           `Range ${offset}-${end} returned ${buf.byteLength} bytes, expected ${sizeNum}`,
         );
       }
+      const bodyElapsedMs = performance.now() - headersReceivedMs;
+      if (buf.byteLength >= THROUGHPUT_MIN_SAMPLE_BYTES) {
+        onThroughputSample((buf.byteLength * 1000) / Math.max(bodyElapsedMs, 1));
+      }
       state.buffer.set(buf, 0);
       state.bytesDownloaded = sizeNum;
       state.done = true;
@@ -1031,6 +1461,7 @@ async function runFetch({
     }
     const reader = body.getReader();
     activeReader = reader;
+    let lastThroughputSampleBytes = 0;
     for (;;) {
       const { value, done } = await reader.read();
       if (isAborted(signal) || state.error != undefined) {
@@ -1050,6 +1481,20 @@ async function runFetch({
       }
       state.buffer.set(value, state.bytesDownloaded);
       state.bytesDownloaded += value.byteLength;
+      const isTransferComplete = state.bytesDownloaded === sizeNum;
+      if (
+        isTransferComplete ||
+        state.bytesDownloaded - lastThroughputSampleBytes >= THROUGHPUT_MIN_SAMPLE_BYTES
+      ) {
+        const bodyElapsedMs = performance.now() - headersReceivedMs;
+        if (
+          state.bytesDownloaded >= THROUGHPUT_MIN_SAMPLE_BYTES &&
+          (isTransferComplete || bodyElapsedMs >= THROUGHPUT_MIN_SAMPLE_MS)
+        ) {
+          onThroughputSample((state.bytesDownloaded * 1000) / Math.max(bodyElapsedMs, 1));
+          lastThroughputSampleBytes = state.bytesDownloaded;
+        }
+      }
       if (state.bytesDownloaded === sizeNum) {
         // All requested bytes for this Range window have arrived; mark done and unbind external
         // abort listeners before waking waiters so an immediately-following miss caches this
@@ -1083,6 +1528,9 @@ async function runFetch({
     notifyWaiters(state);
   } finally {
     activeReader = undefined;
+    state.promoteSlot = undefined;
+    grantedSlot?.release();
+    grantedSlot = undefined;
     signal.removeEventListener("abort", onFetchAbort);
     cleanupExternalAbortListener(state);
   }

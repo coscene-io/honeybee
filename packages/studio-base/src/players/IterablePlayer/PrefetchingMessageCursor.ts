@@ -10,13 +10,30 @@ import { Time } from "@foxglove/studio";
 
 import type { IMessageCursor, IteratorResult } from "./IIterableSource";
 
+type PendingBatch<MessageType> = {
+  durationMs: number;
+  promise: Promise<IteratorResult<MessageType>[] | undefined>;
+};
+
 type PendingBatchResult<MessageType> =
   | { status: "none" }
   | { durationMs: number; status: "done" | "empty" }
   | { batch: IteratorResult<MessageType>[]; durationMs: number; status: "data" };
 
+/** Hard upper bound on concurrent prefetched worker batches (<= 2 MiB in-flight with 1 MiB batches). */
+export const MAX_PREFETCH_DEPTH = 2;
+
+export type PrefetchingMessageCursorOptions = {
+  /**
+   * Number of `nextBatch` RPCs to keep in flight ahead of consumption (clamped to `1..2`).
+   * Defaults to `1`. Pass `2` (or a dynamic getter returning `2` at playback speed > 1x) for
+   * bounded double-buffered pipelining across the worker boundary.
+   */
+  prefetchDepth?: number | (() => number);
+};
+
 /**
- * Wraps a message cursor and keeps one nextBatch call in flight.
+ * Wraps a message cursor and keeps 1..2 nextBatch calls in flight.
  *
  * Worker-backed cursors otherwise only start loading the next batch after the main thread asks for it.
  * Prefetching overlaps worker/network reads with main-thread processing of the current batch.
@@ -25,14 +42,23 @@ export class PrefetchingMessageCursor<
   MessageType = unknown,
 > implements IMessageCursor<MessageType> {
   #cursor: IMessageCursor<MessageType>;
-  #pendingBatch?: {
-    durationMs: number;
-    promise: Promise<IteratorResult<MessageType>[] | undefined>;
-  };
+  #prefetchDepth: number | (() => number);
+  #pendingBatches: PendingBatch<MessageType>[] = [];
   #bufferedResults: IteratorResult<MessageType>[] = [];
+  #cursorExhausted = false;
 
-  public constructor(cursor: IMessageCursor<MessageType>) {
+  public constructor(
+    cursor: IMessageCursor<MessageType>,
+    options?: PrefetchingMessageCursorOptions,
+  ) {
     this.#cursor = cursor;
+    this.#prefetchDepth = options?.prefetchDepth ?? 1;
+  }
+
+  #targetPrefetchDepth(): number {
+    const raw =
+      typeof this.#prefetchDepth === "function" ? this.#prefetchDepth() : this.#prefetchDepth;
+    return Number.isFinite(raw) ? Math.min(MAX_PREFETCH_DEPTH, Math.max(1, Math.floor(raw))) : 1;
   }
 
   public async next(): ReturnType<IMessageCursor<MessageType>["next"]> {
@@ -47,9 +73,9 @@ export class PrefetchingMessageCursor<
   public async nextBatch(durationMs: number): ReturnType<IMessageCursor<MessageType>["nextBatch"]> {
     const hadBufferedResults = this.#bufferedResults.length > 0;
     const pendingBatch =
-      this.#pendingBatch == undefined
+      this.#pendingBatches.length === 0
         ? { status: "none" as const }
-        : await this.#consumePendingBatch();
+        : await this.#consumeNextPendingBatch();
 
     let batch: IteratorResult<MessageType>[] | undefined;
     let exhausted = pendingBatch.status === "done";
@@ -76,16 +102,28 @@ export class PrefetchingMessageCursor<
       }
     }
 
-    if (!exhausted && batch != undefined && batch.length > 0) {
-      this.#prefetch(durationMs);
+    if (exhausted) {
+      this.#cursorExhausted = true;
+    }
+
+    if (!this.#cursorExhausted && batch != undefined && batch.length > 0) {
+      this.#topUpPrefetch(durationMs);
     }
 
     return batch;
   }
 
   public async readUntil(end: Time): ReturnType<IMessageCursor<MessageType>["readUntil"]> {
-    const pendingBatch = await this.#consumePendingBatch();
-    this.#bufferPendingBatch(pendingBatch);
+    let sawDone = this.#cursorExhausted;
+    while (this.#pendingBatches.length > 0) {
+      const pendingBatch = await this.#consumeNextPendingBatch();
+      if (pendingBatch.status === "done") {
+        sawDone = true;
+        this.#cursorExhausted = true;
+      } else {
+        this.#bufferPendingBatch(pendingBatch);
+      }
+    }
 
     const results: IteratorResult<MessageType>[] = [];
     while (this.#bufferedResults.length > 0) {
@@ -96,12 +134,13 @@ export class PrefetchingMessageCursor<
       results.push(this.#bufferedResults.shift()!);
     }
 
-    if (pendingBatch.status === "done") {
+    if (sawDone) {
       return results.length === 0 ? undefined : results;
     }
 
     const remainingResults = await this.#cursor.readUntil(end);
     if (remainingResults == undefined) {
+      this.#cursorExhausted = true;
       return results.length === 0 ? undefined : results;
     }
 
@@ -109,24 +148,26 @@ export class PrefetchingMessageCursor<
   }
 
   public async end(): ReturnType<IMessageCursor<MessageType>["end"]> {
-    const pendingBatch = this.#pendingBatch;
-    this.#pendingBatch = undefined;
+    const pendingBatches = this.#pendingBatches;
+    this.#pendingBatches = [];
     this.#bufferedResults = [];
-    void pendingBatch?.promise.catch(() => {
-      // Prevent an unhandled rejection if the prefetch completes after the cursor has been ended.
-    });
+    for (const pending of pendingBatches) {
+      void pending.promise.catch(() => {
+        // Prevent an unhandled rejection if the prefetch completes after the cursor has been ended.
+      });
+    }
     await this.#cursor.end();
   }
 
-  async #consumePendingBatch(): Promise<PendingBatchResult<MessageType>> {
-    const pendingBatch = this.#pendingBatch;
+  async #consumeNextPendingBatch(): Promise<PendingBatchResult<MessageType>> {
+    const pendingBatch = this.#pendingBatches.shift();
     if (pendingBatch == undefined) {
       return { status: "none" };
     }
 
-    this.#pendingBatch = undefined;
     const batch = await pendingBatch.promise;
     if (batch == undefined) {
+      this.#cursorExhausted = true;
       return { durationMs: pendingBatch.durationMs, status: "done" };
     }
     if (batch.length === 0) {
@@ -150,13 +191,15 @@ export class PrefetchingMessageCursor<
       return { hasBufferedResult: true, result: this.#bufferedResults.shift() };
     }
 
-    const pendingBatch = await this.#consumePendingBatch();
-    this.#bufferPendingBatch(pendingBatch);
-    if (this.#bufferedResults.length > 0) {
-      return { hasBufferedResult: true, result: this.#bufferedResults.shift() };
-    }
-    if (pendingBatch.status === "done") {
-      return { hasBufferedResult: true, result: undefined };
+    while (this.#pendingBatches.length > 0) {
+      const pendingBatch = await this.#consumeNextPendingBatch();
+      this.#bufferPendingBatch(pendingBatch);
+      if (this.#bufferedResults.length > 0) {
+        return { hasBufferedResult: true, result: this.#bufferedResults.shift() };
+      }
+      if (pendingBatch.status === "done") {
+        return { hasBufferedResult: true, result: undefined };
+      }
     }
 
     return { hasBufferedResult: false, result: undefined };
@@ -166,7 +209,8 @@ export class PrefetchingMessageCursor<
     batch: IteratorResult<MessageType>[] | undefined;
     exhausted: boolean;
   }> {
-    const firstResult = this.#bufferedResults.shift() ?? (await this.#cursor.next());
+    const firstResult =
+      this.#bufferedResults.shift() ?? (await this.#shiftNextFromPendingOrCursor());
     if (firstResult == undefined) {
       return { batch: undefined, exhausted: true };
     }
@@ -182,7 +226,7 @@ export class PrefetchingMessageCursor<
         : addTime(firstResult.msgEvent.receiveTime, { sec: 0, nsec: durationMs * 1e6 });
 
     for (;;) {
-      const result = this.#bufferedResults.shift() ?? (await this.#cursor.next());
+      const result = this.#bufferedResults.shift() ?? (await this.#shiftNextFromPendingOrCursor());
       if (result == undefined) {
         return { batch, exhausted: true };
       }
@@ -194,13 +238,30 @@ export class PrefetchingMessageCursor<
     }
   }
 
-  #prefetch(durationMs: number): void {
-    const promise = this.#cursor.nextBatch(durationMs);
-    this.#pendingBatch = { durationMs, promise };
-    void promise.catch(() => {
-      // The next read will observe this error. This catch only prevents an unhandled rejection if
-      // the caller ends the cursor before consuming the prefetched batch.
-    });
+  async #shiftNextFromPendingOrCursor(): Promise<IteratorResult<MessageType> | undefined> {
+    while (this.#pendingBatches.length > 0) {
+      const pendingBatch = await this.#consumeNextPendingBatch();
+      this.#bufferPendingBatch(pendingBatch);
+      if (this.#bufferedResults.length > 0) {
+        return this.#bufferedResults.shift();
+      }
+      if (pendingBatch.status === "done") {
+        return undefined;
+      }
+    }
+    return await this.#cursor.next();
+  }
+
+  #topUpPrefetch(durationMs: number): void {
+    const targetDepth = this.#targetPrefetchDepth();
+    while (this.#pendingBatches.length < targetDepth && !this.#cursorExhausted) {
+      const promise = this.#cursor.nextBatch(durationMs);
+      this.#pendingBatches.push({ durationMs, promise });
+      void promise.catch(() => {
+        // The next read will observe this error. This catch only prevents an unhandled rejection if
+        // the caller ends the cursor before consuming the prefetched batch.
+      });
+    }
   }
 
   #isBatchBoundary(result: IteratorResult<MessageType>, cutoffTime: Time): boolean {

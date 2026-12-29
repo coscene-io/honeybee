@@ -10,6 +10,7 @@
 import type { DecoderPriority, IHardwareDecoderBroker } from "./types";
 
 const DEFAULT_MACOS_HW_CAP = 12;
+const DEFAULT_WINDOWS_HW_CAP = 6;
 const DEFAULT_OTHER_HW_CAP = 8;
 
 const PRIORITY_RANK: Record<DecoderPriority, number> = {
@@ -41,6 +42,9 @@ function detectDefaultHwCap(): number {
     if (/mac|darwin/i.test(ua)) {
       return DEFAULT_MACOS_HW_CAP;
     }
+    if (/win/i.test(ua)) {
+      return DEFAULT_WINDOWS_HW_CAP;
+    }
   }
   return DEFAULT_OTHER_HW_CAP;
 }
@@ -59,6 +63,7 @@ function detectDefaultHwCap(): number {
 export class HardwareDecoderBroker implements IHardwareDecoderBroker {
   private hwCap: number;
   private closingHw = 0;
+  private hwSlotReleaseGen = 0;
   private readonly leases = new Map<string, TopicLease>();
 
   public constructor(options: HardwareDecoderBrokerOptions = {}) {
@@ -157,6 +162,7 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
     if (priority === "hidden" && !lease.submitted && lease.format === "h264" && lease.usesHwSlot) {
       lease.usesHwSlot = false;
       lease.assigned = "prefer-software";
+      this.hwSlotReleaseGen++;
     }
   }
 
@@ -196,9 +202,84 @@ export class HardwareDecoderBroker implements IHardwareDecoderBroker {
     }
     // A new session may reuse the same topic name before the old worker acknowledges close.
     this.closingHw++;
+    let completed = false;
     return () => {
-      this.closingHw--;
+      if (completed) {
+        return;
+      }
+      completed = true;
+      this.closingHw = Math.max(0, this.closingHw - 1);
+      this.hwSlotReleaseGen++;
     };
+  }
+
+  /**
+   * Release a live H.264 HW lease immediately after the caller has closed/recreated the
+   * underlying worker decoder (e.g. Tier-0 hidden/scrolled-out panel), allowing visible
+   * software-fallback tracks to promote cleanly to HW at their next GOP boundary.
+   */
+  public releaseHardwareLease(topic: string): boolean {
+    const lease = this.leases.get(topic);
+    if (lease?.format !== "h264" || !lease.usesHwSlot) {
+      return false;
+    }
+    lease.usesHwSlot = false;
+    lease.submitted = false;
+    lease.assigned = "prefer-software";
+    this.hwSlotReleaseGen++;
+    return true;
+  }
+
+  /**
+   * Record sustained severe throughput collapse on an HW-leased track (typical of silent
+   * Windows MediaFoundation/DXVA software fallback without QuotaExceededError). Decrements
+   * `hwCap` (floor 1) and marks the lease off HW so the broker avoids oversubscribing DXVA.
+   */
+  public reportThroughputCollapse(topic: string): boolean {
+    const lease = this.leases.get(topic);
+    if (lease?.format !== "h264" || !lease.usesHwSlot) {
+      return false;
+    }
+    const hwActiveBefore = this.countHwActive();
+    if (hwActiveBefore > 1) {
+      this.hwCap = Math.max(1, Math.min(this.hwCap - 1, hwActiveBefore - 1));
+    }
+    lease.usesHwSlot = false;
+    lease.submitted = false;
+    lease.quotaDowngraded = true;
+    lease.assigned = "prefer-software";
+    this.hwSlotReleaseGen++;
+    return true;
+  }
+
+  public getHwSlotReleaseGeneration(): number {
+    return this.hwSlotReleaseGen;
+  }
+
+  public canPromoteToHardware(topic: string): boolean {
+    const lease = this.leases.get(topic);
+    if (
+      lease?.format !== "h264" ||
+      lease.usesHwSlot ||
+      lease.quotaDowngraded ||
+      lease.userOverride === "prefer-software" ||
+      lease.priority === "hidden"
+    ) {
+      return false;
+    }
+    return this.countHwActive() < this.hwCap;
+  }
+
+  public tryPromoteToHardware(topic: string): HardwareAcceleration | undefined {
+    if (!this.canPromoteToHardware(topic)) {
+      return undefined;
+    }
+    const lease = this.leases.get(topic)!;
+    const desiredHint: HardwareAcceleration = lease.userOverride ?? "prefer-hardware";
+    lease.usesHwSlot = true;
+    lease.assigned = desiredHint;
+    lease.submitted = false;
+    return desiredHint;
   }
 
   public getStats(): { hwActive: number; hwCap: number; swActive: number } {

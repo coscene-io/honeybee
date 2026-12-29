@@ -11,10 +11,19 @@ import BrowserHttpReader from "@foxglove/studio-base/util/BrowserHttpReader";
 import { FileReader } from "@foxglove/studio-base/util/CachedFilelike";
 
 import type { McapIndexedReadOptions } from "./McapIndexedIterableSource";
+import {
+  type GrantedSlot,
+  getOriginConcurrencyLimiter,
+} from "../coScene-shard-manifest/CoalescingRemoteReadable";
 
 const MAX_CACHE_ENTRIES = 2048;
-const DEFAULT_CACHE_SIZE_IN_BYTES = 200 * 1024 * 1024; // 200 MiB
+export const DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES = 48 * 1024 * 1024; // 48 MiB (lean worker Range LRU; CachingIterableSource caches decoded messages)
+const DEFAULT_CACHE_SIZE_IN_BYTES = DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES;
 const DISPOSED_ERROR_MESSAGE = "The remote MCAP reader has been disposed";
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
 
 export class RemoteRangeReadError extends Error {}
 class RetryableRangeReadError extends RemoteRangeReadError {}
@@ -28,8 +37,10 @@ type CacheEntry = {
 type PendingRead = {
   start: number;
   end: number;
+  isPrefetch: boolean;
   controller: AbortController;
   waiters: Set<(result: Uint8Array | Error) => void>;
+  promoteSlot?: () => void;
 };
 
 export type RemoteFileReadableOptions = {
@@ -43,6 +54,7 @@ export type RemoteFileReadableOptions = {
  * satisfying a read.
  */
 export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOptions> {
+  readonly #url: string;
   readonly #fileReader: FileReader;
   readonly #cacheSizeInBytes: number;
   readonly #pendingReads = new Set<PendingRead>();
@@ -54,6 +66,7 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
   #disposed = false;
 
   public constructor(url: string, options: RemoteFileReadableOptions = {}) {
+    this.#url = url;
     this.#fileReader = options.fileReader ?? new BrowserHttpReader(url);
     this.#cacheSizeInBytes = options.cacheSizeInBytes ?? DEFAULT_CACHE_SIZE_IN_BYTES;
     if (!Number.isSafeInteger(this.#cacheSizeInBytes) || this.#cacheSizeInBytes < 0) {
@@ -116,9 +129,18 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
 
     const end = numberOffset + numberSize;
     const existing = this.#findPendingRead(numberOffset, end);
+    if (existing == undefined) {
+      // A demand cache miss outside any in-flight prefetch indicates a seek or jump; abort
+      // stale unwaited prefetches immediately so urgent seeks are never starved.
+      this.cancelPrefetches();
+    } else if (existing.isPrefetch) {
+      existing.isPrefetch = false;
+      existing.promoteSlot?.();
+    }
     const pending: PendingRead = existing ?? {
       start: numberOffset,
       end,
+      isPrefetch: false,
       controller: new AbortController(),
       waiters: new Set(),
     };
@@ -152,14 +174,90 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
     return await result;
   }
 
+  /**
+   * Speculatively prefetches an exact byte range into the LRU cache using a low-priority per-origin
+   * concurrency slot so urgent demand reads and cold seeks are never starved. Transparently
+   * deduplicates with demand `read()` calls and aborts immediately on seek or `dispose()`.
+   */
+  public prefetch(offset: bigint, size: bigint): void {
+    if (this.#disposed || this.#fileSize == undefined || size <= 0n || offset < 0n) {
+      return;
+    }
+    if (offset + size > BigInt(this.#fileSize) || offset + size > BigInt(Number.MAX_SAFE_INTEGER)) {
+      return;
+    }
+    const numberOffset = Number(offset);
+    const numberSize = Number(size);
+    if (numberSize > this.#cacheSizeInBytes) {
+      return;
+    }
+    const end = numberOffset + numberSize;
+    if (this.#getCached(numberOffset, numberSize) != undefined) {
+      return;
+    }
+    if (this.#findPendingRead(numberOffset, end) != undefined) {
+      return;
+    }
+    const pending: PendingRead = {
+      start: numberOffset,
+      end,
+      isPrefetch: true,
+      controller: new AbortController(),
+      waiters: new Set(),
+    };
+    this.#pendingReads.add(pending);
+    void this.#loadRange(pending);
+  }
+
+  /** Immediately cancels any unwaited speculative prefetches (e.g. on seek). */
+  public cancelPrefetches(): void {
+    for (const pending of Array.from(this.#pendingReads)) {
+      if (pending.isPrefetch && pending.waiters.size === 0) {
+        this.#pendingReads.delete(pending);
+        pending.controller.abort();
+      }
+    }
+  }
+
   async #loadRange(pending: PendingRead): Promise<void> {
     let result: Uint8Array | Error;
+    const limiter = getOriginConcurrencyLimiter(this.#url);
+    const priority = pending.isPrefetch ? "prefetch" : "demand";
+    let grantedSlot: GrantedSlot | undefined;
     try {
       const { start, end, controller } = pending;
+      if (this.#isDisposed()) {
+        throw new Error(DISPOSED_ERROR_MESSAGE);
+      }
+      if (isSignalAborted(controller.signal)) {
+        throw new DOMException("MCAP range cancelled", "AbortError");
+      }
+      const syncSlot = limiter.tryAcquireSync(priority);
+      if (syncSlot != undefined) {
+        grantedSlot = syncSlot;
+        pending.promoteSlot = () => {
+          syncSlot.promoteToDemand();
+        };
+      } else {
+        const acquisition = limiter.acquireHandle(priority, controller.signal);
+        pending.promoteSlot = acquisition.promoteToDemand;
+        grantedSlot = await acquisition.promise;
+      }
+      this.#throwIfDisposed();
+      if (isSignalAborted(controller.signal)) {
+        throw new DOMException("MCAP range cancelled", "AbortError");
+      }
       result = await this.#fetchRange(start, end - start, controller.signal);
       this.#throwIfDisposed();
     } catch (error) {
-      result = error instanceof Error ? error : new Error(String(error));
+      if (this.#isDisposed()) {
+        result = new Error(DISPOSED_ERROR_MESSAGE);
+      } else {
+        result = error instanceof Error ? error : new Error(String(error));
+      }
+    } finally {
+      pending.promoteSlot = undefined;
+      grantedSlot?.release();
     }
     this.#pendingReads.delete(pending);
     for (const finish of pending.waiters) {
@@ -172,6 +270,11 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
       return;
     }
     this.#disposed = true;
+    // Abort every pending read/prefetch (including those queued in the global per-origin limiter
+    // before #fetchRangeOnce registers in #cancelPendingOps) so no limiter waiters or promises leak.
+    for (const pending of Array.from(this.#pendingReads)) {
+      pending.controller.abort();
+    }
     for (const cancelOp of [...this.#cancelPendingOps]) {
       cancelOp();
     }
@@ -239,6 +342,9 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
 
   async #fetchRangeOnce(offset: number, size: number, signal: AbortSignal): Promise<Uint8Array> {
     this.#throwIfDisposed();
+    if (signal.aborted) {
+      throw new DOMException("MCAP range cancelled", "AbortError");
+    }
     return await new Promise((resolve, reject) => {
       // Large chunk lengths come from remote metadata. Grow only as bytes arrive,
       // without rejecting valid chunks that exceed the normal cache budget.
@@ -375,6 +481,10 @@ export class RemoteFileReadable implements McapTypes.IReadable<McapIndexedReadOp
       throw new Error("Remote MCAP reader is not open");
     }
     return this.#fileSize;
+  }
+
+  #isDisposed(): boolean {
+    return this.#disposed;
   }
 
   #throwIfDisposed(): void {

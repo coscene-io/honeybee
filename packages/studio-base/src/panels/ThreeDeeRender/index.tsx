@@ -13,11 +13,8 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
-  useSyncExternalStore,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { DeepPartial } from "ts-essentials";
 
@@ -43,10 +40,7 @@ import { useTopicPublishFrequencies } from "@foxglove/studio-base/hooks/useTopic
 import { TestOptions } from "@foxglove/studio-base/panels/ThreeDeeRender/IRenderer";
 import { reportError } from "@foxglove/studio-base/reportError";
 import { useSegmentationEnabled } from "@foxglove/studio-base/segmentation/featureFlag";
-import type {
-  SegmentationMaskOverlaySource,
-  SegmentationPanelBridge,
-} from "@foxglove/studio-base/segmentation/imageSource";
+import type { SegmentationPanelBridge } from "@foxglove/studio-base/segmentation/imageSource";
 import { SegmentationHostContext } from "@foxglove/studio-base/segmentation/segmentationHostContext";
 import {
   PlaybackDiagnosticsContext,
@@ -185,27 +179,28 @@ function ThreeDeeRenderAdapterContent(props: AdapterContentProps) {
 
 /**
  * Determines whether an Image panel must escalate to the full Tier-3 WebGL ThreeDeeRender
- * pipeline. By default (plain images, calibrated 2D images, 2D annotations, brightness/contrast),
- * Image panels mount the zero-React, zero-per-panel-WebGL `FastImagePanel`.
+ * pipeline. By default (plain images, calibrated 2D images, 2D annotations, 2D segmentation
+ * mask overlays, brightness/contrast), Image panels mount the zero-React, zero-per-panel-WebGL
+ * `FastImagePanel`.
  */
 export function shouldUseThreeDeeRenderer(args: {
   config: Record<string, unknown>;
   customSceneExtensions?: DeepPartial<SceneExtensionConfig>;
-  hasActiveSegmentationMaskOverlay: boolean;
+  /**
+   * Deprecated: 2D segmentation mask overlays now render natively inside FastImagePanel /
+   * FastImageViewport without escalating to Tier-3 ThreeDeeRender.
+   */
+  hasActiveSegmentationMaskOverlay?: boolean;
   forceThreeDeeOverlay?: boolean;
   debugPicking?: boolean;
 }): boolean {
   const {
     config,
     customSceneExtensions,
-    hasActiveSegmentationMaskOverlay,
     forceThreeDeeOverlay = false,
     debugPicking = false,
   } = args;
   if (customSceneExtensions != undefined) {
-    return true;
-  }
-  if (hasActiveSegmentationMaskOverlay) {
     return true;
   }
   if (debugPicking) {
@@ -252,47 +247,6 @@ function TierThreeImageAdapterContent(
   );
 }
 
-function hasActiveMaskOverlayForTopic(
-  source: SegmentationMaskOverlaySource | undefined,
-  topic: string | undefined,
-  lastKnownMaskLogTimeNsRef: RefObject<string | undefined>,
-): boolean {
-  if (source == undefined || topic == undefined) {
-    lastKnownMaskLogTimeNsRef.current = undefined;
-    return false;
-  }
-  // O(1) hit on the previously observed masked frame (avoids scanning on every brush stroke).
-  const cachedLogTimeNs = lastKnownMaskLogTimeNsRef.current;
-  if (cachedLogTimeNs != undefined && source.frame(topic, cachedLogTimeNs) != undefined) {
-    return true;
-  }
-  if (source.frame(topic, "0") != undefined) {
-    lastKnownMaskLogTimeNsRef.current = "0";
-    return true;
-  }
-  // O(1) probe on the first frame before scanning further.
-  const firstFrame = source.upcoming(topic, "-1", {
-    minFrames: 1,
-    maxFrames: 1,
-    horizonNs: 0n,
-  });
-  if (firstFrame.length > 0) {
-    lastKnownMaskLogTimeNsRef.current = firstFrame[0]!.logTimeNs;
-    return true;
-  }
-  const upcoming = source.upcoming(topic, "-1", {
-    minFrames: 1_000_000,
-    maxFrames: 1_000_000,
-    horizonNs: 0n,
-  });
-  if (upcoming.length > 0) {
-    lastKnownMaskLogTimeNsRef.current = upcoming[0]!.logTimeNs;
-    return true;
-  }
-  lastKnownMaskLogTimeNsRef.current = undefined;
-  return false;
-}
-
 function ImagePanelContent(
   props: Props & {
     additionalToolbarIcons?: ReactNode;
@@ -309,31 +263,6 @@ function ImagePanelContent(
   }, [injectedFeatures]);
 
   const segmentation = props.segmentation;
-  const imageTopic = (props.config.imageMode as { imageTopic?: string } | undefined)?.imageTopic;
-  const lastKnownMaskLogTimeNsRef = useRef<string | undefined>(undefined);
-  const prevTopicForMaskCacheRef = useRef<string | undefined>(imageTopic);
-  if (prevTopicForMaskCacheRef.current !== imageTopic) {
-    prevTopicForMaskCacheRef.current = imageTopic;
-    lastKnownMaskLogTimeNsRef.current = undefined;
-  }
-  const subscribeMaskOverlay = useCallback(
-    (onStoreChange: () => void) => segmentation?.maskOverlay.subscribe(onStoreChange) ?? (() => {}),
-    [segmentation],
-  );
-  const getHasActiveMaskOverlay = useCallback(
-    () =>
-      hasActiveMaskOverlayForTopic(
-        segmentation?.maskOverlay.get(),
-        imageTopic,
-        lastKnownMaskLogTimeNsRef,
-      ),
-    [imageTopic, segmentation],
-  );
-  const hasActiveMaskOverlay = useSyncExternalStore(
-    subscribeMaskOverlay,
-    getHasActiveMaskOverlay,
-    () => false,
-  );
 
   const [forceThreeDeeOverlay, setForceThreeDeeOverlay] = useState(false);
   const requestThreeDeeEscalation = useCallback(() => {
@@ -351,7 +280,7 @@ function ImagePanelContent(
   const escalateToThreeDee = shouldUseThreeDeeRenderer({
     config: props.config,
     customSceneExtensions,
-    hasActiveSegmentationMaskOverlay: hasActiveMaskOverlay,
+    hasActiveSegmentationMaskOverlay: false,
     forceThreeDeeOverlay,
     debugPicking: props.debugPicking,
   });

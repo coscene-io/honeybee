@@ -457,10 +457,16 @@ describe("TopicAliasingPlayer", () => {
 
     const receivedLookahead: string[][] = [];
     const receivedBackfill: string[][] = [];
+    const receivedStep: string[][] = [];
     const discontinuities: string[] = [];
     const attached = player.setPlaybackSyncBridge({
       isActive: () => true,
       getManagedVideoTopics: () => new Set(["/cam_a", "/cam_b"]),
+      getEpoch: () => 42,
+      tryWarmForwardStep: (_time, msgs) => {
+        receivedStep.push(msgs.map((m) => m.topic));
+        return true;
+      },
       getLookaheadConfig: () => ({
         maxSlots: 3,
         maxWallAheadMs: 250,
@@ -533,6 +539,9 @@ describe("TopicAliasingPlayer", () => {
 
     expect(receivedLookahead).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
     expect(receivedBackfill).toEqual([["/cam_raw", "/cam_a", "/cam_b"]]);
+    expect(attachedBridge!.getEpoch?.()).toBe(42);
+    expect(attachedBridge!.tryWarmForwardStep?.(sampleEvent.receiveTime, [sampleEvent])).toBe(true);
+    expect(receivedStep).toEqual(receivedBackfill);
   });
 
   it("returns false from setPlaybackSyncBridge when underlying live player does not implement it (Bug 1)", () => {

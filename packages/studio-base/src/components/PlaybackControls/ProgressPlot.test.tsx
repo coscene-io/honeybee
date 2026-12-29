@@ -6,7 +6,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import ThemeProvider from "@foxglove/studio-base/theme/ThemeProvider";
@@ -142,5 +142,87 @@ describe("ProgressPlot", () => {
     expect(screen.getByTestId("timeline-progress-loading")).not.toBeNull();
     expect(screen.getByText("00:00")).not.toBeNull();
     expect(screen.getByText("00:02")).not.toBeNull();
+  });
+
+  it("updates progress bars via imperative pipeline subscription without redundant re-renders", () => {
+    const viewport = makeTimelineViewport(0, 100);
+    const { rerender } = render(
+      <ThemeProvider isDark>
+        <MockMessagePipelineProvider
+          progress={{ fullyLoadedFractionRanges: [{ start: 0, end: 0.25 }] }}
+          startTime={{ sec: 0, nsec: 0 }}
+          currentTime={{ sec: 0, nsec: 0 }}
+          endTime={{ sec: 100, nsec: 0 }}
+        >
+          <ProgressPlot loading={false} viewport={viewport} />
+        </MockMessagePipelineProvider>
+      </ThemeProvider>,
+    );
+
+    const firstRange = screen.getByTestId("timeline-progress-range");
+    expect(firstRange.style.right).toBe("calc(75% - 1px)");
+
+    // Structural endpoint transition to 100% reflects immediately.
+    act(() => {
+      rerender(
+        <ThemeProvider isDark>
+          <MockMessagePipelineProvider
+            progress={{ fullyLoadedFractionRanges: [{ start: 0, end: 1 }] }}
+            startTime={{ sec: 0, nsec: 0 }}
+            currentTime={{ sec: 10, nsec: 0 }}
+            endTime={{ sec: 100, nsec: 0 }}
+          >
+            <ProgressPlot loading={false} viewport={viewport} />
+          </MockMessagePipelineProvider>
+        </ThemeProvider>,
+      );
+    });
+
+    const updatedRange = screen.getByTestId("timeline-progress-range");
+    expect(updatedRange.style.right).toBe("calc(0% - 1px)");
+  });
+
+  it("cancels a pending throttled range commit when ranges revert back to the last committed value within 250ms", () => {
+    jest.useFakeTimers();
+    try {
+      const viewport = makeTimelineViewport(0, 100);
+      const renderWithRanges = (ranges: { start: number; end: number }[]) => (
+        <ThemeProvider isDark>
+          <MockMessagePipelineProvider
+            progress={{ fullyLoadedFractionRanges: ranges }}
+            startTime={{ sec: 0, nsec: 0 }}
+            currentTime={{ sec: 0, nsec: 0 }}
+            endTime={{ sec: 100, nsec: 0 }}
+          >
+            <ProgressPlot loading={false} viewport={viewport} />
+          </MockMessagePipelineProvider>
+        </ThemeProvider>
+      );
+
+      const { rerender } = render(renderWithRanges([{ start: 0, end: 0.25 }]));
+      expect(screen.getByTestId("timeline-progress-range").style.right).toBe("calc(75% - 1px)");
+
+      // First non-structural change establishes lastCommittedAtRef; advance >250ms to commit 0.30.
+      act(() => {
+        jest.advanceTimersByTime(300);
+        rerender(renderWithRanges([{ start: 0, end: 0.3 }]));
+      });
+      expect(screen.getByTestId("timeline-progress-range").style.right).toBe("calc(70% - 1px)");
+
+      // Within 250ms, change to 0.50 (queued on throttle timer) and immediately revert back to 0.30.
+      act(() => {
+        jest.advanceTimersByTime(50);
+        rerender(renderWithRanges([{ start: 0, end: 0.5 }]));
+        rerender(renderWithRanges([{ start: 0, end: 0.3 }]));
+      });
+
+      // After the throttle window elapses, stale 0.50 must NOT overwrite the reverted 0.30 range!
+      act(() => {
+        jest.advanceTimersByTime(500);
+      });
+      expect(screen.getByTestId("timeline-progress-range").style.right).toBe("calc(70% - 1px)");
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

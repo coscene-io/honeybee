@@ -6,15 +6,21 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { act, renderHook } from "@testing-library/react";
-import type { PropsWithChildren } from "react";
+import { act, render, renderHook } from "@testing-library/react";
+import { useContext, useEffect, type PropsWithChildren } from "react";
 
 import MockS3FileServiceContextProvider from "@foxglove/studio-base/context/MockS3FileServiceContextProvider";
 import MockUrdfStorageContextProvider from "@foxglove/studio-base/context/MockUrdfStorageContextProvider";
 import type { MessageEvent, PlayerStateActiveData } from "@foxglove/studio-base/players/types";
 
 import FakePlayer from "./FakePlayer";
-import { MessagePipelineProvider, useMessagePipelineGetter } from "./index";
+import {
+  ContextInternal,
+  MessagePipelineProvider,
+  useMessagePipeline,
+  useMessagePipelineGetter,
+  type MessagePipelineContext,
+} from "./index";
 
 const TOPIC = "/camera";
 
@@ -131,5 +137,75 @@ describe("MessagePipelineProvider", () => {
       pipeline().setSubscriptions("new", [{ topic: TOPIC }]);
     });
     expect(pipeline().messageEventsBySubscriberId.get("new")).toBeUndefined();
+  });
+
+  it("preserves the zero-React-commit fast path across steady synchronized ticks with stable progress", async () => {
+    const player = new FakePlayer();
+    let capturedStore: React.ContextType<typeof ContextInternal>;
+    let consumerRenders = 0;
+
+    const selectProgressRanges = (ctx: MessagePipelineContext) =>
+      ctx.playerState.progress.fullyLoadedFractionRanges;
+
+    function ProgressConsumer(): ReactNull {
+      const store = useContext(ContextInternal);
+      useEffect(() => {
+        capturedStore = store;
+      }, [store]);
+      useMessagePipeline(selectProgressRanges);
+      consumerRenders++;
+      return ReactNull;
+    }
+
+    render(
+      <MockS3FileServiceContextProvider>
+        <MockUrdfStorageContextProvider>
+          <MessagePipelineProvider player={player}>
+            <ProgressConsumer />
+          </MessagePipelineProvider>
+        </MockUrdfStorageContextProvider>
+      </MockS3FileServiceContextProvider>,
+    );
+
+    const coordinator = capturedStore!.getState().syncCoordinator!;
+    coordinator.setAttachedToPlayer("attached");
+    const isActiveSpy = jest.spyOn(coordinator, "isActive").mockReturnValue(true);
+    const awaitSettledSpy = jest.spyOn(coordinator, "awaitCommitSettled").mockResolvedValue();
+    const stableProgress = { fullyLoadedFractionRanges: [{ start: 0, end: 1 }] };
+
+    await act(async () => {
+      await player.emit({
+        progress: stableProgress,
+        activeData: {
+          ...activeData,
+          isPlaying: true,
+          messages: [],
+          currentTime: { sec: 1, nsec: 0 },
+          presentationCommitId: 1,
+        },
+      });
+    });
+
+    const rendersAfterWarmup = consumerRenders;
+    for (let i = 2; i <= 6; i++) {
+      await act(async () => {
+        await player.emit({
+          progress: stableProgress,
+          activeData: {
+            ...activeData,
+            isPlaying: true,
+            messages: [],
+            currentTime: { sec: 1, nsec: i * 16_000_000 },
+            presentationCommitId: i,
+          },
+        });
+      });
+    }
+
+    expect(consumerRenders).toBe(rendersAfterWarmup);
+    expect(awaitSettledSpy).toHaveBeenCalledTimes(6);
+
+    awaitSettledSpy.mockRestore();
+    isActiveSpy.mockRestore();
   });
 });

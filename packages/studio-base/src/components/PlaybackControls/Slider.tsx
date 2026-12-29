@@ -76,7 +76,8 @@ const useStyles = makeStyles<{ cursor: string }>()((theme, props) => ({
 
 const selectStartTime = (ctx: MessagePipelineContext) => ctx.playerState.activeData?.startTime;
 
-const DRAG_SEEK_INTERVAL_MS = 500;
+// ~33 Hz interactive drag scrubbing with preemptible seeks + exact-frame flush on pointerup.
+const DRAG_SEEK_INTERVAL_MS = 30;
 
 type Scrub = {
   pointerId: number;

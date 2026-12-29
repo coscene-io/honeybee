@@ -8,6 +8,7 @@
 import {
   MAX_MP4_RANGE_WINDOW_SIZE_IN_BYTES,
   MEDIABUNNY_MP4_CACHE_SIZE_IN_BYTES,
+  REMOTE_MP4_CACHE_SIZE_IN_BYTES,
   createMediabunnyMp4SourceOptions,
 } from "./MediabunnyMp4Source";
 
@@ -41,6 +42,7 @@ describe("createMediabunnyMp4SourceOptions", () => {
     expect(reads).toEqual([{ offset: 100n, size: 100n }]);
     expect(options.prefetchProfile).toBe("none");
     expect(options.maxCacheSize).toBe(MEDIABUNNY_MP4_CACHE_SIZE_IN_BYTES);
+    expect(REMOTE_MP4_CACHE_SIZE_IN_BYTES).toBe(48 * 1024 * 1024);
   });
 
   it("keeps sparse reads bounded instead of expanding them to the entire file", async () => {

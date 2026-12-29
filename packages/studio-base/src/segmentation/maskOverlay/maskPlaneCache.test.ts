@@ -5,7 +5,11 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { MaskPlaneCache } from "./maskPlaneCache";
+import {
+  LOW_MEMORY_MASK_PLANE_CACHE_BYTES,
+  MASK_PLANE_CACHE_BYTES,
+  MaskPlaneCache,
+} from "./maskPlaneCache";
 import { planeBytes } from "./maskPlanes";
 import { encodeCounts } from "../maskCodec";
 import maskFixture from "../testing/fixtures/masks.json";
@@ -159,6 +163,29 @@ describe("mask plane cache budget and failures", () => {
     cache.dispose();
   });
 
+  it.each([
+    [1920, 1080, 33],
+    [3840, 2160, 9],
+  ])(
+    "keeps a %dx%d frame with %d instances visible on the smaller budget",
+    async (width, height, slots) => {
+      const cache = new MaskPlaneCache(undefined, LOW_MEMORY_MASK_PLANE_CACHE_BYTES);
+      const geometry = {
+        ...geometryOf(
+          1,
+          Array.from({ length: slots }, () => encodeCounts([0, 5, width * height - 5])),
+        ),
+        width,
+        height,
+      };
+      cache.request(geometry);
+      await settle(cache);
+      expect(cache.error(geometry)).toBeUndefined();
+      expect(cache.get(geometry)?.areas).toEqual(Array.from({ length: slots }, () => 5));
+      cache.dispose();
+    },
+  );
+
   it("retries a failed build after a delay, but not a permanent failure", async () => {
     let now = 0;
     const cache = new MaskPlaneCache(undefined, 96 * 1024 * 1024, () => now);
@@ -254,6 +281,93 @@ describe("mask plane cache budget and failures", () => {
     } finally {
       warn.mockRestore();
       (globalThis as { Worker?: unknown }).Worker = OriginalWorker;
+    }
+  });
+
+  it("dispatches concurrent mask requests across a bounded parallel worker pool and terminates all workers on dispose", () => {
+    const spawnedWorkers: Array<{
+      postMessage: jest.Mock;
+      terminate: jest.Mock;
+      addEventListener: jest.Mock;
+      removeEventListener: jest.Mock;
+      onerror: unknown;
+      onmessageerror: unknown;
+    }> = [];
+    const OriginalWorker = (globalThis as { Worker?: unknown }).Worker;
+    (globalThis as { Worker?: unknown }).Worker = function Worker() {};
+    try {
+      const cache = new MaskPlaneCache(
+        () => {
+          const worker = {
+            postMessage: jest.fn(),
+            terminate: jest.fn(),
+            addEventListener: jest.fn(),
+            removeEventListener: jest.fn(),
+            onerror: undefined as unknown,
+            onmessageerror: undefined as unknown,
+          };
+          spawnedWorkers.push(worker);
+          return worker as unknown as Worker;
+        },
+        96 * 1024 * 1024,
+        () => 0,
+        3,
+      );
+
+      // Issue 5 concurrent mask builds -> pool scales lazily to maxWorkers=3 and balances load!
+      for (let id = 1; id <= 5; id++) {
+        cache.request(geometryOf(id, counts));
+      }
+      expect(cache.getWorkerPoolSize()).toBe(3);
+      expect(spawnedWorkers).toHaveLength(3);
+      expect(spawnedWorkers[0]!.postMessage).toHaveBeenCalledTimes(2);
+      expect(spawnedWorkers[1]!.postMessage).toHaveBeenCalledTimes(2);
+      expect(spawnedWorkers[2]!.postMessage).toHaveBeenCalledTimes(1);
+
+      cache.dispose();
+      for (const worker of spawnedWorkers) {
+        expect(worker.terminate).toHaveBeenCalledTimes(1);
+      }
+      expect(cache.getWorkerPoolSize()).toBe(0);
+    } finally {
+      (globalThis as { Worker?: unknown }).Worker = OriginalWorker;
+    }
+  });
+
+  it("caps default lazy mask worker pool at <= 2 and lowers default budget to 48 MiB on deviceMemory <= 16", () => {
+    const originalNavigator = globalThis.navigator;
+    try {
+      Object.defineProperty(globalThis, "navigator", {
+        value: { hardwareConcurrency: 16, deviceMemory: 8 },
+        configurable: true,
+      });
+      const cache8 = new MaskPlaneCache(undefined);
+      expect(cache8.getMaxWorkers()).toBe(2);
+      expect(cache8.getBudgetBytes()).toBe(LOW_MEMORY_MASK_PLANE_CACHE_BYTES);
+      expect(LOW_MEMORY_MASK_PLANE_CACHE_BYTES).toBe(48 * 1024 * 1024);
+      cache8.dispose();
+
+      Object.defineProperty(globalThis, "navigator", {
+        value: { hardwareConcurrency: 16, deviceMemory: 16 },
+        configurable: true,
+      });
+      const cache16 = new MaskPlaneCache(undefined);
+      expect(cache16.getMaxWorkers()).toBe(2);
+      expect(cache16.getBudgetBytes()).toBe(LOW_MEMORY_MASK_PLANE_CACHE_BYTES);
+      cache16.dispose();
+
+      Object.defineProperty(globalThis, "navigator", {
+        value: { deviceMemory: 32 },
+        configurable: true,
+      });
+      const cache32 = new MaskPlaneCache(undefined);
+      expect(cache32.getBudgetBytes()).toBe(MASK_PLANE_CACHE_BYTES);
+      cache32.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        value: originalNavigator,
+        configurable: true,
+      });
     }
   });
 });

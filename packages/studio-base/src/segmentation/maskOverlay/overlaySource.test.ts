@@ -104,6 +104,7 @@ describe("mask overlay source", () => {
 
     // Playback registers frames every frame: a new frame list must keep built planes (same id)...
     const id = source.frame(topic, frame.logTimeNs)!.geometry.id;
+    expect(overlaySource().frame(topic, frame.logTimeNs)!.geometry.id).not.toBe(id);
     const extra = { ...frame, id: "extra", logTimeNs: (BigInt(frame.logTimeNs) + 7n).toString() };
     runtime.store.setState({ document: { ...document, frames: [...document.frames, extra] } });
     expect(source.frame(topic, frame.logTimeNs)?.geometry.id).toBe(id);

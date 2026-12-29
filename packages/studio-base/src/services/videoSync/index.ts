@@ -7,6 +7,22 @@
 
 export { CircularQueue, RollingNumberRing } from "./CircularQueue";
 export {
+  DecodedFrameCache,
+  DEFAULT_DECODED_CACHE_L1_MAX_BYTES,
+  DEFAULT_DECODED_CACHE_L2_MAX_BYTES,
+  DEFAULT_PAUSED_IDLE_PURGE_MS,
+  MIN_DECODED_CACHE_L2_MAX_BYTES,
+  canCopyVideoFrameToPlanes,
+  captureVideoFramePlanes,
+  computeDecodedFrameCacheL2BudgetBytes,
+  reconstructVideoFrameFromPlanes,
+  type DecodedFrameCacheCheckout,
+  type DecodedFrameCacheEntry,
+  type DecodedFrameCacheMetadata,
+  type DecodedFrameCacheOptions,
+  type DecodedFrameCachePreviewCheckout,
+} from "./DecodedFrameCache";
+export {
   DecodedSlotRing,
   MAX_DECODED_SLOTS_PER_TRACK,
   MIN_DECODED_SLOTS_PER_TRACK,
@@ -55,5 +71,6 @@ export {
   type SubscribeMessageRangeFn,
   type SyncCoordinatorConfig,
   type TopicPresentationSlot,
+  type TrackDegradationLevel,
   type TrackRuntimeState,
 } from "./types";

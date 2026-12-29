@@ -16,10 +16,109 @@ import {
 } from "@foxglove/den/video";
 import Logger from "@foxglove/log";
 import { isLessThan, Time, toMicroSec, toNanoSec } from "@foxglove/rostime";
+import type { RawImage } from "@foxglove/schemas";
 
 import type { CompressedVideo } from "./ImageTypes";
+import { decodeCompressedImageToBitmap, decodeRawImage, type RawImageOptions } from "./decodeImage";
+import type { Image as RosImage } from "../../ros";
 
 const log = Logger.getLogger(__filename);
+
+const MAX_POOLED_RAW_BUFFERS = 1;
+const RAW_SCRATCH_IDLE_MS = 5_000;
+const freeRawPixelBuffers: Uint8ClampedArray<ArrayBuffer>[] = [];
+let rawScratchIdleTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cancelRawScratchIdleRelease(): void {
+  if (rawScratchIdleTimer != undefined) {
+    clearTimeout(rawScratchIdleTimer);
+    rawScratchIdleTimer = undefined;
+  }
+}
+
+function scheduleRawScratchIdleRelease(): void {
+  cancelRawScratchIdleRelease();
+  if (freeRawPixelBuffers.length === 0) {
+    return;
+  }
+  rawScratchIdleTimer = setTimeout(() => {
+    rawScratchIdleTimer = undefined;
+    freeRawPixelBuffers.length = 0;
+  }, RAW_SCRATCH_IDLE_MS);
+  const timerWithUnref = rawScratchIdleTimer as unknown as { unref?: () => void };
+  if (typeof timerWithUnref.unref === "function") {
+    timerWithUnref.unref();
+  }
+}
+
+function acquireScratchRawPixels(byteLength: number): Uint8ClampedArray<ArrayBuffer> {
+  cancelRawScratchIdleRelease();
+  for (let i = 0; i < freeRawPixelBuffers.length; i++) {
+    const candidate = freeRawPixelBuffers[i]!;
+    if (candidate.byteLength >= byteLength && candidate.byteLength <= byteLength * 4) {
+      freeRawPixelBuffers.splice(i, 1);
+      return candidate;
+    }
+  }
+  if (freeRawPixelBuffers.length > 0) {
+    freeRawPixelBuffers.pop();
+  }
+  return new Uint8ClampedArray(new ArrayBuffer(byteLength));
+}
+
+function releaseScratchRawPixels(buffer: Uint8ClampedArray<ArrayBuffer>): void {
+  if (freeRawPixelBuffers.length < MAX_POOLED_RAW_BUFFERS) {
+    freeRawPixelBuffers.push(buffer);
+    scheduleRawScratchIdleRelease();
+  }
+}
+
+async function decodeCompressedImageWorker(
+  data: Uint8Array,
+  format: string,
+  resizeWidth?: number,
+): Promise<ImageBitmap> {
+  const bitmap = await decodeCompressedImageToBitmap(
+    {
+      data,
+      format,
+      timestamp: { sec: 0, nsec: 0 },
+      frame_id: "",
+    },
+    resizeWidth,
+  );
+  return Comlink.transfer(bitmap, [bitmap]);
+}
+
+async function decodeRawImageWorker(
+  image: RosImage | RawImage,
+  options: Partial<RawImageOptions>,
+): Promise<ImageData> {
+  const result = new ImageData(image.width, image.height);
+  decodeRawImage(image, options, result.data);
+  return Comlink.transfer(result, [result.data.buffer]);
+}
+
+async function decodeRawImageToBitmapWorker(
+  image: RosImage | RawImage,
+  options: Partial<RawImageOptions>,
+): Promise<ImageBitmap | ImageData> {
+  const { width, height } = image;
+  const byteLength = width * height * 4;
+  if (typeof createImageBitmap === "function" && typeof ImageData === "function") {
+    const scratch = acquireScratchRawPixels(byteLength);
+    try {
+      const view = scratch.byteLength === byteLength ? scratch : scratch.subarray(0, byteLength);
+      decodeRawImage(image, options, view);
+      const imageData = new ImageData(view, width, height);
+      const bitmap = await createImageBitmap(imageData);
+      return Comlink.transfer(bitmap, [bitmap]);
+    } finally {
+      releaseScratchRawPixels(scratch);
+    }
+  }
+  return await decodeRawImageWorker(image, options);
+}
 
 let videoPlayer: VideoPlayer | undefined;
 let initPromise: Promise<void> | undefined;
@@ -1002,6 +1101,9 @@ function closeDecodeResultFrame(result: DecodeVideoFramesResult): void {
 }
 
 export const service = {
+  decodeCompressedImage: decodeCompressedImageWorker,
+  decodeRawImage: decodeRawImageWorker,
+  decodeRawImageToBitmap: decodeRawImageToBitmapWorker,
   decodeVideoFrames,
   awaitTargetFrame,
   cancelTargetFrame: (requestId: number): void => {

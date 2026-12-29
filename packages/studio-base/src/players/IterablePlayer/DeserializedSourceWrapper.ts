@@ -9,7 +9,10 @@ import { Immutable } from "immer";
 
 import { pickFields } from "@foxglove/den/records";
 import { MessageEvent } from "@foxglove/studio";
-import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryEstimation";
+import {
+  estimateObjectStructureSize,
+  sumArrayBufferViewBytes,
+} from "@foxglove/studio-base/players/messageMemoryEstimation";
 
 import {
   IDeserializedIterableSource,
@@ -19,6 +22,7 @@ import {
   IteratorResult,
   IIterableSource,
 } from "./IIterableSource";
+import { copyNalScanMeta } from "./workerCursorBatchDuration";
 
 // Local type for subscription with hash, using readonly fields to match Immutable<TopicSelection>
 type SubscriptionWithHash = {
@@ -41,7 +45,7 @@ function computeSubscriptionHash(topic: string, fields?: readonly string[]): str
  */
 export class DeserializedSourceWrapper implements IDeserializedIterableSource {
   #source: IIterableSource;
-  #messageSizeEstimateBySubHash: Record<string, number> = {};
+  #messageStructureSizeBySubHash: Record<string, number> = {};
 
   public readonly sourceType = "deserialized";
 
@@ -72,9 +76,13 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    const rawIterator = self.#source.messageIterator(args);
+    const rawIterator = self.#source.messageIterator(args) as AsyncIterableIterator<
+      Readonly<IteratorResult>
+    > & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
 
-    return (async function* slicedIterableGenerator() {
+    const gen = (async function* slicedIterableGenerator() {
       try {
         for await (const iterResult of rawIterator) {
           if (iterResult.type !== "message-event") {
@@ -98,7 +106,13 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
       } finally {
         await rawIterator.return?.();
       }
-    })();
+    })() as AsyncIterableIterator<Readonly<IteratorResult>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+    if (typeof rawIterator.consumeOmittedTopicRanges === "function") {
+      gen.consumeOmittedTopicRanges = () => rawIterator.consumeOmittedTopicRanges!();
+    }
+    return gen;
   }
 
   public async getBackfillMessages(
@@ -134,6 +148,24 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
     return slicedMsgs;
   }
 
+  public setPlaybackSpeed(speed: number): void {
+    (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
+  public consumeOmittedTopicRanges(): Array<{ topic: string; startNs: bigint; endNs: bigint }> {
+    return (
+      (
+        this.#source as {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        }
+      ).consumeOmittedTopicRanges?.() ?? []
+    );
+  }
+
   public async terminate(): Promise<void> {
     await this.#source.terminate?.();
   }
@@ -144,12 +176,15 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
     // Apply field slicing if fields are specified
     const slicedMessage = subscription.fields ? pickFields(message, subscription.fields) : message;
 
-    // Lookup the size estimate for this subscription hash or compute it if not found in the cache.
-    let msgSizeEstimate = this.#messageSizeEstimateBySubHash[subscription.subscriptionHash];
-    if (msgSizeEstimate == undefined) {
-      msgSizeEstimate = estimateObjectSize(slicedMessage);
-      this.#messageSizeEstimateBySubHash[subscription.subscriptionHash] = msgSizeEstimate;
+    // Cache only the fixed structural object overhead per subscription hash and add exact dynamic
+    // ArrayBufferView byte lengths per message so variable-size binary frames (e.g. I-frame vs
+    // P-frame) are accounted accurately.
+    let structureSize = this.#messageStructureSizeBySubHash[subscription.subscriptionHash];
+    if (structureSize == undefined) {
+      structureSize = estimateObjectStructureSize(slicedMessage);
+      this.#messageStructureSizeBySubHash[subscription.subscriptionHash] = structureSize;
     }
+    const msgSizeEstimate = structureSize + sumArrayBufferViewBytes(slicedMessage);
 
     // For sliced messages we use the estimated message size whereas for non-sliced messages
     // take whatever size is bigger.
@@ -157,10 +192,14 @@ export class DeserializedSourceWrapper implements IDeserializedIterableSource {
       ? msgSizeEstimate
       : Math.max(msgEvent.sizeInBytes, msgSizeEstimate);
 
-    return {
+    const result: MessageEvent = {
       ...msgEvent,
       message: slicedMessage,
       sizeInBytes,
     };
+    if (subscription.fields == undefined) {
+      copyNalScanMeta(msgEvent, result);
+    }
+    return result;
   }
 }

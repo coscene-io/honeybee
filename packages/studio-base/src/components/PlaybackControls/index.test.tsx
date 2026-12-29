@@ -7,9 +7,10 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useEffect } from "react";
+import { useContext, useEffect } from "react";
 
 import type { Time } from "@foxglove/rostime";
+import { ContextInternal } from "@foxglove/studio-base/components/MessagePipeline";
 import MockMessagePipelineProvider from "@foxglove/studio-base/components/MessagePipeline/MockMessagePipelineProvider";
 import AppConfigurationContext from "@foxglove/studio-base/context/AppConfigurationContext";
 import CoSceneConsoleApiContext from "@foxglove/studio-base/context/CoSceneConsoleApiContext";
@@ -21,7 +22,7 @@ import {
   registerWorkspaceSlot,
   type PlaybackStepOverride,
 } from "@foxglove/studio-base/context/WorkspaceSlots";
-import type { RealtimeHistoryState } from "@foxglove/studio-base/players/types";
+import { PlayerPresence, type RealtimeHistoryState } from "@foxglove/studio-base/players/types";
 import CoreDataProvider from "@foxglove/studio-base/providers/CoreDataProvider";
 import PlaybackInteractionStateProvider from "@foxglove/studio-base/providers/PlaybackInteractionStateProvider";
 import WorkspaceContextProvider from "@foxglove/studio-base/providers/WorkspaceContextProvider";
@@ -116,15 +117,13 @@ let slots = createWorkspaceSlotsStore();
 
 function Wrapper({
   children,
+  presence,
   realtimeHistory,
   timelineHeight = 200,
-  playerId,
-  seekSequence,
 }: React.PropsWithChildren<{
+  presence?: PlayerPresence;
   realtimeHistory?: RealtimeHistoryState;
   timelineHeight?: number;
-  playerId?: string;
-  seekSequence?: number;
 }>): React.JSX.Element {
   return (
     <ThemeProvider isDark>
@@ -146,19 +145,8 @@ function Wrapper({
               <WorkspaceSlotsProvider store={slots}>
                 <PlaybackInteractionStateProvider>
                   <MockMessagePipelineProvider
+                    presence={presence}
                     realtimeHistory={realtimeHistory}
-                    playerId={playerId}
-                    activeData={
-                      seekSequence == undefined
-                        ? undefined
-                        : {
-                            acceptedSeek: {
-                              sequence: seekSequence,
-                              started: 0,
-                              target: { sec: 1, nsec: 0 },
-                            },
-                          }
-                    }
                   >
                     {children}
                     <SpeedObserver />
@@ -294,14 +282,14 @@ describe("<PlaybackControls />", () => {
     expect(screen.getByTestId("playback-speed").textContent).toBe("1");
   });
 
-  it("queues a Play pressed during keyframe search and starts playback once the search ends", () => {
+  it("keeps play controls enabled and lets spacebar preempt keyframe search immediately", () => {
     const play = jest.fn();
     const seek = jest.fn();
     const startTime = { sec: 0, nsec: 0 };
     const endTime = { sec: 1, nsec: 0 };
-    const renderControls = ({ active }: { active: boolean }) => (
+    const { container } = render(
       <Wrapper>
-        <KeyframeSearchLock active={active} />
+        <KeyframeSearchLock />
         <PlaybackControls
           isPlaying={false}
           repeatEnabled={false}
@@ -311,15 +299,13 @@ describe("<PlaybackControls />", () => {
           seek={seek}
           enableRepeatPlayback={jest.fn()}
         />
-      </Wrapper>
+      </Wrapper>,
     );
-    const { container, rerender } = render(renderControls({ active: true }));
     jest.mocked(console.warn).mockClear();
 
-    // Play stays available; the other transport controls are held.
     expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(false);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Jump to start" }).disabled).toBe(
-      true,
+      false,
     );
 
     act(() => {
@@ -330,101 +316,95 @@ describe("<PlaybackControls />", () => {
         new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
       );
     });
-    expect(seek).not.toHaveBeenCalled();
-    expect(play).not.toHaveBeenCalled();
 
-    rerender(renderControls({ active: false }));
     expect(seek).toHaveBeenCalledWith(startTime);
     expect(play).toHaveBeenCalledTimes(1);
   });
 
-  it("takes back a queued Play when pressed again during keyframe search", () => {
+  it("ignores repeated Spacebar keydown events", () => {
     const play = jest.fn();
-    const renderControls = ({ active }: { active: boolean }) => (
+    const pause = jest.fn();
+    const { rerender } = render(
       <Wrapper>
-        <KeyframeSearchLock active={active} />
         <PlaybackControls
           isPlaying={false}
           repeatEnabled={false}
           getTimeInfo={() => ({})}
           play={play}
-          pause={jest.fn()}
+          pause={pause}
           seek={jest.fn()}
           enableRepeatPlayback={jest.fn()}
         />
-      </Wrapper>
+      </Wrapper>,
     );
-    const { container, rerender } = render(renderControls({ active: true }));
-    jest.mocked(console.warn).mockClear();
 
-    fireEvent.click(container.querySelector("#play-pause-button")!);
-    fireEvent.click(container.querySelector("#play-pause-button")!);
-    rerender(renderControls({ active: false }));
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
+    });
     expect(play).not.toHaveBeenCalled();
-  });
 
-  it.each([
-    { reason: "a new player", playerId: "b", seekSequence: 1, mounted: true },
-    { reason: "another seek", playerId: "a", seekSequence: 2, mounted: true },
-    { reason: "unmount", playerId: "a", seekSequence: 1, mounted: false },
-  ])("drops a queued Play on $reason", ({ playerId, seekSequence, mounted }) => {
-    const play = jest.fn();
-    const renderControls = ({
-      active,
-      id,
-      sequence,
-      show = true,
-    }: {
-      active: boolean;
-      id: string;
-      sequence: number;
-      show?: boolean;
-    }) => (
-      <Wrapper playerId={id} seekSequence={sequence}>
-        <KeyframeSearchLock active={active} />
-        {show && (
-          <PlaybackControls
-            isPlaying={false}
-            repeatEnabled={false}
-            getTimeInfo={() => ({})}
-            play={play}
-            pause={jest.fn()}
-            seek={jest.fn()}
-            enableRepeatPlayback={jest.fn()}
-          />
-        )}
-      </Wrapper>
-    );
-    const { container, rerender } = render(renderControls({ active: true, id: "a", sequence: 1 }));
-    jest.mocked(console.warn).mockClear();
-    fireEvent.click(container.querySelector("#play-pause-button")!);
-    rerender(renderControls({ active: true, id: playerId, sequence: seekSequence, show: mounted }));
-    rerender(renderControls({ active: false, id: playerId, sequence: seekSequence }));
-    expect(play).not.toHaveBeenCalled();
-  });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
+      );
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
+    });
+    expect(play).toHaveBeenCalledTimes(1);
 
-  it("drops a queued Play when the search itself resumed playback", () => {
-    const play = jest.fn();
-    const renderControls = ({ active, isPlaying }: { active: boolean; isPlaying: boolean }) => (
+    rerender(
       <Wrapper>
-        <KeyframeSearchLock active={active} />
         <PlaybackControls
-          isPlaying={isPlaying}
+          isPlaying
           repeatEnabled={false}
           getTimeInfo={() => ({})}
           play={play}
-          pause={jest.fn()}
+          pause={pause}
           seek={jest.fn()}
           enableRepeatPlayback={jest.fn()}
         />
-      </Wrapper>
+      </Wrapper>,
     );
-    const { container, rerender } = render(renderControls({ active: true, isPlaying: false }));
-    jest.mocked(console.warn).mockClear();
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " ", repeat: true }),
+      );
+    });
+    expect(pause).not.toHaveBeenCalled();
+  });
 
-    fireEvent.click(container.querySelector("#play-pause-button")!);
-    rerender(renderControls({ active: false, isPlaying: true }));
+  it("disables controls and ignores Spacebar play/pause when player presence is ERROR", () => {
+    const play = jest.fn();
+    const pause = jest.fn();
+    const { container } = render(
+      <Wrapper presence={PlayerPresence.ERROR}>
+        <PlaybackControls
+          isPlaying={false}
+          repeatEnabled={false}
+          getTimeInfo={() => ({})}
+          play={play}
+          pause={pause}
+          seek={jest.fn()}
+          enableRepeatPlayback={jest.fn()}
+        />
+      </Wrapper>,
+    );
+
+    expect(container.querySelector<HTMLButtonElement>("#play-pause-button")?.disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Jump to start" }).disabled).toBe(
+      true,
+    );
+
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, code: "Space", key: " " }),
+      );
+    });
     expect(play).not.toHaveBeenCalled();
+    expect(pause).not.toHaveBeenCalled();
   });
 
   it("does not own playback pause while keyframe search is active", () => {
@@ -482,7 +462,7 @@ describe("<PlaybackControls />", () => {
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("ignores seek and speed keyboard shortcuts while keyframe search is active", () => {
+  it("allows seek and speed keyboard shortcuts to preempt keyframe search", () => {
     const seek = jest.fn();
     render(
       <Wrapper>
@@ -532,8 +512,12 @@ describe("<PlaybackControls />", () => {
       );
     });
 
-    expect(seek).not.toHaveBeenCalled();
-    expect(screen.getByTestId("playback-speed").textContent).toBe("1");
+    expect(seek.mock.calls).toEqual([
+      [{ sec: 1, nsec: 100_000_000 }],
+      [{ sec: 1, nsec: 0 }],
+      [{ sec: 0, nsec: 0 }],
+    ]);
+    expect(screen.getByTestId("playback-speed").textContent).toBe("1.5");
   });
 
   it("lets the annotation session pause before seeking on the scrubber", () => {
@@ -564,7 +548,7 @@ describe("<PlaybackControls />", () => {
     expect(order).toEqual(["annotation", "other", "pause", "seek"]);
   });
 
-  it("blocks child seek callbacks while keyframe search is active", () => {
+  it("allows child seek callbacks to preempt active keyframe search", () => {
     const seek = jest.fn();
     render(
       <Wrapper>
@@ -589,7 +573,7 @@ describe("<PlaybackControls />", () => {
     fireEvent.click(screen.getByTestId("scrubber"));
     fireEvent.click(screen.getByTestId("playback-time-display"));
 
-    expect(seek).not.toHaveBeenCalled();
+    expect(seek).toHaveBeenCalledTimes(2);
   });
 
   it("resizes the timeline and stores the height in the workspace", () => {
@@ -845,11 +829,12 @@ describe("<RealtimeVizPlaybackControls />", () => {
 
   describe("back / forward steps", () => {
     const at = { sec: 1, nsec: 0 };
-    function renderStepControls() {
+    function renderStepControls(subscriber?: React.ReactNode) {
       const seek = jest.fn();
       const playUntil = jest.fn();
       render(
         <Wrapper>
+          {subscriber}
           <PlaybackControls
             isPlaying={false}
             repeatEnabled={false}
@@ -889,17 +874,167 @@ describe("<RealtimeVizPlaybackControls />", () => {
       });
     };
 
-    it("plays forward up to the step and seeks backward, with Alt large and Shift small", () => {
+    it.each([0, 1, 8])(
+      "steps mixed layouts from player time %is while the canvas shows 1s",
+      (sec) => {
+        let pipeline: React.ContextType<typeof ContextInternal>;
+        function Probe(): ReactNull {
+          const store = useContext(ContextInternal);
+          useEffect(() => {
+            pipeline = store;
+          }, [store]);
+          return ReactNull;
+        }
+        const { seek, playUntil } = renderStepControls(<Probe />);
+        act(() => {
+          pipeline!.setState(({ public: ctx }) => ({
+            public: {
+              ...ctx,
+              playerState: {
+                ...ctx.playerState,
+                activeData: { ...ctx.playerState.activeData!, currentTime: { sec, nsec: 0 } },
+              },
+              sortedTopics: [
+                { name: "/cam", schemaName: "foxglove.CompressedVideo" },
+                { name: "/tf", schemaName: "tf2_msgs/TFMessage" },
+              ],
+              subscriptions: [{ topic: "/cam" }, { topic: "/tf" }],
+            },
+          }));
+        });
+        press("ArrowRight");
+        expect(playUntil).toHaveBeenCalledWith({ sec, nsec: 100_000_000 });
+        expect(seek).not.toHaveBeenCalled();
+      },
+    );
+
+    it("routes both forward and backward steps through exact seek with Alt large, Shift small, and rapid accumulation", () => {
       const { seek, playUntil } = renderStepControls();
       press("ArrowRight");
-      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
       press("ArrowRight", { altKey: true });
-      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 500_000_000 });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 600_000_000 });
       press("ArrowRight", { shiftKey: true });
-      expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 10_000_000 });
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 610_000_000 });
       press("ArrowLeft");
-      expect(seek).toHaveBeenLastCalledWith({ sec: 0, nsec: 900_000_000 });
-      expect(seek).toHaveBeenCalledTimes(1);
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 510_000_000 });
+      expect(seek).toHaveBeenCalledTimes(4);
+      expect(playUntil).not.toHaveBeenCalled();
+    });
+
+    it("accumulates rapid consecutive ArrowRight and ArrowLeft keypresses without dropping inputs", () => {
+      const { seek, playUntil } = renderStepControls();
+      press("ArrowRight");
+      press("ArrowRight");
+      press("ArrowRight");
+      press("ArrowLeft");
+      expect(seek.mock.calls).toEqual([
+        [{ sec: 1, nsec: 100_000_000 }],
+        [{ sec: 1, nsec: 200_000_000 }],
+        [{ sec: 1, nsec: 300_000_000 }],
+        [{ sec: 1, nsec: 200_000_000 }],
+      ]);
+      expect(playUntil).not.toHaveBeenCalled();
+    });
+
+    it("keeps accumulating rapid steps when lastSeekTime increments before presentedTimeStore paints", () => {
+      let pipelineStore: React.ContextType<typeof ContextInternal>;
+      let lastSeekSeq = 1;
+
+      function Probe(): ReactNull {
+        const store = useContext(ContextInternal);
+        useEffect(() => {
+          pipelineStore = store;
+        }, [store]);
+        return ReactNull;
+      }
+
+      const seek = jest.fn((target: Time) => {
+        // Simulate synchronous instant seek updating lastSeekTime & activeData.currentTime
+        // BEFORE rAF paints presentedTimeStore (which still reports 1.0s).
+        const dispatch = pipelineStore!.getState().dispatch as unknown as (action: {
+          type: "set-mock-props";
+          mockProps: Record<string, unknown>;
+        }) => void;
+        dispatch({
+          type: "set-mock-props",
+          mockProps: {
+            playerId: "p1",
+            startTime: { sec: 0, nsec: 0 },
+            endTime: { sec: 10, nsec: 0 },
+            currentTime: target,
+            activeData: { lastSeekTime: ++lastSeekSeq },
+          },
+        });
+      });
+
+      render(
+        <Wrapper>
+          <Probe />
+          <PlaybackControls
+            isPlaying={false}
+            repeatEnabled={false}
+            getTimeInfo={() => ({
+              startTime: { sec: 0, nsec: 0 },
+              endTime: { sec: 10, nsec: 0 },
+              // presentedTimeStore has not painted the new frame yet: still at 1.0s!
+              currentTime: { sec: 1, nsec: 0 },
+            })}
+            play={jest.fn()}
+            pause={jest.fn()}
+            seek={seek}
+            enableRepeatPlayback={jest.fn()}
+          />
+        </Wrapper>,
+      );
+
+      // First step increments lastSeekTime synchronously; second step also triggers an async
+      // backfill increment on the store before the third keypress arrives.
+      press("ArrowRight");
+      press("ArrowRight");
+      act(() => {
+        const dispatch = pipelineStore!.getState().dispatch as unknown as (action: {
+          type: "set-mock-props";
+          mockProps: Record<string, unknown>;
+        }) => void;
+        dispatch({
+          type: "set-mock-props",
+          mockProps: {
+            playerId: "p1",
+            startTime: { sec: 0, nsec: 0 },
+            endTime: { sec: 10, nsec: 0 },
+            currentTime: { sec: 1, nsec: 200_000_000 },
+            activeData: { lastSeekTime: ++lastSeekSeq },
+          },
+        });
+      });
+      press("ArrowRight");
+
+      expect(seek.mock.calls).toEqual([
+        [{ sec: 1, nsec: 100_000_000 }],
+        [{ sec: 1, nsec: 200_000_000 }],
+        [{ sec: 1, nsec: 300_000_000 }],
+      ]);
+
+      // Switching playerId invalidates the pending step anchor.
+      act(() => {
+        const dispatch = pipelineStore!.getState().dispatch as unknown as (action: {
+          type: "set-mock-props";
+          mockProps: Record<string, unknown>;
+        }) => void;
+        dispatch({
+          type: "set-mock-props",
+          mockProps: {
+            playerId: "p2",
+            startTime: { sec: 0, nsec: 0 },
+            endTime: { sec: 10, nsec: 0 },
+            currentTime: { sec: 1, nsec: 0 },
+            activeData: { lastSeekTime: 1 },
+          },
+        });
+      });
+      press("ArrowRight");
+      expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
     });
 
     it("jumps to the recording start with the button and the Home key", () => {
@@ -1019,9 +1154,10 @@ describe("<RealtimeVizPlaybackControls />", () => {
         expect(playUntil).not.toHaveBeenCalled();
 
         press("ArrowRight", { altKey: true });
-        expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
+        expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 100_000_000 });
         press("ArrowRight", { altKey: true, shiftKey: true });
-        expect(playUntil).toHaveBeenLastCalledWith({ sec: 1, nsec: 10_000_000 });
+        expect(seek).toHaveBeenLastCalledWith({ sec: 1, nsec: 110_000_000 });
+        expect(playUntil).not.toHaveBeenCalled();
 
         fireEvent.click(screen.getByRole("button", { name: "Previous camera frame" }));
         expect(step).toHaveBeenLastCalledWith(

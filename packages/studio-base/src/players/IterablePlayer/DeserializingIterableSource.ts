@@ -17,8 +17,13 @@ import {
   Initalization,
   IIterableSource,
 } from "@foxglove/studio-base/players/IterablePlayer/IIterableSource";
-import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryEstimation";
+import {
+  estimateObjectStructureSize,
+  sumArrayBufferViewBytes,
+} from "@foxglove/studio-base/players/messageMemoryEstimation";
 import { SubscribePayload } from "@foxglove/studio-base/players/types";
+
+import { copyNalScanMeta, getPreDecodedCompressedVideo } from "./workerCursorBatchDuration";
 
 const log = Logger.getLogger(__filename);
 
@@ -36,7 +41,7 @@ function computeSubscriptionHash(topic: string, subscribePayload: SubscribePaylo
 export class DeserializingIterableSource implements IDeserializedIterableSource {
   #source: IIterableSource<Uint8Array>;
   #deserializersByTopic: Record<string, (data: ArrayBufferView) => unknown> = {};
-  #messageSizeEstimateBySubHash: Record<string, number> = {};
+  #messageStructureSizeBySubHash: Record<string, number> = {};
   #connectionIdByTopic: Record<string, number> = {};
 
   public readonly sourceType = "deserialized";
@@ -114,8 +119,12 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    const rawIterator = self.#source.messageIterator(args);
-    return (async function* deserializedIterableGenerator() {
+    const rawIterator = self.#source.messageIterator(args) as AsyncIterableIterator<
+      Readonly<IteratorResult<Uint8Array>>
+    > & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+    const gen = (async function* deserializedIterableGenerator() {
       try {
         for await (const iterResult of rawIterator) {
           if (iterResult.type !== "message-event") {
@@ -157,7 +166,13 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       } finally {
         await rawIterator.return?.();
       }
-    })();
+    })() as AsyncIterableIterator<Readonly<IteratorResult>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+    if (typeof rawIterator.consumeOmittedTopicRanges === "function") {
+      gen.consumeOmittedTopicRanges = () => rawIterator.consumeOmittedTopicRanges!();
+    }
+    return gen;
   }
 
   public async getBackfillMessages(args: GetBackfillMessagesArgs): Promise<MessageEvent[]> {
@@ -193,6 +208,24 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
     return deserializedMsgs;
   }
 
+  public setPlaybackSpeed(speed: number): void {
+    (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
+  public consumeOmittedTopicRanges(): Array<{ topic: string; startNs: bigint; endNs: bigint }> {
+    return (
+      (
+        this.#source as {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        }
+      ).consumeOmittedTopicRanges?.() ?? []
+    );
+  }
+
   public async terminate(): Promise<void> {
     await this.#source.terminate?.();
   }
@@ -208,17 +241,52 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       throw new Error(`Failed to find deserializer for topic ${topic}`);
     }
 
+    // Fast path: reuse worker-extracted CompressedVideo header + relative subarray slice without
+    // re-running protobuf/CDR deserialization or ArrayBufferView traversal on the main thread.
+    const preDecoded =
+      subscription.fields == undefined ? getPreDecodedCompressedVideo(rawMessageEvent) : undefined;
+    if (
+      preDecoded != undefined &&
+      preDecoded.dataOffset >= 0 &&
+      preDecoded.dataLength >= 0 &&
+      preDecoded.dataOffset + preDecoded.dataLength <= message.byteLength
+    ) {
+      const msg = {
+        timestamp: preDecoded.timestamp,
+        frame_id: preDecoded.frame_id,
+        format: preDecoded.format,
+        data: message.subarray(
+          preDecoded.dataOffset,
+          preDecoded.dataOffset + preDecoded.dataLength,
+        ),
+      };
+      let structureSize = this.#messageStructureSizeBySubHash[subscription.subscriptionHash];
+      if (structureSize == undefined) {
+        structureSize = estimateObjectStructureSize(msg);
+        this.#messageStructureSizeBySubHash[subscription.subscriptionHash] = structureSize;
+      }
+      const sizeInBytes = Math.max(message.byteLength, structureSize + preDecoded.dataLength);
+      return copyNalScanMeta(rawMessageEvent, {
+        ...rawMessageEvent,
+        message: msg,
+        sizeInBytes,
+      });
+    }
+
     const deserializedMessage = deserialize(message) as Record<string, unknown>;
     const msg = subscription.fields
       ? pickFields(deserializedMessage, subscription.fields)
       : deserializedMessage;
 
-    // Lookup the size estimate for this subscription hash or compute it if not found in the cache.
-    let msgSizeEstimate = this.#messageSizeEstimateBySubHash[subscription.subscriptionHash];
-    if (msgSizeEstimate == undefined) {
-      msgSizeEstimate = estimateObjectSize(msg);
-      this.#messageSizeEstimateBySubHash[subscription.subscriptionHash] = msgSizeEstimate;
+    // Cache only the fixed structural object overhead per subscription hash and add exact dynamic
+    // ArrayBufferView byte lengths per message so an initial 400 KB video I-frame never inflates
+    // every subsequent 10 KB P-frame's cache accounting.
+    let structureSize = this.#messageStructureSizeBySubHash[subscription.subscriptionHash];
+    if (structureSize == undefined) {
+      structureSize = estimateObjectStructureSize(msg);
+      this.#messageStructureSizeBySubHash[subscription.subscriptionHash] = structureSize;
     }
+    const msgSizeEstimate = structureSize + sumArrayBufferViewBytes(msg);
 
     // For sliced messages we use the estimated message size whereas for non-sliced messages
     // take whatever size is bigger.
@@ -226,10 +294,14 @@ export class DeserializingIterableSource implements IDeserializedIterableSource 
       ? msgSizeEstimate
       : Math.max(message.byteLength, msgSizeEstimate);
 
-    return {
+    const result: MessageEvent = {
       ...rawMessageEvent,
       message: msg,
       sizeInBytes,
     };
+    if (subscription.fields == undefined) {
+      copyNalScanMeta(rawMessageEvent, result);
+    }
+    return result;
   }
 }

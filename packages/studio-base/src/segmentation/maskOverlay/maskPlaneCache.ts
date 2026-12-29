@@ -9,6 +9,7 @@ import * as Comlink from "@coscene-io/comlink";
 
 import { ComlinkWrap } from "@foxglove/den/worker";
 import Logger from "@foxglove/log";
+import { shouldLimitPlaybackCaches } from "@foxglove/studio-base/util/shouldLimitPlaybackCaches";
 
 import type { SegmentationMaskGeometry } from "../imageSource";
 import { buildMaskPlanes, planeBytes, type MaskPlanes } from "./maskPlanes";
@@ -21,6 +22,10 @@ const log = Logger.getLogger(__filename);
  * GPU holds one plane texture per visible panel, never the cache.
  */
 export const MASK_PLANE_CACHE_BYTES = 96 * 1024 * 1024;
+export const LOW_MEMORY_MASK_PLANE_CACHE_BYTES = 48 * 1024 * 1024;
+
+// Keep the existing single-frame limit independent of how many past frames we retain.
+const MAX_MASK_FRAME_BYTES = 24 * 1024 * 1024;
 
 /** Part of the budget prefetch may fill; the rest is headroom for the frames panels display. */
 const PREFETCH_BUDGET_SHARE = 0.75;
@@ -28,6 +33,22 @@ const PREFETCH_BUDGET_SHARE = 0.75;
 /** A failed build is retried after this long, at most MAX_BUILD_ATTEMPTS times in all. */
 const BUILD_RETRY_MS = 2000;
 const MAX_BUILD_ATTEMPTS = 3;
+const MIN_MASK_WORKERS = 1;
+const MAX_MASK_WORKERS = 2;
+
+function defaultMaskPlaneCacheBytes(): number {
+  return shouldLimitPlaybackCaches() ? LOW_MEMORY_MASK_PLANE_CACHE_BYTES : MASK_PLANE_CACHE_BYTES;
+}
+
+function defaultMaxMaskWorkers(): number {
+  const cores =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency > 0
+      ? navigator.hardwareConcurrency
+      : 4;
+  return Math.min(MAX_MASK_WORKERS, Math.max(MIN_MASK_WORKERS, Math.floor(cores / 2)));
+}
 
 export type MaskPlaneStats = {
   built: number;
@@ -47,7 +68,11 @@ export type MaskPlaneStats = {
 };
 
 type MaskPlaneService = (typeof import("./maskPlanes.worker"))["service"];
-type Builder = { remote: Comlink.Remote<MaskPlaneService>; dispose: () => void };
+type Builder = {
+  remote: Comlink.Remote<MaskPlaneService>;
+  dispose: () => void;
+  inFlight: number;
+};
 type Pending = { geometry: SegmentationMaskGeometry };
 type Failure = { message: string; attempts: number; at: number; permanent: boolean };
 
@@ -68,8 +93,10 @@ export class MaskPlaneCache {
   /** Recently evicted ids, only to classify misses. Bounded. */
   readonly #evictedIds = new Set<number>();
   readonly #consumers = new Map<object, MaskPlaneConsumerState>();
+  readonly #maxWorkers: number;
   #bytes = 0;
-  #builder: Builder | undefined;
+  #builders: Builder[] = [];
+  #poolGeneration = 0;
   #workerFailed = false;
   public readonly stats: MaskPlaneStats = {
     built: 0,
@@ -87,9 +114,27 @@ export class MaskPlaneCache {
 
   public constructor(
     private readonly createWorker: (() => Worker) | undefined,
-    private readonly budgetBytes = MASK_PLANE_CACHE_BYTES,
+    private readonly budgetBytes = defaultMaskPlaneCacheBytes(),
     private readonly now: () => number = () => performance.now(),
-  ) {}
+    maxWorkers?: number,
+  ) {
+    this.#maxWorkers = Math.max(1, Math.trunc(maxWorkers ?? defaultMaxMaskWorkers()));
+  }
+
+  /** Number of currently spawned mask plane workers in the pool. */
+  public getWorkerPoolSize(): number {
+    return this.#builders.length;
+  }
+
+  /** Maximum worker pool size configured for this cache. */
+  public getMaxWorkers(): number {
+    return this.#maxWorkers;
+  }
+
+  /** Byte budget configured for this cache. */
+  public getBudgetBytes(): number {
+    return this.budgetBytes;
+  }
 
   /** A panel that draws from and prefetches into this cache. Returns the unregister function. */
   public addConsumer(consumer: object): () => void {
@@ -166,7 +211,7 @@ export class MaskPlaneCache {
     }
     if (
       planeBytes(geometry.width, geometry.height, geometry.counts.length) >
-      this.budgetBytes / 4
+      Math.min(MAX_MASK_FRAME_BYTES, this.budgetBytes)
     ) {
       this.#fail(geometry.id, "Mask planes exceed the cache budget", { permanent: true });
       return;
@@ -196,8 +241,11 @@ export class MaskPlaneCache {
       clearTimeout(timer);
     }
     this.#retryTimers.clear();
-    this.#builder?.dispose();
-    this.#builder = undefined;
+    this.#poolGeneration++;
+    for (const builder of this.#builders) {
+      builder.dispose();
+    }
+    this.#builders = [];
     this.#entries.clear();
     this.#pending.clear();
     this.#errors.clear();
@@ -226,14 +274,16 @@ export class MaskPlaneCache {
 
   async #buildInWorker(builder: Builder, geometry: SegmentationMaskGeometry): Promise<void> {
     const { id, width, height, counts } = geometry;
+    const expectedGeneration = this.#poolGeneration;
+    builder.inFlight++;
     try {
       const planes = await builder.remote.buildMaskPlanes(width, height, [...counts]);
-      // A reply from a worker that has been abandoned or disposed is void.
-      if (this.#builder === builder) {
+      // A reply from a worker pool that has been abandoned or disposed is void.
+      if (this.#poolGeneration === expectedGeneration) {
         this.#store(id, planes);
       }
     } catch (error) {
-      if (this.#builder !== builder) {
+      if (this.#poolGeneration !== expectedGeneration) {
         return;
       }
       if (error instanceof DOMException) {
@@ -242,44 +292,91 @@ export class MaskPlaneCache {
         return;
       }
       this.#fail(id, error instanceof Error ? error.message : String(error));
+    } finally {
+      builder.inFlight = Math.max(0, builder.inFlight - 1);
     }
   }
 
   #ensureBuilder(): Builder | undefined {
-    if (
-      this.#builder ||
-      this.#workerFailed ||
-      !this.createWorker ||
-      typeof Worker === "undefined"
-    ) {
-      return this.#builder;
+    if (this.#workerFailed || !this.createWorker || typeof Worker === "undefined") {
+      return undefined;
+    }
+
+    // Prefer an idle worker already in the pool before spawning more.
+    for (const existing of this.#builders) {
+      if (existing.inFlight === 0) {
+        return existing;
+      }
+    }
+
+    // Lazily scale the pool up to #maxWorkers (2-4) as concurrent mask requests arrive.
+    if (this.#builders.length < this.#maxWorkers) {
+      const spawned = this.#spawnBuilder();
+      if (spawned != undefined) {
+        return spawned;
+      }
+      if (this.#builders.length === 0) {
+        return undefined;
+      }
+    }
+
+    // Dispatch to the least-loaded worker in the pool.
+    let best = this.#builders[0]!;
+    for (let i = 1; i < this.#builders.length; i++) {
+      const candidate = this.#builders[i]!;
+      if (candidate.inFlight < best.inFlight) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  #spawnBuilder(): Builder | undefined {
+    if (!this.createWorker) {
+      return undefined;
     }
     try {
       const worker = this.createWorker();
-      const builder = ComlinkWrap<MaskPlaneService>(worker);
+      const wrapped = ComlinkWrap<MaskPlaneService>(worker);
+      const builder: Builder = {
+        remote: wrapped.remote,
+        dispose: wrapped.dispose,
+        inFlight: 0,
+      };
+      const expectedGeneration = this.#poolGeneration;
       worker.onerror = (event) => {
         event.preventDefault();
-        this.#abandonWorker("error", event.message);
+        if (this.#poolGeneration === expectedGeneration) {
+          this.#abandonWorker("error", event.message);
+        }
       };
       // A reply that cannot be deserialized names no request; without this its build stays
       // pending forever and that frame never shows a mask.
       worker.onmessageerror = () => {
-        this.#abandonWorker("message could not be deserialized");
+        if (this.#poolGeneration === expectedGeneration) {
+          this.#abandonWorker("message could not be deserialized");
+        }
       };
-      this.#builder = builder;
+      this.#builders.push(builder);
+      return builder;
     } catch (error) {
-      this.#workerFailed = true;
-      log.warn("Mask plane worker unavailable; building masks on the main thread", error);
+      if (this.#builders.length === 0) {
+        this.#workerFailed = true;
+        log.warn("Mask plane worker unavailable; building masks on the main thread", error);
+      }
+      return undefined;
     }
-    return this.#builder;
   }
 
-  /** Stop using the worker and rebuild whatever was in flight on the main thread. */
+  /** Stop using the worker pool and rebuild whatever was in flight on the main thread. */
   #abandonWorker(reason: string, detail?: unknown): void {
     log.warn(`Mask plane worker ${reason}; building masks on the main thread`, detail);
     this.#workerFailed = true;
-    this.#builder?.dispose();
-    this.#builder = undefined;
+    this.#poolGeneration++;
+    for (const builder of this.#builders) {
+      builder.dispose();
+    }
+    this.#builders = [];
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const item of pending) {

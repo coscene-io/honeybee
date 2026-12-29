@@ -160,7 +160,7 @@ describe("Image panel rollout gate", () => {
     expect(screen.queryByTestId("segmentation-entry")).toBeNull();
   });
 
-  it("escalates dynamically to Tier-3 ThreeDeeRender when segmentation maskOverlay becomes active", async () => {
+  it("keeps 2D segmentation maskOverlay panels on FastImagePanel without escalating to Tier-3 ThreeDeeRender", async () => {
     window.cosConfig = {
       FEATURE_FLAG_GROWTHBOOK: { [SEGMENTATION_FEATURE_FLAG]: true },
     } as typeof window.cosConfig;
@@ -188,8 +188,14 @@ describe("Image panel rollout gate", () => {
             : [],
       });
     });
-    expect(screen.getByTestId("three-dee-image-renderer")).toBeTruthy();
-    expect(screen.queryByTestId("image-renderer")).toBeNull();
+    // Native 2D mask rendering stays in FastImagePanel (zero Tier-3 WebGL / dual-root cliff!).
+    expect(screen.getByTestId("image-renderer")).toBeTruthy();
+    expect(screen.queryByTestId("three-dee-image-renderer")).toBeNull();
+    const latestFastProps = mockFastImagePanelProps.mock.calls.at(-1)![0] as Record<
+      string,
+      unknown
+    >;
+    expect(latestFastProps.segmentation).toBeDefined();
 
     act(() => {
       host!.maskOverlay.set(undefined);
@@ -240,12 +246,13 @@ describe("Image panel rollout gate", () => {
       }),
     ).toBe(true);
 
+    // 2D segmentation mask overlays render natively inside FastImagePanel without escalating.
     expect(
       shouldUseThreeDeeRenderer({
         config: { imageMode: { imageTopic: "/cam0" } },
         hasActiveSegmentationMaskOverlay: true,
       }),
-    ).toBe(true);
+    ).toBe(false);
 
     // Saved layout with calibrationTopic + visible TF transforms escalates to ThreeDeeRender.
     expect(

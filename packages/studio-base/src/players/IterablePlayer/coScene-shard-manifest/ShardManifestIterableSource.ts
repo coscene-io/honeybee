@@ -25,7 +25,7 @@ import { McapIndexedIterableSource } from "@foxglove/studio-base/players/Iterabl
 import { PlayerProblem, TopicStats } from "@foxglove/studio-base/players/types";
 import { RosDatatypes } from "@foxglove/studio-base/types/RosDatatypes";
 
-import { CoalescingRemoteReadable } from "./CoalescingRemoteReadable";
+import { CoalescingRemoteReadable, ExactByteRange } from "./CoalescingRemoteReadable";
 import { Manifest, parseManifest, ShardEntry } from "./manifest";
 import { mergeShards } from "./mergeShards";
 import { selectActiveShards } from "./profileSelection";
@@ -34,8 +34,16 @@ const log = Logger.getLogger(__filename);
 
 type ShardChild = {
   shard: ShardEntry;
+  readable: CoalescingRemoteReadable;
   source: McapIndexedIterableSource;
   init: Initalization;
+};
+
+type PendingShardOpen = {
+  abortController: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<ShardChild>;
 };
 
 // Returns the set of topic names a shard will yield. For tail shards we know
@@ -64,15 +72,128 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+function abortError(): DOMException {
+  return new DOMException("signal is aborted without reason", "AbortError");
+}
+
+function collectMessageIndexRanges(
+  chunkIndexes: readonly McapTypes.TypedMcapRecords["ChunkIndex"][] | undefined,
+): ExactByteRange[] {
+  if (!Array.isArray(chunkIndexes)) {
+    return [];
+  }
+  const ranges: ExactByteRange[] = [];
+  for (const chunk of chunkIndexes) {
+    const messageIndexLength: bigint = chunk.messageIndexLength;
+    const messageIndexOffsets: ReadonlyMap<number, bigint> = chunk.messageIndexOffsets;
+    if (messageIndexLength <= 0n || messageIndexOffsets.size === 0) {
+      continue;
+    }
+    let minOffset: bigint | undefined;
+    for (const offset of messageIndexOffsets.values()) {
+      if (minOffset == undefined || offset < minOffset) {
+        minOffset = offset;
+      }
+    }
+    if (minOffset != undefined) {
+      ranges.push({
+        start: minOffset,
+        end: minOffset + messageIndexLength,
+      });
+    }
+  }
+  return ranges;
+}
+
+// Keep initial Range reads small so McapIndexedReader.Initialize only fetches
+// header, footer, and summary — never a multi-MB body before playback begins.
+const INIT_READ_AHEAD_BYTES = 4 * 1024;
+// Total shared Range LRU cache budget across active shard readers (32 MiB total, bounded per shard
+// to [4 MiB, 16 MiB]) so in-flight chunks, MessageIndex lookups, and local backfills hit RAM
+// without duplicating CachingIterableSource's 80 MiB decoded message cache.
+export const TOTAL_SHARD_LRU_CACHE_BYTES = 32 * 1024 * 1024;
+export const MIN_PER_SHARD_LRU_CACHE_BYTES = 4 * 1024 * 1024;
+export const MAX_PER_SHARD_LRU_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_CATCHUP_LEAD_SEC = 15;
+
+export type OmittedTopicRange = {
+  topic: string;
+  startNs: bigint;
+  endNs: bigint;
+};
+
+export type OmittedRangeAwareIterator<MessageType = Uint8Array> = AsyncIterableIterator<
+  Readonly<IteratorResult<MessageType>>
+> & {
+  consumeOmittedTopicRanges?: () => OmittedTopicRange[];
+};
+
+class OmittedRangeAccumulator {
+  #byTopic = new Map<string, Array<{ startNs: bigint; endNs: bigint }>>();
+
+  public record(topic: string, startNs: bigint, endNs: bigint): void {
+    if (endNs < startNs) {
+      return;
+    }
+    let list = this.#byTopic.get(topic);
+    if (!list) {
+      this.#byTopic.set(topic, [{ startNs, endNs }]);
+      return;
+    }
+    const last = list[list.length - 1]!;
+    if (startNs <= last.endNs + 1n && endNs >= last.startNs - 1n) {
+      if (startNs < last.startNs) {
+        last.startNs = startNs;
+      }
+      if (endNs > last.endNs) {
+        last.endNs = endNs;
+      }
+      return;
+    }
+    list.push({ startNs, endNs });
+    list.sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0));
+    const merged: Array<{ startNs: bigint; endNs: bigint }> = [];
+    for (const range of list) {
+      const prev = merged[merged.length - 1];
+      if (prev != undefined && range.startNs <= prev.endNs + 1n) {
+        if (range.endNs > prev.endNs) {
+          prev.endNs = range.endNs;
+        }
+      } else {
+        merged.push(range);
+      }
+    }
+    list = merged;
+    this.#byTopic.set(topic, list);
+  }
+
+  public consume(): OmittedTopicRange[] {
+    if (this.#byTopic.size === 0) {
+      return [];
+    }
+    const out: OmittedTopicRange[] = [];
+    for (const [topic, ranges] of this.#byTopic) {
+      for (const range of ranges) {
+        out.push({ topic, startNs: range.startNs, endNs: range.endNs });
+      }
+    }
+    this.#byTopic.clear();
+    return out;
+  }
+}
+
 // Pick a read-ahead window for a shard. Two regimes:
 //   1. Small shards (sizeBytes ≤ WHOLE_FILE_THRESHOLD): fetch the entire
 //      shard in one HTTP request. Avoids the chunking overhead for tiny
 //      files where streaming bytes-by-time-window doesn't pay off.
 //   2. Larger shards: fetch ~READ_AHEAD_SECONDS of playback per request,
-//      computed from the shard's average bitrate (sizeBytes / duration).
-const READ_AHEAD_SECONDS = 30;
+//      computed from the shard's average bitrate (sizeBytes / duration),
+//      capped at 8 MiB per shard to avoid 64 MiB active-window RAM bloat.
+export const SHARD_READ_AHEAD_SECONDS = 8;
+export const SHARD_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
+const READ_AHEAD_SECONDS = SHARD_READ_AHEAD_SECONDS;
 const READ_AHEAD_MIN_BYTES = 1 * 1024 * 1024; // 1 MiB
-const READ_AHEAD_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+const READ_AHEAD_MAX_BYTES = SHARD_READ_AHEAD_MAX_BYTES;
 const WHOLE_FILE_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 function readAheadBytesForShard(shard: ShardEntry): number {
@@ -148,19 +269,36 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
 
   #manifestUrl: string;
   #preferredProfile: string | undefined;
+  #maxShardStallMs: number;
+  #playbackSpeed = 1.0;
 
   #manifest?: Manifest;
   #activeShards: ShardEntry[] = [];
   #decompressHandlers?: McapTypes.DecompressHandlers;
 
-  // Promise cache so concurrent ensureOpen() calls for the same shard share
-  // a single open. Resolved children are stored in #openChildren too.
-  #openPromises = new Map<string, Promise<ShardChild>>();
+  // Pending lazy open cache so concurrent ensureOpen() calls for the same shard share
+  // a single open, while canceling all waiters cleanly aborts an unfinished lazy open without
+  // caching it. Completed children persist in #openChildren across seeks and iterators.
+  #openPromises = new Map<string, PendingShardOpen>();
   #openChildren = new Map<string, ShardChild>();
+  #terminateAbortController = new AbortController();
 
-  public constructor(args: { manifestUrl: string; preferredProfile?: string }) {
+  public constructor(args: {
+    manifestUrl: string;
+    preferredProfile?: string;
+    // Opt-in only. Skipping a late shard can lose one-off state and video reference frames.
+    maxShardStallMs?: number;
+  }) {
     this.#manifestUrl = args.manifestUrl;
     this.#preferredProfile = args.preferredProfile;
+    this.#maxShardStallMs =
+      args.maxShardStallMs != undefined && Number.isFinite(args.maxShardStallMs)
+        ? Math.max(0, args.maxShardStallMs)
+        : 0;
+  }
+
+  public setPlaybackSpeed(speed: number): void {
+    this.#playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1.0;
   }
 
   public async initialize(): Promise<Initalization> {
@@ -351,32 +489,71 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     };
   }
 
-  // Open a single shard if it isn't already open. Concurrent callers share
-  // one in-flight open. Returns the resolved ShardChild.
-  async #openShardSource(shard: ShardEntry, abortSignal?: AbortSignal): Promise<ShardChild> {
+  #perShardCacheBytes(): number {
+    const activeCount = Math.max(1, this.#activeShards.length);
+    return Math.min(
+      MAX_PER_SHARD_LRU_CACHE_BYTES,
+      Math.max(
+        MIN_PER_SHARD_LRU_CACHE_BYTES,
+        Math.floor(TOTAL_SHARD_LRU_CACHE_BYTES / activeCount),
+      ),
+    );
+  }
+
+  // Open a single persistent shard reader. Initial open uses `openAbortSignal` temporarily so
+  // cancelling a lazy open aborts the header/footer/summary fetch without binding the reader's
+  // lifetime to a single iterator or backfill call.
+  async #openShardSource(shard: ShardEntry, openAbortSignal?: AbortSignal): Promise<ShardChild> {
     const handlers = this.#decompressHandlers;
     if (!handlers) {
       throw new Error("decompressHandlers not loaded; initialize() must run first");
     }
     const url = new URL(shard.filename, this.#manifestUrl).toString();
     const readAhead = readAheadBytesForShard(shard);
+    const cacheBytes = this.#perShardCacheBytes();
     log.info(
       `opening shard ${shard.id} (${shard.filename}, read-ahead ${(readAhead / 1024 / 1024).toFixed(
         1,
-      )} MiB)`,
+      )} MiB, lru ${(cacheBytes / 1024 / 1024).toFixed(0)} MiB)`,
     );
-    const readable = new CoalescingRemoteReadable(url, readAhead, shard.sizeBytes, abortSignal);
-    await readable.open();
-    const reader = await McapIndexedReader.Initialize({
-      readable,
-      decompressHandlers: handlers,
-    });
-    const source = new McapIndexedIterableSource(reader);
-    const init = await source.initialize();
-    return { shard, source, init };
+    const initReadAhead = Math.min(INIT_READ_AHEAD_BYTES, Math.max(0, shard.sizeBytes));
+    const readable = new CoalescingRemoteReadable(
+      url,
+      initReadAhead,
+      shard.sizeBytes,
+      this.#terminateAbortController.signal,
+      { maxCachedBytes: cacheBytes, enablePipelinedPrefetch: false },
+    );
+    const maybeReadable = readable as Partial<CoalescingRemoteReadable>;
+    if (openAbortSignal != undefined) {
+      maybeReadable.setTemporaryAbortSignal?.(openAbortSignal);
+    }
+    try {
+      await readable.open();
+      const reader = await McapIndexedReader.Initialize({
+        readable,
+        decompressHandlers: handlers,
+      });
+      maybeReadable.setTemporaryAbortSignal?.(undefined);
+      maybeReadable.setExactReadRanges?.(collectMessageIndexRanges(reader.chunkIndexes));
+      maybeReadable.setReadAheadBytes?.(readAhead);
+      const source = new McapIndexedIterableSource(reader, {
+        exactBackfillReads: true,
+        exactBoundedRangeReads: true,
+      });
+      const init = await source.initialize();
+      return { shard, readable, source, init };
+    } catch (error) {
+      maybeReadable.setTemporaryAbortSignal?.(undefined);
+      maybeReadable.clearCache?.();
+      throw error;
+    }
   }
 
-  async #ensureOpen(shard: ShardEntry): Promise<ShardChild> {
+  async #ensureOpen(shard: ShardEntry, abortSignal?: AbortSignal): Promise<ShardChild> {
+    if (isAborted(abortSignal)) {
+      throw abortError();
+    }
     const cached = this.#openChildren.get(shard.id);
     if (cached) {
       return cached;
@@ -384,18 +561,106 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
 
     let pending = this.#openPromises.get(shard.id);
     if (!pending) {
-      pending = (async () => {
-        const child = await this.#openShardSource(shard);
-        this.#openChildren.set(shard.id, child);
-        return child;
+      const abortController = new AbortController();
+      const entry: PendingShardOpen = {
+        abortController,
+        waiters: 0,
+        settled: false,
+        promise: Promise.resolve(undefined as unknown as ShardChild),
+      };
+      entry.promise = (async () => {
+        try {
+          const child = await this.#openShardSource(shard, abortController.signal);
+          if (abortController.signal.aborted || this.#terminateAbortController.signal.aborted) {
+            (child.readable as Partial<CoalescingRemoteReadable>).clearCache?.();
+            throw abortError();
+          }
+          this.#openChildren.set(shard.id, child);
+          return child;
+        } finally {
+          entry.settled = true;
+          if (this.#openPromises.get(shard.id) === entry) {
+            this.#openPromises.delete(shard.id);
+          }
+        }
       })();
-      this.#openPromises.set(shard.id, pending);
+      // Avoid unhandled rejection noise if all waiters abort before the underlying promise settles.
+      entry.promise.catch(() => {});
+      this.#openPromises.set(shard.id, entry);
+      pending = entry;
     }
-    return await pending;
+
+    if (abortSignal == undefined) {
+      pending.waiters++;
+      try {
+        return await pending.promise;
+      } finally {
+        pending.waiters--;
+      }
+    }
+
+    pending.waiters++;
+    let released = false;
+    const releaseWaiter = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      pending.waiters--;
+      if (
+        pending.waiters === 0 &&
+        !pending.settled &&
+        this.#openPromises.get(shard.id) === pending
+      ) {
+        this.#openPromises.delete(shard.id);
+        pending.abortController.abort();
+      }
+    };
+
+    let onAbort: (() => void) | undefined;
+    try {
+      return await new Promise<ShardChild>((resolve, reject) => {
+        onAbort = () => {
+          releaseWaiter();
+          reject(abortError());
+        };
+        if (abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+        pending.promise.then(resolve, reject);
+      });
+    } finally {
+      if (onAbort != undefined) {
+        abortSignal.removeEventListener("abort", onAbort);
+      }
+      releaseWaiter();
+    }
   }
 
-  public async *messageIterator(
+  public async terminate(): Promise<void> {
+    this.#terminateAbortController.abort();
+    for (const pending of this.#openPromises.values()) {
+      pending.abortController.abort();
+    }
+    this.#openPromises.clear();
+    for (const child of this.#openChildren.values()) {
+      (child.readable as Partial<CoalescingRemoteReadable>).clearCache?.();
+    }
+    this.#openChildren.clear();
+  }
+
+  public messageIterator(args: Immutable<MessageIteratorArgs>): OmittedRangeAwareIterator {
+    const iteratorOmitted = new OmittedRangeAccumulator();
+    const iter = this.#messageIteratorImpl(args, iteratorOmitted) as OmittedRangeAwareIterator;
+    iter.consumeOmittedTopicRanges = () => iteratorOmitted.consume();
+    return iter;
+  }
+
+  async *#messageIteratorImpl(
     args: Immutable<MessageIteratorArgs>,
+    iteratorOmitted: OmittedRangeAccumulator,
   ): AsyncIterableIterator<Readonly<IteratorResult<Uint8Array>>> {
     if (this.#activeShards.length === 0) {
       return;
@@ -466,45 +731,314 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
       return;
     }
 
-    let children: Array<{ child: ShardChild; topics: MessageIteratorArgs["topics"] }>;
-    try {
-      // P2 tradeoff: playback uses temporary readers instead of #openChildren because cached
-      // readers are not bound to this iterator's abortSignal. Revisit when reads can be
-      // canceled per iterator without binding cancellation to the reader lifetime.
-      children = await Promise.all(
-        shardsToOpen.map(async ({ shard, topics }) => ({
-          child: await this.#openShardSource(shard, args.abortSignal),
-          topics,
-        })),
+    const enableNonBlockingIsolation =
+      this.#maxShardStallMs > 0 &&
+      args.consumptionType === "partial" &&
+      args.fetchCompleteTopicState !== "complete" &&
+      shardsToOpen.length > 1 &&
+      shardsToOpen.every(
+        ({ shard }) =>
+          shard.kind === "topic" &&
+          shard.schema != undefined &&
+          COMPRESSED_VIDEO_DATATYPES.has(shard.schema),
       );
-    } catch (error) {
-      if (isAborted(args.abortSignal) && isAbortError(error)) {
+
+    if (!enableNonBlockingIsolation) {
+      let children: Array<{ child: ShardChild; topics: MessageIteratorArgs["topics"] }>;
+      try {
+        // Reuse persistent #openChildren across seeks/iterators; per-read abortSignal is threaded
+        // through McapIndexedIterableSource -> CoalescingRemoteReadable.read(..., { abortSignal }).
+        children = await Promise.all(
+          shardsToOpen.map(async ({ shard, topics }) => {
+            const child = await this.#ensureOpen(shard, args.abortSignal);
+            // Re-narrow against the opened child's actual topic catalog in case it differs from manifest.
+            const actualTopics = new Set(child.init.topics.map((t) => t.name));
+            const narrowed = new Map<string, unknown>();
+            for (const [topic, value] of topics) {
+              if (actualTopics.has(topic)) {
+                narrowed.set(topic, value);
+              }
+            }
+            return {
+              child,
+              topics: narrowed as MessageIteratorArgs["topics"],
+            };
+          }),
+        );
+      } catch (error) {
+        if (isAborted(args.abortSignal) && isAbortError(error)) {
+          return;
+        }
+        throw error;
+      }
+
+      if (isAborted(args.abortSignal)) {
         return;
       }
-      throw error;
-    }
 
-    if (isAborted(args.abortSignal)) {
+      const iterators: AsyncIterator<Readonly<IteratorResult<Uint8Array>>>[] = [];
+      for (const { child, topics } of children) {
+        if (topics.size === 0) {
+          continue;
+        }
+        const childArgs: MessageIteratorArgs = {
+          ...args,
+          topics,
+        };
+        iterators.push(
+          child.source.messageIterator(childArgs)[Symbol.asyncIterator]() as AsyncIterator<
+            Readonly<IteratorResult<Uint8Array>>
+          >,
+        );
+      }
+
+      if (iterators.length === 0) {
+        return;
+      }
+      yield* mergeShards<Uint8Array>(iterators, args.abortSignal);
       return;
     }
 
-    const iterators: AsyncIterator<Readonly<IteratorResult<Uint8Array>>>[] = [];
-    for (const { child, topics } of children) {
-      const childArgs: MessageIteratorArgs = {
-        ...args,
-        topics,
+    // Non-blocking playback path across multiple shards: already-open shards stream immediately,
+    // while lazy shard opens or throttled shard Range reads cannot head-of-line block healthy
+    // cameras beyond `#maxShardStallMs`.
+    type ShardSlot = {
+      shard: ShardEntry;
+      topics: MessageIteratorArgs["topics"];
+      topicNames: Set<string>;
+      child?: ShardChild;
+      abortController: AbortController;
+      iterator: AsyncIterator<Readonly<IteratorResult<Uint8Array>>>;
+    };
+
+    const slots: ShardSlot[] = [];
+    const parentAbortSignal = args.abortSignal;
+    const onParentAbort = () => {
+      for (const slot of slots) {
+        slot.abortController.abort();
+      }
+    };
+    if (parentAbortSignal != undefined) {
+      if (parentAbortSignal.aborted) {
+        return;
+      }
+      parentAbortSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+
+    const createSlotAbortController = (): AbortController => {
+      const controller = new AbortController();
+      if (isAborted(parentAbortSignal)) {
+        controller.abort();
+      }
+      return controller;
+    };
+
+    try {
+      for (const { shard, topics } of shardsToOpen) {
+        const cachedChild = this.#openChildren.get(shard.id);
+        if (cachedChild != undefined) {
+          const actualTopics = new Set(cachedChild.init.topics.map((t) => t.name));
+          const narrowed = new Map<string, unknown>();
+          for (const [topic, value] of topics) {
+            if (actualTopics.has(topic)) {
+              narrowed.set(topic, value);
+            }
+          }
+          if (narrowed.size === 0) {
+            continue;
+          }
+          const narrowedSelection = narrowed as MessageIteratorArgs["topics"];
+          const slotAbortController = createSlotAbortController();
+          const childArgs: MessageIteratorArgs = {
+            ...args,
+            topics: narrowedSelection,
+            abortSignal: slotAbortController.signal,
+          };
+          slots.push({
+            shard,
+            topics: narrowedSelection,
+            topicNames: new Set(narrowedSelection.keys()),
+            child: cachedChild,
+            abortController: slotAbortController,
+            iterator: cachedChild.source
+              .messageIterator(childArgs)
+              [Symbol.asyncIterator]() as AsyncIterator<Readonly<IteratorResult<Uint8Array>>>,
+          });
+        } else {
+          const slotAbortController = createSlotAbortController();
+          const slot: ShardSlot = {
+            shard,
+            topics,
+            topicNames: new Set(topics.keys()),
+            child: undefined,
+            abortController: slotAbortController,
+            iterator: undefined as unknown as AsyncIterator<Readonly<IteratorResult<Uint8Array>>>,
+          };
+          // Wrap lazy open in an async generator so a slow shard open runs concurrently in the
+          // merge without delaying already-open healthy shards.
+          const ensureOpen = this.#ensureOpen.bind(this);
+          slot.iterator = (async function* lazyOpenShardIterator(): AsyncIterableIterator<
+            Readonly<IteratorResult<Uint8Array>>
+          > {
+            let opened: ShardChild;
+            try {
+              opened = await ensureOpen(shard, slot.abortController.signal);
+            } catch (error) {
+              if (isAborted(slot.abortController.signal) && isAbortError(error)) {
+                return;
+              }
+              throw error;
+            }
+            if (isAborted(slot.abortController.signal)) {
+              return;
+            }
+            const actualTopics = new Set(opened.init.topics.map((t) => t.name));
+            const narrowed = new Map<string, unknown>();
+            for (const [topic, value] of topics) {
+              if (actualTopics.has(topic)) {
+                narrowed.set(topic, value);
+              }
+            }
+            if (narrowed.size === 0) {
+              return;
+            }
+            const narrowedSelection = narrowed as MessageIteratorArgs["topics"];
+            slot.child = opened;
+            slot.topics = narrowedSelection;
+            slot.topicNames = new Set(narrowedSelection.keys());
+            const childArgs: MessageIteratorArgs = {
+              ...args,
+              topics: narrowedSelection,
+              abortSignal: slot.abortController.signal,
+            };
+            yield* opened.source.messageIterator(childArgs);
+          })();
+          slots.push(slot);
+        }
+      }
+
+      if (slots.length === 0) {
+        return;
+      }
+      if (slots.length === 1) {
+        yield* mergeShards<Uint8Array>([slots[0]!.iterator], args.abortSignal);
+        return;
+      }
+
+      const requestStartNs = args.start != undefined ? toNanoSec(args.start) : undefined;
+      const requestEndNs = args.end != undefined ? toNanoSec(args.end) : undefined;
+      const recordSlotOmitted = (slot: ShardSlot, startNs: bigint, endNs: bigint) => {
+        for (const topic of slot.topicNames) {
+          iteratorOmitted.record(topic, startNs, endNs);
+        }
       };
-      iterators.push(
-        child.source.messageIterator(childArgs)[Symbol.asyncIterator]() as AsyncIterator<
-          Readonly<IteratorResult<Uint8Array>>
-        >,
-      );
-    }
 
-    if (iterators.length === 0) {
-      return;
+      yield* mergeShards<Uint8Array>(
+        slots.map((slot) => slot.iterator),
+        args.abortSignal,
+        {
+          maxShardStallMs: this.#maxShardStallMs,
+          startTimeNs: requestStartNs,
+          onAbortShard: (shardIndex) => {
+            slots[shardIndex]?.abortController.abort();
+          },
+          onShardOmittedRange: ({ shardIndex, startNs, endNs }) => {
+            const slot = slots[shardIndex];
+            if (slot != undefined) {
+              recordSlotOmitted(slot, startNs, endNs);
+            }
+          },
+          isShardExhaustedPast: (shardIndex, frontierTime) => {
+            const slot = slots[shardIndex];
+            if (!slot) {
+              return false;
+            }
+            const frontierNs = toNanoSec(frontierTime);
+            let maxEndNs = requestEndNs;
+            if (slot.child != undefined) {
+              const childEndNs = toNanoSec(slot.child.init.end);
+              maxEndNs = maxEndNs == undefined || childEndNs < maxEndNs ? childEndNs : maxEndNs;
+            } else {
+              const declared = shardTimeRangeNs(slot.shard);
+              if (declared != undefined) {
+                maxEndNs =
+                  maxEndNs == undefined || declared.endNs < maxEndNs ? declared.endNs : maxEndNs;
+              }
+            }
+            return maxEndNs != undefined && frontierNs >= maxEndNs;
+          },
+          onShardBehind: ({ shardIndex, resolvedTime, frontierTime, stallDurationMs }) => {
+            const slot = slots[shardIndex];
+            const child = slot?.child;
+            if (!slot || !child) {
+              return undefined;
+            }
+            const resolvedNs = toNanoSec(resolvedTime);
+            const frontierNs = toNanoSec(frontierTime);
+
+            // If the frontier is still inside the MCAP chunk already decoded into RAM, skip stale
+            // messages in-place on the existing iterator (0 network I/O).
+            const maybeIndexedSource = child.source as Partial<McapIndexedIterableSource>;
+            const chunkRange = maybeIndexedSource.getChunkTimeRangeAt?.(
+              slot.topicNames,
+              resolvedNs,
+            );
+            if (chunkRange != undefined && frontierNs <= chunkRange.endNs) {
+              return undefined;
+            }
+
+            const childEndNs = toNanoSec(child.init.end);
+            const maxEndNs =
+              requestEndNs != undefined && requestEndNs < childEndNs ? requestEndNs : childEndNs;
+            if (frontierNs >= maxEndNs) {
+              recordSlotOmitted(slot, resolvedNs, maxEndNs);
+              return { action: "exhaust" };
+            }
+
+            // Lead the fast-forward target ahead of the healthy frontier by the expected next-chunk
+            // download duration × playback speed so the catch-up chunk arrives AHEAD of the frontier
+            // instead of chasing obsolete past chunks.
+            const effectiveStallSec = Math.max(stallDurationMs, 250) / 1000;
+            const leadSec = Math.min(
+              MAX_CATCHUP_LEAD_SEC,
+              effectiveStallSec * Math.max(1, this.#playbackSpeed) * 1.25,
+            );
+            let targetNs = frontierNs + BigInt(Math.round(leadSec * 1e9));
+            if (chunkRange != undefined && targetNs <= chunkRange.endNs) {
+              targetNs = chunkRange.endNs + 1n;
+            }
+            if (targetNs > maxEndNs) {
+              recordSlotOmitted(slot, resolvedNs, maxEndNs);
+              return { action: "exhaust" };
+            }
+
+            recordSlotOmitted(slot, resolvedNs, targetNs - 1n);
+            // Abort the old lagging iterator's fetch immediately and start a fresh child signal.
+            slot.abortController.abort();
+            slot.abortController = createSlotAbortController();
+            const reopenArgs: MessageIteratorArgs = {
+              ...args,
+              topics: slot.topics,
+              start: fromNanoSec(targetNs),
+              abortSignal: slot.abortController.signal,
+            };
+            return {
+              action: "replace",
+              iterator: child.source
+                .messageIterator(reopenArgs)
+                [Symbol.asyncIterator]() as AsyncIterator<Readonly<IteratorResult<Uint8Array>>>,
+            };
+          },
+        },
+      );
+    } finally {
+      if (parentAbortSignal != undefined) {
+        parentAbortSignal.removeEventListener("abort", onParentAbort);
+      }
+      for (const slot of slots) {
+        slot.abortController.abort();
+      }
     }
-    yield* mergeShards<Uint8Array>(iterators, args.abortSignal);
   }
 
   public async getBackfillMessages(
@@ -543,11 +1077,53 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     let children: ShardChild[];
     try {
       children = await Promise.all(
-        matchingShards.map(async (shard) => {
-          return args.abortSignal != undefined
-            ? await this.#openShardSource(shard, args.abortSignal)
-            : await this.#ensureOpen(shard);
-        }),
+        matchingShards.map(async (shard) => await this.#ensureOpen(shard, args.abortSignal)),
+      );
+    } catch (error) {
+      if (isAborted(args.abortSignal) && isAbortError(error)) {
+        return [];
+      }
+      throw error;
+    }
+
+    if (isAborted(args.abortSignal)) {
+      return [];
+    }
+
+    const perShardRequests: Array<{
+      child: ShardChild;
+      topics: GetBackfillMessagesArgs["topics"];
+    }> = [];
+    for (const child of children) {
+      const childTopicNames = new Set(child.init.topics.map((t) => t.name));
+      const childSelection = new Map<string, unknown>();
+      for (const [topic, value] of requestedTopics) {
+        if (childTopicNames.has(topic)) {
+          childSelection.set(topic, value);
+        }
+      }
+      if (childSelection.size > 0) {
+        perShardRequests.push({
+          child,
+          topics: childSelection as GetBackfillMessagesArgs["topics"],
+        });
+      }
+    }
+
+    if (perShardRequests.length === 0) {
+      return [];
+    }
+
+    let shardResults: MessageEvent<Uint8Array>[][];
+    try {
+      shardResults = await Promise.all(
+        perShardRequests.map(
+          async ({ child, topics }) =>
+            await child.source.getBackfillMessages({
+              ...args,
+              topics,
+            }),
+        ),
       );
     } catch (error) {
       if (isAborted(args.abortSignal) && isAbortError(error)) {
@@ -561,36 +1137,7 @@ export class ShardManifestIterableSource implements ISerializedIterableSource {
     }
 
     const out: MessageEvent<Uint8Array>[] = [];
-    for (const child of children) {
-      if (isAborted(args.abortSignal)) {
-        return [];
-      }
-
-      const childTopicNames = new Set(child.init.topics.map((t) => t.name));
-      const childSelection = new Map<string, unknown>();
-      for (const [topic, value] of requestedTopics) {
-        if (childTopicNames.has(topic)) {
-          childSelection.set(topic, value);
-        }
-      }
-      if (childSelection.size === 0) {
-        continue;
-      }
-      let childMsgs: MessageEvent<Uint8Array>[];
-      try {
-        childMsgs = await child.source.getBackfillMessages({
-          ...args,
-          topics: childSelection as GetBackfillMessagesArgs["topics"],
-        });
-      } catch (error) {
-        if (isAborted(args.abortSignal) && isAbortError(error)) {
-          return [];
-        }
-        throw error;
-      }
-      if (isAborted(args.abortSignal)) {
-        return [];
-      }
+    for (const childMsgs of shardResults) {
       for (const m of childMsgs) {
         out.push(m);
       }

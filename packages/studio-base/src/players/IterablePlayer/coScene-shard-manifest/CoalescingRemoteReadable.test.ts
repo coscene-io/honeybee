@@ -1410,4 +1410,360 @@ describe("CoalescingRemoteReadable", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("pipelines next-window prefetch past 50% sequential consumption, promotes on advance, and aborts immediately on seek", async () => {
+    const originalFetch = global.fetch;
+    const fileData = new Uint8Array(64);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i;
+    }
+    const requestedRanges: string[] = [];
+    const fetchSignals: AbortSignal[] = [];
+    const stalledPrefetch = deferred<Uint8Array>();
+
+    global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(range);
+      const signal = init?.signal as AbortSignal | undefined;
+      if (signal != undefined) {
+        fetchSignals.push(signal);
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(match?.[1] ?? 0);
+      const end = Number(match?.[2] ?? 0);
+      const slice = fileData.subarray(start, end + 1);
+
+      // Keep the 3rd window ([32..47]) in-flight so we can assert immediate abort on seek.
+      if (start === 32 && end === 47) {
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+          body: {
+            getReader: () => ({
+              cancel: jest.fn().mockResolvedValue(undefined),
+              read: async () => {
+                const value = await stalledPrefetch.promise;
+                return { done: false, value };
+              },
+            }),
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      };
+    }) as jest.MockedFunction<typeof fetch>;
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://prefetch-test.example.com/stream.mcap",
+        16,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 64, enablePipelinedPrefetch: true, prefetchMinWindowBytes: 16 },
+      );
+
+      // Window 0 [0..16): initial read does not prefetch yet.
+      await expect(readable.read(0n, 4n)).resolves.toEqual(fileData.subarray(0, 4));
+      expect(requestedRanges).toEqual(["bytes=0-15"]);
+
+      // Sequential read past 50% of Window 0 triggers speculative prefetch of Window 1 [16..32).
+      await expect(readable.read(8n, 4n)).resolves.toEqual(fileData.subarray(8, 12));
+      expect(requestedRanges).toEqual(["bytes=0-15", "bytes=16-31"]);
+
+      // Advancing sequentially into Window 1 promotes the already-prefetched window with 0 extra fetches!
+      await expect(readable.read(16n, 4n)).resolves.toEqual(fileData.subarray(16, 20));
+      expect(requestedRanges).toEqual(["bytes=0-15", "bytes=16-31"]);
+
+      // Crossing 50% of Window 1 starts speculative prefetch of Window 2 [32..48) (which stalls).
+      await expect(readable.read(24n, 4n)).resolves.toEqual(fileData.subarray(24, 28));
+      expect(requestedRanges).toEqual(["bytes=0-15", "bytes=16-31", "bytes=32-47"]);
+      expect(fetchSignals[2]?.aborted).toBe(false);
+
+      // Jumping to a cold seek offset [48..64) immediately aborts the in-flight Window 2 prefetch!
+      await expect(readable.read(48n, 4n)).resolves.toEqual(fileData.subarray(48, 52));
+      expect(fetchSignals[2]?.aborted).toBe(true);
+    } finally {
+      stalledPrefetch.resolve(fileData.subarray(32, 48));
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("promotes a queued 5th-camera prefetch immediately to a reserved demand slot when read() advances into it", async () => {
+    const originalFetch = global.fetch;
+    const origin = "https://five-cam-promote.example.com";
+    const fileData = new Uint8Array(64);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i;
+    }
+    const prefetchGates: Array<ReturnType<typeof deferred<Uint8Array>>> = [];
+    const startedUrls: string[] = [];
+
+    global.fetch = jest
+      .fn()
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const range = new Headers(init?.headers).get("range") ?? "";
+        startedUrls.push(`${url}#${range}`);
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = Number(match?.[1] ?? 0);
+        const end = Number(match?.[2] ?? 0);
+        const slice = fileData.subarray(start, end + 1);
+
+        // Hold the 4 cameras' Window 1 prefetches open; let cam5 Window 1 resolve immediately once started.
+        if (start === 16 && !url.includes("cam5")) {
+          const gate = deferred<Uint8Array>();
+          prefetchGates.push(gate);
+          return {
+            ok: true,
+            status: 206,
+            headers: new Headers({
+              "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+            }),
+            body: {
+              getReader: () => {
+                let sent = false;
+                return {
+                  cancel: jest.fn().mockResolvedValue(undefined),
+                  read: async () => {
+                    if (sent) {
+                      return { done: true, value: undefined };
+                    }
+                    sent = true;
+                    return { done: false, value: await gate.promise };
+                  },
+                };
+              },
+            },
+          };
+        }
+
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+          arrayBuffer: async () =>
+            slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+        };
+      }) as jest.MockedFunction<typeof fetch>;
+
+    const readables = [1, 2, 3, 4, 5].map(
+      (idx) =>
+        new CoalescingRemoteReadable(
+          `${origin}/cam${idx}.mcap`,
+          16,
+          fileData.byteLength,
+          undefined,
+          {
+            maxCachedBytes: 64,
+            enablePipelinedPrefetch: true,
+            prefetchMinWindowBytes: 16,
+          },
+        ),
+    );
+
+    try {
+      // Trigger Window 1 prefetch on cams 1..4 (fills all 4 prefetch slots on the shared origin).
+      for (let i = 0; i < 4; i++) {
+        await readables[i]!.read(0n, 4n);
+        await readables[i]!.read(8n, 4n);
+      }
+      // Trigger Window 1 prefetch on cam 5 -> queued in #prefetchQueue (4/4 prefetch slots busy).
+      await readables[4]!.read(0n, 4n);
+      await readables[4]!.read(8n, 4n);
+      await Promise.resolve();
+      expect(startedUrls.some((entry) => entry.includes("cam5.mcap#bytes=16-31"))).toBe(false);
+
+      // Cam 5 advances into Window 1 -> promotes queued prefetch to a reserved demand slot (5/6)
+      // and completes immediately while cams 1..4 prefetches remain blocked!
+      await expect(readables[4]!.read(16n, 4n)).resolves.toEqual(fileData.subarray(16, 20));
+      expect(startedUrls.some((entry) => entry.includes("cam5.mcap#bytes=16-31"))).toBe(true);
+    } finally {
+      for (const gate of prefetchGates) {
+        gate.resolve(fileData.subarray(16, 32));
+      }
+      for (const readable of readables) {
+        readable.clearCache();
+      }
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("clamps read-ahead to exact chunk size and disables speculative prefetch on bandwidth-starved slow links", async () => {
+    const fileData = new Uint8Array(1024 * 1024); // 1 MiB
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i & 0xff;
+    }
+    const requestedRanges: string[] = [];
+    const originalFetch = global.fetch;
+
+    // Simulate a slow link (~320 KiB/s: 64 KiB body takes ~200ms) while configured read-ahead is
+    // 512 KiB and slowThroughputBytesPerSec is 512 KiB/s.
+    let fakeNowMs = 1000;
+    const nowSpy = jest.spyOn(performance, "now").mockImplementation(() => fakeNowMs);
+
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () => {
+          // Simulate 250ms body download for 64 KiB (~262 KiB/s < 512 KiB/s threshold).
+          fakeNowMs += 250;
+          return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+        },
+      } as unknown as Response;
+    });
+
+    const readable = new CoalescingRemoteReadable(
+      "https://slow-shard-test.invalid/cam4-heavy.mcap",
+      512 * 1024, // 512 KiB normal read-ahead
+      fileData.byteLength,
+      undefined,
+      {
+        maxCachedBytes: 256 * 1024,
+        enablePipelinedPrefetch: true,
+        slowThroughputBytesPerSec: 512 * 1024,
+      },
+    );
+
+    try {
+      // First exact read (e.g. backfill chunk of 64 KiB) measures slow throughput (~262 KiB/s).
+      const first = await readable.read(0n, 64n * 1024n, { maxReadAheadBytes: 0 });
+      expect(first.byteLength).toBe(64 * 1024);
+      expect(readable.isSlowLink()).toBe(true);
+      expect(requestedRanges).toEqual(["bytes=0-65535"]);
+
+      // Second read WITHOUT maxReadAheadBytes cap must clamp to exact requested 64 KiB (NOT 512 KiB!)
+      // and must NOT trigger speculative pipelined prefetch.
+      const second = await readable.read(128n * 1024n, 64n * 1024n);
+      expect(second.byteLength).toBe(64 * 1024);
+      expect(requestedRanges).toEqual(["bytes=0-65535", "bytes=131072-196607"]);
+    } finally {
+      readable.clearCache();
+      nowSpy.mockRestore();
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("recovers from isSlowLink() and restores full read-ahead once chunk downloads become fast again", async () => {
+    const fileData = new Uint8Array(1024 * 1024); // 1 MiB
+    const requestedRanges: string[] = [];
+    const originalFetch = global.fetch;
+
+    let fakeNowMs = 1000;
+    let simulatedBytesPerSec = 150 * 1024; // starts throttled at 150 KiB/s (< 512 KiB/s)
+    const nowSpy = jest.spyOn(performance, "now").mockImplementation(() => fakeNowMs);
+
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          "content-range": `bytes ${start}-${end}/${fileData.byteLength}`,
+        }),
+        arrayBuffer: async () => {
+          fakeNowMs += (slice.byteLength / simulatedBytesPerSec) * 1000;
+          return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+        },
+      } as unknown as Response;
+    });
+
+    const readable = new CoalescingRemoteReadable(
+      "https://slow-recovery-test.invalid/cam4.mcap",
+      256 * 1024, // 256 KiB normal read-ahead
+      fileData.byteLength,
+      undefined,
+      {
+        maxCachedBytes: 256 * 1024,
+        enablePipelinedPrefetch: false,
+        slowThroughputBytesPerSec: 512 * 1024,
+      },
+    );
+
+    try {
+      // 1. Slow transfer (150 KiB/s) enables slow-link clamping.
+      await readable.read(0n, 64n * 1024n);
+      expect(readable.isSlowLink()).toBe(true);
+
+      // 2. Link recovers to 20 MiB/s: next clamped single-chunk 64 KiB read completes in ~3.1ms
+      // (< 100ms!) and MUST still update throughput EWMA so isSlowLink() clears back to false.
+      simulatedBytesPerSec = 20 * 1024 * 1024;
+      await readable.read(256n * 1024n, 64n * 1024n);
+      expect(requestedRanges[1]).toBe(`bytes=${256 * 1024}-${320 * 1024 - 1}`);
+      expect(readable.isSlowLink()).toBe(false);
+
+      // 3. Subsequent miss restores full 256 KiB read-ahead!
+      await readable.read(512n * 1024n, 64n * 1024n);
+      expect(requestedRanges[2]).toBe(`bytes=${512 * 1024}-${768 * 1024 - 1}`);
+    } finally {
+      readable.clearCache();
+      nowSpy.mockRestore();
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("disables double-buffered pipelined prefetch by default to avoid duplicate buffers and over-fetching", async () => {
+    const fileData = new Uint8Array(64);
+    for (let i = 0; i < fileData.byteLength; i++) {
+      fileData[i] = i;
+    }
+    const requestedRanges: string[] = [];
+    const originalFetch = global.fetch;
+
+    global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get("range") ?? "";
+      requestedRanges.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const slice = fileData.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({ "content-range": `bytes ${start}-${end}/${fileData.byteLength}` }),
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      } as Response;
+    });
+
+    try {
+      const readable = new CoalescingRemoteReadable(
+        "https://default-no-prefetch.example.com/stream.mcap",
+        16,
+        fileData.byteLength,
+        undefined,
+        { maxCachedBytes: 64, prefetchMinWindowBytes: 16 },
+      );
+
+      // Sequential reads past 50% of Window 0 [0..16) MUST NOT launch a speculative Window 1 prefetch.
+      await expect(readable.read(0n, 4n)).resolves.toEqual(fileData.subarray(0, 4));
+      await expect(readable.read(8n, 4n)).resolves.toEqual(fileData.subarray(8, 12));
+      expect(requestedRanges).toEqual(["bytes=0-15"]);
+      readable.clearCache();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

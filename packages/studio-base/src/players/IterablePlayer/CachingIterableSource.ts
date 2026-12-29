@@ -9,7 +9,7 @@ import EventEmitter from "eventemitter3";
 import * as _ from "lodash-es";
 import race from "race-as-promised";
 
-import { minIndexBy, sortedIndexByTuple } from "@foxglove/den/collection";
+import { sortedIndexByTuple } from "@foxglove/den/collection";
 import Log from "@foxglove/log";
 import { add, compare, subtract, toNanoSec } from "@foxglove/rostime";
 import { MessageEvent, Time } from "@foxglove/studio";
@@ -20,7 +20,7 @@ import {
   type MessagePageCursor,
 } from "@foxglove/studio-base/persistence/IndexedDbMessageStore";
 import { estimateObjectSize } from "@foxglove/studio-base/players/messageMemoryEstimation";
-import { TopicSelection } from "@foxglove/studio-base/players/types";
+import { SubscribePayload, TopicSelection } from "@foxglove/studio-base/players/types";
 // CoScene
 import { Range } from "@foxglove/studio-base/util/ranges";
 
@@ -31,6 +31,7 @@ import {
   IteratorResult,
   MessageIteratorArgs,
 } from "./IIterableSource";
+import { copyNalScanMeta } from "./workerCursorBatchDuration";
 
 // CoScene
 
@@ -43,6 +44,51 @@ const MAX_SPILL_HYDRATION_BYTES = 64 * 1024 * 1024;
 const PLAYBACK_SPILL_HEARTBEAT_MS = 30 * 1000;
 const PLAYBACK_SPILL_OPERATION_TIMEOUT_MS = 5 * 1000;
 const PERSISTED_MESSAGE_INDEX_OVERHEAD_BYTES = 256;
+// Default real-byte cache cap (80 MiB ~= 32s of 5x1080p video, 3x-4x more real timeline history
+// than pre-fix baseline's ~25 MiB while preventing 300-600 MiB RAM bloat on 16 GB Windows PCs).
+export const DEFAULT_MAX_TOTAL_CACHE_SIZE_BYTES = 80 * 1024 * 1024;
+// Finer 8 MiB block granularity (down from 50 MiB) eliminates 50 MiB eviction cliffs.
+export const DEFAULT_MAX_BLOCK_SIZE_BYTES = 8 * 1024 * 1024;
+// Protect a ±10s hot window around the active playhead from eviction whenever colder blocks exist,
+// preserving instant backward rewind / step-back / re-watch without network or decode stalls.
+export const PLAYHEAD_HOT_WINDOW_NS = 10_000_000_000n;
+// Throttle high-frequency mid-stream loadedRangesChange notifications to ≤4 Hz so timeline UI
+// components do not re-render on every incoming video frame.
+const LOADED_RANGES_EMIT_THROTTLE_MS = 250;
+// Detach any preserved Uint8Array view whose backing ArrayBuffer is >4x larger than the view itself
+// so preserving a single topic never pins a 1-4 MiB multi-topic Comlink packSlab.
+const PRESERVED_SLAB_DETACH_RATIO = 4;
+
+function detachOversizedBinaryBacking<MessageType>(
+  msgEvent: MessageEvent<MessageType>,
+): MessageEvent<MessageType> {
+  const payload = msgEvent.message;
+  if (payload instanceof Uint8Array) {
+    if (payload.buffer.byteLength > payload.byteLength * PRESERVED_SLAB_DETACH_RATIO) {
+      return copyNalScanMeta(msgEvent, {
+        ...msgEvent,
+        message: payload.slice() as unknown as MessageType,
+      });
+    }
+    return msgEvent;
+  }
+  if (payload != undefined && typeof payload === "object" && "data" in payload) {
+    const data = (payload as { data?: unknown }).data;
+    if (
+      data instanceof Uint8Array &&
+      data.buffer.byteLength > data.byteLength * PRESERVED_SLAB_DETACH_RATIO
+    ) {
+      return copyNalScanMeta(msgEvent, {
+        ...msgEvent,
+        message: {
+          ...(payload as Record<string, unknown>),
+          data: data.slice(),
+        } as unknown as MessageType,
+      });
+    }
+  }
+  return msgEvent;
+}
 
 class PlaybackSpillOperationTimeoutError extends Error {
   public constructor(operation: string) {
@@ -102,8 +148,11 @@ type MessageSizeEstimates = {
 const FAST_BINARY_SCHEMAS = new Set([
   "foxglove.CompressedVideo",
   "foxglove.CompressedImage",
+  "foxglove.RawImage",
   "sensor_msgs/CompressedImage",
   "sensor_msgs/msg/CompressedImage",
+  "sensor_msgs/Image",
+  "sensor_msgs/msg/Image",
 ]);
 
 function estimateMessageSizes(message: MessageEvent): MessageSizeEstimates {
@@ -191,6 +240,40 @@ function topicFingerprint(topics: TopicSelection): string {
     .sort((a, b) => a.topic.localeCompare(b.topic));
   return `v3:${stableStringDigest(JSON.stringify(canonicalize(entries)) ?? "")}`;
 }
+
+function topicPayloadKey(payload: SubscribePayload): string {
+  return (
+    JSON.stringify({
+      fields: payload.fields ?? "__undefined__",
+      preloadType: payload.preloadType ?? "__undefined__",
+    }) ?? ""
+  );
+}
+
+function rangesEqual(a: readonly Range[], b: readonly Range[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.start !== b[i]!.start || a[i]!.end !== b[i]!.end) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type PreservedTopicRange<MessageType> = {
+  start: Time;
+  end: Time;
+  items: [bigint, MessageEvent<MessageType>][];
+  sizeBytes: number;
+};
+
+type PreservedTopicEntry<MessageType> = {
+  payloadKey: string;
+  fields?: readonly string[];
+  ranges: PreservedTopicRange<MessageType>[];
+};
 
 function isAbortError(error: unknown): boolean {
   return (
@@ -291,8 +374,25 @@ class CachingIterableSource<MessageType = unknown>
   // The producer loads results into the cache and the consumer reads from the cache.
   #cache: CacheBlock<MessageType>[] = [];
 
+  // Per-topic preserved cache retained across subscription changes (e.g. adding/removing an
+  // annotation or secondary panel topic) so already-cached camera streams are never re-fetched.
+  // Its byte footprint is tracked in #preservedSizeBytes and enforced jointly with #totalSizeBytes
+  // against #maxTotalSizeBytes so retained RAM never exceeds 1x budget.
+  #preservedTopicCache = new Map<string, PreservedTopicEntry<MessageType>>();
+  #preservedSizeBytes = 0;
+
+  // Coalesced per-topic time intervals [startNs, endNs] where a slow/throttled shard was bypassed
+  // during non-blocking multi-shard playback. Cache reads (messageIterator, getBackfillMessages,
+  // readCachedRange, preserved-topic extraction, loadedRanges, and spill writes) treat these
+  // intervals as incomplete for the omitted topic so pause/rewind/backfill/step always fetch exact
+  // authentic frames from the underlying source.
+  #incompleteTopicRanges = new Map<string, Array<{ startNs: bigint; endNs: bigint }>>();
+
   // Cache of loaded ranges. Ranges correspond to the cache blocks and are normalized in [0, 1];
   #loadedRangesCache: Range[] = [{ start: 0, end: 0 }];
+  #loadedRangesDirty = false;
+  #lastLoadedRangesEmitAt = 0;
+  #loadedRangesEmitTimer: ReturnType<typeof setTimeout> | undefined;
 
   #initResult?: Initalization;
 
@@ -309,6 +409,10 @@ class CachingIterableSource<MessageType = unknown>
 
   #nextBlockId: bigint = BigInt(0);
   #evictableBlockCandidates: CacheBlock<MessageType>["id"][] = [];
+  // Primary cache blocks currently being populated by an in-flight #yieldSourceRange generator.
+  // Never evict these in trimOutsideHotWindow() or #maybePurgeCache() to prevent #totalSizeBytes
+  // leaks and detached-block writes when visibilitychange fires mid-stream.
+  #activeWriteBlocks = new Set<CacheBlock<MessageType>>();
   #spillStore?: IndexedDbMessageStore;
   #spillEnabled = true;
   #spillCacheOptions?: NonNullable<Options["spillCache"]>;
@@ -332,8 +436,14 @@ class CachingIterableSource<MessageType = unknown>
     super();
 
     this.#source = source;
-    this.#maxTotalSizeBytes = validatedCacheSize(opt?.maxTotalSize ?? 629145600, "maxTotalSize"); // 600MB (was 1GB, reduced to mitigate OOM issues)
-    this.#maxBlockSizeBytes = validatedCacheSize(opt?.maxBlockSize ?? 52428800, "maxBlockSize"); // 50MB
+    this.#maxTotalSizeBytes = validatedCacheSize(
+      opt?.maxTotalSize ?? DEFAULT_MAX_TOTAL_CACHE_SIZE_BYTES,
+      "maxTotalSize",
+    );
+    this.#maxBlockSizeBytes = validatedCacheSize(
+      opt?.maxBlockSize ?? DEFAULT_MAX_BLOCK_SIZE_BYTES,
+      "maxBlockSize",
+    );
     this.#spillCacheOptions = opt?.spillCache;
   }
 
@@ -351,12 +461,24 @@ class CachingIterableSource<MessageType = unknown>
     this.#terminated = true;
     this.#spillEnabled = false;
     this.#stopSpillLifecycleHandlers();
+    if (this.#loadedRangesEmitTimer != undefined) {
+      clearTimeout(this.#loadedRangesEmitTimer);
+      this.#loadedRangesEmitTimer = undefined;
+    }
     this.#terminatePromise ??= this.#terminateImpl();
     return this.#terminatePromise;
   }
 
+  public setPlaybackSpeed(speed: number): void {
+    (this.#source as { setPlaybackSpeed?: (s: number) => void }).setPlaybackSpeed?.(speed);
+  }
+
   async #terminateImpl(): Promise<void> {
     this.#cache.length = 0;
+    this.#activeWriteBlocks.clear();
+    this.#preservedTopicCache.clear();
+    this.#preservedSizeBytes = 0;
+    this.#incompleteTopicRanges.clear();
     this.#cachedTopics.clear();
     this.#totalSizeBytes = 0;
 
@@ -376,11 +498,148 @@ class CachingIterableSource<MessageType = unknown>
   }
 
   public loadedRanges(): Range[] {
+    if (this.#loadedRangesDirty && this.#initResult != undefined) {
+      const nextRanges = this.#computeLoadedRanges();
+      this.#loadedRangesDirty = false;
+      if (!rangesEqual(this.#loadedRangesCache, nextRanges)) {
+        this.#loadedRangesCache = nextRanges;
+      }
+    }
     return this.#loadedRangesCache;
   }
 
   public getCacheSize(): number {
-    return this.#totalSizeBytes;
+    return this.#totalSizeBytes + this.#preservedSizeBytes;
+  }
+
+  #drainSourceOmittedTopicRanges(
+    iterator?: AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    },
+  ): boolean {
+    const iterOmitted =
+      typeof iterator?.consumeOmittedTopicRanges === "function"
+        ? iterator.consumeOmittedTopicRanges()
+        : undefined;
+    const sourceOmitted = (
+      this.#source as {
+        consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+      }
+    ).consumeOmittedTopicRanges?.();
+    const omitted =
+      iterOmitted != undefined && iterOmitted.length > 0
+        ? sourceOmitted != undefined && sourceOmitted.length > 0
+          ? [...iterOmitted, ...sourceOmitted]
+          : iterOmitted
+        : sourceOmitted;
+    if (omitted == undefined || omitted.length === 0) {
+      return false;
+    }
+    for (const range of omitted) {
+      if (range.endNs < range.startNs) {
+        continue;
+      }
+      let list = this.#incompleteTopicRanges.get(range.topic);
+      if (!list) {
+        this.#incompleteTopicRanges.set(range.topic, [
+          { startNs: range.startNs, endNs: range.endNs },
+        ]);
+        continue;
+      }
+      const last = list[list.length - 1]!;
+      if (range.startNs <= last.endNs + 1n && range.endNs >= last.startNs - 1n) {
+        if (range.startNs < last.startNs) {
+          last.startNs = range.startNs;
+        }
+        if (range.endNs > last.endNs) {
+          last.endNs = range.endNs;
+        }
+        continue;
+      }
+      list.push({ startNs: range.startNs, endNs: range.endNs });
+      list.sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0));
+      const merged: Array<{ startNs: bigint; endNs: bigint }> = [];
+      for (const item of list) {
+        const prev = merged[merged.length - 1];
+        if (prev != undefined && item.startNs <= prev.endNs + 1n) {
+          if (item.endNs > prev.endNs) {
+            prev.endNs = item.endNs;
+          }
+        } else {
+          merged.push(item);
+        }
+      }
+      list = merged;
+      this.#incompleteTopicRanges.set(range.topic, list);
+    }
+    return true;
+  }
+
+  #hasIncompleteRange(topic: string, startNs: bigint, endNs: bigint): boolean {
+    if (this.#incompleteTopicRanges.size === 0 || endNs < startNs) {
+      return false;
+    }
+    const ranges = this.#incompleteTopicRanges.get(topic);
+    if (!ranges || ranges.length === 0) {
+      return false;
+    }
+    for (const range of ranges) {
+      if (range.startNs <= endNs && range.endNs >= startNs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #blockHasIncompleteTopic(
+    block: CacheBlock<MessageType>,
+    topics: ReadonlyMap<string, unknown>,
+  ): boolean {
+    if (this.#incompleteTopicRanges.size === 0) {
+      return false;
+    }
+    const startNs = toNanoSec(block.start);
+    const endNs = toNanoSec(block.end);
+    for (const topic of topics.keys()) {
+      if (this.#hasIncompleteRange(topic, startNs, endNs)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #clearIncompleteRange(
+    topics: ReadonlyMap<string, unknown>,
+    startNs: bigint,
+    endNs: bigint,
+  ): void {
+    if (this.#incompleteTopicRanges.size === 0 || endNs < startNs) {
+      return;
+    }
+    for (const topic of topics.keys()) {
+      const ranges = this.#incompleteTopicRanges.get(topic);
+      if (!ranges || ranges.length === 0) {
+        continue;
+      }
+      const next: Array<{ startNs: bigint; endNs: bigint }> = [];
+      for (const range of ranges) {
+        if (range.endNs < startNs || range.startNs > endNs) {
+          next.push(range);
+          continue;
+        }
+        if (range.startNs < startNs) {
+          next.push({ startNs: range.startNs, endNs: startNs - 1n });
+        }
+        if (range.endNs > endNs) {
+          next.push({ startNs: endNs + 1n, endNs: range.endNs });
+        }
+      }
+      if (next.length === 0) {
+        this.#incompleteTopicRanges.delete(topic);
+      } else {
+        this.#incompleteTopicRanges.set(topic, next);
+      }
+    }
   }
 
   /**
@@ -392,12 +651,34 @@ class CachingIterableSource<MessageType = unknown>
     complete: boolean;
     messages: MessageEvent<MessageType>[];
   } {
-    if (
-      !this.#initResult ||
-      args.topics.size === 0 ||
-      compare(args.start, args.end) > 0 ||
-      this.#cache.length === 0
-    ) {
+    if (!this.#initResult || args.topics.size === 0 || compare(args.start, args.end) > 0) {
+      return { complete: false, messages: [] };
+    }
+
+    this.#drainSourceOmittedTopicRanges();
+    if (this.#incompleteTopicRanges.size > 0) {
+      const startNs = toNanoSec(args.start);
+      const endNs = toNanoSec(args.end);
+      for (const topic of args.topics) {
+        if (this.#hasIncompleteRange(topic, startNs, endNs)) {
+          return { complete: false, messages: [] };
+        }
+      }
+    }
+
+    const fromPrimary = this.#readCachedRangeFromPrimaryCache(args);
+    if (fromPrimary.complete) {
+      return fromPrimary;
+    }
+
+    return this.#readCachedRangeFromPreservedCache(args);
+  }
+
+  #readCachedRangeFromPrimaryCache(args: { topics: ReadonlySet<string>; start: Time; end: Time }): {
+    complete: boolean;
+    messages: MessageEvent<MessageType>[];
+  } {
+    if (this.#cache.length === 0) {
       return { complete: false, messages: [] };
     }
     for (const topic of args.topics) {
@@ -451,6 +732,295 @@ class CachingIterableSource<MessageType = unknown>
     return { complete: false, messages: [] };
   }
 
+  #readCachedRangeFromPreservedCache(args: {
+    topics: ReadonlySet<string>;
+    start: Time;
+    end: Time;
+  }): {
+    complete: boolean;
+    messages: MessageEvent<MessageType>[];
+  } {
+    if (this.#preservedTopicCache.size === 0) {
+      return { complete: false, messages: [] };
+    }
+    const startNs = toNanoSec(args.start);
+    const endNs = toNanoSec(args.end);
+    const collected: MessageEvent<MessageType>[] = [];
+
+    for (const topic of args.topics) {
+      const entry = this.#preservedTopicCache.get(topic);
+      if (entry == undefined || entry.fields != undefined || entry.ranges.length === 0) {
+        return { complete: false, messages: [] };
+      }
+      const firstRangeIdx = entry.ranges.findIndex(
+        (range) => compare(range.start, args.start) <= 0 && compare(range.end, args.start) >= 0,
+      );
+      if (firstRangeIdx < 0) {
+        return { complete: false, messages: [] };
+      }
+      let prevEnd: Time | undefined;
+      let coveredEnd = false;
+      for (let idx = firstRangeIdx; idx < entry.ranges.length; idx++) {
+        const range = entry.ranges[idx]!;
+        if (prevEnd != undefined && compare(add(prevEnd, { sec: 0, nsec: 1 }), range.start) !== 0) {
+          return { complete: false, messages: [] };
+        }
+        const itemStartIdx =
+          idx === firstRangeIdx
+            ? CachingIterableSource.#FindStartEventIndex(range.items, startNs)
+            : 0;
+        for (let i = itemStartIdx; i < range.items.length; i++) {
+          const item = range.items[i]!;
+          if (item[0] > endNs) {
+            break;
+          }
+          if (item[0] >= startNs) {
+            collected.push(item[1]);
+          }
+        }
+        if (compare(range.end, args.end) >= 0) {
+          coveredEnd = true;
+          break;
+        }
+        prevEnd = range.end;
+      }
+      if (!coveredEnd) {
+        return { complete: false, messages: [] };
+      }
+    }
+
+    if (args.topics.size > 1 && collected.length > 1) {
+      collected.sort((a, b) => compare(a.receiveTime, b.receiveTime));
+    }
+    return { complete: true, messages: collected };
+  }
+
+  #preserveUnaffectedTopics(nextTopics: TopicSelection): void {
+    if (
+      nextTopics.size === 0 ||
+      (this.#cache.length === 0 && this.#preservedTopicCache.size === 0)
+    ) {
+      this.#preservedTopicCache.clear();
+      this.#preservedSizeBytes = 0;
+      return;
+    }
+
+    const nextPreserved = new Map<string, PreservedTopicEntry<MessageType>>();
+    const extractFromCacheTopics = new Map<string, SubscribePayload>();
+
+    for (const [topic, nextPayload] of nextTopics) {
+      const nextKey = topicPayloadKey(nextPayload);
+      const prevPayload = this.#cachedTopics.get(topic);
+      const existingPreserved = this.#preservedTopicCache.get(topic);
+      const matchesPrev = prevPayload != undefined && topicPayloadKey(prevPayload) === nextKey;
+      const matchesPreserved = existingPreserved?.payloadKey === nextKey;
+
+      if (!matchesPrev && !matchesPreserved) {
+        continue;
+      }
+
+      const ranges: PreservedTopicRange<MessageType>[] =
+        existingPreserved?.payloadKey === nextKey
+          ? existingPreserved.ranges.map((r) => ({ ...r }))
+          : [];
+      nextPreserved.set(topic, {
+        payloadKey: nextKey,
+        fields: nextPayload.fields,
+        ranges,
+      });
+      if (matchesPrev && this.#cache.length > 0) {
+        extractFromCacheTopics.set(topic, nextPayload);
+      }
+    }
+
+    if (extractFromCacheTopics.size > 0) {
+      for (const block of this.#cache) {
+        if (compare(block.start, block.end) === 0 && block.items.length === 0) {
+          continue;
+        }
+        const itemsByTopic = new Map<string, [bigint, MessageEvent<MessageType>][]>();
+        const sizeByTopic = new Map<string, number>();
+        for (const [ts, iterResult] of block.items) {
+          if (iterResult.type !== "message-event") {
+            continue;
+          }
+          const topic = iterResult.msgEvent.topic;
+          if (!extractFromCacheTopics.has(topic)) {
+            continue;
+          }
+          let bucket = itemsByTopic.get(topic);
+          if (!bucket) {
+            bucket = [];
+            itemsByTopic.set(topic, bucket);
+          }
+          const preservedEvent = detachOversizedBinaryBacking(iterResult.msgEvent);
+          bucket.push([ts, preservedEvent]);
+          const itemSize = estimateMessageSizes(preservedEvent).memorySizeInBytes;
+          sizeByTopic.set(topic, (sizeByTopic.get(topic) ?? 0) + itemSize);
+        }
+
+        const blockStartNs = toNanoSec(block.start);
+        const blockEndNs = toNanoSec(block.end);
+        for (const topic of extractFromCacheTopics.keys()) {
+          if (this.#hasIncompleteRange(topic, blockStartNs, blockEndNs)) {
+            continue;
+          }
+          const entry = nextPreserved.get(topic);
+          if (!entry) {
+            continue;
+          }
+          // Drop any existing preserved range overlapping this fresher primary-cache block.
+          entry.ranges = entry.ranges.filter((existing) => {
+            const existingStartNs = toNanoSec(existing.start);
+            const existingEndNs = toNanoSec(existing.end);
+            return existingEndNs < blockStartNs || existingStartNs > blockEndNs;
+          });
+          entry.ranges.push({
+            start: block.start,
+            end: block.end,
+            items: itemsByTopic.get(topic) ?? [],
+            sizeBytes: sizeByTopic.get(topic) ?? 0,
+          });
+        }
+      }
+    }
+
+    // Sort ranges per topic and enforce bounded memory across preserved partitions.
+    let preservedBytes = 0;
+    for (const [topic, entry] of nextPreserved) {
+      if (entry.ranges.length === 0) {
+        nextPreserved.delete(topic);
+        continue;
+      }
+      entry.ranges.sort((a, b) => compare(a.start, b.start));
+      for (const range of entry.ranges) {
+        preservedBytes += range.sizeBytes;
+      }
+    }
+
+    if (preservedBytes > this.#maxTotalSizeBytes) {
+      const readHeadNs = toNanoSec(this.#currentReadHead);
+      const candidates: Array<{
+        topic: string;
+        range: PreservedTopicRange<MessageType>;
+        distNs: bigint;
+      }> = [];
+      for (const [topic, entry] of nextPreserved) {
+        for (const range of entry.ranges) {
+          const startNs = toNanoSec(range.start);
+          const endNs = toNanoSec(range.end);
+          const distNs =
+            endNs < readHeadNs
+              ? readHeadNs - endNs
+              : startNs > readHeadNs
+                ? startNs - readHeadNs
+                : 0n;
+          candidates.push({ topic, range, distNs });
+        }
+      }
+      candidates.sort((a, b) => (b.distNs > a.distNs ? 1 : b.distNs < a.distNs ? -1 : 0));
+      for (const candidate of candidates) {
+        if (preservedBytes <= this.#maxTotalSizeBytes) {
+          break;
+        }
+        const entry = nextPreserved.get(candidate.topic);
+        if (!entry) {
+          continue;
+        }
+        const idx = entry.ranges.indexOf(candidate.range);
+        if (idx >= 0) {
+          entry.ranges.splice(idx, 1);
+          preservedBytes -= candidate.range.sizeBytes;
+          if (entry.ranges.length === 0) {
+            nextPreserved.delete(candidate.topic);
+          }
+        }
+      }
+    }
+
+    this.#preservedTopicCache = nextPreserved;
+    this.#preservedSizeBytes = preservedBytes;
+  }
+
+  /**
+   * Evicts preserved topic cache ranges furthest from `#currentReadHead` (preferring ranges
+   * already covered by primary `#cache` blocks first) until retained bytes fit within
+   * `#maxTotalSizeBytes` or no preserved ranges remain.
+   */
+  #evictPreservedRangesToFit(incomingSizeBytes: number): boolean {
+    if (this.#preservedTopicCache.size === 0 || this.#preservedSizeBytes <= 0) {
+      return false;
+    }
+    const readHeadNs = toNanoSec(this.#currentReadHead);
+    const candidates: Array<{
+      topic: string;
+      range: PreservedTopicRange<MessageType>;
+      alreadyInPrimary: boolean;
+      outsideHotWindow: boolean;
+      distNs: bigint;
+    }> = [];
+
+    for (const [topic, entry] of this.#preservedTopicCache) {
+      for (const range of entry.ranges) {
+        const startNs = toNanoSec(range.start);
+        const endNs = toNanoSec(range.end);
+        const distNs =
+          endNs < readHeadNs
+            ? readHeadNs - endNs
+            : startNs > readHeadNs
+              ? startNs - readHeadNs
+              : 0n;
+        const alreadyInPrimary = this.#cache.some(
+          (block) => toNanoSec(block.start) <= startNs && toNanoSec(block.end) >= endNs,
+        );
+        candidates.push({
+          topic,
+          range,
+          alreadyInPrimary,
+          outsideHotWindow: distNs > PLAYHEAD_HOT_WINDOW_NS,
+          distNs,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.alreadyInPrimary !== b.alreadyInPrimary) {
+        return a.alreadyInPrimary ? -1 : 1;
+      }
+      if (a.outsideHotWindow !== b.outsideHotWindow) {
+        return a.outsideHotWindow ? -1 : 1;
+      }
+      return b.distNs > a.distNs ? 1 : b.distNs < a.distNs ? -1 : 0;
+    });
+
+    let evictedAny = false;
+    for (const candidate of candidates) {
+      if (
+        this.#totalSizeBytes + this.#preservedSizeBytes + incomingSizeBytes <=
+        this.#maxTotalSizeBytes
+      ) {
+        break;
+      }
+      const entry = this.#preservedTopicCache.get(candidate.topic);
+      if (!entry) {
+        continue;
+      }
+      const idx = entry.ranges.indexOf(candidate.range);
+      if (idx >= 0) {
+        entry.ranges.splice(idx, 1);
+        this.#preservedSizeBytes = Math.max(
+          0,
+          this.#preservedSizeBytes - candidate.range.sizeBytes,
+        );
+        evictedAny = true;
+        if (entry.ranges.length === 0) {
+          this.#preservedTopicCache.delete(candidate.topic);
+        }
+      }
+    }
+    return evictedAny;
+  }
+
   async #resetForTopicsIfNeeded(topics: TopicSelection): Promise<number> {
     if (_.isEqual(topics, this.#cachedTopics)) {
       const topicGeneration = this.#topicGeneration;
@@ -459,12 +1029,16 @@ class CachingIterableSource<MessageType = unknown>
       return topicGeneration;
     }
 
-    log.debug("topics changed - clearing cache, resetting range");
+    log.debug("topics changed - preserving unaffected topics and resetting active cache");
+    this.#drainSourceOmittedTopicRanges();
+    this.#preserveUnaffectedTopics(topics);
     this.#cachedTopics = new Map(topics);
     const topicGeneration = ++this.#topicGeneration;
     this.#cache.length = 0;
+    this.#activeWriteBlocks.clear();
     this.#totalSizeBytes = 0;
-    this.#recomputeLoadedRangeCache();
+    this.#incompleteTopicRanges.clear();
+    this.#recomputeLoadedRangeCache({ immediate: true });
     const resetPromise = this.#resetSpillForTopics(this.#cachedTopics);
     this.#topicResetPromise = resetPromise;
     try {
@@ -592,7 +1166,7 @@ class CachingIterableSource<MessageType = unknown>
       void sealPromise;
     }
     if (this.#initResult != undefined) {
-      this.#recomputeLoadedRangeCache();
+      this.#recomputeLoadedRangeCache({ immediate: true });
     }
   }
 
@@ -763,14 +1337,14 @@ class CachingIterableSource<MessageType = unknown>
       this.#spillMessageCountSinceFlush = 0;
       this.#spillEstimatedBytesSinceFlush = 0;
       this.#spillLastSessionCheckAt = Date.now();
-      this.#recomputeLoadedRangeCache();
+      this.#recomputeLoadedRangeCache({ immediate: true });
     } catch (error) {
       this.#spillEnabled = false;
       this.#stopSpillLifecycleHandlers();
       log.warn("Disabling playback spill cache after session recovery failed:", error);
       await this.#sealSpillCache("abandoned");
       if (this.#initResult != undefined) {
-        this.#recomputeLoadedRangeCache();
+        this.#recomputeLoadedRangeCache({ immediate: true });
       }
     }
   }
@@ -808,7 +1382,7 @@ class CachingIterableSource<MessageType = unknown>
         this.#spillLoadedRangesContentRevision = undefined;
         this.#spillMessageCountSinceFlush = 0;
         this.#spillEstimatedBytesSinceFlush = 0;
-        this.#recomputeLoadedRangeCache();
+        this.#recomputeLoadedRangeCache({ immediate: true });
         return;
       }
 
@@ -838,7 +1412,7 @@ class CachingIterableSource<MessageType = unknown>
       this.#spillLoadedRangesContentRevision = undefined;
       this.#spillMessageCountSinceFlush = 0;
       this.#spillEstimatedBytesSinceFlush = 0;
-      this.#recomputeLoadedRangeCache();
+      this.#recomputeLoadedRangeCache({ immediate: true });
     } catch (error) {
       const currentStore = this.#spillStore;
       // An asynchronous seal or initialization failure may have detached the original store.
@@ -1034,12 +1608,12 @@ class CachingIterableSource<MessageType = unknown>
     if (store.getContentRevision() !== contentRevision) {
       this.#spillLoadedRanges = [];
       this.#spillLoadedRangesContentRevision = undefined;
-      this.#recomputeLoadedRangeCache();
+      this.#recomputeLoadedRangeCache({ immediate: true });
       return false;
     }
     this.#spillLoadedRanges = loadedRanges;
     this.#spillLoadedRangesContentRevision = contentRevision;
-    this.#recomputeLoadedRangeCache();
+    this.#recomputeLoadedRangeCache({ immediate: true });
     return true;
   }
 
@@ -1342,6 +1916,254 @@ class CachingIterableSource<MessageType = unknown>
     }
   }
 
+  #findContiguousPreservedEnd(
+    entry: PreservedTopicEntry<MessageType>,
+    start: Time,
+    maxEnd: Time,
+  ): Time | undefined {
+    const firstIdx = entry.ranges.findIndex(
+      (range) => compare(range.start, start) <= 0 && compare(range.end, start) >= 0,
+    );
+    if (firstIdx < 0) {
+      return undefined;
+    }
+    let coveredEnd = entry.ranges[firstIdx]!.end;
+    for (let idx = firstIdx + 1; idx < entry.ranges.length; idx++) {
+      const nextRange = entry.ranges[idx]!;
+      if (compare(add(coveredEnd, { sec: 0, nsec: 1 }), nextRange.start) !== 0) {
+        break;
+      }
+      coveredEnd = nextRange.end;
+      if (compare(coveredEnd, maxEnd) >= 0) {
+        return maxEnd;
+      }
+    }
+    return compare(coveredEnd, maxEnd) >= 0 ? maxEnd : coveredEnd;
+  }
+
+  #collectPreservedItemsInRange(
+    topics: ReadonlySet<string>,
+    start: Time,
+    end: Time,
+  ): [bigint, MessageEvent<MessageType>][] {
+    const startNs = toNanoSec(start);
+    const endNs = toNanoSec(end);
+    const items: [bigint, MessageEvent<MessageType>][] = [];
+    for (const topic of topics) {
+      const entry = this.#preservedTopicCache.get(topic);
+      if (!entry) {
+        continue;
+      }
+      for (const range of entry.ranges) {
+        if (compare(range.end, start) < 0) {
+          continue;
+        }
+        if (compare(range.start, end) > 0) {
+          break;
+        }
+        const firstIdx = CachingIterableSource.#FindStartEventIndex(range.items, startNs);
+        for (let i = firstIdx; i < range.items.length; i++) {
+          const item = range.items[i]!;
+          if (item[0] > endNs) {
+            break;
+          }
+          if (item[0] >= startNs) {
+            items.push(item);
+          }
+        }
+      }
+    }
+    if (topics.size > 1 && items.length > 1) {
+      items.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    }
+    return items;
+  }
+
+  #openSourceOrPreservedStream(args: {
+    start: Time;
+    end: Time;
+    topics: TopicSelection;
+    consumptionType: MessageIteratorArgs["consumptionType"];
+    fetchCompleteTopicState: MessageIteratorArgs["fetchCompleteTopicState"];
+    abortSignal?: AbortSignal;
+  }): AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+    consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+  } {
+    if (this.#preservedTopicCache.size === 0) {
+      return this.#source.messageIterator({
+        topics: args.topics,
+        start: args.start,
+        end: args.end,
+        consumptionType: args.consumptionType,
+        fetchCompleteTopicState: args.fetchCompleteTopicState,
+        abortSignal: args.abortSignal,
+      }) as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+        consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+      };
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const self = this;
+    const pendingOmitted: Array<{ topic: string; startNs: bigint; endNs: bigint }> = [];
+    let activeSegmentIter:
+      | (AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+          consumeOmittedTopicRanges?: () => Array<{
+            topic: string;
+            startNs: bigint;
+            endNs: bigint;
+          }>;
+        })
+      | undefined;
+    const drainActiveSegment = () => {
+      const drained = activeSegmentIter?.consumeOmittedTopicRanges?.();
+      if (drained != undefined && drained.length > 0) {
+        pendingOmitted.push(...drained);
+      }
+    };
+
+    const gen = (async function* preservedMergedStream(): AsyncIterableIterator<
+      Readonly<IteratorResult<MessageType>>
+    > {
+      let cursorStart = args.start;
+      while (compare(cursorStart, args.end) <= 0) {
+        if (isAborted(args.abortSignal)) {
+          return;
+        }
+
+        const preservedTopics = new Set<string>();
+        const missingTopics: TopicSelection = new Map();
+        let segmentEnd: Time = args.end;
+
+        for (const [topic, payload] of args.topics) {
+          const entry = self.#preservedTopicCache.get(topic);
+          if (entry?.payloadKey === topicPayloadKey(payload)) {
+            const coveredEnd = self.#findContiguousPreservedEnd(entry, cursorStart, args.end);
+            if (coveredEnd != undefined) {
+              preservedTopics.add(topic);
+              if (compare(coveredEnd, segmentEnd) < 0) {
+                segmentEnd = coveredEnd;
+              }
+              continue;
+            }
+          }
+          missingTopics.set(topic, payload);
+        }
+
+        if (preservedTopics.size === 0) {
+          const fallbackIter = self.#source.messageIterator({
+            topics: args.topics,
+            start: cursorStart,
+            end: args.end,
+            consumptionType: args.consumptionType,
+            fetchCompleteTopicState: args.fetchCompleteTopicState,
+            abortSignal: args.abortSignal,
+          }) as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+            consumeOmittedTopicRanges?: () => Array<{
+              topic: string;
+              startNs: bigint;
+              endNs: bigint;
+            }>;
+          };
+          activeSegmentIter = fallbackIter;
+          try {
+            yield* fallbackIter;
+          } finally {
+            drainActiveSegment();
+            activeSegmentIter = undefined;
+          }
+          return;
+        }
+
+        const preservedItems = self.#collectPreservedItemsInRange(
+          preservedTopics,
+          cursorStart,
+          segmentEnd,
+        );
+
+        if (missingTopics.size === 0) {
+          for (const [, msgEvent] of preservedItems) {
+            if (isAborted(args.abortSignal)) {
+              return;
+            }
+            yield { type: "message-event", msgEvent };
+          }
+        } else {
+          const sourceIter = self.#source.messageIterator({
+            topics: missingTopics,
+            start: cursorStart,
+            end: segmentEnd,
+            consumptionType: args.consumptionType,
+            fetchCompleteTopicState: args.fetchCompleteTopicState,
+            abortSignal: args.abortSignal,
+          }) as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+            consumeOmittedTopicRanges?: () => Array<{
+              topic: string;
+              startNs: bigint;
+              endNs: bigint;
+            }>;
+          };
+          activeSegmentIter = sourceIter;
+          let preservedIdx = 0;
+          try {
+            for await (const sourceResult of sourceIter) {
+              drainActiveSegment();
+              if (isAborted(args.abortSignal)) {
+                return;
+              }
+              // Guard against mock or misbehaving sources emitting already-preserved topics.
+              if (
+                sourceResult.type === "message-event" &&
+                preservedTopics.has(sourceResult.msgEvent.topic)
+              ) {
+                continue;
+              }
+              if (sourceResult.type === "problem") {
+                yield sourceResult;
+                continue;
+              }
+              const sourceTimeNs =
+                sourceResult.type === "message-event"
+                  ? toNanoSec(sourceResult.msgEvent.receiveTime)
+                  : toNanoSec(sourceResult.stamp);
+              while (
+                preservedIdx < preservedItems.length &&
+                preservedItems[preservedIdx]![0] <= sourceTimeNs
+              ) {
+                yield { type: "message-event", msgEvent: preservedItems[preservedIdx]![1] };
+                preservedIdx++;
+              }
+              yield sourceResult;
+            }
+            while (preservedIdx < preservedItems.length) {
+              if (isAborted(args.abortSignal)) {
+                return;
+              }
+              yield { type: "message-event", msgEvent: preservedItems[preservedIdx]![1] };
+              preservedIdx++;
+            }
+          } finally {
+            await sourceIter.return?.();
+            drainActiveSegment();
+            activeSegmentIter = undefined;
+          }
+        }
+
+        cursorStart = add(segmentEnd, { sec: 0, nsec: 1 });
+      }
+    })() as AsyncIterableIterator<Readonly<IteratorResult<MessageType>>> & {
+      consumeOmittedTopicRanges?: () => Array<{ topic: string; startNs: bigint; endNs: bigint }>;
+    };
+
+    gen.consumeOmittedTopicRanges = () => {
+      drainActiveSegment();
+      if (pendingOmitted.length === 0) {
+        return [];
+      }
+      return pendingOmitted.splice(0, pendingOmitted.length);
+    };
+    return gen;
+  }
+
   async *#yieldSourceRange(args: {
     start: Time;
     end: Time;
@@ -1357,7 +2179,7 @@ class CachingIterableSource<MessageType = unknown>
       return false;
     }
 
-    const sourceMessageIterator = this.#source.messageIterator({
+    const sourceMessageIterator = this.#openSourceOrPreservedStream({
       topics: args.topics,
       start: args.start,
       end: args.end,
@@ -1372,6 +2194,7 @@ class CachingIterableSource<MessageType = unknown>
     let readHead = args.start;
     let lastTime = toNanoSec(args.start);
     let sourceHadProblemInRange = false;
+    let sourceHadOmittedRange = false;
     let spillRangeStart = args.start;
     let spillRangeStore = this.#spillStore;
     if (
@@ -1383,6 +2206,15 @@ class CachingIterableSource<MessageType = unknown>
     let spillRangeContentRevision = spillRangeStore?.getContentRevision();
     let spillRangeWritesComplete = spillRangeStore != undefined;
     let block: CacheBlock<MessageType> | undefined;
+    const setActiveBlock = (nextBlock: CacheBlock<MessageType> | undefined) => {
+      if (block != undefined) {
+        this.#activeWriteBlocks.delete(block);
+      }
+      block = nextBlock;
+      if (block != undefined) {
+        this.#activeWriteBlocks.add(block);
+      }
+    };
 
     const pendingIterResults: PendingCacheItem<MessageType>[] = [];
     let pendingSpillMessages: PendingSpillMessage[] = [];
@@ -1390,7 +2222,7 @@ class CachingIterableSource<MessageType = unknown>
     const discardPendingIterResults = () => {
       if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
         for (const pendingItem of pendingIterResults) {
-          this.#totalSizeBytes -= pendingItem.memorySizeInBytes;
+          this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - pendingItem.memorySizeInBytes);
         }
       }
       pendingIterResults.length = 0;
@@ -1417,249 +2249,277 @@ class CachingIterableSource<MessageType = unknown>
     };
 
     try {
-      for await (const iterResult of sourceMessageIterator) {
-        if (isAborted(args.abortSignal)) {
+      try {
+        for await (const iterResult of sourceMessageIterator) {
+          if (isAborted(args.abortSignal)) {
+            if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+              this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+            }
+            discardPendingIterResults();
+            discardPendingSpillMessages();
+            return false;
+          }
+
+          // A newer iterator may have changed topics while this source was awaiting data. Continue
+          // serving the old iterator, but never let it repopulate the new topic generation's memory
+          // or spill cache (including an A -> B -> A switch with the same fingerprint).
+          if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
+            pendingIterResults.length = 0;
+            discardPendingSpillMessages();
+            setActiveBlock(undefined);
+            yield iterResult;
+            continue;
+          }
+
+          if (iterResult.type === "problem") {
+            sourceHadProblemInRange = true;
+          }
+          if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
+            sourceHadOmittedRange = true;
+            sourceHadProblemInRange = true;
+            this.#recomputeLoadedRangeCache();
+          }
+
+          // if there is no block, we make a new block
+          if (!block) {
+            const newBlock: CacheBlock<MessageType> = {
+              id: this.#nextBlockId++,
+              start: readHead,
+              end: readHead,
+              items: [],
+              size: 0,
+              lastAccess: Date.now(),
+            };
+
+            // Find where we need to insert our new block.
+            // It should come before any blocks with a start time > than new block start time.
+            const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) =>
+              toNanoSec(item.start),
+            );
+            this.#cache.splice(insertIndex, 0, newBlock);
+
+            setActiveBlock(newBlock);
+            this.#recomputeLoadedRangeCache({ immediate: true });
+          }
+
+          // When receiving a message event or stamp, we update our known time on the block to the
+          // stamp or receiveTime because we know we've received all the results up to this time
+          if (iterResult.type === "message-event" || iterResult.type === "stamp") {
+            const receiveTime =
+              iterResult.type === "stamp" ? iterResult.stamp : iterResult.msgEvent.receiveTime;
+            const receiveTimeNs = toNanoSec(receiveTime);
+
+            // There might be multiple messages at the same time, and since block end time
+            // is inclusive we only update the end time once we've moved to the next time
+            if (receiveTimeNs > lastTime) {
+              // write any pending messages to the block
+              for (const pendingItem of pendingIterResults) {
+                block!.items.push(pendingItem.cacheItem);
+                block!.size += pendingItem.memorySizeInBytes;
+              }
+
+              pendingIterResults.length = 0;
+
+              // update the last time this block was accessed
+              block!.lastAccess = Date.now();
+
+              // Set the end time to 1 nanosecond before the current receive time since we know we've
+              // read up to this receive time.
+              block!.end = subtract(receiveTime, { sec: 0, nsec: 1 });
+
+              lastTime = receiveTimeNs;
+              this.#recomputeLoadedRangeCache();
+            }
+          }
+
+          // Block is too big so we close it and will start a new one next loop
+          if (block!.size >= this.#maxBlockSizeBytes) {
+            // The new block starts right after our previous one
+            readHead = add(block!.end, { sec: 0, nsec: 1 });
+
+            // Will force creation of a new block on the next loop
+            setActiveBlock(undefined);
+          }
+
+          const sizeEstimates =
+            iterResult.type === "message-event"
+              ? estimateMessageSizes(iterResult.msgEvent)
+              : { memorySizeInBytes: 0, persistedSizeInBytes: 0 };
+          if (
+            this.#maybePurgeCache({
+              activeBlock: block,
+              sizeInBytes: sizeEstimates.memorySizeInBytes,
+            })
+          ) {
+            this.#recomputeLoadedRangeCache({ immediate: true });
+          }
+
+          // As we add items to pending we also consider them as part of the total size
+          this.#totalSizeBytes += sizeEstimates.memorySizeInBytes;
+
+          // Store the latest message in pending results and flush to the block when time moves forward
+          const pendingItem: PendingCacheItem<MessageType> = {
+            cacheItem: [lastTime, iterResult],
+            ...sizeEstimates,
+          };
+          pendingIterResults.push(pendingItem);
+          if (args.writeSpill && iterResult.type === "message-event") {
+            const estimatedBytes = pendingItem.persistedSizeInBytes;
+            if (
+              pendingSpillMessages.length > 0 &&
+              (pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
+                pendingSpillEstimatedBytes + estimatedBytes > MAX_SPILL_BYTES_PER_IDB_TRANSACTION)
+            ) {
+              await flushPendingSpillMessages();
+            }
+            pendingSpillMessages.push({
+              message: iterResult.msgEvent,
+              estimatedSizeInBytes: estimatedBytes,
+            });
+            pendingSpillEstimatedBytes += estimatedBytes;
+            if (
+              pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
+              pendingSpillEstimatedBytes >= MAX_SPILL_BYTES_PER_IDB_TRANSACTION
+            ) {
+              await flushPendingSpillMessages();
+            }
+          }
+
+          if (args.writeSpill && iterResult.type === "stamp") {
+            const spillRangeEnd =
+              compare(iterResult.stamp, args.end) > 0 ? args.end : iterResult.stamp;
+            if (!sourceHadProblemInRange && compare(spillRangeStart, spillRangeEnd) <= 0) {
+              await flushPendingSpillMessages();
+              if (spillRangeWritesComplete) {
+                await this.#recordSpillLoadedRange(
+                  spillRangeStart,
+                  spillRangeEnd,
+                  spillRangeStore,
+                  spillRangeContentRevision,
+                  args.topicGeneration,
+                  args.topicFingerprint,
+                );
+              }
+            }
+            sourceHadProblemInRange = false;
+            spillRangeStart = add(spillRangeEnd, { sec: 0, nsec: 1 });
+            spillRangeStore = this.#spillStore;
+            if (
+              spillRangeStore != undefined &&
+              !this.#isCurrentSpillContext(
+                spillRangeStore,
+                args.topicGeneration,
+                args.topicFingerprint,
+              )
+            ) {
+              spillRangeStore = undefined;
+            }
+            spillRangeContentRevision = spillRangeStore?.getContentRevision();
+            spillRangeWritesComplete = spillRangeStore != undefined;
+          }
+
+          yield iterResult;
+        }
+      } catch (error) {
+        if (isAborted(args.abortSignal) && isAbortError(error)) {
+          if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+            this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+          }
           discardPendingIterResults();
           discardPendingSpillMessages();
           return false;
         }
-
-        // A newer iterator may have changed topics while this source was awaiting data. Continue
-        // serving the old iterator, but never let it repopulate the new topic generation's memory
-        // or spill cache (including an A -> B -> A switch with the same fingerprint).
-        if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
-          pendingIterResults.length = 0;
-          discardPendingSpillMessages();
-          block = undefined;
-          yield iterResult;
-          continue;
-        }
-
-        if (iterResult.type === "problem") {
-          sourceHadProblemInRange = true;
-        }
-
-        // if there is no block, we make a new block
-        if (!block) {
-          const newBlock: CacheBlock<MessageType> = {
-            id: this.#nextBlockId++,
-            start: readHead,
-            end: readHead,
-            items: [],
-            size: 0,
-            lastAccess: Date.now(),
-          };
-
-          // Find where we need to insert our new block.
-          // It should come before any blocks with a start time > than new block start time.
-          const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) =>
-            toNanoSec(item.start),
-          );
-          this.#cache.splice(insertIndex, 0, newBlock);
-
-          block = newBlock;
-          this.#recomputeLoadedRangeCache();
-        }
-
-        // When receiving a message event or stamp, we update our known time on the block to the
-        // stamp or receiveTime because we know we've received all the results up to this time
-        if (iterResult.type === "message-event" || iterResult.type === "stamp") {
-          const receiveTime =
-            iterResult.type === "stamp" ? iterResult.stamp : iterResult.msgEvent.receiveTime;
-          const receiveTimeNs = toNanoSec(receiveTime);
-
-          // There might be multiple messages at the same time, and since block end time
-          // is inclusive we only update the end time once we've moved to the next time
-          if (receiveTimeNs > lastTime) {
-            // write any pending messages to the block
-            for (const pendingItem of pendingIterResults) {
-              block.items.push(pendingItem.cacheItem);
-              block.size += pendingItem.memorySizeInBytes;
-            }
-
-            pendingIterResults.length = 0;
-
-            // update the last time this block was accessed
-            block.lastAccess = Date.now();
-
-            // Set the end time to 1 nanosecond before the current receive time since we know we've
-            // read up to this receive time.
-            block.end = subtract(receiveTime, { sec: 0, nsec: 1 });
-
-            lastTime = receiveTimeNs;
-            this.#recomputeLoadedRangeCache();
-          }
-        }
-
-        // Block is too big so we close it and will start a new one next loop
-        if (block.size >= this.#maxBlockSizeBytes) {
-          // The new block starts right after our previous one
-          readHead = add(block.end, { sec: 0, nsec: 1 });
-
-          // Will force creation of a new block on the next loop
-          block = undefined;
-        }
-
-        const sizeEstimates =
-          iterResult.type === "message-event"
-            ? estimateMessageSizes(iterResult.msgEvent)
-            : { memorySizeInBytes: 0, persistedSizeInBytes: 0 };
-        if (
-          this.#maybePurgeCache({
-            activeBlock: block,
-            sizeInBytes: sizeEstimates.memorySizeInBytes,
-          })
-        ) {
-          this.#recomputeLoadedRangeCache();
-        }
-
-        // As we add items to pending we also consider them as part of the total size
-        this.#totalSizeBytes += sizeEstimates.memorySizeInBytes;
-
-        // Store the latest message in pending results and flush to the block when time moves forward
-        const pendingItem: PendingCacheItem<MessageType> = {
-          cacheItem: [lastTime, iterResult],
-          ...sizeEstimates,
-        };
-        pendingIterResults.push(pendingItem);
-        if (args.writeSpill && iterResult.type === "message-event") {
-          const estimatedBytes = pendingItem.persistedSizeInBytes;
-          if (
-            pendingSpillMessages.length > 0 &&
-            (pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
-              pendingSpillEstimatedBytes + estimatedBytes > MAX_SPILL_BYTES_PER_IDB_TRANSACTION)
-          ) {
-            await flushPendingSpillMessages();
-          }
-          pendingSpillMessages.push({
-            message: iterResult.msgEvent,
-            estimatedSizeInBytes: estimatedBytes,
-          });
-          pendingSpillEstimatedBytes += estimatedBytes;
-          if (
-            pendingSpillMessages.length >= MAX_SPILL_MESSAGES_BEFORE_APPEND ||
-            pendingSpillEstimatedBytes >= MAX_SPILL_BYTES_PER_IDB_TRANSACTION
-          ) {
-            await flushPendingSpillMessages();
-          }
-        }
-
-        if (args.writeSpill && iterResult.type === "stamp") {
-          const spillRangeEnd =
-            compare(iterResult.stamp, args.end) > 0 ? args.end : iterResult.stamp;
-          if (!sourceHadProblemInRange && compare(spillRangeStart, spillRangeEnd) <= 0) {
-            await flushPendingSpillMessages();
-            if (spillRangeWritesComplete) {
-              await this.#recordSpillLoadedRange(
-                spillRangeStart,
-                spillRangeEnd,
-                spillRangeStore,
-                spillRangeContentRevision,
-                args.topicGeneration,
-                args.topicFingerprint,
-              );
-            }
-          }
-          sourceHadProblemInRange = false;
-          spillRangeStart = add(spillRangeEnd, { sec: 0, nsec: 1 });
-          spillRangeStore = this.#spillStore;
-          if (
-            spillRangeStore != undefined &&
-            !this.#isCurrentSpillContext(
-              spillRangeStore,
-              args.topicGeneration,
-              args.topicFingerprint,
-            )
-          ) {
-            spillRangeStore = undefined;
-          }
-          spillRangeContentRevision = spillRangeStore?.getContentRevision();
-          spillRangeWritesComplete = spillRangeStore != undefined;
-        }
-
-        yield iterResult;
+        throw error;
       }
-    } catch (error) {
-      if (isAborted(args.abortSignal) && isAbortError(error)) {
+
+      if (isAborted(args.abortSignal)) {
+        if (this.#isCurrentTopicGeneration(args.topicGeneration)) {
+          this.#drainSourceOmittedTopicRanges(sourceMessageIterator);
+        }
         discardPendingIterResults();
         discardPendingSpillMessages();
         return false;
       }
-      throw error;
-    }
 
-    if (isAborted(args.abortSignal)) {
-      discardPendingIterResults();
-      discardPendingSpillMessages();
-      return false;
-    }
+      if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
+        pendingIterResults.length = 0;
+        discardPendingSpillMessages();
+        return true;
+      }
 
-    if (!this.#isCurrentTopicGeneration(args.topicGeneration)) {
-      pendingIterResults.length = 0;
-      discardPendingSpillMessages();
+      if (this.#drainSourceOmittedTopicRanges(sourceMessageIterator)) {
+        sourceHadOmittedRange = true;
+        sourceHadProblemInRange = true;
+      }
+
+      if (!sourceHadOmittedRange) {
+        this.#clearIncompleteRange(args.topics, toNanoSec(args.start), toNanoSec(args.end));
+      }
+
+      // We've finished reading our source to the end, close out the block
+      if (block) {
+        block.end = args.end;
+
+        // update the last time this block was accessed
+        block.lastAccess = Date.now();
+
+        // write any pending messages to the block
+        for (const pendingItem of pendingIterResults) {
+          block.items.push(pendingItem.cacheItem);
+          block.size += pendingItem.memorySizeInBytes;
+        }
+
+        setActiveBlock(undefined);
+        this.#recomputeLoadedRangeCache({ immediate: true });
+      } else {
+        // We don't have a block after finishing our source. This can happen if the last
+        // thing we read in the source made our block be over size and we cycled to a new block.
+        // This can also happen if there were no messages in our source range.
+        //
+        // Since we never loop again we need to insert an empty block from the readHead
+        // to sourceReadEnd because we know there's nothing else in that range.
+        const newBlock: CacheBlock<MessageType> = {
+          id: this.#nextBlockId++,
+          start: readHead,
+          end: args.end,
+          items: pendingIterResults.map((item) => item.cacheItem),
+          size: 0,
+          lastAccess: Date.now(),
+        };
+
+        for (const pendingItem of pendingIterResults) {
+          newBlock.size += pendingItem.memorySizeInBytes;
+        }
+
+        // Find where we need to insert our new block.
+        // It should come before any blocks with a start time > than new block start time.
+        const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) => toNanoSec(item.start));
+        this.#cache.splice(insertIndex, 0, newBlock);
+
+        this.#recomputeLoadedRangeCache({ immediate: true });
+      }
+
+      if (args.writeSpill) {
+        await flushPendingSpillMessages();
+        if (
+          spillRangeWritesComplete &&
+          !sourceHadProblemInRange &&
+          compare(spillRangeStart, args.end) <= 0
+        ) {
+          await this.#recordSpillLoadedRange(
+            spillRangeStart,
+            args.end,
+            spillRangeStore,
+            spillRangeContentRevision,
+            args.topicGeneration,
+            args.topicFingerprint,
+          );
+        }
+      }
       return true;
+    } finally {
+      setActiveBlock(undefined);
     }
-
-    // We've finished reading our source to the end, close out the block
-    if (block) {
-      block.end = args.end;
-
-      // update the last time this block was accessed
-      block.lastAccess = Date.now();
-
-      // write any pending messages to the block
-      for (const pendingItem of pendingIterResults) {
-        block.items.push(pendingItem.cacheItem);
-        block.size += pendingItem.memorySizeInBytes;
-      }
-
-      this.#recomputeLoadedRangeCache();
-    } else {
-      // We don't have a block after finishing our source. This can happen if the last
-      // thing we read in the source made our block be over size and we cycled to a new block.
-      // This can also happen if there were no messages in our source range.
-      //
-      // Since we never loop again we need to insert an empty block from the readHead
-      // to sourceReadEnd because we know there's nothing else in that range.
-      const newBlock: CacheBlock<MessageType> = {
-        id: this.#nextBlockId++,
-        start: readHead,
-        end: args.end,
-        items: pendingIterResults.map((item) => item.cacheItem),
-        size: 0,
-        lastAccess: Date.now(),
-      };
-
-      for (const pendingItem of pendingIterResults) {
-        newBlock.size += pendingItem.memorySizeInBytes;
-      }
-
-      // Find where we need to insert our new block.
-      // It should come before any blocks with a start time > than new block start time.
-      const insertIndex = _.sortedIndexBy(this.#cache, newBlock, (item) => toNanoSec(item.start));
-      this.#cache.splice(insertIndex, 0, newBlock);
-
-      this.#recomputeLoadedRangeCache();
-    }
-
-    if (args.writeSpill) {
-      await flushPendingSpillMessages();
-      if (
-        spillRangeWritesComplete &&
-        !sourceHadProblemInRange &&
-        compare(spillRangeStart, args.end) <= 0
-      ) {
-        await this.#recordSpillLoadedRange(
-          spillRangeStart,
-          args.end,
-          spillRangeStore,
-          spillRangeContentRevision,
-          args.topicGeneration,
-          args.topicFingerprint,
-        );
-      }
-    }
-    return true;
   }
 
   public async *messageIterator(
@@ -1751,6 +2611,20 @@ class CachingIterableSource<MessageType = unknown>
         block = undefined;
         this.#cache.splice(cacheBlockIndex, 1);
         continue;
+      }
+
+      if (block) {
+        this.#drainSourceOmittedTopicRanges();
+        if (this.#blockHasIncompleteTopic(block, iteratorTopics)) {
+          // A slow shard was bypassed when this block was originally streamed. Evict the
+          // incomplete block cleanly so the iterator re-reads this range from the source without
+          // violating #cache's non-overlapping sorted-block invariant.
+          this.#cache.splice(cacheBlockIndex, 1);
+          this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - block.size);
+          this.#recomputeLoadedRangeCache({ immediate: true });
+          block = undefined;
+          continue;
+        }
       }
 
       // We've found a block containing our readHead, try reading items from the block
@@ -1942,6 +2816,7 @@ class CachingIterableSource<MessageType = unknown>
     const backfillTopics = new Map(args.topics);
     const backfillTopicFingerprint = topicFingerprint(backfillTopics);
     const backfillTopicGeneration = await this.#resetForTopicsIfNeeded(backfillTopics);
+    this.#drainSourceOmittedTopicRanges();
 
     // Find a block that contains args.time. We must find a block that contains args.time rather
     // than one that occurs anytime before args.time to correctly get the last message before
@@ -1952,6 +2827,7 @@ class CachingIterableSource<MessageType = unknown>
 
     const out: MessageEvent<MessageType>[] = [];
     const needsTopics = new Map(backfillTopics);
+    const incompleteForSource = new Map<string, SubscribePayload>();
 
     // Starting at the block we found for args.time, work backwards through blocks until:
     // * we've loaded all the topics
@@ -1959,13 +2835,28 @@ class CachingIterableSource<MessageType = unknown>
     //
     // We must stop going backwards when we have a gap because we can no longer know if the source
     // actually does have messages in the gap.
+    const targetTime = toNanoSec(args.time);
     for (let idx = cacheBlockIndex; idx >= 0 && needsTopics.size > 0; --idx) {
       const cacheBlock = this.#cache[idx];
       if (!cacheBlock) {
         break;
       }
 
-      const targetTime = toNanoSec(args.time);
+      if (this.#incompleteTopicRanges.size > 0) {
+        const blockStartNs = toNanoSec(cacheBlock.start);
+        const blockEndNs = toNanoSec(cacheBlock.end);
+        const checkEndNs = targetTime < blockEndNs ? targetTime : blockEndNs;
+        for (const [topic, payload] of Array.from(needsTopics.entries())) {
+          if (this.#hasIncompleteRange(topic, blockStartNs, checkEndNs)) {
+            incompleteForSource.set(topic, payload);
+            needsTopics.delete(topic);
+          }
+        }
+        if (needsTopics.size === 0) {
+          break;
+        }
+      }
+
       let readIdx = sortedIndexByTuple(cacheBlock.items, targetTime);
 
       // If readIdx is negative then we don't have an exact match, but readIdx does tell us what that is
@@ -2011,24 +2902,78 @@ class CachingIterableSource<MessageType = unknown>
     }
 
     // If we found all our topics from our cache then we don't need to fallback to the source
-    if (needsTopics.size === 0) {
+    if (needsTopics.size === 0 && incompleteForSource.size === 0) {
       return out;
     }
 
-    const spillBackfill = await this.#readSpillBackfillMessages(
-      {
-        ...args,
-        topics: needsTopics,
-      },
-      backfillTopicGeneration,
-      backfillTopicFingerprint,
-    );
-    for (const message of spillBackfill) {
-      if (!needsTopics.has(message.topic)) {
-        continue;
+    // Serve any remaining unaffected topics from the per-topic preserved cache before touching
+    // spill storage or the underlying source.
+    if (needsTopics.size > 0 && this.#preservedTopicCache.size > 0) {
+      const targetTimePreserved = toNanoSec(args.time);
+      for (const [topic, payload] of Array.from(needsTopics.entries())) {
+        const entry = this.#preservedTopicCache.get(topic);
+        if (entry?.payloadKey !== topicPayloadKey(payload)) {
+          continue;
+        }
+        const rangeIdx = entry.ranges.findIndex(
+          (range) => compare(range.start, args.time) <= 0 && compare(range.end, args.time) >= 0,
+        );
+        if (rangeIdx < 0) {
+          continue;
+        }
+        for (let idx = rangeIdx; idx >= 0; --idx) {
+          const range = entry.ranges[idx]!;
+          let readIdx = sortedIndexByTuple(range.items, targetTimePreserved);
+          if (readIdx < 0) {
+            readIdx = ~readIdx - 1;
+          } else {
+            for (let i = readIdx + 1; i < range.items.length; ++i) {
+              if (range.items[i]?.[0] !== targetTimePreserved) {
+                break;
+              }
+              readIdx = i;
+            }
+          }
+          if (readIdx >= 0) {
+            const match = range.items[readIdx];
+            if (match != undefined) {
+              needsTopics.delete(topic);
+              out.push(match[1]);
+              break;
+            }
+          }
+          const prevRange = entry.ranges[idx - 1];
+          if (prevRange && compare(add(prevRange.end, { sec: 0, nsec: 1 }), range.start) !== 0) {
+            break;
+          }
+        }
       }
-      needsTopics.delete(message.topic);
-      out.push(message as MessageEvent<MessageType>);
+      if (needsTopics.size === 0 && incompleteForSource.size === 0) {
+        out.sort((a, b) => compare(a.receiveTime, b.receiveTime));
+        return out;
+      }
+    }
+
+    if (needsTopics.size > 0) {
+      const spillBackfill = await this.#readSpillBackfillMessages(
+        {
+          ...args,
+          topics: needsTopics,
+        },
+        backfillTopicGeneration,
+        backfillTopicFingerprint,
+      );
+      for (const message of spillBackfill) {
+        if (!needsTopics.has(message.topic)) {
+          continue;
+        }
+        needsTopics.delete(message.topic);
+        out.push(message as MessageEvent<MessageType>);
+      }
+    }
+
+    for (const [topic, payload] of incompleteForSource) {
+      needsTopics.set(topic, payload);
     }
 
     if (needsTopics.size === 0) {
@@ -2048,7 +2993,7 @@ class CachingIterableSource<MessageType = unknown>
     return out;
   }
 
-  #recomputeLoadedRangeCache(): void {
+  #computeLoadedRanges(): Range[] {
     if (!this.#initResult) {
       throw new Error("Invariant: uninitialized");
     }
@@ -2058,27 +3003,25 @@ class CachingIterableSource<MessageType = unknown>
 
     const rangeNs = Number(toNanoSec(subtract(this.#initResult.end, this.#initResult.start)));
     if (rangeNs === 0) {
-      this.#loadedRangesCache = [{ start: 0, end: 1 }];
-      this.emit("loadedRangesChange");
-      return;
+      return [{ start: 0, end: 1 }];
     }
 
     if (this.#cache.length === 0 && this.#spillLoadedRanges.length === 0) {
-      this.#loadedRangesCache = [{ start: 0, end: 0 }];
-      this.emit("loadedRangesChange");
-      return;
+      return [{ start: 0, end: 0 }];
     }
 
     // Merge continuous ranges (i.e. a block that starts 1 nanosecond after previous ends)
     // This avoids float rounding errors when computing loadedRangesCache and produces
     // continuous ranges for continuous spans
-    const ranges: { start: number; end: number }[] = [];
+    const ranges: Range[] = [];
     let prevRange: { start: bigint; end: bigint } | undefined;
     const rangesNs = [
-      ...this.#cache.map((block) => ({
-        start: toNanoSec(block.start),
-        end: toNanoSec(block.end),
-      })),
+      ...this.#cache
+        .filter((block) => !this.#blockHasIncompleteTopic(block, this.#cachedTopics))
+        .map((block) => ({
+          start: toNanoSec(block.start),
+          end: toNanoSec(block.end),
+        })),
       ...this.#spillLoadedRanges.map((range) => ({
         start: toNanoSec(range.start),
         end: toNanoSec(range.end),
@@ -2113,7 +3056,43 @@ class CachingIterableSource<MessageType = unknown>
       });
     }
 
-    this.#loadedRangesCache = ranges;
+    return ranges.length > 0 ? ranges : [{ start: 0, end: 0 }];
+  }
+
+  #recomputeLoadedRangeCache(options?: { immediate?: boolean }): void {
+    if (!this.#initResult) {
+      throw new Error("Invariant: uninitialized");
+    }
+
+    const now = Date.now();
+    const elapsed = now - this.#lastLoadedRangesEmitAt;
+    const immediate = options?.immediate === true || elapsed >= LOADED_RANGES_EMIT_THROTTLE_MS;
+
+    if (!immediate) {
+      this.#loadedRangesDirty = true;
+      if (this.#loadedRangesEmitTimer == undefined && !this.#terminated) {
+        const delayMs = Math.max(1, LOADED_RANGES_EMIT_THROTTLE_MS - elapsed);
+        this.#loadedRangesEmitTimer = setTimeout(() => {
+          this.#loadedRangesEmitTimer = undefined;
+          if (!this.#terminated && this.#loadedRangesDirty && this.#initResult != undefined) {
+            this.#recomputeLoadedRangeCache({ immediate: true });
+          }
+        }, delayMs);
+      }
+      return;
+    }
+
+    if (this.#loadedRangesEmitTimer != undefined) {
+      clearTimeout(this.#loadedRangesEmitTimer);
+      this.#loadedRangesEmitTimer = undefined;
+    }
+    this.#loadedRangesDirty = false;
+    const nextRanges = this.#computeLoadedRanges();
+    if (rangesEqual(this.#loadedRangesCache, nextRanges)) {
+      return;
+    }
+    this.#loadedRangesCache = nextRanges;
+    this.#lastLoadedRangesEmitAt = now;
     this.emit("loadedRangesChange");
   }
 
@@ -2126,117 +3105,249 @@ class CachingIterableSource<MessageType = unknown>
   }
 
   /**
+   * Proactively release cold blocks outside the ±10s playhead hot window (e.g. when the browser
+   * tab becomes hidden) while keeping the active read-ahead chain and ±10s hot window warm.
+   */
+  public trimOutsideHotWindow(maxRetainedBytes = Math.floor(this.#maxTotalSizeBytes / 2)): void {
+    const targetBytes = Math.max(0, maxRetainedBytes);
+    const readHeadNs = toNanoSec(this.#currentReadHead);
+    let evictedPrimary = false;
+
+    // 1. Shed preserved ranges outside the ±10s hot window first.
+    if (this.#preservedTopicCache.size > 0) {
+      for (const [topic, entry] of this.#preservedTopicCache) {
+        const kept: PreservedTopicRange<MessageType>[] = [];
+        for (const range of entry.ranges) {
+          const startNs = toNanoSec(range.start);
+          const endNs = toNanoSec(range.end);
+          const distNs =
+            endNs < readHeadNs
+              ? readHeadNs - endNs
+              : startNs > readHeadNs
+                ? startNs - readHeadNs
+                : 0n;
+          if (distNs > PLAYHEAD_HOT_WINDOW_NS) {
+            this.#preservedSizeBytes = Math.max(0, this.#preservedSizeBytes - range.sizeBytes);
+          } else {
+            kept.push(range);
+          }
+        }
+        if (kept.length === 0) {
+          this.#preservedTopicCache.delete(topic);
+        } else {
+          entry.ranges = kept;
+        }
+      }
+    }
+
+    // 2. If still above targetBytes, evict evictable primary blocks strictly outside ±10s.
+    if (this.#totalSizeBytes + this.#preservedSizeBytes > targetBytes && this.#cache.length > 0) {
+      const candidates = this.#findEvictableBlockCandidates(this.#currentReadHead);
+      for (const blockId of candidates) {
+        if (this.#totalSizeBytes + this.#preservedSizeBytes <= targetBytes) {
+          break;
+        }
+        const idx = this.#cache.findIndex((item) => item.id === blockId);
+        const block = this.#cache[idx];
+        if (!block || this.#activeWriteBlocks.has(block)) {
+          continue;
+        }
+        const startNs = toNanoSec(block.start);
+        const endNs = toNanoSec(block.end);
+        const distNs =
+          endNs < readHeadNs
+            ? readHeadNs - endNs
+            : startNs > readHeadNs
+              ? startNs - readHeadNs
+              : 0n;
+        if (distNs <= PLAYHEAD_HOT_WINDOW_NS) {
+          // Candidates are sorted outside-hot-window first, so once we enter ±10s we stop.
+          break;
+        }
+        this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - block.size);
+        this.#cache.splice(idx, 1);
+        evictedPrimary = true;
+      }
+    }
+
+    if (evictedPrimary) {
+      this.#evictableBlockCandidates = this.#findEvictableBlockCandidates(this.#currentReadHead);
+      if (this.#initResult != undefined) {
+        this.#recomputeLoadedRangeCache({ immediate: true });
+      }
+    }
+  }
+
+  /**
    * Checks if the current cache size allows reading more messages into the cache or if there are
    * blocks that can be evicted.
    * @returns True if more messages can be read, false otherwise.
    */
   public canReadMore(): boolean {
-    if (this.#totalSizeBytes < this.#maxTotalSizeBytes) {
+    if (this.#totalSizeBytes + this.#preservedSizeBytes < this.#maxTotalSizeBytes) {
       // Still room for reading new messages from the source.
       return true;
     }
 
-    return this.#evictableBlockCandidates.length > 0;
+    return this.#preservedSizeBytes > 0 || this.#evictableBlockCandidates.length > 0;
   }
 
   /**
-   * Determines which cache blocks can be evicted. A cache block is evictable, if
-   * - its end time is before the given readHead
-   * - it is not part of the continuous block chain starting from the block that contains
-   *   the given readHead
+   * Determines which cache blocks can be evicted. A cache block is evictable if it is NOT part of
+   * the continuous forward block chain starting from the block containing `readHead`.
+   *
+   * Eviction order protects a ±10s hot window around `readHead` so backward rewinds, re-watches,
+   * and frame stepping stay cached in RAM:
+   *   1. Blocks strictly outside `[readHead - 10s, readHead + 10s]`, ordered furthest-from-readHead first.
+   *   2. Fallback: blocks inside the ±10s window (still excluding the active readHead forward chain),
+   *      ordered furthest-from-readHead first.
+   *
    * @param readHead current read head
-   * @returns A list of evictable blocks (ordered by most evictable first) or an empty list
-   * if there is no evictable block.
+   * @returns A list of evictable block ids (most evictable first) or an empty list.
    */
   #findEvictableBlockCandidates(readHead: Time): CacheBlock<MessageType>["id"][] {
     if (this.#cache.length === 0) {
       return [];
     }
 
-    // Create a light, mutable copy of the current cache.
+    const readHeadNs = toNanoSec(readHead);
+
+    // Create a light, mutable copy of the current cache sorted by time (earlier blocks first).
     const mappedCache = this.#cache.map((block) => ({
       id: block.id,
       start: block.start,
       end: block.end,
+      startNs: toNanoSec(block.start),
+      endNs: toNanoSec(block.end),
+      lastAccess: block.lastAccess,
     }));
-    // Sort blocks by time (earlier blocks first).
     mappedCache.sort((a, b) => compare(a.end, b.end));
+
     // Find the index of the block that contains the current read head.
     const readHeadIdx = mappedCache.findIndex(
-      (block) => compare(block.start, readHead) <= 0 && compare(block.end, readHead) >= 0,
+      (block) => block.startNs <= readHeadNs && block.endNs >= readHeadNs,
     );
 
+    let candidates: typeof mappedCache;
     if (readHeadIdx === -1) {
-      // No block contains current read head, return the oldest cache block.
-      // This can only happen when seeked to a new time and no message has been read yet, as
-      // reading a new message that does not fit in any block will always create a new cache block.
-      const oldestBlockIdx = minIndexBy(this.#cache, (a, b) => a.lastAccess - b.lastAccess);
-      const oldestBlock = this.#cache[oldestBlockIdx];
-      if (!oldestBlock) {
-        // This should never happen as the cache is not empty and the index is valid.
-        throw new Error("Failed to retrieve oldest block from cache");
+      // No block contains current read head (e.g. cold seek before first message lands):
+      // all existing blocks are eligible, sorted by furthest distance from readHead first.
+      candidates = mappedCache;
+    } else {
+      const blocksBeforeReadHead = mappedCache.splice(0, readHeadIdx);
+
+      // Protect the block containing readHead and its continuous forward read-ahead chain.
+      let prevEnd: bigint | undefined;
+      let idx = 0;
+      for (idx = 0; idx < mappedCache.length; ++idx) {
+        const block = mappedCache[idx]!;
+        if (prevEnd == undefined || prevEnd + 1n === block.startNs) {
+          prevEnd = block.endNs;
+        } else {
+          break;
+        }
       }
-      return [oldestBlock.id];
+      const blocksAfterGap = mappedCache.splice(idx);
+      candidates = [...blocksBeforeReadHead, ...blocksAfterGap];
     }
 
-    // Blocks that are before the read head can be evicted.
-    const blockIdsBeforeReadHead = mappedCache.splice(0, readHeadIdx).map((item) => item.id);
+    if (candidates.length === 0) {
+      return [];
+    }
 
-    // Iterate through remaining blocks until we find a gap in the block chain
-    let prevEnd: bigint | undefined;
-    let idx = 0;
-    for (idx = 0; idx < mappedCache.length; ++idx) {
-      const block = mappedCache[idx]!;
-      const start = toNanoSec(block.start);
-      const end = toNanoSec(block.end);
-      if (prevEnd == undefined || prevEnd + 1n === start) {
-        prevEnd = end;
+    const outsideHotWindow: Array<{ id: bigint; distNs: bigint; lastAccess: number }> = [];
+    const insideHotWindow: Array<{ id: bigint; distNs: bigint; lastAccess: number }> = [];
+
+    for (const block of candidates) {
+      const distNs =
+        block.endNs < readHeadNs
+          ? readHeadNs - block.endNs
+          : block.startNs > readHeadNs
+            ? block.startNs - readHeadNs
+            : 0n;
+      const scored = { id: block.id, distNs, lastAccess: block.lastAccess };
+      if (distNs > PLAYHEAD_HOT_WINDOW_NS) {
+        outsideHotWindow.push(scored);
       } else {
-        break;
+        insideHotWindow.push(scored);
       }
     }
 
-    // All blocks that are not part of the first block chain can be considered evictable.
-    const blockIdsAfterGap = mappedCache.splice(idx).map((item) => item.id);
+    const compareFurthestFirst = (
+      a: { distNs: bigint; lastAccess: number },
+      b: { distNs: bigint; lastAccess: number },
+    ): number => {
+      if (b.distNs !== a.distNs) {
+        return b.distNs > a.distNs ? 1 : -1;
+      }
+      return a.lastAccess - b.lastAccess;
+    };
 
-    return [
-      ...blockIdsBeforeReadHead,
-      ...blockIdsAfterGap.reverse(), // Reverse order (furthest away from read head first)
-    ];
+    outsideHotWindow.sort(compareFurthestFirst);
+    insideHotWindow.sort(compareFurthestFirst);
+
+    return [...outsideHotWindow.map((item) => item.id), ...insideHotWindow.map((item) => item.id)];
   }
 
-  // Attempt to purge a cache block if adding sizeInBytes to the cache would exceed the maxTotalSizeBytes
-  // @return true if a block was purged
-  //
-  // Throws if the cache block we want to purge is the active block.
+  // Attempt to purge cache blocks (and any preserved topic partitions) if adding sizeInBytes to
+  // the cache would exceed maxTotalSizeBytes.
+  // @return true if at least one primary cache block was purged
   #maybePurgeCache(opt: { activeBlock?: CacheBlock<MessageType>; sizeInBytes: number }): boolean {
     const { activeBlock, sizeInBytes } = opt;
 
-    // Determine if our total size would exceed max and purge the oldest block
-    if (this.#totalSizeBytes + sizeInBytes <= this.#maxTotalSizeBytes) {
+    // Determine if combined primary + preserved size would exceed max.
+    if (this.#totalSizeBytes + this.#preservedSizeBytes + sizeInBytes <= this.#maxTotalSizeBytes) {
       return false;
     }
 
-    // Find evictable block candidates
+    // First evict preserved topic ranges (materialized or furthest from readHead) before evicting
+    // active combined cache blocks so total retained RAM never exceeds 1x maxTotalSizeBytes.
+    this.#evictPreservedRangesToFit(sizeInBytes);
+    if (this.#totalSizeBytes + this.#preservedSizeBytes + sizeInBytes <= this.#maxTotalSizeBytes) {
+      return false;
+    }
+
+    // Find evictable primary cache block candidates
     this.#evictableBlockCandidates = this.#findEvictableBlockCandidates(this.#currentReadHead);
     if (this.#evictableBlockCandidates.length === 0) {
       return false;
     }
 
-    // Evict the first evictable candidate
-    const blockId = this.#evictableBlockCandidates.splice(0, 1)[0];
-    const idx = this.#cache.findIndex((item) => item.id === blockId);
-    const block = this.#cache[idx];
-    if (block) {
-      if (block === activeBlock) {
-        throw new Error("Cannot evict the active cache block.");
+    let purgedAny = false;
+    while (
+      this.#totalSizeBytes + this.#preservedSizeBytes + sizeInBytes > this.#maxTotalSizeBytes &&
+      this.#evictableBlockCandidates.length > 0
+    ) {
+      const blockId = this.#evictableBlockCandidates.splice(0, 1)[0];
+      const idx = this.#cache.findIndex((item) => item.id === blockId);
+      const block = this.#cache[idx];
+      if (!block || block === activeBlock || this.#activeWriteBlocks.has(block)) {
+        continue;
       }
-      this.#totalSizeBytes -= block.size;
+      this.#totalSizeBytes = Math.max(0, this.#totalSizeBytes - block.size);
       this.#cache.splice(idx, 1);
-      return true;
+      purgedAny = true;
     }
 
-    return false;
+    return purgedAny;
+  }
+
+  static #FindStartEventIndex<T>(items: [bigint, MessageEvent<T>][], key: bigint): number {
+    if (items[0] != undefined && items[0][0] >= key) {
+      return 0;
+    }
+    let idx = sortedIndexByTuple(items, key);
+    if (idx < 0) {
+      return ~idx;
+    }
+    for (let i = idx - 1; i >= 0; --i) {
+      const prevItem = items[i];
+      if (prevItem != undefined && prevItem[0] !== key) {
+        break;
+      }
+      idx = i;
+    }
+    return idx;
   }
 
   static #FindStartCacheItemIndex(items: [bigint, IteratorResult][], key: bigint) {

@@ -2448,7 +2448,14 @@ describe("UserScriptPlayer", () => {
       let registeredReader: RangeReader;
       const excludedTopicsCalls: ReadonlySet<string>[] = [];
 
+      const setPausedMode = jest.fn();
+      const flushExactPausedFrame = jest.fn(async () => {});
       const attached = userScriptPlayer.setPlaybackSyncBridge({
+        getEpoch: () => 42,
+        setPausedMode,
+        flushExactPausedFrame,
+        tryInstantSeek: () => true,
+        tryWarmForwardStep: () => true,
         isActive: () => true,
         getManagedVideoTopics: () => new Set(["/cam0", outputTopic]),
         getLookaheadConfig: () => ({
@@ -2481,6 +2488,13 @@ describe("UserScriptPlayer", () => {
       });
       expect(attached).toBe(true);
       expect(attachedBridge).toBeDefined();
+      expect(attachedBridge!.getEpoch?.()).toBe(42);
+      expect(attachedBridge!.tryInstantSeek?.({ sec: 1, nsec: 0 })).toBe(true);
+      expect(attachedBridge!.tryWarmForwardStep?.({ sec: 2, nsec: 0 }, [])).toBe(true);
+      attachedBridge!.setPausedMode?.(true);
+      expect(setPausedMode).toHaveBeenCalledWith(true);
+      await attachedBridge!.flushExactPausedFrame?.();
+      expect(flushExactPausedFrame).toHaveBeenCalledTimes(1);
       expect(excludedTopicsCalls.at(-1)?.has(outputTopic)).toBe(true);
 
       const underlyingCalls: string[][] = [];
@@ -2521,6 +2535,68 @@ describe("UserScriptPlayer", () => {
       // Detaching clears the registered range reader.
       userScriptPlayer.setPlaybackSyncBridge(undefined);
       expect(registeredReader).toBeUndefined();
+      await userScriptPlayer.close();
+    });
+
+    it("passes activeData.messages, topics, and progress by reference with 0 scripts and re-engages dynamically when a script is added", async () => {
+      const fakePlayer = new FakePlayer();
+      const userScriptPlayer = new UserScriptPlayer(fakePlayer, defaultUserScriptActions);
+      const emittedStates: PlayerState[] = [];
+      userScriptPlayer.setListener(async (state) => {
+        emittedStates.push(state);
+      });
+
+      const topics: Topic[] = [{ name: "/np_input", schemaName: "foo" }];
+      const datatypes = new Map(Object.entries({ foo: { definitions: [] } }));
+      const messages = [upstreamFirst, upstreamSecond];
+      const progress: PlayerState["progress"] = {
+        fullyLoadedFractionRanges: [{ start: 0, end: 0.5 }],
+      };
+
+      // Emit with 0 scripts configured: true zero-cost pass-through preserves references.
+      await fakePlayer.emit({
+        progress,
+        activeData: {
+          ...basicPlayerState,
+          isPlaying: false,
+          topics,
+          datatypes,
+          messages,
+        },
+      });
+
+      expect(emittedStates).toHaveLength(1);
+      expect(emittedStates[0]!.activeData?.messages).toBe(messages);
+      expect(emittedStates[0]!.activeData?.topics).toBe(topics);
+      expect(emittedStates[0]!.progress).toBe(progress);
+
+      // Dynamically add a script while paused -> pass-through cleanly disengages and emits script topic!
+      userScriptPlayer.setSubscriptions([{ topic: `${DEFAULT_STUDIO_SCRIPT_PREFIX}1` }]);
+      await userScriptPlayer.setUserScripts({
+        nodeId: { name: `${DEFAULT_STUDIO_SCRIPT_PREFIX}1`, sourceCode: nodeUserCode },
+      });
+
+      await fakePlayer.emit({
+        progress,
+        activeData: {
+          ...basicPlayerState,
+          isPlaying: false,
+          topics,
+          datatypes,
+          messages: [upstreamFirst],
+        },
+      });
+
+      const lastEmit = emittedStates.at(-1);
+      expect(lastEmit?.activeData?.topics.map((t) => t.name)).toContain(
+        `${DEFAULT_STUDIO_SCRIPT_PREFIX}1`,
+      );
+      expect(lastEmit?.activeData?.messages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ topic: `${DEFAULT_STUDIO_SCRIPT_PREFIX}1` }),
+        ]),
+      );
+
       await userScriptPlayer.close();
     });
   });

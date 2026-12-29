@@ -12,7 +12,14 @@ import { Initalization } from "@foxglove/studio-base/players/IterablePlayer/IIte
 import { McapIndexedIterableSource } from "@foxglove/studio-base/players/IterablePlayer/Mcap/McapIndexedIterableSource";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
-import { ShardManifestIterableSource } from "./ShardManifestIterableSource";
+import {
+  MAX_PER_SHARD_LRU_CACHE_BYTES,
+  MIN_PER_SHARD_LRU_CACHE_BYTES,
+  SHARD_READ_AHEAD_MAX_BYTES,
+  SHARD_READ_AHEAD_SECONDS,
+  ShardManifestIterableSource,
+  TOTAL_SHARD_LRU_CACHE_BYTES,
+} from "./ShardManifestIterableSource";
 import { Manifest, ShardEntry } from "./manifest";
 
 jest.mock("@mcap/core", () => ({
@@ -151,12 +158,14 @@ describe("ShardManifestIterableSource", () => {
     global.fetch = originalFetch;
   });
 
-  it("opens temporary message iterator shard readers in parallel", async () => {
+  it("reuses persistent eager readers and lazily opens uncached shard readers across seeks", async () => {
     const source = new ShardManifestIterableSource({
       manifestUrl: "https://example.com/manifest.json",
     });
 
     await source.initialize();
+    // input-a was opened eagerly during initialize(); input-b stays lazy.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
 
     const pendingOpens: Array<ReturnType<typeof mockDeferred<McapIndexedReader>>> = [];
     mockInitializeReader.mockReset();
@@ -176,15 +185,33 @@ describe("ShardManifestIterableSource", () => {
     const next = iterator.next();
     await Promise.resolve();
 
-    expect(pendingOpens).toHaveLength(2);
+    // Only input-b needs a lazy open; input-a is reused directly from #openChildren.
+    expect(pendingOpens).toHaveLength(1);
 
     pendingOpens[0]!.resolve(mockReader);
-    pendingOpens[1]!.resolve(mockReader);
-
     await expect(next).resolves.toEqual({ done: true, value: undefined });
+
+    // A subsequent seek / messageIterator over the same shards must reuse BOTH persistent readers
+    // with zero header/footer/summary re-fetches!
+    mockInitializeReader.mockClear();
+    const secondIterator = source.messageIterator({
+      topics: mockTopicSelection("/cam/h264"),
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 1, nsec: 0 },
+      consumptionType: "partial",
+    });
+    await expect(secondIterator.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(mockInitializeReader).not.toHaveBeenCalled();
+
+    // Subsequent backfill also reuses both persistent readers with 0 re-opens.
+    await source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264"),
+      time: { sec: 0, nsec: 500_000_000 },
+    });
+    expect(mockInitializeReader).not.toHaveBeenCalled();
   });
 
-  it("cancels temporary reader opens without caching them", async () => {
+  it("cancels an in-flight lazy shard open without caching it when aborted", async () => {
     const source = new ShardManifestIterableSource({
       manifestUrl: "https://example.com/manifest.json",
     });
@@ -210,18 +237,18 @@ describe("ShardManifestIterableSource", () => {
 
     const next = iterator.next();
     await Promise.resolve();
-    expect(pendingOpens).toHaveLength(2);
+    expect(pendingOpens).toHaveLength(1);
 
     abortController.abort();
     const abortError = new DOMException("signal is aborted without reason", "AbortError");
     pendingOpens[0]!.reject(abortError);
-    pendingOpens[1]!.reject(abortError);
 
     await expect(next).resolves.toEqual({ done: true, value: undefined });
 
     mockInitializeReader.mockReset();
     mockInitializeReader.mockResolvedValue(mockReader);
 
+    // input-b was never cached when its lazy open aborted, so backfill now opens it once.
     await source.getBackfillMessages({
       topics: mockTopicSelection("/cam/h264"),
       time: { sec: 0, nsec: 0 },
@@ -230,7 +257,7 @@ describe("ShardManifestIterableSource", () => {
     expect(mockInitializeReader).toHaveBeenCalledTimes(1);
   });
 
-  it("cancels abortable backfill shard opens without reusing cached eager readers", async () => {
+  it("cancels an abortable lazy backfill shard open via temporary abort signal while reusing eager readers", async () => {
     const source = new ShardManifestIterableSource({
       manifestUrl: "https://example.com/manifest.json",
     });
@@ -264,7 +291,8 @@ describe("ShardManifestIterableSource", () => {
     abortController.abort();
 
     await expect(backfill).resolves.toEqual([]);
-    expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+    // Only lazy input-b attempted to open; eager input-a was already cached.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
 
     mockInitializeReader.mockReset();
     mockInitializeReader.mockResolvedValue(mockReader);
@@ -275,6 +303,58 @@ describe("ShardManifestIterableSource", () => {
     });
 
     expect(mockInitializeReader).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs getBackfillMessages in parallel across matching shards", async () => {
+    const gateA = mockDeferred<void>();
+    const gateB = mockDeferred<void>();
+    let startedCount = 0;
+    const sources: McapIndexedIterableSource[] = [];
+    mockMcapIndexedIterableSource.mockImplementation(() => {
+      const idx = sources.length;
+      const src = {
+        sourceType: "serialized",
+        initialize: jest.fn(async () => initResult()),
+        messageIterator: jest.fn(async function* () {
+          yield* [];
+        }),
+        getBackfillMessages: jest.fn(async () => {
+          startedCount++;
+          await (idx === 0 ? gateA.promise : gateB.promise);
+          return [
+            {
+              topic: "/cam/h264",
+              receiveTime: { sec: 0, nsec: idx === 0 ? 100 : 200 },
+              message: new Uint8Array([idx]),
+              sizeInBytes: 1,
+              schemaName: "CompressedImage",
+            },
+          ];
+        }),
+      } as unknown as McapIndexedIterableSource;
+      sources.push(src);
+      return src;
+    });
+
+    const source = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+    });
+    await source.initialize();
+
+    const backfillPromise = source.getBackfillMessages({
+      topics: mockTopicSelection("/cam/h264"),
+      time: { sec: 1, nsec: 0 },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Both shard backfill calls must be in flight simultaneously (not serialized).
+    expect(startedCount).toBe(2);
+
+    gateB.resolve();
+    gateA.resolve();
+    const results = await backfillPromise;
+    expect(results.map((m) => m.receiveTime.nsec)).toEqual([100, 200]);
   });
 
   it("preserves non-abort errors from backfill lazy shard opens", async () => {
@@ -345,7 +425,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
+    // input-a is reused from #openChildren and input-b is pruned -> 0 new opens.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(0);
   });
 
   it("skips message iterator shards that end before the requested time range", async () => {
@@ -365,7 +446,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
+    // input-a is reused from #openChildren and input-b is pruned -> 0 new opens.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(0);
   });
 
   it("includes a message iterator shard that starts at the requested range end", async () => {
@@ -385,7 +467,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+    // input-a is reused from #openChildren; input-b is lazily opened -> 1 new open.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -415,7 +498,8 @@ describe("ShardManifestIterableSource", () => {
       });
       await iterator.next();
 
-      expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+      // input-a is reused from #openChildren; input-b is lazily opened -> 1 new open.
+      expect(mockInitializeReader).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -475,7 +559,8 @@ describe("ShardManifestIterableSource", () => {
     });
     await iterator.next();
 
-    expect(mockInitializeReader).toHaveBeenCalledTimes(2);
+    // input-a is reused from #openChildren; input-b is lazily opened -> 1 new open.
+    expect(mockInitializeReader).toHaveBeenCalledTimes(1);
   });
 
   it("reports hasCompressedVideoTopic as true even when preferredProfile excludes the compressed video shard", async () => {
@@ -609,5 +694,261 @@ describe("ShardManifestIterableSource", () => {
     expect(init.topics).toEqual([]);
     expect(init.problems).toHaveLength(1);
     expect(init.hasCompressedVideoTopic).toBe(true);
+  });
+
+  it("keeps delayed state messages in order during partial playback", async () => {
+    const data = manifest();
+    data.shards[1] = {
+      ...shard("tail"),
+      kind: "tail",
+      topic: undefined,
+      schema: undefined,
+      profile: undefined,
+      topics: [{ name: "/tf", schema: "tf2_msgs/TFMessage", messageCount: 2 }],
+    };
+    global.fetch = jest.fn(async () => ({ ok: true, json: async () => data }) as Response);
+    // initialize() opens the tail before opening the video lazily.
+    const child = (topic: string, schemaName: string) =>
+      ({
+        sourceType: "serialized",
+        initialize: async () => ({ ...initResult(), topics: [{ name: topic, schemaName }] }),
+        async *messageIterator() {
+          for (const nsec of [0, topic === "/tf" ? 250_000_000 : 500_000_000]) {
+            if (topic === "/tf" && nsec > 0) {
+              await new Promise((resolve) => setTimeout(resolve, 160));
+            }
+            yield {
+              type: "message-event" as const,
+              msgEvent: {
+                topic,
+                schemaName,
+                receiveTime: { sec: 0, nsec },
+                message: new Uint8Array([1]),
+                sizeInBytes: 1,
+              },
+            };
+          }
+        },
+      }) as unknown as McapIndexedIterableSource;
+    mockMcapIndexedIterableSource
+      .mockImplementationOnce(() => child("/tf", "tf2_msgs/TFMessage"))
+      .mockImplementationOnce(() => child("/cam/h264", "CompressedImage"));
+    const source = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+    });
+    await source.initialize();
+    const times: number[] = [];
+    for await (const item of source.messageIterator({
+      topics: mockTopicSelection("/cam/h264", "/tf"),
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 1, nsec: 0 },
+      consumptionType: "partial",
+    })) {
+      if (item.type === "message-event") {
+        times.push(item.msgEvent.receiveTime.nsec);
+      }
+    }
+    expect(times).toEqual([0, 0, 250_000_000, 500_000_000]);
+  });
+
+  it("streams 4 healthy camera shards without stalling when shard 5 blocks 500ms/call and preserves exact CachingIterableSource backfill/range semantics", async () => {
+    const { CachingIterableSource } = await import("../CachingIterableSource");
+    const NS_PER_SEC = 1_000_000_000n;
+    const topics = ["/cam0", "/cam1", "/cam2", "/cam3", "/cam4"];
+    const multiCamManifest: Manifest = {
+      version: 1,
+      sourceFiles: [
+        {
+          name: "multicam",
+          sha256: "0".repeat(64),
+          sizeBytes: 10240,
+          timeRange: { startNs: "0", endNs: (5n * NS_PER_SEC).toString() },
+        },
+      ],
+      profiles: [
+        { id: "native", modality: "video", label: "Native", params: { h: 1080, fps: 30 } },
+      ],
+      shards: topics.map((topic, idx) => ({
+        id: `cam-${idx}`,
+        kind: "topic",
+        topic,
+        schema: "foxglove.CompressedVideo",
+        profile: "native",
+        filename: `cam-${idx}.mcap`,
+        sizeBytes: 2048,
+        sha256: "0".repeat(64),
+        timeRange: { startNs: "0", endNs: (5n * NS_PER_SEC).toString() },
+        topics: [{ name: topic, schema: "foxglove.CompressedVideo", messageCount: 6 }],
+        messageCount: 6,
+      })),
+    };
+
+    global.fetch = jest.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        ({
+          ok: true,
+          json: async () => multiCamManifest,
+        }) as Response,
+    );
+
+    const cam4StallGate = mockDeferred<void>();
+    let cam4SlowEnabled = true;
+    const backfillCallsByTopic = new Map<string, number>();
+
+    mockInitializeReader.mockImplementation(
+      async ({ readable }) => readable as unknown as McapIndexedReader,
+    );
+
+    let shardAssignIdx = 0;
+    mockMcapIndexedIterableSource.mockImplementation(() => {
+      const idx = shardAssignIdx++;
+      const topic = topics[idx] ?? "/cam0";
+      return {
+        sourceType: "serialized",
+        initialize: jest.fn(async () => ({
+          start: { sec: 0, nsec: 0 },
+          end: { sec: 5, nsec: 0 },
+          topics: [{ name: topic, schemaName: "foxglove.CompressedVideo" }],
+          topicStats: new Map([[topic, { numMessages: 6 }]]),
+          datatypes: new Map(),
+          profile: undefined,
+          problems: [],
+          publishersByTopic: new Map(),
+        })),
+        messageIterator: jest.fn(async function* (args: {
+          start?: { sec: number; nsec: number };
+          end?: { sec: number; nsec: number };
+        }) {
+          const startSec = args.start?.sec ?? 0;
+          const endSec = args.end?.sec ?? 5;
+          for (let sec = startSec; sec <= endSec; sec++) {
+            if (topic === "/cam4" && cam4SlowEnabled && sec >= 1) {
+              await cam4StallGate.promise;
+            }
+            yield {
+              type: "message-event" as const,
+              msgEvent: {
+                topic,
+                receiveTime: { sec, nsec: 0 },
+                message: new Uint8Array([idx, sec]),
+                sizeInBytes: 2,
+                schemaName: "foxglove.CompressedVideo",
+              },
+            };
+          }
+        }),
+        getBackfillMessages: jest.fn(async (args: { time: { sec: number; nsec: number } }) => {
+          backfillCallsByTopic.set(topic, (backfillCallsByTopic.get(topic) ?? 0) + 1);
+          const sec = Math.min(5, Math.max(0, args.time.sec));
+          return [
+            {
+              topic,
+              receiveTime: { sec, nsec: 0 },
+              message: new Uint8Array([idx, sec]),
+              sizeInBytes: 2,
+              schemaName: "foxglove.CompressedVideo",
+            },
+          ];
+        }),
+      } as unknown as McapIndexedIterableSource;
+    });
+
+    const shardSource = new ShardManifestIterableSource({
+      manifestUrl: "https://example.com/manifest.json",
+      maxShardStallMs: 25,
+    });
+    const cachingSource = new CachingIterableSource<Uint8Array>(shardSource);
+    await cachingSource.initialize();
+
+    const allSelection = mockTopicSelection(...topics);
+    const t0 = Date.now();
+    const streamed: Array<{ topic: string; sec: number }> = [];
+    for await (const res of cachingSource.messageIterator({
+      topics: allSelection,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 5, nsec: 0 },
+      consumptionType: "partial",
+    })) {
+      if (res.type === "message-event") {
+        streamed.push({ topic: res.msgEvent.topic, sec: res.msgEvent.receiveTime.sec });
+      }
+    }
+    const elapsedMs = Date.now() - t0;
+
+    // 4 healthy cameras finish all 6 seconds immediately (< 250ms) even though /cam4 never unblocked.
+    expect(elapsedMs).toBeLessThan(250);
+    for (const healthyTopic of ["/cam0", "/cam1", "/cam2", "/cam3"]) {
+      expect(streamed.filter((m) => m.topic === healthyTopic).map((m) => m.sec)).toEqual([
+        0, 1, 2, 3, 4, 5,
+      ]);
+    }
+    // Strictly monotonic timestamps across the merged stream.
+    for (let i = 1; i < streamed.length; i++) {
+      expect(streamed[i]!.sec).toBeGreaterThanOrEqual(streamed[i - 1]!.sec);
+    }
+
+    // CachingIterableSource must keep healthy cams cached while refusing stale cached reads for /cam4!
+    const healthyRange = cachingSource.readCachedRange({
+      topics: new Set(["/cam0", "/cam1", "/cam2", "/cam3"]),
+      start: { sec: 2, nsec: 0 },
+      end: { sec: 4, nsec: 0 },
+    });
+    expect(healthyRange.complete).toBe(true);
+    expect(healthyRange.messages).toHaveLength(12);
+
+    const omittedCam4Range = cachingSource.readCachedRange({
+      topics: new Set(["/cam4"]),
+      start: { sec: 2, nsec: 0 },
+      end: { sec: 4, nsec: 0 },
+    });
+    expect(omittedCam4Range.complete).toBe(false);
+
+    // Backfill at sec=3 must serve healthy cams from RAM (0 source backfill calls) AND fetch exact
+    // authentic sec=3 frame for /cam4 from the underlying shard (never stale sec=0!).
+    backfillCallsByTopic.clear();
+    const backfill = await cachingSource.getBackfillMessages({
+      topics: allSelection,
+      time: { sec: 3, nsec: 0 },
+    });
+    expect(backfillCallsByTopic.get("/cam0")).toBeUndefined();
+    expect(backfillCallsByTopic.get("/cam4")).toBe(1);
+    const cam4Backfill = backfill.find((m) => m.topic === "/cam4");
+    expect(cam4Backfill?.receiveTime).toEqual({ sec: 3, nsec: 0 });
+    expect(cam4Backfill?.message).toEqual(new Uint8Array([4, 3]));
+
+    // Once /cam4 recovers, re-reading restores full 5-camera completeness in cache!
+    cam4SlowEnabled = false;
+    cam4StallGate.resolve();
+    const recovered: Array<{ topic: string; sec: number }> = [];
+    for await (const res of cachingSource.messageIterator({
+      topics: allSelection,
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 5, nsec: 0 },
+      consumptionType: "partial",
+    })) {
+      if (res.type === "message-event") {
+        recovered.push({ topic: res.msgEvent.topic, sec: res.msgEvent.receiveTime.sec });
+      }
+    }
+    expect(recovered.filter((m) => m.topic === "/cam4").map((m) => m.sec)).toEqual([
+      0, 1, 2, 3, 4, 5,
+    ]);
+    expect(
+      cachingSource.readCachedRange({
+        topics: new Set(["/cam4"]),
+        start: { sec: 2, nsec: 0 },
+        end: { sec: 4, nsec: 0 },
+      }).complete,
+    ).toBe(true);
+
+    await cachingSource.terminate();
+  });
+
+  it("caps shared shard Range LRU to 32 MiB ([4 MiB, 16 MiB]/shard) and read-ahead to 8s / 8 MiB", () => {
+    expect(TOTAL_SHARD_LRU_CACHE_BYTES).toBe(32 * 1024 * 1024);
+    expect(MIN_PER_SHARD_LRU_CACHE_BYTES).toBe(4 * 1024 * 1024);
+    expect(MAX_PER_SHARD_LRU_CACHE_BYTES).toBe(16 * 1024 * 1024);
+    expect(SHARD_READ_AHEAD_SECONDS).toBe(8);
+    expect(SHARD_READ_AHEAD_MAX_BYTES).toBe(8 * 1024 * 1024);
   });
 });

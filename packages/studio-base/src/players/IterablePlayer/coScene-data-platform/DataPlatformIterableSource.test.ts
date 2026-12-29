@@ -5,8 +5,10 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { McapWriter } from "@mcap/core";
 import race from "race-as-promised";
 
+import { TempBuffer } from "@foxglove/mcap-support";
 import { mockTopicSelection } from "@foxglove/studio-base/test/mocks/mockTopicSelection";
 
 import {
@@ -285,5 +287,100 @@ describe("DataPlatformIterableSource", () => {
     const init = await source.initialize();
 
     expect(init.hasCompressedVideoTopic).toBe(false);
+  });
+
+  it("aborts a promoted activePrefetch stream immediately when args.abortSignal fires", async () => {
+    const textEncoder = new TextEncoder();
+    const mcapBuf = new TempBuffer();
+    const writer = new McapWriter({ writable: mcapBuf });
+    await writer.start({ library: "test", profile: "" });
+    const schemaId = await writer.registerSchema({
+      name: "JsonMessage",
+      encoding: "jsonschema",
+      data: textEncoder.encode(JSON.stringify({ type: "object" })),
+    });
+    const channelId = await writer.registerChannel({
+      schemaId,
+      topic: "/json",
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    await writer.addMessage({
+      channelId,
+      sequence: 1,
+      logTime: 500_000_000n,
+      publishTime: 500_000_000n,
+      data: textEncoder.encode(JSON.stringify({ ok: true })),
+    });
+    await writer.end();
+    const window0Bytes = mcapBuf.get();
+
+    const signals: AbortSignal[] = [];
+    const getStreams = jest.fn(async ({ signal }: { signal: AbortSignal }) => {
+      signals.push(signal);
+      if (signals.length === 1) {
+        // Window 0 returns a valid single-message MCAP stream so pipelined prefetch starts Window 1.
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(window0Bytes);
+              controller.close();
+            },
+          }),
+        } as unknown as Response;
+      }
+      // Window 1 (prefetched and then promoted to activePrefetch) blocks until its signal aborts.
+      return await new Promise<Response>((_resolve, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        signal.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const source = new DataPlatformIterableSource({
+      api: makeApi(getStreams as DataPlatformInterableSourceConsoleApi["getStreams"]),
+      params: { key: "record-id", projectName: "warehouses/w/projects/p" },
+      requestWindow: { sec: 1, nsec: 0 },
+    });
+    await source.initialize();
+
+    const abortController = new AbortController();
+    const iterator = source.messageIterator({
+      topics: mockTopicSelection("/json"),
+      start: { sec: 0, nsec: 0 },
+      end: { sec: 3, nsec: 0 },
+      consumptionType: "partial",
+      abortSignal: abortController.signal,
+    });
+
+    // Consume Window 0 message + stamp so Window 1 is promoted to activePrefetch.
+    const msg0 = await iterator.next();
+    expect(msg0.done).toBe(false);
+    expect(msg0.value).toMatchObject({ type: "message-event" });
+    const stamp0 = await iterator.next();
+    expect(stamp0.done).toBe(false);
+    expect(stamp0.value).toMatchObject({ type: "stamp" });
+
+    // Now pull from the promoted activePrefetch (Window 1) and abort external abortSignal.
+    const promotedNext = iterator.next();
+    await waitFor(() => signals.length >= 2);
+    expect(signals[1]?.aborted).toBe(false);
+
+    abortController.abort();
+    expect(signals[1]?.aborted).toBe(true);
+    await expect(race([promotedNext, delay(100)])).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
   });
 });

@@ -65,8 +65,11 @@ export class TopicAliasingPlayer implements Player {
 
   // We only want to be emitting one state at a time however we also queue emits from global
   // variable updates which can happen at a different time to new state from the wrapped player. The
-  // mutex prevents invoking the listener concurrently.
+  // mutex prevents invoking the listener concurrently when aliasing is active; when aliasing is
+  // skipped, a lightweight boolean guard avoids per-tick MutexLocked promise allocations.
   #listener?: MutexLocked<(state: PlayerState) => Promise<void>>;
+  #rawListener?: (state: PlayerState) => Promise<void>;
+  #directEmitting = false;
 
   public constructor(player: Player) {
     this.#player = player;
@@ -83,6 +86,7 @@ export class TopicAliasingPlayer implements Player {
   }
 
   public setListener(listener: (playerState: PlayerState) => Promise<void>): void {
+    this.#rawListener = listener;
     this.#listener = new MutexLocked(listener);
 
     this.#player.setListener(async (state) => {
@@ -114,6 +118,13 @@ export class TopicAliasingPlayer implements Player {
 
     const wrappedBridge: PlaybackSyncBridge = {
       isActive: () => bridge.isActive(),
+      getEpoch: bridge.getEpoch?.bind(bridge),
+      setPausedMode: bridge.setPausedMode?.bind(bridge),
+      flushExactPausedFrame: bridge.flushExactPausedFrame?.bind(bridge),
+      tryInstantSeek: bridge.tryInstantSeek?.bind(bridge),
+      tryWarmForwardStep: bridge.tryWarmForwardStep
+        ? (time, messages) => bridge.tryWarmForwardStep!(time, expandVideoMessages(messages))
+        : undefined,
       getManagedVideoTopics: () => {
         const requested = bridge.getManagedVideoTopics();
         if (this.#skipAliasing || !(this.#stateProcessor instanceof AliasingStateProcessor)) {
@@ -215,6 +226,11 @@ export class TopicAliasingPlayer implements Player {
 
   public setSubscriptions(subscriptions: SubscribePayload[]): void {
     this.#subscriptions = subscriptions;
+    if (this.#skipAliasing) {
+      this.#aliasedSubscriptions = subscriptions;
+      this.#player.setSubscriptions(subscriptions);
+      return;
+    }
     this.#aliasedSubscriptions = this.#stateProcessor.aliasSubscriptions(subscriptions);
     this.#player.setSubscriptions(this.#aliasedSubscriptions);
   }
@@ -223,6 +239,9 @@ export class TopicAliasingPlayer implements Player {
     const subscribeMessageRange = this.#player.subscribeMessageRange;
     if (subscribeMessageRange == undefined) {
       return undefined;
+    }
+    if (this.#skipAliasing) {
+      return subscribeMessageRange.call(this.#player, args);
     }
 
     const aliasedSubscription = this.#stateProcessor.aliasSubscriptions([{ topic: args.topic }])[0];
@@ -331,9 +350,28 @@ export class TopicAliasingPlayer implements Player {
   }
 
   async #onPlayerState(playerState: PlayerState) {
+    // True zero-cost pass-through when no alias functions are active: avoid MutexLocked promise
+    // allocations per tick while preserving non-reentrant emit semantics.
+    if (
+      this.#skipAliasing &&
+      this.#rawListener != undefined &&
+      this.#listener?.isLocked() !== true
+    ) {
+      if (this.#directEmitting) {
+        return;
+      }
+      this.#directEmitting = true;
+      try {
+        await this.#rawListener(playerState);
+      } finally {
+        this.#directEmitting = false;
+      }
+      return;
+    }
+
     // If we are already emitting a player state, avoid emitting another one
     // This is a guard against global variable emits
-    if (this.#listener?.isLocked() === true) {
+    if (this.#directEmitting || this.#listener?.isLocked() === true) {
       return;
     }
 

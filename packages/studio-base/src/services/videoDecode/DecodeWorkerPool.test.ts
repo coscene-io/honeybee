@@ -8,7 +8,12 @@
 import { NalFlags, VideoPlayer } from "@foxglove/den/video";
 
 import { DecodePoolWorkerRuntime } from "./DecodePoolWorkerRuntime";
-import { DecodeWorkerPool } from "./DecodeWorkerPool";
+import {
+  DEFAULT_GLOBAL_GOP_RING_BYTES,
+  DecodeWorkerPool,
+  computeWorkerGopRingBytes,
+  defaultMaxWorkers,
+} from "./DecodeWorkerPool";
 import { HardwareDecoderBroker } from "./HardwareDecoderBroker";
 import type { TopicDecoderEvent } from "./types";
 
@@ -917,6 +922,650 @@ describe("DecodeWorkerPool + DecodePoolWorkerRuntime", () => {
     expect(errorDelta).toBeDefined();
     expect(errorDelta!.delta.findings?.some((f) => f.kind === "decodeError")).toBe(true);
     expect(events.some((e) => e.type === "decoder-error")).toBe(true);
+
+    pool.dispose();
+  });
+
+  it("flushes paused B-frame seeks immediately with flushBFrames:true (0ms wait, 0 ephemeral decoders)", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_bf_paused", (ev) => events.push(ev));
+
+    MockVideoDecoder.autoEmitOnFlush = true;
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 0n,
+          format: "h264",
+          data: H264_BFRAME_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 2,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 33_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    // Only 1 VideoDecoder instance (ZERO ephemeral decoder spinup!) and flushed immediately with 0 timer advance!
+    expect(MockVideoDecoder.instances).toHaveLength(1);
+    const decoder = MockVideoDecoder.instances[0]!;
+    expect(decoder.flushCount).toBe(1);
+    const decoded = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(decoded.map((d) => d.frameSeq)).toEqual([2]);
+    expect(decoded[0]!.workerBusyMs).toBeGreaterThanOrEqual(0);
+    for (const ev of decoded) {
+      ev.frame.close();
+    }
+    pool.dispose();
+  });
+
+  it("supports zero-transfer worker replayGop() with burst caching and emits replay-gop-miss on cache miss", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_replay", (ev) => events.push(ev));
+
+    // Seed worker GOP ring with a 3-frame GOP [0ms, 33ms, 66ms].
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+        {
+          frameSeq: 2,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 133_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 166_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    const decoder = MockVideoDecoder.instances[0]!;
+    decoder.emitOutput(1);
+    decoder.emitOutput(2);
+    decoder.emitOutput(3);
+    for (const ev of events) {
+      if (ev.type === "decoded-frame") {
+        ev.frame.close();
+      }
+    }
+    events.length = 0;
+
+    // Replay GOP directly in worker (0 main-thread byte transfer!) targeting 133ms.
+    session.replayGop!({
+      epoch: 2,
+      targetReceiveTimeNs: 133_000_000n,
+      targetFrameSeq: 20,
+      hwAccel: "prefer-hardware",
+      retainAllInGop: true,
+      burstEndReceiveTimeNs: 166_000_000n,
+    });
+    await flushMicrotasks();
+
+    // Emit replayed tokens on the freshly recreated decoder (instances[1]); target 133ms arrives with frameSeq 20!
+    const replayedDecoder = MockVideoDecoder.instances[1]!;
+    replayedDecoder.emitOutput(4);
+    replayedDecoder.emitOutput(5);
+    replayedDecoder.emitOutput(6);
+    const replayed = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]!.frameSeq).toBe(20);
+    expect(replayed[0]!.receiveTimeNs).toBe(133_000_000n);
+    replayed[0]!.frame.close();
+
+    // Requesting a non-existent GOP emits replay-gop-miss so TopicVideoTrack falls back cleanly!
+    session.replayGop!({
+      epoch: 3,
+      targetReceiveTimeNs: 999_000_000_000n,
+      targetFrameSeq: 30,
+      hwAccel: "prefer-hardware",
+    });
+    await flushMicrotasks();
+    expect(events.some((e) => e.type === "replay-gop-miss" && e.epoch === 3)).toBe(true);
+
+    // Requesting replayGop with expectedPrefixCount > stored prefix (incomplete playback GOP) emits replay-gop-miss!
+    session.replayGop!({
+      epoch: 4,
+      targetReceiveTimeNs: 133_000_000n,
+      targetFrameSeq: 40,
+      hwAccel: "prefer-hardware",
+      retainAllInGop: true,
+      expectedPrefixCount: 5,
+    });
+    await flushMicrotasks();
+    expect(events.some((e) => e.type === "replay-gop-miss" && e.epoch === 4)).toBe(true);
+
+    pool.dispose();
+  });
+
+  it("never deadlocks waitForBurstCapacity() on B-frame streams holding 4+ queued chunks until flush()", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_bf_burst", (ev) => events.push(ev));
+
+    // MockVideoDecoder does NOT emit frames during decode(); all 5 B-frame chunks remain buffered
+    // in decodeQueueSize (reaching 4 and 5 >= MAX_BURST_INFLIGHT_SURFACES) until player.flush()!
+    MockVideoDecoder.autoEmitOnFlush = true;
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      cacheAllInGop: true,
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 0n,
+          format: "h264",
+          data: H264_BFRAME_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 2,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 33_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 4,
+          receiveTimeNs: 200_000_000n,
+          publishTimeNs: 66_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 5,
+          receiveTimeNs: 233_000_000n,
+          publishTimeNs: 133_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    // Must complete in microtasks WITHOUT advancing any deadlock timers!
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const decoder = MockVideoDecoder.instances[0]!;
+    expect(decoder.chunks).toHaveLength(5);
+    expect(decoder.flushCount).toBe(1);
+    const decoded = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(decoded.map((d) => d.frameSeq)).toEqual([5]);
+    decoded[0]!.frame.close();
+    pool.dispose();
+  });
+
+  it("never leaks stale frameSeq from warmup/replayGop and clears postFlushNeedsWarmup on concurrent resetStream during flush()", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_warmup_seq", (ev) => events.push(ev));
+
+    // Seed epoch 1 with HIGH frameSeq values (900, 901) + flushBFrames: true so postFlushNeedsWarmup arms!
+    MockVideoDecoder.autoEmitOnFlush = true;
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 900,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 0n,
+          format: "h264",
+          data: H264_BFRAME_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 901,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    for (const ev of events) {
+      if (ev.type === "decoded-frame") {
+        ev.frame.close();
+      }
+    }
+    events.length = 0;
+
+    // 1. Replay GOP with a LOWER targetFrameSeq (5 < 900): non-target chunk MUST use sentinel -1
+    // so progress/decoded events NEVER advance lastCompletedFrameSeq to 900!
+    MockVideoDecoder.autoEmitOnFlush = false;
+    session.replayGop!({
+      epoch: 2,
+      targetReceiveTimeNs: 133_000_000n,
+      targetFrameSeq: 5,
+      hwAccel: "prefer-hardware",
+      retainAllInGop: true,
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const replayDec = MockVideoDecoder.instances[1]!;
+    replayDec.emitOutput(3); // non-target IDR (sentinel -1)
+    const progressBeforeTarget = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "progress" }> => e.type === "progress",
+    );
+    expect(progressBeforeTarget.every((p) => p.lastCompletedFrameSeq < 5)).toBe(true);
+    replayDec.emitOutput(4); // target (frameSeq = 5)
+    const targetEv = events.find(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(targetEv?.frameSeq).toBe(5);
+    expect(targetEv?.lastCompletedFrameSeq).toBe(5);
+    targetEv!.frame.close();
+    events.length = 0;
+
+    // 2. Concurrent resetStream DURING an in-flight await player.flush() must NOT leak postFlushNeedsWarmup!
+    let resolveFlush!: () => void;
+    const deferredFlush = new Promise<void>((resolve) => {
+      resolveFlush = resolve;
+    });
+    jest.spyOn(replayDec, "flush").mockImplementationOnce(async () => {
+      replayDec.flushCount++;
+      replayDec.needsKeyframe = true;
+      await deferredFlush;
+    });
+    session.submitBatch({
+      epoch: 2,
+      hwAccel: "prefer-hardware",
+      flushBFrames: true,
+      items: [
+        {
+          frameSeq: 6,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 33_000_000n,
+          format: "h264",
+          data: H264_B_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    // Reset while flush() is still awaiting, then let old flush resolve!
+    session.resetStream(3);
+    resolveFlush();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // After reset, submitting a new delta without a keyframe must NOT silently replay the stale GOP
+    // from leaked postFlushNeedsWarmup!
+    const chunksBefore = replayDec.chunks.length;
+    session.submitBatch({
+      epoch: 3,
+      hwAccel: "prefer-hardware",
+      items: [
+        {
+          frameSeq: 10,
+          receiveTimeNs: 200_000_000n,
+          publishTimeNs: 200_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    // Because decoder was reset and postFlushNeedsWarmup did NOT leak, 0 warmup chunks were submitted!
+    expect(replayDec.chunks.length).toBe(chunksBefore);
+
+    pool.dispose();
+  });
+
+  it("skips off-surface copyTo() on early GOP prefix frames below cacheCopyMinReceiveTimeNs", async () => {
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_bounded_copy", (ev) => events.push(ev));
+
+    // Submit 4-frame GOP [100, 133, 166, 200ms] with cacheAllInGop:true and cacheCopyMinReceiveTimeNs = 166ms.
+    // Frames 100ms & 133ms MUST close immediately in HW (non-retained progress) without copyTo();
+    // only 166ms (cache-only) and 200ms (present-and-cache) retain output!
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      cacheAllInGop: true,
+      cacheCopyMinReceiveTimeNs: 166_000_000n,
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 2,
+          receiveTimeNs: 133_000_000n,
+          publishTimeNs: 133_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 166_000_000n,
+          publishTimeNs: 166_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: false,
+          gopId: 1,
+        },
+        {
+          frameSeq: 4,
+          receiveTimeNs: 200_000_000n,
+          publishTimeNs: 200_000_000n,
+          format: "h264",
+          data: H264_P_FRAME,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    const decoder = MockVideoDecoder.instances[0]!;
+    const f1 = decoder.emitOutput(1);
+    const f2 = decoder.emitOutput(2);
+    const f3 = decoder.emitOutput(3);
+    const f4 = decoder.emitOutput(4);
+    // Early prefix frames 1 & 2 closed immediately by VideoPlayer without copyTo()!
+    expect(f1.close).toHaveBeenCalledTimes(1);
+    expect(f2.close).toHaveBeenCalledTimes(1);
+    // Frame 3 was cache-only (closed immediately since MockVideoFrame has no copyTo) and frame 4 was presented!
+    expect(f3.close).toHaveBeenCalledTimes(1);
+    expect(f4.close).not.toHaveBeenCalled();
+    const decoded = events.filter(
+      (e): e is Extract<TopicDecoderEvent, { type: "decoded-frame" }> => e.type === "decoded-frame",
+    );
+    expect(decoded).toHaveLength(1);
+    expect(decoded[0]!.frameSeq).toBe(4);
+    decoded[0]!.frame.close();
+
+    pool.dispose();
+  });
+
+  it("uses lean worker cap min(4, max(2, ceil(cores/2))) and partitions 24 MiB global GOP ring across workers", () => {
+    expect(defaultMaxWorkers(2)).toBe(2);
+    expect(defaultMaxWorkers(4)).toBe(2);
+    expect(defaultMaxWorkers(6)).toBe(3);
+    expect(defaultMaxWorkers(8)).toBe(4);
+    expect(defaultMaxWorkers(16)).toBe(4);
+
+    expect(DEFAULT_GLOBAL_GOP_RING_BYTES).toBe(24 * 1024 * 1024);
+    expect(computeWorkerGopRingBytes(2)).toBe(12 * 1024 * 1024);
+    expect(computeWorkerGopRingBytes(3)).toBe(8 * 1024 * 1024);
+    expect(computeWorkerGopRingBytes(4)).toBe(6 * 1024 * 1024);
+
+    // Pool without explicit per-runtime override propagates partitioned 24 MiB / maxWorkers budget via init-port!
+    const pool = createPool({ maxWorkers: 4 });
+    pool.openSession("/cam0", () => {});
+    expect(runtimes).toHaveLength(1);
+    expect(runtimes[0]!.getMaxGopRingBytes()).toBe(6 * 1024 * 1024);
+    pool.dispose();
+  });
+
+  it("prefers GPU-downscaled ImageBitmap micro-ring capture (0 copyTo!) and emits 0 copies on replayGop(retainAllInGop=false)", async () => {
+    const origCreateImageBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    const closeBitmapSpy = jest.fn();
+    const createBitmapSpy = jest.fn(async (_src: unknown, opts?: { resizeWidth?: number }) => {
+      const w = opts?.resizeWidth ?? 1920;
+      const h = Math.round((1080 * w) / 1920);
+      return { width: w, height: h, close: closeBitmapSpy };
+    });
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = createBitmapSpy;
+
+    try {
+      const pool = createPool({ maxWorkers: 1 });
+      const events: TopicDecoderEvent[] = [];
+      const session = pool.openSession("/cam_bm", (ev) => events.push(ev));
+
+      // 1. Seed GOP with cacheAllInGop=false (normal playback/cold seek) -> ZERO createImageBitmap calls
+      // and optimizeForLatency=true unconditionally (prevents FFmpeg SW multi-frame thread buffering!).
+      session.submitBatch({
+        epoch: 1,
+        hwAccel: "prefer-hardware",
+        items: [
+          {
+            frameSeq: 1,
+            receiveTimeNs: 100_000_000n,
+            publishTimeNs: 100_000_000n,
+            format: "h264",
+            data: H264_NON_LL_KEY,
+            nalFlags: 0,
+            retainOutput: true,
+            gopId: 1,
+          },
+          {
+            frameSeq: 2,
+            receiveTimeNs: 133_000_000n,
+            publishTimeNs: 133_000_000n,
+            format: "h264",
+            data: H264_P_FRAME,
+            nalFlags: 0,
+            retainOutput: true,
+            gopId: 1,
+          },
+        ],
+      });
+      await flushMicrotasks();
+      const dec0 = MockVideoDecoder.instances[0]!;
+      expect(dec0.configuredConfig?.optimizeForLatency).toBe(true);
+      dec0.emitOutput(1);
+      dec0.emitOutput(2);
+      await flushMicrotasks();
+      expect(createBitmapSpy).not.toHaveBeenCalled();
+
+      // 2. replayGop with retainAllInGop=false -> STILL zero createImageBitmap calls and optimizeForLatency=true!
+      session.replayGop!({
+        epoch: 2,
+        targetReceiveTimeNs: 133_000_000n,
+        hwAccel: "prefer-hardware",
+        targetFrameSeq: 10,
+        retainAllInGop: false,
+      });
+      await flushMicrotasks();
+      const dec1 = MockVideoDecoder.instances[1]!;
+      expect(dec1.configuredConfig?.optimizeForLatency).toBe(true);
+      dec1.emitOutput(3);
+      dec1.emitOutput(4);
+      await flushMicrotasks();
+      expect(createBitmapSpy).not.toHaveBeenCalled();
+
+      // 3. replayGop with retainAllInGop=true (paused backward step) -> GPU-downscaled 640px ImageBitmap!
+      session.replayGop!({
+        epoch: 3,
+        targetReceiveTimeNs: 133_000_000n,
+        hwAccel: "prefer-hardware",
+        targetFrameSeq: 20,
+        retainAllInGop: true,
+        cacheCopyMinReceiveTimeNs: 100_000_000n,
+        cacheResizeWidth: 640,
+      });
+      await flushMicrotasks();
+      const dec2 = MockVideoDecoder.instances[2]!;
+      dec2.emitOutput(5);
+      dec2.emitOutput(6);
+      await flushMicrotasks();
+      expect(createBitmapSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ resizeWidth: 640 }),
+      );
+      const bmEvents = events.filter(
+        (e): e is Extract<TopicDecoderEvent, { type: "cached-frame-bitmap" }> =>
+          e.type === "cached-frame-bitmap",
+      );
+      expect(bmEvents.length).toBeGreaterThanOrEqual(1);
+      expect(bmEvents[0]!.logicalWidth).toBe(1920);
+      expect(bmEvents[0]!.logicalHeight).toBe(1080);
+      expect(bmEvents[0]!.bitmap.width).toBe(640);
+      expect(bmEvents[0]!.bitmap.height).toBe(360);
+
+      pool.dispose();
+    } finally {
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCreateImageBitmap;
+    }
+  });
+
+  it("keeps optimizeForLatency=true unconditionally across continuous streaming and IDR boundaries without mid-stream decoder recreations", async () => {
+    const H264_SPS_LESS_IDR = new Uint8Array([0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    const pool = createPool({ maxWorkers: 1 });
+    const events: TopicDecoderEvent[] = [];
+    const session = pool.openSession("/cam_idr_keep_ll", (ev) => events.push(ev));
+
+    // 1. Initialize with GOP 0 keyframe (carries SPS+PPS+IDR) -> optimizeForLatency=true.
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      items: [
+        {
+          frameSeq: 1,
+          receiveTimeNs: 100_000_000n,
+          publishTimeNs: 100_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 1,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    const dec0 = MockVideoDecoder.instances[0]!;
+    expect(dec0.configuredConfig?.optimizeForLatency).toBe(true);
+    dec0.emitOutput(1);
+    await flushMicrotasks();
+
+    // 2. Subsequent SPS-less and SPS-bearing IDRs reuse the exact same optimizeForLatency=true decoder (0 recreations!).
+    session.submitBatch({
+      epoch: 1,
+      hwAccel: "prefer-hardware",
+      items: [
+        {
+          frameSeq: 2,
+          receiveTimeNs: 1_000_000_000n,
+          publishTimeNs: 1_000_000_000n,
+          format: "h264",
+          data: H264_SPS_LESS_IDR,
+          nalFlags: NalFlags.AnnexB | NalFlags.Keyframe,
+          retainOutput: true,
+          gopId: 2,
+        },
+        {
+          frameSeq: 3,
+          receiveTimeNs: 2_000_000_000n,
+          publishTimeNs: 2_000_000_000n,
+          format: "h264",
+          data: H264_NON_LL_KEY,
+          nalFlags: 0,
+          retainOutput: true,
+          gopId: 3,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(MockVideoDecoder.instances).toHaveLength(1);
+    expect(dec0.state).toBe("configured");
+    expect(dec0.configuredConfig?.optimizeForLatency).toBe(true);
+    expect(dec0.chunks).toHaveLength(3);
+    dec0.emitOutput(2);
+    dec0.emitOutput(3);
 
     pool.dispose();
   });

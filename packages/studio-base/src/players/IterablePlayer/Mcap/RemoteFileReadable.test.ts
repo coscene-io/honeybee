@@ -7,7 +7,7 @@
 
 import { FileReader, FileStream } from "@foxglove/studio-base/util/CachedFilelike";
 
-import { RemoteFileReadable } from "./RemoteFileReadable";
+import { DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES, RemoteFileReadable } from "./RemoteFileReadable";
 
 type ControlledStream = {
   stream: FileStream;
@@ -392,5 +392,82 @@ describe("RemoteFileReadable", () => {
     const pendingOpen = readable2.open();
     readable2.dispose();
     await expect(pendingOpen).rejects.toThrow("The remote MCAP reader has been disposed");
+  });
+
+  it("aborts queued origin-limiter reads on dispose, skips cancelled queued prefetches, and promotes queued prefetches to reserved demand slots", async () => {
+    // Use an isolated test origin so limiter slots are dedicated to this test.
+    const origin = "https://limiter-test.example.com";
+    const streams: ControlledStream[] = [];
+    const fetchCalls: Array<{ offset: number; length: number }> = [];
+    const fileReader: FileReader = {
+      open: async () => ({ size: 1000 }),
+      fetch: (offset: number, length: number) => {
+        fetchCalls.push({ offset, length });
+        const controlled = createControlledStream();
+        streams.push(controlled);
+        return controlled.stream;
+      },
+    };
+
+    const readable = new RemoteFileReadable(`${origin}/cam.mcap`, { fileReader });
+    await readable.open();
+
+    // Fill all 4 prefetch slots (origin total = 4/6; 2 reserved demand slots remain free).
+    readable.prefetch(0n, 10n);
+    readable.prefetch(10n, 10n);
+    readable.prefetch(20n, 10n);
+    readable.prefetch(30n, 10n);
+    // 5th and 6th prefetches queue in #prefetchQueue (do not start fetch yet).
+    readable.prefetch(40n, 10n);
+    readable.prefetch(50n, 10n);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(fetchCalls).toHaveLength(4);
+
+    // Promote queued 5th prefetch [40..50) via demand read(): must immediately acquire a reserved
+    // demand slot (total = 5/6) and invoke fetch(40, 10) without waiting for the 4 prefetches!
+    const promotedRead = readable.read(40n, 10n);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(fetchCalls).toHaveLength(5);
+    expect(fetchCalls[4]).toEqual({ offset: 40, length: 10 });
+    streams[4]!.emitData(Uint8Array.from({ length: 10 }, (_v, idx) => idx));
+    await expect(promotedRead).resolves.toEqual(Uint8Array.from({ length: 10 }, (_v, idx) => idx));
+
+    // Cancel remaining queued 6th prefetch [50..60) before it acquires a slot: must NEVER call fetch!
+    readable.cancelPrefetches();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(fetchCalls.some((c) => c.offset === 50)).toBe(false);
+
+    // Fill all 6 origin slots with demand reads, queue a 7th demand read, and verify dispose()
+    // rejects the queued 7th read immediately without hanging or leaking a limiter waiter.
+    const blockerReadable = new RemoteFileReadable(`${origin}/blocker.mcap`, { fileReader });
+    await blockerReadable.open();
+    const blockers = [
+      blockerReadable.read(100n, 4n),
+      blockerReadable.read(110n, 4n),
+      blockerReadable.read(120n, 4n),
+      blockerReadable.read(130n, 4n),
+      blockerReadable.read(140n, 4n),
+      blockerReadable.read(150n, 4n),
+    ];
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const queuedReadable = new RemoteFileReadable(`${origin}/queued.mcap`, { fileReader });
+    await queuedReadable.open();
+    const queuedRead = queuedReadable.read(200n, 4n);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(fetchCalls.some((c) => c.offset === 200)).toBe(false);
+
+    queuedReadable.dispose();
+    await expect(queuedRead).rejects.toThrow("The remote MCAP reader has been disposed");
+    expect(fetchCalls.some((c) => c.offset === 200)).toBe(false);
+
+    // Clean up all blocker slots so global limiter returns to 0 active.
+    blockerReadable.dispose();
+    readable.dispose();
+    await Promise.allSettled(blockers);
+  });
+
+  it("uses a lean 48 MiB default Range LRU cache budget", () => {
+    expect(DEFAULT_REMOTE_MCAP_CACHE_SIZE_BYTES).toBe(48 * 1024 * 1024);
   });
 });
