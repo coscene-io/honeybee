@@ -314,6 +314,7 @@ export class TopicVideoTrack {
   private isolatedLagging = false;
   private isolationReason: "source_behind" | "decoding" | undefined;
   private lastReportedDecodeQueueSize = 0;
+  private lastDecodedAtMs = 0;
   private suspendedWhileHidden = false;
   private lastCheckedBrokerGen = -1;
   private pausedBackwardMicroRingActive = false;
@@ -472,6 +473,10 @@ export class TopicVideoTrack {
     return this.inflight.size > 0 ? this.lastReportedDecodeQueueSize : 0;
   }
 
+  public getLastDecodedAtMs(): number {
+    return this.lastDecodedAtMs;
+  }
+
   public getDecoderHangDeadlineMs(): number | undefined {
     return this.inflight.size > 0
       ? this.lastProgressAtMs + this.config.hardDecoderHangMs
@@ -570,9 +575,10 @@ export class TopicVideoTrack {
    * Low-spec Windows iGPU smoothness hierarchy:
    * - Prefer smooth synchronized group EWMA `effectiveSpeed` reduction over choppy L2<->L3
    *   keyframe slideshows at 3x–5x.
-   * - Reserve L3 keyframe-only STRICTLY as a last-resort escape for extreme sustained saturation
-   *   (`effectiveSpeed < 0.35 * targetSpeed` OR `targetSpeed >= 8` OR isolated single-camera catch-up),
-   *   ALWAYS with mandatory 1.2s GOP-boundary auto-recovery probes.
+   * - Reserve L3 keyframe-only STRICTLY as a last-resort escape for ultra-high speeds (`>= 8x`),
+   *   single isolated slow-camera catch-up (`>= 4x`), or extreme sub-realtime collapse
+   *   (`effectiveSpeed < 0.5 && effectiveSpeed < 0.25 * targetSpeed`), ALWAYS with mandatory
+   *   1.2s GOP-boundary auto-recovery probes.
    * - Detect silent Windows MediaFoundation SW fallback via sustained throughput collapse and
    *   report to HardwareDecoderBroker so it stops oversubscribing DXVA.
    */
@@ -727,6 +733,9 @@ export class TopicVideoTrack {
         this.pendingReplayFallback = undefined;
         this.decoderDpbSkipped = false;
         this.pendingSwFallbackOnCollapse = false;
+        this.isolatedLagging = false;
+        this.isolationReason = undefined;
+        this.lastReportedDecodeQueueSize = 0;
         if (this.session != undefined && this.decodePool != undefined) {
           // Immediately drop live HW decoder + release DXVA lease so visible cameras can promote cleanly.
           this.trackEpoch++;
@@ -2803,6 +2812,8 @@ export class TopicVideoTrack {
     this.releasePausedFrame();
     this.ring.clear();
     this.inflight.clear();
+    this.lastReportedDecodeQueueSize = 0;
+    this.lastDecodedAtMs = 0;
     this.pendingQueue.clear();
     this.postSeekPendingChunks = [];
     this.knownFrames.clear();
@@ -3738,6 +3749,7 @@ export class TopicVideoTrack {
         // Worker evicted or pruned this GOP -> seamlessly re-submit from main-thread cache without
         // double-counting `totalChunksSubmitted`!
         this.inflight.clear();
+        this.lastReportedDecodeQueueSize = 0;
         this.submitRecords(fallback.records, ev.epoch, {
           cacheAllInGop: fallback.cacheAllInGop,
           cacheCopyMinReceiveTimeNs: fallback.cacheCopyMinReceiveTimeNs,
@@ -3761,6 +3773,7 @@ export class TopicVideoTrack {
 
     if (ev.type === "decoded-frame") {
       this.lastProgressAtMs = nowMs;
+      this.lastDecodedAtMs = nowMs;
       this.lastReportedDecodeQueueSize = ev.decodeQueueSize;
       this.pendingReplayFallback = undefined;
       this.tracker.acquired();
@@ -3916,6 +3929,7 @@ export class TopicVideoTrack {
 
     if (msg.type === "decoded-frame") {
       this.lastProgressAtMs = nowMs;
+      this.lastDecodedAtMs = nowMs;
       this.tracker.acquired();
       const inflight = this.inflight.get(msg.frameSeq);
       this.inflight.delete(msg.frameSeq);

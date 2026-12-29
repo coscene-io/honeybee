@@ -210,6 +210,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
   private plannedTargetsNs: bigint[] = [];
   private targetRemainderNs = 0n;
   private groupDecodeBoundUntilMs = 0;
+  private lastImperativeFlushWallMs = 0;
   private readonly recentDecodeMissAtMs = new Map<string, number>();
 
   private readonly pendingCommits = new Map<number, PendingCommit>();
@@ -966,9 +967,15 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       );
     }
 
-    const activeCommits = [...this.pendingCommits.keys()];
-    for (const commitId of activeCommits) {
-      await this.awaitCommitSettled(commitId);
+    while (isStillPaused()) {
+      this.tryCommitPausedSeek();
+      if (this.pendingCommits.size === 0) {
+        break;
+      }
+      const activeCommits = [...this.pendingCommits.keys()];
+      for (const commitId of activeCommits) {
+        await this.awaitCommitSettled(commitId);
+      }
     }
   }
 
@@ -1103,7 +1110,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     // tick (never banking remainder or jumping multiple slots to "catch up" wall time after a group
     // hold, which would double decode work per tick and amplify stalls!).
     if (
-      this.now() < this.groupDecodeBoundUntilMs ||
+      (this.scheduler.getVisibleTrackCount() >= 2 && this.now() < this.groupDecodeBoundUntilMs) ||
       this.scheduler.getDegradedReason() === "decode_throughput"
     ) {
       this.targetRemainderNs = 0n;
@@ -1233,9 +1240,10 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
     let bufferingNotified = false;
     let lastLaggingTopic: string | undefined;
     let brokeOnIsolatedLagging = false;
+    let hadActiveDecodingWait = false;
     const stalledTopics = new Set<string>();
     const stalledDecodingTopics = new Set<string>();
-    const sawDecodingTopics = new Set<string>();
+    const activeDecodingTracksSeen = new Map<string, TopicVideoTrack>();
     const isIndependentBounded = this.config.stallPolicy === "independent_bounded";
     const isStillCurrent = (): boolean => !this.disposed && !signal.aborted && epoch === this.epoch;
 
@@ -1247,8 +1255,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         let allTracksReady = true;
         let visibleCount = 0;
         let readyVisibleCount = 0;
-        let lowThroughputVisibleCount = 0;
-        let decodeBackedUpVisibleCount = 0;
+        let lowThroughputActiveVisibleCount = 0;
         let laggingTopic: string | undefined;
         let maxStallMs = 0;
         let earliestHangWakeMs = Number.POSITIVE_INFINITY;
@@ -1257,15 +1264,18 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         const alreadyIsolatedDecodingTracks: TopicVideoTrack[] = [];
         const alreadyIsolatedSourceBehindTracks: TopicVideoTrack[] = [];
         const currentEffectiveSpeed = this.scheduler.getEffectiveSpeed();
-        const throughputThreshold = Math.max(targetSpeed, currentEffectiveSpeed) * 0.9;
+        const throughputThreshold = Math.max(targetSpeed, currentEffectiveSpeed) * 0.85;
 
         for (const [topic, track] of this.tracks.entries()) {
           const isVisible = track.isVisible();
+          const isAlreadyIsolated = isIndependentBounded && track.isIsolatedLagging();
           if (isVisible) {
             visibleCount++;
-            const ratio = track.getDecodeThroughputRatio(nowMs);
-            if (ratio != undefined && ratio < throughputThreshold) {
-              lowThroughputVisibleCount++;
+            if (!isAlreadyIsolated) {
+              const ratio = track.getDecodeThroughputRatio(nowMs);
+              if (ratio != undefined && ratio < throughputThreshold) {
+                lowThroughputActiveVisibleCount++;
+              }
             }
           }
           const evaluation = track.evaluateAtTarget(targetTimeNs, this.config.skewPolicy, nowMs);
@@ -1282,23 +1292,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
             const isDecodingWait = evaluation.reason === "decoding";
             if (isVisible) {
               stalledTopics.add(topic);
-              if (isDecodingWait) {
-                sawDecodingTopics.add(topic);
-                if (
-                  elapsedMs >= MULTI_CAM_DECODE_CHECK_MS ||
-                  evaluation.stallDurationMs >= MULTI_CAM_DECODE_CHECK_MS
-                ) {
-                  stalledDecodingTopics.add(topic);
-                }
-                if (elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS) {
-                  this.recentDecodeMissAtMs.set(topic, nowMs);
-                }
-                if (track.getDecodeQueueSize() >= 2) {
-                  decodeBackedUpVisibleCount++;
-                }
-              }
             }
-            if (isIndependentBounded && track.isIsolatedLagging()) {
+            if (isAlreadyIsolated) {
               if (isVisible) {
                 if (track.getIsolationReason() === "source_behind") {
                   alreadyIsolatedSourceBehindTracks.push(track);
@@ -1311,7 +1306,17 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
             allActiveReady = false;
             if (isVisible) {
               if (isDecodingWait) {
+                hadActiveDecodingWait = true;
+                activeDecodingTracksSeen.set(topic, track);
                 unreadyActiveDecodingTracks.push(track);
+                // Track ONLY real wait time inside preparePresentation (never lookahead submittedAtMs
+                // age or transient decodeQueueSize at elapsedMs=0ms, which can fire on healthy 60Hz cams!).
+                if (elapsedMs >= MULTI_CAM_DECODE_CHECK_MS) {
+                  stalledDecodingTopics.add(topic);
+                }
+                if (elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS) {
+                  this.recentDecodeMissAtMs.set(topic, nowMs);
+                }
               } else {
                 unreadyActiveSourceBehindTracks.push(track);
               }
@@ -1329,6 +1334,19 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           }
         }
 
+        // If an active non-isolated peer actually misses the full 16ms grace while another camera is
+        // already isolated for decoding, credit that isolated track too so rolling multi-cam decode
+        // contention latches groupDecodeBound and pulls both back into strict lockstep!
+        if (
+          elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS &&
+          unreadyActiveDecodingTracks.length > 0 &&
+          alreadyIsolatedDecodingTracks.length > 0
+        ) {
+          for (const isolatedTrack of alreadyIsolatedDecodingTracks) {
+            this.recentDecodeMissAtMs.set(isolatedTrack.topic, nowMs);
+          }
+        }
+
         // Expire rolling decode grace-miss records outside the 500ms window.
         for (const [topic, missedAt] of this.recentDecodeMissAtMs.entries()) {
           if (nowMs - missedAt > RECENT_DECODE_MISS_WINDOW_MS) {
@@ -1336,20 +1354,21 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           }
         }
 
-        const totalDecodingUnreadyCount =
-          unreadyActiveDecodingTracks.length + alreadyIsolatedDecodingTracks.length;
         const totalSourceBehindCount =
           unreadyActiveSourceBehindTracks.length + alreadyIsolatedSourceBehindTracks.length;
 
-        // Latch sticky groupDecodeBound (1500ms hysteresis) whenever >= 2 visible cameras exhibit
-        // shared CPU/SW/iGPU decode contention (simultaneous decode waiting, queue backup >= 2,
-        // throughput < 90% targetSpeed, or >= 2 distinct cameras missing 16ms grace within 500ms).
-        // Prevents rolling 1-by-1 camera isolation/desync while keeping single-cam S3a/S3b intact!
+        // Latch sticky groupDecodeBound (1500ms hysteresis) ONLY on genuine multi-cam decode contention:
+        // - >= 2 non-isolated active cameras still waiting on decode at elapsedMs >= 8ms, OR
+        // - >= 2 distinct tracks missing the full 16ms decode grace within 500ms, OR
+        // - >= 2 non-isolated visible cameras below 85% targetSpeed while an active decode wait occurred.
+        // Preserves healthy >8-core 60Hz 4x-5x speed AND single-cam S3a/S3b isolation!
         const multiCamSimultaneousDecode =
-          totalDecodingUnreadyCount >= 2 &&
-          (elapsedMs >= MULTI_CAM_DECODE_CHECK_MS || decodeBackedUpVisibleCount >= 2);
+          unreadyActiveDecodingTracks.length >= 2 && elapsedMs >= MULTI_CAM_DECODE_CHECK_MS;
         const multiCamRollingDecodeMiss = this.recentDecodeMissAtMs.size >= 2;
-        const multiCamLowThroughput = targetSpeed >= 2 && lowThroughputVisibleCount >= 2;
+        const multiCamLowThroughput =
+          targetSpeed >= 2 &&
+          lowThroughputActiveVisibleCount >= 2 &&
+          (unreadyActiveDecodingTracks.length > 0 || hadActiveDecodingWait);
         const multiCamStalledDecoding = stalledDecodingTopics.size >= 2;
         if (
           visibleCount >= 2 &&
@@ -1389,9 +1408,8 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
         if (
           isGroupDecodeBound &&
-          (multiCamSimultaneousDecode ||
-            multiCamStalledDecoding ||
-            (unreadyActiveDecodingTracks.length > 0 && elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS))
+          elapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS &&
+          unreadyActiveDecodingTracks.length > 0
         ) {
           groupDecodeSaturated = true;
         }
@@ -1498,20 +1516,25 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
         playbackPerformanceMetrics.recordPlaybackWindowUnderrun();
       }
     }
-    // If >= 2 visible cameras waited on decoding and the group actually held >= 16ms before
-    // waking up all-ready together, latch sticky groupDecodeBound & mark decode saturation!
-    if (
-      !brokeOnIsolatedLagging &&
-      waitElapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS &&
-      sawDecodingTopics.size >= 2
-    ) {
-      groupDecodeSaturated = true;
-      this.groupDecodeBoundUntilMs = Math.max(
-        this.groupDecodeBoundUntilMs,
-        commitNowMs + GROUP_DECODE_BOUND_HYSTERESIS_MS,
-      );
-      for (const topic of sawDecodingTopics) {
-        this.recentDecodeMissAtMs.set(topic, commitNowMs);
+    // If the group actually held >= 16ms and >= 2 non-isolated cameras genuinely waited >= 8ms
+    // (either observed at elapsedMs >= 8ms OR decoded at >= waitStartMs + 8ms before waking all-ready),
+    // latch sticky groupDecodeBound & mark group decode saturation without blaming 1ms fast peers!
+    if (!brokeOnIsolatedLagging && waitElapsedMs >= INDEPENDENT_BOUNDED_GRACE_MS) {
+      const confirmedStalled = new Set<string>(stalledDecodingTopics);
+      for (const [topic, track] of activeDecodingTracksSeen.entries()) {
+        if (track.getLastDecodedAtMs() - waitStartMs >= MULTI_CAM_DECODE_CHECK_MS) {
+          confirmedStalled.add(topic);
+        }
+      }
+      if (confirmedStalled.size >= 2) {
+        groupDecodeSaturated = true;
+        this.groupDecodeBoundUntilMs = Math.max(
+          this.groupDecodeBoundUntilMs,
+          commitNowMs + GROUP_DECODE_BOUND_HYSTERESIS_MS,
+        );
+        for (const topic of confirmedStalled) {
+          this.recentDecodeMissAtMs.set(topic, commitNowMs);
+        }
       }
     }
     const holdDurationMs = hadGroupHold ? waitElapsedMs : 0;
@@ -1520,14 +1543,21 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
       playbackPerformanceMetrics.recordPlaybackWindowGroupStall(holdDurationMs);
     }
 
+    // Pass real commit wall latency (max of prepare wait and prior imperative blit wall time) so
+    // high-core reactive 60Hz <-> 30Hz (> 8ms / < 5ms) responds to real 8-15ms load in production!
+    const reactiveCommitWallMs = brokeOnIsolatedLagging
+      ? 0
+      : Math.max(waitElapsedMs, this.lastImperativeFlushWallMs);
+    this.lastImperativeFlushWallMs = 0;
+
     const commitId = this.buildAtomicCommit({
       targetTimeNs,
       untilTimeNs,
       epoch,
       nowMs: commitNowMs,
-      commitWallMs: holdDurationMs,
+      commitWallMs: reactiveCommitWallMs,
       hadGroupHold,
-      groupDecodeSaturated: groupDecodeSaturated || stalledDecodingTopics.size >= 2,
+      groupDecodeSaturated,
       stalledTopics,
     });
 
@@ -2068,6 +2098,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
   private resetGroupDecodeBoundState(): void {
     this.groupDecodeBoundUntilMs = 0;
+    this.lastImperativeFlushWallMs = 0;
     this.recentDecodeMissAtMs.clear();
   }
 
@@ -2683,6 +2714,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
 
     // 1. Execute all imperative ("FastImagePanel") blits synchronously back-to-back with borrowed VideoFrames!
     if (commit.sharedImperativeSlotsByTopic.size > 0) {
+      const flushStartMs = this.now();
       const slotsByImperativePanel = new Map<string, Map<string, TopicPresentationSlot>>();
       for (const [topic, shared] of commit.sharedImperativeSlotsByTopic.entries()) {
         for (const panelId of shared.panelIds) {
@@ -2715,6 +2747,7 @@ export class SyncPresentationCoordinator implements PlaybackSyncBridge {
           this.recordPanelPresentedSeq(panelId, topic, slot);
         }
       }
+      this.lastImperativeFlushWallMs = Math.max(0, this.now() - flushStartMs);
     }
 
     // 2. Execute all retained ("three-dee") panel draws synchronously in the EXACT same compositor frame!

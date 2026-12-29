@@ -5223,5 +5223,317 @@ describe("Track 2 100x Video Sync Redesign", () => {
       coordinator.dispose();
       expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
     });
+
+    it("keeps >8-core healthy 5-cam 5x at 60Hz & full speed despite lookahead stallDurationMs>=8ms/decodeQueueSize>=2, preserves S3b isolation when a healthy peer takes 9ms, and drains Commit #2 in flushExactPausedFrame()", async () => {
+      // (a) Healthy >8-core 5-cam 5x: lookahead submitted 12ms earlier (stallDurationMs >= 8ms) +
+      //     decodeQueueSize >= 2 finishing in 2ms MUST stay 60Hz and full 5.0x speed, and widen
+      //     reactively to 30Hz only when real commit wall load exceeds 8ms!
+      {
+        let nowMs = 1_000;
+        const pool = new MockDecodeWorkerPool(() => nowMs);
+        const rafQueue: Array<() => void> = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          now: () => nowMs,
+          hardwareConcurrency: 12,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          config: { stallPolicy: "independent_bounded" },
+        });
+        coordinator.setAttachedToPlayer("attached");
+        for (let c = 0; c < 5; c++) {
+          coordinator.registerParticipant(`p${c}`, `/cam${c}`, { mode: "imperative" });
+        }
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 5 });
+        const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+        const sessions = Array.from({ length: 5 }, (_, c) => pool.sessionsByTopic.get(`/cam${c}`)!);
+        const stream: MessageEvent<CompressedVideo>[] = [];
+        for (let i = 0; i < 40; i++) {
+          const kind = i % 30 === 0 ? "key" : "ref-p";
+          for (let c = 0; c < 5; c++) {
+            stream.push(makePacket(`/cam${c}`, i * 33, kind));
+          }
+        }
+        // Hold lookahead outputs, advance 12ms so evaluation.stallDurationMs == 12ms >= 8ms AND
+        // inflate decodeQueueSize >= 2, then resolve inside preparePresentation in just 2ms!
+        for (const s of sessions) {
+          s.holdOutput = true;
+        }
+        coordinator.pushLookaheadMessages({
+          epoch: ep,
+          videoMessages: stream,
+          sourceWatermarkNs: 1320n * MS,
+          sourceExhausted: false,
+        });
+        nowMs += 12;
+
+        const prepFast = coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: 0n,
+          proposedTargetTimeNs: 99n * MS,
+          untilTimeNs: 1320n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        await flushMicrotasks(6);
+        nowMs += 2; // finishes in 2ms (well under 8ms reactive threshold & 16ms grace!)
+        for (const s of sessions) {
+          s.flushHeld();
+        }
+        const resFast = await prepFast;
+        expect(resFast.action).toBe("commit");
+        if (resFast.action === "commit") {
+          expect(resFast.effectiveSpeed).toBe(5);
+          coordinator.onPlayerStateDispatched(resFast.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        expect(coordinator.getLookaheadConfig().targetCommitIntervalMs).toBeCloseTo(1000 / 60, 1);
+
+        // Now simulate a 10ms real wait (in 8..15.9ms band -> NOT a 16ms group hold, yet > 8ms!):
+        // high-core reactive cadence MUST widen 60Hz -> 30Hz while keeping full 5x speed!
+        nowMs += 5;
+        const prepReactive = coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: 99n * MS,
+          proposedTargetTimeNs: 198n * MS,
+          untilTimeNs: 1320n * MS,
+          targetSpeed: 5,
+          signal: new AbortController().signal,
+        });
+        await flushMicrotasks(6);
+        nowMs += 10;
+        for (const s of sessions) {
+          s.flushHeld();
+        }
+        const resReactive = await prepReactive;
+        expect(resReactive.action).toBe("commit");
+        if (resReactive.action === "commit") {
+          expect(resReactive.effectiveSpeed).toBe(5);
+          coordinator.onPlayerStateDispatched(resReactive.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        expect(coordinator.getLookaheadConfig().targetCommitIntervalMs).toBeCloseTo(1000 / 30, 1);
+
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      }
+
+      // (b) S3b: 1 already-isolated slow decoding camera (/cam4) + 1 healthy peer (/cam0) taking 9ms
+      //     (< 16ms grace): MUST NOT latch groupDecodeBound or un-isolate /cam4!
+      {
+        let nowMs = 1_000;
+        const pool = new MockDecodeWorkerPool(() => nowMs);
+        const rafQueue: Array<() => void> = [];
+        const lastSlotByCam = new Map<string, TopicPresentationSlot>();
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          now: () => nowMs,
+          hardwareConcurrency: 12,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          config: { stallPolicy: "independent_bounded" },
+        });
+        coordinator.setAttachedToPlayer("attached");
+        for (let c = 0; c < 5; c++) {
+          const topic = `/cam${c}`;
+          coordinator.registerParticipant(`p${c}`, topic, {
+            mode: "imperative",
+            onImperativeCommit: (payload) => {
+              const s = payload.slots.get(topic);
+              if (s != undefined) {
+                lastSlotByCam.set(topic, s);
+              }
+            },
+          });
+        }
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 3 });
+        const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+        const stream: MessageEvent<CompressedVideo>[] = [];
+        for (let i = 0; i < 30; i++) {
+          const kind = i === 0 ? "key" : "ref-p";
+          for (let c = 0; c < 5; c++) {
+            stream.push(makePacket(`/cam${c}`, i * 33, kind));
+          }
+        }
+        const sessions = Array.from({ length: 5 }, (_, c) => pool.sessionsByTopic.get(`/cam${c}`)!);
+        // Hold ONLY /cam4 to isolate it on Tick 1.
+        sessions[4]!.holdOutput = true;
+        coordinator.pushLookaheadMessages({
+          epoch: ep,
+          videoMessages: stream,
+          sourceWatermarkNs: 990n * MS,
+          sourceExhausted: false,
+        });
+        const prep1 = coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: 0n,
+          proposedTargetTimeNs: 99n * MS,
+          untilTimeNs: 990n * MS,
+          targetSpeed: 3,
+          signal: new AbortController().signal,
+        });
+        await flushMicrotasks(6);
+        nowMs += 20;
+        const res1 = await prep1;
+        expect(res1.action).toBe("commit");
+        if (res1.action === "commit") {
+          coordinator.onPlayerStateDispatched(res1.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        expect(lastSlotByCam.get("/cam4")?.status).toBe("decoder_stalled");
+
+        // Tick 2: hold healthy /cam0 for 9ms (< 16ms grace!) while /cam4 remains stalled ->
+        // /cam4 MUST stay isolated and NOT stall healthy /cam0../cam3!
+        sessions[0]!.holdOutput = true;
+        const prep2 = coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: 99n * MS,
+          proposedTargetTimeNs: 297n * MS,
+          untilTimeNs: 990n * MS,
+          targetSpeed: 3,
+          signal: new AbortController().signal,
+        });
+        await flushMicrotasks(6);
+        nowMs += 9;
+        sessions[0]!.flushHeld();
+        const res2 = await prep2;
+        expect(res2.action).toBe("commit");
+        if (res2.action === "commit") {
+          expect(res2.effectiveSpeed).toBe(3);
+          coordinator.onPlayerStateDispatched(res2.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        expect(lastSlotByCam.get("/cam0")?.status).toBe("ready");
+        expect(lastSlotByCam.get("/cam4")?.status).toBe("decoder_stalled");
+
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      }
+
+      // (c) flushExactPausedFrame() drains Commit #2 when a recovering track finishes before Commit #1's rAF!
+      {
+        let nowMs = 1_000;
+        const pool = new MockDecodeWorkerPool(() => nowMs);
+        const rafQueue: Array<() => void> = [];
+        const paintedStatuses: string[] = [];
+        const coordinator = new SyncPresentationCoordinator({
+          decodePool: pool,
+          now: () => nowMs,
+          scheduleRaf: (cb) => rafQueue.push(cb),
+          cancelRaf: () => {},
+          config: { hardDecoderHangMs: 500 },
+        });
+        coordinator.setAttachedToPlayer("attached");
+        coordinator.registerParticipant("p0", "/cam0", {
+          mode: "imperative",
+          onImperativeCommit: (payload) => {
+            const s = payload.slots.get("/cam0");
+            if (s != undefined) {
+              paintedStatuses.push(s.status);
+            }
+          },
+        });
+        const session = pool.sessionsByTopic.get("/cam0")!;
+        coordinator.onPlaybackStateChange({ isPlaying: true, speed: 1 });
+        const ep = coordinator.onDiscontinuity("reset-iterator", 0n);
+
+        // Seed frame 0, then trigger hard hang on frame 33ms so track enters HANG_RESETTING
+        // with warm-GOP replay inflight!
+        coordinator.pushLookaheadMessages({
+          epoch: ep,
+          videoMessages: [makePacket("/cam0", 0, "key")],
+          sourceWatermarkNs: 0n,
+          sourceExhausted: false,
+        });
+        const p0 = await coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: 0n,
+          proposedTargetTimeNs: 0n,
+          untilTimeNs: 100n * MS,
+          targetSpeed: 1,
+          signal: new AbortController().signal,
+        });
+        if (p0.action === "commit") {
+          coordinator.onPlayerStateDispatched(p0.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+
+        session.holdOutput = true;
+        coordinator.pushLookaheadMessages({
+          epoch: ep,
+          videoMessages: [makePacket("/cam0", 33, "ref-p")],
+          sourceWatermarkNs: 33n * MS,
+          sourceExhausted: false,
+        });
+        // Advance past hardDecoderHangMs so evaluateAtTarget enters HANG_RESETTING with warm replay inflight!
+        nowMs += 600;
+        const pHang = await coordinator.preparePresentation({
+          epoch: ep,
+          fromTimeNs: 0n,
+          proposedTargetTimeNs: 33n * MS,
+          untilTimeNs: 100n * MS,
+          targetSpeed: 1,
+          signal: new AbortController().signal,
+        });
+        if (pHang.action === "commit") {
+          coordinator.onPlayerStateDispatched(pHang.commitId);
+        }
+        while (rafQueue.length > 0) {
+          rafQueue.shift()!();
+        }
+        expect(paintedStatuses.at(-1)).toBe("decoder_recovering");
+        expect(console.warn).toHaveBeenCalled();
+        (console.warn as jest.Mock).mockClear();
+
+        // Pause while track is HANG_RESETTING with warm replay still inflight!
+        paintedStatuses.length = 0;
+        coordinator.onPlaybackStateChange({
+          isPlaying: false,
+          speed: 1,
+          pausedAtTimeNs: 33n * MS,
+        });
+        const flushPromise = coordinator.flushExactPausedFrame();
+        await flushMicrotasks(6);
+        // Commit #1 (decoder_recovering) is now queued in rafQueue BEFORE its rAF fires!
+        expect(rafQueue.length).toBe(1);
+
+        // Recovery completes BEFORE Commit #1's rAF runs!
+        session.holdOutput = false;
+        session.flushHeld();
+        await flushMicrotasks(6);
+
+        // Flush Commit #1's rAF -> flushCommit schedules Commit #2 ("ready")!
+        // flushExactPausedFrame() MUST NOT resolve until Commit #2 also flushes!
+        let flushDone = false;
+        void flushPromise.then(() => {
+          flushDone = true;
+        });
+        rafQueue.shift()!(); // fires Commit #1
+        await flushMicrotasks(6);
+        expect(paintedStatuses).toEqual(["decoder_recovering"]);
+        expect(flushDone).toBe(false);
+        expect(rafQueue.length).toBe(1); // Commit #2 queued!
+
+        rafQueue.shift()!(); // fires Commit #2
+        await flushPromise;
+        expect(flushDone).toBe(true);
+        expect(paintedStatuses).toEqual(["decoder_recovering", "ready"]);
+
+        coordinator.dispose();
+        expect(coordinator.getLiveVideoFramesCurrent()).toBe(0);
+      }
+    });
   });
 });

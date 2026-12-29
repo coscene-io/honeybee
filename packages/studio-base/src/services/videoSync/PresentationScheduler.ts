@@ -370,9 +370,14 @@ export class PresentationScheduler {
           minSpeedFloor,
           Math.min(this.targetSpeed, this.effectiveSpeed),
         );
-      } else if (groupDecodeSaturated && this.targetSpeed > 1) {
-        // Group-wide stall before throughput samples warm up (or bursty ratio slightly above effectiveSpeed):
-        // gently ease down 10% per saturated tick so cameras stay smoothly synced without stalling.
+      } else if (
+        groupDecodeSaturated &&
+        this.targetSpeed > 1 &&
+        (hadGroupHold || !hasMeasuredThroughput || minThroughputRatio < this.effectiveSpeed)
+      ) {
+        // Group-wide stall before throughput samples warm up (or bursty ratio slightly above
+        // effectiveSpeed during an actual group hold): gently ease down 10% per saturated tick so
+        // cameras stay smoothly synced without stalling — never cut speed when healthy with no hold!
         this.effectiveSpeed = Math.max(minSpeedFloor, this.effectiveSpeed * 0.9);
       }
       this.degradedReason =
