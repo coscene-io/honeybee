@@ -6,26 +6,51 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
 import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
-import { Button, Popover, Tooltip } from "@mui/material";
-import { useCallback, useEffect, useState } from "react";
+import CheckIcon from "@mui/icons-material/Check";
+import { Button, Menu, MenuItem, Tooltip } from "@mui/material";
+import { debounce } from "@mui/material/utils";
+import { useCallback, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { makeStyles } from "tss-react/mui";
 
 import { useMessagePipeline } from "@foxglove/studio-base/components/MessagePipeline";
-import PlaybackSpeedSlider from "@foxglove/studio-base/components/PlaybackControls/PlaybackSpeedSlider";
 import {
   SHORTCUTS,
   ShortcutHint,
 } from "@foxglove/studio-base/components/PlaybackControls/keyboardShortcuts";
-import { formatPlaybackSpeed } from "@foxglove/studio-base/components/playbackSpeed";
+import { inputOwnerProps } from "@foxglove/studio-base/components/inputOwnership";
+import {
+  formatPlaybackSpeed,
+  PLAYBACK_SPEED_OPTIONS,
+} from "@foxglove/studio-base/components/playbackSpeed";
 import {
   WorkspaceContextStore,
   useWorkspaceStore,
 } from "@foxglove/studio-base/context/Workspace/WorkspaceContext";
 import { useWorkspaceActions } from "@foxglove/studio-base/context/Workspace/useWorkspaceActions";
-import { PlaybackSpeed } from "@foxglove/studio-base/players/types";
 
 const selectPlaybackSpeed = (store: WorkspaceContextStore) => store.playbackControls.speed;
+const OPTION_HEIGHT_PX = 32;
+const MENU_HEIGHT_PX = OPTION_HEIGHT_PX * 7;
+const VIEWPORT_MARGIN_PX = 8;
+
+type MenuPlacement = {
+  anchorEl: HTMLElement;
+  openAbove: boolean;
+  maxHeight: number;
+};
+
+function getMenuPlacement(anchorEl: HTMLElement): MenuPlacement {
+  const { ownerDocument } = anchorEl;
+  const viewportHeight =
+    ownerDocument.defaultView?.innerHeight ?? ownerDocument.documentElement.clientHeight;
+  const rect = anchorEl.getBoundingClientRect();
+  const below = viewportHeight - rect.bottom - VIEWPORT_MARGIN_PX;
+  const above = rect.top - VIEWPORT_MARGIN_PX;
+  // Prefer below. If neither side fits all seven rows, use the larger side and scroll.
+  const openAbove = below < MENU_HEIGHT_PX && above > below;
+  return { anchorEl, openAbove, maxHeight: Math.max(0, Math.floor(openAbove ? above : below)) };
+}
 
 const useStyles = makeStyles()((theme) => ({
   button: {
@@ -40,22 +65,30 @@ const useStyles = makeStyles()((theme) => ({
       backgroundColor: theme.palette.action.hover,
     },
   },
-  popoverPaper: {
-    backgroundColor: theme.palette.background.paper,
-    borderRadius: 12,
-    padding: theme.spacing(1.25, 1.5, 1.5),
+  menuPaper: {
+    height: MENU_HEIGHT_PX,
+    minWidth: 104,
+    overflowY: "auto",
+    overscrollBehavior: "contain",
+  },
+  option: {
+    height: OPTION_HEIGHT_PX,
+    justifyContent: "space-between",
+    gap: theme.spacing(1),
+    fontVariantNumeric: "tabular-nums",
   },
 }));
 
 function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element {
   const { classes } = useStyles();
-  const [anchorEl, setAnchorEl] = useState<undefined | HTMLElement>(undefined);
-  const open = Boolean(anchorEl);
+  const menuId = useId();
+  const [menu, setMenu] = useState<MenuPlacement>();
+  const anchorEl = menu?.anchorEl;
+  const open = menu != undefined;
   const speed = useWorkspaceStore(selectPlaybackSpeed);
-  const [previewSpeed, setPreviewSpeed] = useState<PlaybackSpeed | undefined>(undefined);
-  const displaySpeed = previewSpeed ?? speed;
   const setPlaybackSpeed = useMessagePipeline(useCallback((state) => state.setPlaybackSpeed, []));
-  const { t } = useTranslation();
+  const { t } = useTranslation("general");
+  const label = t("playbackSpeed");
   const {
     playbackControlActions: { setSpeed },
   } = useWorkspaceActions();
@@ -66,84 +99,96 @@ function PlaybackSpeedControls(props: { disabled?: boolean }): React.JSX.Element
     }
   }, [speed, setPlaybackSpeed]);
 
-  const commitSpeed = (next: PlaybackSpeed) => {
-    setSpeed(next);
-    setPreviewSpeed(undefined);
-  };
+  useEffect(() => {
+    if (!anchorEl) {
+      return;
+    }
+    const view = anchorEl.ownerDocument.defaultView;
+    // The timeline adjusts its height on the next frame after a window resize.
+    const reposition = debounce(() => {
+      setMenu(getMenuPlacement(anchorEl));
+    });
+    view?.addEventListener("resize", reposition);
+    return () => {
+      view?.removeEventListener("resize", reposition);
+      reposition.clear();
+    };
+  }, [anchorEl]);
 
   const handleClose = () => {
-    setPreviewSpeed(undefined);
-    setAnchorEl(undefined);
+    setMenu(undefined);
   };
 
   return (
     <>
-      <Tooltip
-        title={
-          <ShortcutHint
-            label={t("playbackSpeed", { ns: "general" })}
-            keys={SHORTCUTS.playbackSpeed}
-          />
-        }
-      >
+      <Tooltip describeChild title={<ShortcutHint label={label} keys={SHORTCUTS.playbackSpeed} />}>
         <Button
           className={classes.button}
           id="playback-speed-button"
-          aria-label={`${t("playbackSpeed", { ns: "general" })} ${formatPlaybackSpeed(displaySpeed)}`}
-          aria-haspopup="dialog"
-          aria-expanded={open ? "true" : undefined}
-          aria-controls={open ? "playback-speed-popover" : undefined}
+          aria-label={`${label} ${formatPlaybackSpeed(speed)}`}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
           onClick={(event) => {
-            setAnchorEl(event.currentTarget);
+            setMenu(getMenuPlacement(event.currentTarget));
           }}
           data-testid="PlaybackSpeedControls-Dropdown"
           disabled={props.disabled}
           variant="text"
           color="inherit"
         >
-          {formatPlaybackSpeed(displaySpeed)}
+          {formatPlaybackSpeed(speed)}
           <ArrowDropDownIcon fontSize="small" />
         </Button>
       </Tooltip>
-      <Popover
-        id="playback-speed-popover"
-        open={open}
-        anchorEl={anchorEl}
-        onClose={handleClose}
-        disableAutoFocus
-        anchorOrigin={{ vertical: "top", horizontal: "center" }}
-        transformOrigin={{ vertical: "bottom", horizontal: "center" }}
-        slotProps={{
-          paper: {
-            className: classes.popoverPaper,
-            role: "dialog",
-            "aria-label": t("playbackSpeed", { ns: "general" }),
-            square: false,
-          },
-        }}
-      >
-        <div data-tourid="playback-speed-controls">
-          {open && (
-            <PlaybackSpeedSlider
-              value={displaySpeed}
-              ariaLabel={t("playbackSpeed", { ns: "general" })}
-              onPreview={(next) => {
-                setPreviewSpeed(next);
+      {/* Unmount on close so even a quick reopen starts on the selected speed. */}
+      {open && (
+        <Menu
+          data-tourid="playback-speed-controls"
+          open
+          anchorEl={anchorEl}
+          onClose={handleClose}
+          marginThreshold={VIEWPORT_MARGIN_PX}
+          anchorOrigin={{ vertical: menu.openAbove ? "top" : "bottom", horizontal: "center" }}
+          transformOrigin={{ vertical: menu.openAbove ? "bottom" : "top", horizontal: "center" }}
+          slotProps={{
+            paper: { className: classes.menuPaper, style: { maxHeight: menu.maxHeight } },
+            transition: {
+              onEntering: (paper) => {
+                // Focus alone can leave an already visible option at the edge of the menu.
+                const index = PLAYBACK_SPEED_OPTIONS.indexOf(speed);
+                const optionCenter = (index + 0.5) * OPTION_HEIGHT_PX;
+                paper.scrollTop = optionCenter - paper.clientHeight / 2;
+              },
+            },
+            list: {
+              id: menuId,
+              "aria-label": label,
+              ...inputOwnerProps(),
+              dense: true,
+              disablePadding: true,
+              disableListWrap: true,
+            },
+          }}
+        >
+          {PLAYBACK_SPEED_OPTIONS.map((option) => (
+            <MenuItem
+              key={option}
+              className={classes.option}
+              role="menuitemradio"
+              selected={speed === option}
+              disabled={props.disabled}
+              onClick={() => {
+                setSpeed(option);
+                handleClose();
               }}
-              onCommit={commitSpeed}
-              onCancel={() => {
-                setPreviewSpeed(undefined);
-              }}
-              reset={{
-                label: t("resetToDefault", { ns: "general" }),
-                onReset: () => {
-                  commitSpeed(1);
-                },
-              }}
-            />
-          )}
-        </div>
-      </Popover>
+            >
+              {formatPlaybackSpeed(option)}
+              {speed === option && <CheckIcon fontSize="small" color="primary" />}
+            </MenuItem>
+          ))}
+        </Menu>
+      )}
     </>
   );
 }
