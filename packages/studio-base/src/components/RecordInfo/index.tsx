@@ -8,7 +8,9 @@
 import { MessageInitShape } from "@bufbuild/protobuf";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { UpdateRecordRequestSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha2/services/record_pb";
+import type { CustomFieldValue } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { Avatar, FormLabel, Link, Typography } from "@mui/material";
+import { Mutex } from "async-mutex";
 import dayjs from "dayjs";
 import { ReactElement, useCallback, useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -51,6 +53,10 @@ const log = Logger.getLogger(__filename);
 
 type UpdateRecordPayload = MessageInitShape<typeof UpdateRecordRequestSchema>;
 type UpdateRecordFn = (payload: UpdateRecordPayload) => Promise<void>;
+
+// Even a single-field patch returns a whole record. Serialize writes to the same record
+// across sidebar remounts, without blocking edits to a different record.
+const pendingUpdates = new Map<string, Mutex>();
 
 function getActiveRecordName(
   externalInitConfig: CoreDataStore["externalInitConfig"],
@@ -244,26 +250,31 @@ function RecordCustomFieldsSection({
   const recordCustomFieldValues = useCoreData(selectRecordCustomFieldValues);
   const recordCustomFieldSchema = useCoreData(selectRecordCustomFieldSchema);
 
+  const saveField = useCallback(
+    async (customFieldValue: CustomFieldValue) => {
+      if (!recordName) {
+        return;
+      }
+      await updateRecord({
+        record: { name: recordName, customFieldValues: [customFieldValue] },
+        updateMask: { paths: [`customFieldValues.${customFieldValue.property?.id}`] },
+      });
+    },
+    [recordName, updateRecord],
+  );
+
   if (!recordCustomFieldValues || !recordCustomFieldSchema?.properties) {
     return ReactNull;
   }
 
   return (
     <CustomFieldValuesFields
+      key={recordName}
       variant="secondary"
       properties={recordCustomFieldSchema.properties}
       customFieldValues={recordCustomFieldValues}
       readonly={!consoleApi.updateRecord.permission()}
-      onChange={(customFieldValue) => {
-        if (!recordName) {
-          return;
-        }
-
-        void updateRecord({
-          record: { name: recordName, customFieldValues: [customFieldValue] },
-          updateMask: { paths: [`customFieldValues.${customFieldValue.property?.id}`] },
-        });
-      }}
+      onChange={saveField}
     />
   );
 }
@@ -317,21 +328,31 @@ export default function RecordInfo(): ReactElement {
         return;
       }
 
-      const updatedRecord = await consoleApi.updateRecord(payload);
-      const { externalInitConfig, record } = coreDataStore.getState();
+      const updates = pendingUpdates.get(targetRecordName) ?? new Mutex();
+      pendingUpdates.set(targetRecordName, updates);
+      try {
+        await updates.runExclusive(async () => {
+          const updatedRecord = await consoleApi.updateRecord(payload);
+          const { externalInitConfig, record } = coreDataStore.getState();
 
-      // Drop stale responses once the user has navigated away or a different record is still shown.
-      if (
-        getActiveRecordName(externalInitConfig) !== targetRecordName ||
-        record.value?.name !== targetRecordName
-      ) {
-        return;
+          // Drop stale responses once the user has navigated away or a different record is still shown.
+          if (
+            getActiveRecordName(externalInitConfig) !== targetRecordName ||
+            record.value?.name !== targetRecordName
+          ) {
+            return;
+          }
+
+          setRecord({
+            loading: false,
+            value: updatedRecord,
+          });
+        });
+      } finally {
+        if (!updates.isLocked()) {
+          pendingUpdates.delete(targetRecordName);
+        }
       }
-
-      setRecord({
-        loading: false,
-        value: updatedRecord,
-      });
     },
     [consoleApi, coreDataStore, setRecord],
   );

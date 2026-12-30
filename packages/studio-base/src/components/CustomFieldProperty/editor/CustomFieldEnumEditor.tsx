@@ -11,10 +11,47 @@ import {
   EnumValueSchema,
   EnumValue,
 } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
-import { Autocomplete, TextField, Chip } from "@mui/material";
+import { Autocomplete, TextField, Chip, type PopperProps } from "@mui/material";
 import _orderBy from "lodash-es/orderBy";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+
+const viewportMargin = 8;
+const minMenuHeight = 64;
+
+// Keep the same side while filtering, scrolling or wrapping chips. Popper creates a new
+// instance on each open, so the next open measures the available space from scratch.
+const multiSelectModifiers: PopperProps["modifiers"] = [
+  { name: "flip", enabled: false },
+  {
+    name: "fitMultiSelect",
+    enabled: true,
+    phase: "beforeRead",
+    fn: ({ state, name }) => {
+      const { reference, popper } = state.elements;
+      const rect = reference.getBoundingClientRect();
+      const viewportHeight = popper.ownerDocument.defaultView?.innerHeight ?? 0;
+      const above = rect.top - viewportMargin;
+      const below = viewportHeight - rect.bottom - viewportMargin;
+      const key = `${name}#persistent`;
+      const previous: unknown = state.modifiersData[key];
+      // Only reconsider the side when there is no longer room for even one option.
+      if (previous === "top" && above >= minMenuHeight) {
+        state.placement = "top";
+      } else if (previous === "bottom" && below >= minMenuHeight) {
+        state.placement = "bottom";
+      } else {
+        const fitsBelow = below >= Math.max(minMenuHeight, state.rects.popper.height);
+        state.placement = !fitsBelow && above > below ? "top" : "bottom";
+      }
+      state.modifiersData[key] = state.placement;
+      popper.style.setProperty(
+        "--available-height",
+        `${Math.max(0, state.placement === "top" ? above : below)}px`,
+      );
+    },
+  },
+];
 
 export function CustomFieldEnumEditor({
   allowClear,
@@ -62,6 +99,10 @@ export function CustomFieldEnumEditor({
         size="small"
         disableClearable={allowClear === false}
         disableCloseOnSelect={true}
+        slotProps={{
+          popper: { modifiers: multiSelectModifiers },
+          listbox: { sx: { maxHeight: "min(40vh, var(--available-height, 40vh))" } },
+        }}
         onChange={(_, newValue) => {
           onChange({
             ...customFieldValue,

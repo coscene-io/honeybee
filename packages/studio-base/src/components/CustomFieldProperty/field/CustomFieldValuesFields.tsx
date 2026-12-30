@@ -12,10 +12,14 @@ import type {
 } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import { CustomFieldValueSchema } from "@coscene-io/cosceneapis-es-v2/coscene/dataplatform/v1alpha3/common/custom_field_pb";
 import _debounce from "lodash-es/debounce";
-import { memo, useEffect, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 
+import Logger from "@foxglove/log";
 import { CustomFieldValueField } from "@foxglove/studio-base/components/CustomFieldProperty/field/CustomFieldValueField";
 import { stringifyWithBigint } from "@foxglove/studio-base/util/stringifyWithBigint";
+
+const log = Logger.getLogger(__filename);
+type SaveField = (value: CustomFieldValue) => Promise<void>;
 
 function getCustomFieldValueSignature(customFieldValue: CustomFieldValue): string {
   return (
@@ -23,6 +27,52 @@ function getCustomFieldValueSignature(customFieldValue: CustomFieldValue): strin
       propertyId: customFieldValue.property?.id,
       value: customFieldValue.value,
     }) ?? ""
+  );
+}
+
+function EditableField({
+  customFieldValue,
+  onChange,
+  variant,
+}: {
+  customFieldValue: CustomFieldValue;
+  onChange: SaveField;
+  variant: "primary" | "secondary";
+}): React.ReactNode {
+  const [draft, setDraft] = useState<{ value: CustomFieldValue; failed: boolean }>();
+  const save = useMemo(
+    () =>
+      _debounce(async (value: CustomFieldValue) => {
+        try {
+          await onChange(value);
+          // A response only acknowledges the edit that produced that request.
+          setDraft((current) => (current?.value === value ? undefined : current));
+        } catch (error) {
+          log.error(error);
+          setDraft((current) => (current?.value === value ? { value, failed: true } : current));
+        }
+      }, 300),
+    [onChange],
+  );
+
+  useEffect(() => {
+    return () => {
+      // Finish a committed edit against its original record when leaving the sidebar.
+      void save.flush();
+    };
+  }, [save]);
+
+  return (
+    <CustomFieldValueField
+      variant={variant}
+      // Some editors replace .value in place. Keep both the store and in-flight edits isolated.
+      customFieldValue={{ ...(draft?.value ?? customFieldValue) }}
+      error={draft?.failed}
+      onChange={(next) => {
+        setDraft({ value: next, failed: false });
+        void save(next);
+      }}
+    />
   );
 }
 
@@ -36,38 +86,23 @@ const CustomFieldValueItem = memo(
   }: {
     customFieldValue: CustomFieldValue;
     readonly: boolean;
-    onChange?: (customFieldValue: CustomFieldValue) => void;
+    onChange?: SaveField;
     valueSignature: string;
     variant: "primary" | "secondary";
   }): React.ReactNode {
     void valueSignature;
 
-    const debouncedOnChange = useMemo(
-      () =>
-        onChange
-          ? _debounce((value: CustomFieldValue) => {
-              onChange(value);
-            }, 300)
-          : undefined,
-      [onChange],
-    );
-
-    useEffect(() => {
-      return () => {
-        debouncedOnChange?.cancel();
-      };
-    }, [debouncedOnChange]);
-
+    if (readonly || !onChange) {
+      return (
+        <CustomFieldValueField variant={variant} customFieldValue={customFieldValue} readonly />
+      );
+    }
     return (
-      <CustomFieldValueField
-        variant={variant}
-        customFieldValue={customFieldValue}
-        readonly={readonly}
-        onChange={debouncedOnChange}
-      />
+      <EditableField variant={variant} customFieldValue={customFieldValue} onChange={onChange} />
     );
   },
   (prevProps, nextProps) =>
+    prevProps.onChange === nextProps.onChange &&
     prevProps.readonly === nextProps.readonly &&
     prevProps.variant === nextProps.variant &&
     prevProps.valueSignature === nextProps.valueSignature,
@@ -84,7 +119,7 @@ export function CustomFieldValuesFields({
   properties: Property[];
   customFieldValues: CustomFieldValue[];
   readonly?: boolean;
-  onChange?: (customFieldValue: CustomFieldValue) => void;
+  onChange?: SaveField;
   variant?: "primary" | "secondary";
   ignoreProperties?: boolean;
 }): React.ReactNode {
