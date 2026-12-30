@@ -203,15 +203,7 @@ export default function RecommendedLayoutProvider({
       return { status: "ready", deviceType, manifest, match, layouts };
     };
 
-    const resolveWithRetry = async () => {
-      try {
-        return await resolveManifest();
-      } catch {
-        return await resolveManifest();
-      }
-    };
-
-    void resolveWithRetry()
+    void resolveManifest()
       .then((nextState) => {
         if (!cancelled) {
           setManifestState(nextState);

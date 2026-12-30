@@ -480,34 +480,61 @@ describe("RecommendedLayouts", () => {
     ).toBe(false);
   });
 
-  it("caches successful layout requests and retries a failed request", async () => {
+  it.each([408, 429, 503])("shares a retry and caches the layout after HTTP %i", async (status) => {
     const fetchMock = jest
       .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(new Response(undefined, { status: 503 }))
-      .mockResolvedValueOnce(layoutResponse())
+      .mockRejectedValue(new Error("Unexpected fetch"))
+      .mockResolvedValueOnce(new Response(undefined, { status }))
       .mockResolvedValueOnce(layoutResponse());
-    const retryLayout = descriptor(
-      "https://honeybee-public-layouts.coscene.io/tests/retry-layout.json",
+    const layout = descriptor(
+      `https://honeybee-public-layouts.coscene.io/tests/retry-${status}.json`,
     );
-    const cachedLayout = descriptor(
-      "https://honeybee-public-layouts.coscene.io/tests/cached-layout.json",
-    );
+    const [first, second] = await Promise.all([
+      loadRecommendedLayoutData(layout),
+      loadRecommendedLayoutData(layout),
+    ]);
+    expect(first).toMatchObject({ version: 1 });
+    expect(second).toBe(first);
+    await expect(loadRecommendedLayoutData(layout)).resolves.toBe(first);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 
-    await expect(loadRecommendedLayoutData(retryLayout)).rejects.toThrow(
-      "Recommended layout request failed (503)",
+  it.each([401, 403, 404])("does not automatically retry HTTP %i", async (status) => {
+    const fetchMock = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(undefined, { status }))
+      .mockResolvedValueOnce(layoutResponse());
+    const layout = descriptor(
+      `https://honeybee-public-layouts.coscene.io/tests/status-${status}.json`,
     );
-    await expect(loadRecommendedLayoutData(retryLayout)).resolves.toMatchObject({ version: 1 });
-    const firstCachedResult = await loadRecommendedLayoutData(cachedLayout);
-    const secondCachedResult = await loadRecommendedLayoutData(cachedLayout);
+    await expect(loadRecommendedLayoutData(layout)).rejects.toThrow(`request failed (${status})`);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(loadRecommendedLayoutData(layout)).resolves.toMatchObject({ version: 1 });
+  });
 
-    expect(secondCachedResult).toBe(firstCachedResult);
+  it("evicts a failed layout after a single shared retry", async () => {
+    const fetchMock = jest
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new TypeError("Network error"))
+      .mockResolvedValueOnce(new Response(undefined, { status: 503 }))
+      .mockResolvedValueOnce(layoutResponse());
+    const layout = descriptor("https://honeybee-public-layouts.coscene.io/tests/unavailable.json");
+    const reads = Promise.all([
+      loadRecommendedLayoutData(layout),
+      loadRecommendedLayoutData(layout),
+    ]);
+    await expect(reads).rejects.toThrow("Recommended layout request failed (503)");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(loadRecommendedLayoutData(layout)).resolves.toMatchObject({ version: 1 });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("caches a successful manifest and permits retry after failure", async () => {
+  it("shares the manifest retry after a network error and caches the result", async () => {
     const fetchMock = jest
       .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(new Response(undefined, { status: 503 }))
+      .mockRejectedValue(new Error("Unexpected fetch"))
+      .mockResolvedValueOnce(new Response(undefined, { status: 403 }))
+      .mockRejectedValueOnce(new TypeError("Network error"))
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -525,16 +552,21 @@ describe("RecommendedLayouts", () => {
         ),
       );
 
-    await expect(loadRecommendedLayoutManifest()).rejects.toThrow(
-      "Recommended layout request failed (503)",
-    );
-    const manifest = await loadRecommendedLayoutManifest();
+    await expect(loadRecommendedLayoutManifest()).rejects.toThrow("request failed (403)");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [manifest, second] = await Promise.all([
+      loadRecommendedLayoutManifest(),
+      loadRecommendedLayoutManifest(),
+    ]);
+    expect(second).toBe(manifest);
     await expect(loadRecommendedLayoutManifest()).resolves.toBe(manifest);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("rejects cross-origin, oversized, and unsupported layout content", async () => {
-    const fetchMock = jest.spyOn(globalThis, "fetch");
+    const fetchMock = jest
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected fetch"));
     await expect(
       loadRecommendedLayoutData(descriptor("https://example.com/untrusted.json")),
     ).rejects.toThrow("Recommended layout URL must use the manifest origin");
@@ -558,11 +590,18 @@ describe("RecommendedLayouts", () => {
         descriptor("https://honeybee-public-layouts.coscene.io/tests/future-version.json"),
       ),
     ).rejects.toThrow("Recommended layout version is not supported");
+    fetchMock.mockResolvedValueOnce(new Response("{"));
+    await expect(
+      loadRecommendedLayoutData(
+        descriptor("https://honeybee-public-layouts.coscene.io/tests/malformed.json"),
+      ),
+    ).rejects.toBeInstanceOf(SyntaxError);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("aborts layout requests after five seconds", async () => {
     jest.useFakeTimers();
-    jest.spyOn(globalThis, "fetch").mockImplementation(
+    const fetchMock = jest.spyOn(globalThis, "fetch").mockImplementation(
       async (_input, init) =>
         await new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => {
@@ -575,6 +614,36 @@ describe("RecommendedLayouts", () => {
       descriptor("https://honeybee-public-layouts.coscene.io/tests/timeout.json"),
     );
     jest.advanceTimersByTime(5_000);
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the original deadline when the retry starts late", async () => {
+    jest.useFakeTimers();
+    const fetchMock = jest
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(
+        async () =>
+          await new Promise<Response>((resolve) => {
+            setTimeout(() => {
+              resolve(new Response(undefined, { status: 503 }));
+            }, 4_000);
+          }),
+      )
+      .mockImplementationOnce(
+        async (_input, init) =>
+          await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          }),
+      );
+    const request = loadRecommendedLayoutData(
+      descriptor("https://honeybee-public-layouts.coscene.io/tests/retry-timeout.json"),
+    );
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    jest.advanceTimersByTime(1_000);
     await expect(request).rejects.toMatchObject({ name: "AbortError" });
   });
 });

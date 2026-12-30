@@ -231,29 +231,52 @@ async function readResponseText(response: Response): Promise<string> {
   }
 }
 
+class RecommendedLayoutRequestError extends Error {
+  public constructor(public readonly status: number) {
+    super(`Recommended layout request failed (${status})`);
+  }
+}
+
+function isTransientLayoutRequestError(error: unknown): boolean {
+  // Fetch and response body reads report transport failures as TypeError.
+  return error instanceof RecommendedLayoutRequestError
+    ? error.status === 408 || error.status === 429 || error.status >= 500
+    : error instanceof TypeError;
+}
+
+async function fetchJsonOnce(url: URL, signal: AbortSignal): Promise<unknown> {
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
+    throw new RecommendedLayoutRequestError(response.status);
+  }
+  if (response.url && new URL(response.url).origin !== RECOMMENDED_LAYOUT_ORIGIN) {
+    throw new Error("Recommended layout response must use the manifest origin");
+  }
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+    throw new Error("Recommended layout response is too large");
+  }
+  return JSON.parse(await readResponseText(response)) as unknown;
+}
+
 async function fetchJson(url: string): Promise<unknown> {
   const resolvedUrl = new URL(url, RECOMMENDED_LAYOUT_MANIFEST_URL);
   if (resolvedUrl.origin !== RECOMMENDED_LAYOUT_ORIGIN) {
     throw new Error("Recommended layout URL must use the manifest origin");
   }
 
+  // All readers of the cached promise share one retry and the original five-second deadline.
   const controller = new AbortController();
   const timeout = setTimeout(() => {
     controller.abort();
   }, REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(resolvedUrl, { signal: controller.signal });
-    if (!response.ok) {
-      throw new Error(`Recommended layout request failed (${response.status})`);
+    return await fetchJsonOnce(resolvedUrl, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted || !isTransientLayoutRequestError(error)) {
+      throw error;
     }
-    if (response.url && new URL(response.url).origin !== RECOMMENDED_LAYOUT_ORIGIN) {
-      throw new Error("Recommended layout response must use the manifest origin");
-    }
-    const contentLength = Number(response.headers.get("content-length"));
-    if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
-      throw new Error("Recommended layout response is too large");
-    }
-    return JSON.parse(await readResponseText(response)) as unknown;
+    return await fetchJsonOnce(resolvedUrl, controller.signal);
   } finally {
     clearTimeout(timeout);
   }

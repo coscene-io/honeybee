@@ -569,7 +569,7 @@ describe("RecommendedLayoutProvider", () => {
     expect(state.automaticLayout).toBe(state.layouts[0]);
   });
 
-  it("retries manifest loading once, then hides the entire recommendation capability", async () => {
+  it("hides recommendations without repeating the manifest service's retry", async () => {
     jest.mocked(loadRecommendedLayoutManifest).mockRejectedValue(new Error("manifest unavailable"));
     const { result } = renderHook(() => useRecommendedLayouts(), {
       wrapper: RecommendedLayoutProvider,
@@ -578,7 +578,7 @@ describe("RecommendedLayoutProvider", () => {
     await waitFor(() => {
       expect(result.current.status).toBe("error");
     });
-    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(2);
+    expect(loadRecommendedLayoutManifest).toHaveBeenCalledTimes(1);
     expect(result.current.layouts).toEqual([]);
   });
 
