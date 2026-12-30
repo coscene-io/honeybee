@@ -668,6 +668,8 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     }
     return map;
   }, [studioTopics]);
+  const selectedTopicObj =
+    selectedImageTopic != undefined ? topicsByName.get(selectedImageTopic) : undefined;
 
   // Rare React UI state only — NEVER updated on playback ticks.
   const [hudItems, setHudItems] = useState<HUDItem[]>([]);
@@ -1656,6 +1658,15 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
     [],
   );
 
+  // The pipeline can notify subscribers before React updates latestTopicsByNameRef.
+  // Recheck the playback fallback after render even when topicStats stays empty.
+  useEffect(() => {
+    const ctx = getMessagePipeline();
+    if (ctx.playerState.capabilities.includes(PlayerCapabilities.playbackControl)) {
+      updateFpsDom(ctx);
+    }
+  }, [getMessagePipeline, selectedTopicObj?.messageFrequency, updateFpsDom]);
+
   // Mount FastImageViewport once per panel lifetime.
   useEffect(() => {
     const mountEl = canvasMountRef.current;
@@ -1949,8 +1960,6 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
   // CompressedVideo topic is selected and sync pipeline is enabled — do NOT gate on render-time
   // isTopicManaged() so parent MessagePipelineProvider's setAttachedToPlayer("attached") effect
   // activates tracks for all mounted panels automatically via #ensureTracksForSubscribers().
-  const selectedTopicObj =
-    selectedImageTopic != undefined ? topicsByName.get(selectedImageTopic) : undefined;
   const isNativeCompressedVideo =
     selectedTopicObj != undefined && COMPRESSED_VIDEO_DATATYPES.has(selectedTopicObj.schemaName);
   const canRegisterWithSync =
@@ -2019,7 +2028,7 @@ export function FastImagePanel(props: FastImagePanelProps): React.JSX.Element {
         );
       }
 
-      // Update FPS pill DOM ref directly (static: only when topicStats changes; live: 1 Hz throttled).
+      // Handle stats updates here. The effect above handles playback topic metadata changes.
       if (
         activeData?.topicStats !== lastTopicStatsIdentity ||
         !ctx.playerState.capabilities.includes(PlayerCapabilities.playbackControl)
