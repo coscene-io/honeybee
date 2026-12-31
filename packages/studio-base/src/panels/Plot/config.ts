@@ -21,6 +21,36 @@ export type BasePlotPath = {
   enabled: boolean;
 };
 
+export type XAxisPlotPath = {
+  value: string;
+  /** @deprecated No longer used; kept optional for legacy layouts. */
+  enabled?: boolean;
+};
+
+export type PlotLegendDisplay =
+  | "floating"
+  | "floating-top-right"
+  | "floating-bottom-left"
+  | "floating-bottom-right"
+  | "top"
+  | "left"
+  | "none";
+
+export function isFloatingLegendDisplay(display: PlotLegendDisplay): boolean {
+  return (
+    display === "floating" ||
+    display === "floating-top-right" ||
+    display === "floating-bottom-left" ||
+    display === "floating-bottom-right"
+  );
+}
+
+export type PlotInterpolation = "linear" | "step";
+
+export type PlotYAxisID = "y" | "y1";
+
+export type PlotAspectRatioMode = "independent" | "equal";
+
 export type PlotPath = BasePlotPath & {
   color?: string;
   label?: string;
@@ -28,6 +58,10 @@ export type PlotPath = BasePlotPath & {
   showLine?: boolean;
   lineSize?: number;
   expansionState?: "collapsed" | "expanded";
+  /** Line interpolation mode. Defaults to `"linear"`; ignored for reference lines and XY modes. */
+  interpolation?: PlotInterpolation;
+  /** Target Y-axis scale. Defaults to `"y"` (primary left Y-axis). */
+  yAxisID?: PlotYAxisID;
 };
 
 export type PlotXAxisVal =
@@ -52,6 +86,12 @@ export function normalizePlotXAxisVal(xAxisVal: PlotXAxisVal): ActivePlotXAxisVa
   return xAxisVal === "partialTimestamp" ? "timestamp" : xAxisVal;
 }
 
+/** Returns true for XY plot modes (`"custom"` accumulated or `"currentCustom"` current). */
+export function isXYPlotXAxisVal(xAxisVal: PlotXAxisVal): boolean {
+  const normalized = normalizePlotXAxisVal(xAxisVal);
+  return normalized === "custom" || normalized === "currentCustom";
+}
+
 export type PlotDataItem = {
   queriedData: MessagePathDataItem[];
   receiveTime: Time;
@@ -65,6 +105,70 @@ export type PlotDataItem = {
  */
 export function isReferenceLinePlotPathType(path: Immutable<PlotPath>): boolean {
   return !isNaN(Number.parseFloat(path.value));
+}
+
+/**
+ * Returns true if step interpolation is applicable for a path in the given X-axis mode.
+ * Reference lines and XY modes (`custom` / `currentCustom`) do not use step interpolation.
+ */
+export function supportsStepInterpolation(
+  path: Immutable<PlotPath>,
+  xAxisVal: PlotXAxisVal,
+): boolean {
+  return !isReferenceLinePlotPathType(path) && !isXYPlotXAxisVal(xAxisVal);
+}
+
+/** Resolve effective interpolation mode (`"linear"` or `"step"`), defaulting to `"linear"`. */
+export function resolvePlotInterpolation(
+  path: Immutable<PlotPath>,
+  xAxisVal: PlotXAxisVal,
+): PlotInterpolation {
+  if (!supportsStepInterpolation(path, xAxisVal)) {
+    return "linear";
+  }
+  return path.interpolation === "step" ? "step" : "linear";
+}
+
+/** Resolve a path's Y-axis assignment, defaulting to `"y"` (primary left Y-axis). */
+export function resolvePlotPathYAxisID(path: Immutable<Pick<PlotPath, "yAxisID">>): PlotYAxisID {
+  return path.yAxisID === "y1" ? "y1" : "y";
+}
+
+/**
+ * Returns true if any configured path (enabled or disabled, series or reference line) is assigned
+ * to the secondary Y-axis (`"y1"`). Use for stable legend grouping and settings visibility.
+ */
+export function hasSecondaryYAxisPaths(paths: readonly Immutable<PlotPath>[]): boolean {
+  return paths.some((path) => resolvePlotPathYAxisID(path) === "y1");
+}
+
+/**
+ * Returns true if at least one enabled, non-empty path (series or reference line) is assigned
+ * to the secondary Y-axis (`"y1"`). Use to determine whether the right Y-axis scale is active.
+ */
+export function hasActiveSecondaryYAxis(paths: readonly Immutable<PlotPath>[]): boolean {
+  return paths.some(
+    (path) => path.enabled && path.value.trim().length > 0 && resolvePlotPathYAxisID(path) === "y1",
+  );
+}
+
+/** Resolve whether secondary Y-axis tick labels should be shown (defaults to `true`). */
+export function resolveShowY1AxisLabels(
+  config: Immutable<Pick<PlotConfig, "showY1AxisLabels">>,
+): boolean {
+  return config.showY1AxisLabels ?? true;
+}
+
+/**
+ * Resolve effective XY aspect ratio mode. Non-XY modes always resolve to `"independent"`.
+ */
+export function resolvePlotAspectRatioMode(
+  config: Immutable<Pick<PlotConfig, "aspectRatioMode" | "xAxisVal">>,
+): PlotAspectRatioMode {
+  if (!isXYPlotXAxisVal(config.xAxisVal)) {
+    return "independent";
+  }
+  return config.aspectRatioMode === "equal" ? "equal" : "independent";
 }
 
 /**
@@ -96,15 +200,22 @@ export type PlotConfig = DeprecatedPlotConfig & {
   maxXValue?: number;
   minYValue?: string | number;
   maxYValue?: string | number;
+  /** Secondary (right) Y-axis bounds; omitted in legacy layouts. */
+  minY1Value?: string | number;
+  maxY1Value?: string | number;
   showLegend: boolean;
-  legendDisplay: "floating" | "top" | "left" | "none";
+  legendDisplay: PlotLegendDisplay;
   showPlotValuesInLegend: boolean;
   showXAxisLabels: boolean;
   showYAxisLabels: boolean;
+  /** Show tick labels on the secondary (right) Y-axis. Defaults to `true` when omitted. */
+  showY1AxisLabels?: boolean;
   isSynced: boolean;
   xAxisVal: PlotXAxisVal;
-  xAxisPath?: BasePlotPath;
+  xAxisPath?: XAxisPlotPath;
   followingViewWidth?: number;
+  /** XY plot axis scaling ratio (`"independent"` or `"equal"` 1:1 lock). Defaults to `"independent"`. */
+  aspectRatioMode?: PlotAspectRatioMode;
   sidebarDimension: number;
   [PANEL_TITLE_CONFIG_KEY]?: string;
 };

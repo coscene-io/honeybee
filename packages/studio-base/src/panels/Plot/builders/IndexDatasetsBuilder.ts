@@ -146,7 +146,7 @@ export class IndexDatasetsBuilder implements IDatasetsBuilder {
       existingSeries.configIndex = item.configIndex;
       existingSeries.enabled = item.enabled;
       existingSeries.dataset = {
-        ...existingSeries.dataset,
+        data: existingSeries.dataset.data,
         borderColor: item.color,
         showLine: item.showLine,
         fill: false,
@@ -155,6 +155,8 @@ export class IndexDatasetsBuilder implements IDatasetsBuilder {
         pointHoverRadius: 3,
         pointBackgroundColor: item.showLine ? item.contrastColor : item.color,
         pointBorderColor: "transparent",
+        yAxisID: item.yAxisID === "y1" ? "y1" : "y",
+        ...(item.interpolation === "step" ? { stepped: "before" as const } : undefined),
       };
 
       newSeries.set(item.key, existingSeries);

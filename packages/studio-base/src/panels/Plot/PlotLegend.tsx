@@ -5,17 +5,10 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import {
-  ChevronDown16Regular,
-  ChevronUp16Regular,
-  ChevronLeft16Regular,
-  ChevronRight16Regular,
-  TextBulletListLtr20Filled,
-  ArrowMinimize20Filled,
-} from "@fluentui/react-icons";
-import { IconButton } from "@mui/material";
+import { Typography } from "@mui/material";
 import * as _ from "lodash-es";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import tinycolor from "tinycolor2";
 import { makeStyles } from "tss-react/mui";
 
@@ -24,25 +17,81 @@ import { SaveConfig } from "@foxglove/studio-base/types/panels";
 
 import type { PlotCoordinator } from "./PlotCoordinator";
 import { PlotLegendRow, ROW_HEIGHT } from "./PlotLegendRow";
-import { PlotPath, PlotConfig } from "./config";
+import {
+  hasSecondaryYAxisPaths,
+  isFloatingLegendDisplay,
+  PlotConfig,
+  PlotLegendDisplay,
+  PlotPath,
+  PlotYAxisID,
+  resolvePlotPathYAxisID,
+} from "./config";
 import { DEFAULT_PATH } from "./settings";
 
 const minLegendWidth = 25;
 const maxLegendWidth = 800;
+const GROUP_HEADER_HEIGHT = 22;
+
+export type PlotLegendGroupItem = {
+  path: Immutable<PlotPath>;
+  /** Original index in `config.paths`. */
+  index: number;
+};
+
+export type PlotLegendGroup = {
+  yAxisID: PlotYAxisID;
+  items: PlotLegendGroupItem[];
+};
+
+/**
+ * Partition configured paths into Primary (`"y"`) and Secondary (`"y1"`) Y-axis sections when any
+ * configured path targets `"y1"`, retaining each path's original index in `config.paths`.
+ *
+ * Returns `undefined` when no paths target `"y1"`, so single-axis plots render identically to before.
+ */
+export function groupPlotLegendPaths(
+  paths: readonly Immutable<PlotPath>[],
+): PlotLegendGroup[] | undefined {
+  if (!hasSecondaryYAxisPaths(paths)) {
+    return undefined;
+  }
+
+  const primaryItems: PlotLegendGroupItem[] = [];
+  const secondaryItems: PlotLegendGroupItem[] = [];
+
+  paths.forEach((path, index) => {
+    if (resolvePlotPathYAxisID(path) === "y1") {
+      secondaryItems.push({ path, index });
+    } else {
+      primaryItems.push({ path, index });
+    }
+  });
+
+  const groups: PlotLegendGroup[] = [];
+  if (primaryItems.length > 0) {
+    groups.push({ yAxisID: "y", items: primaryItems });
+  }
+  if (secondaryItems.length > 0) {
+    groups.push({ yAxisID: "y1", items: secondaryItems });
+  }
+  return groups;
+}
 
 type Props = Immutable<{
   coordinator: PlotCoordinator | undefined;
-  legendDisplay: "floating" | "top" | "left";
-  onClickPath: (index: number) => void;
+  legendDisplay: Exclude<PlotLegendDisplay, "none">;
+  onClickPath: (index: number, field?: "color") => void;
   paths: PlotPath[];
   saveConfig: SaveConfig<PlotConfig>;
   showLegend: boolean;
   sidebarDimension: number;
   showValues: boolean;
   hoveredValuesBySeriesIndex?: string[];
+  highlightedSeriesIndex?: number;
+  onHoverSeries?: (index: number | undefined) => void;
 }>;
 
-const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloating">()(
+const useStyles = makeStyles<void, "grid">()(
   ({ palette, shadows, shape, spacing }, _params, classes) => ({
     root: {
       display: "flex",
@@ -58,8 +107,7 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
       width: "100%",
       overflow: "hidden",
       zIndex: 1000,
-      gap: spacing(0.75),
-      padding: spacing(1.5, 3.75, 4, 4.5),
+      padding: spacing(1, 1.5, 4, 4.5),
 
       [`.${classes.grid}`]: {
         pointerEvents: "auto",
@@ -78,17 +126,22 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
         boxShadow: shadows[3],
       },
     },
+    rootFloatingTopRight: {
+      alignItems: "flex-start",
+      justifyContent: "flex-end",
+    },
+    rootFloatingBottomLeft: {
+      alignItems: "flex-end",
+      justifyContent: "flex-start",
+    },
+    rootFloatingBottomRight: {
+      alignItems: "flex-end",
+      justifyContent: "flex-end",
+    },
     rootLeft: {
       alignItems: "flex-start",
       maxWidth: "80%",
 
-      [`.${classes.toggleButton}`]: {
-        padding: spacing(0.25),
-        height: "100%",
-        borderRadius: 0,
-        borderTop: "none",
-        borderBottom: "none",
-      },
       [`.${classes.grid}`]: {
         overflow: "auto",
         height: "100%",
@@ -98,13 +151,6 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
     rootTop: {
       flexDirection: "column",
       maxHeight: "80%",
-
-      [`.${classes.toggleButton}`]: {
-        padding: spacing(0.25),
-        borderRadius: 0,
-        borderRight: "none",
-        borderLeft: "none",
-      },
     },
     grid: {
       alignItems: "center",
@@ -116,6 +162,34 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
       overflow: "auto",
       justifyItems: "flex-start",
     },
+    gridGrouped: {
+      gridAutoRows: "auto",
+      alignContent: "flex-start",
+    },
+    groupHeader: {
+      gridColumn: "1 / -1",
+      justifySelf: "stretch",
+      display: "flex",
+      alignItems: "center",
+      height: GROUP_HEADER_HEIGHT,
+      paddingInline: spacing(1),
+      userSelect: "none",
+      borderBottom: `1px solid ${palette.divider}`,
+    },
+    groupHeaderNotFirst: {
+      borderTop: `1px solid ${palette.divider}`,
+    },
+    groupHeaderLabel: {
+      position: "sticky",
+      left: spacing(1),
+      fontSize: "0.6875rem",
+      fontWeight: 600,
+      lineHeight: 1,
+      letterSpacing: "0.04em",
+      textTransform: "uppercase",
+      color: palette.text.secondary,
+      whiteSpace: "nowrap",
+    },
     dragHandle: {
       userSelect: "none",
       border: `0px solid ${palette.action.hover}`,
@@ -124,29 +198,12 @@ const useStyles = makeStyles<void, "grid" | "toggleButton" | "toggleButtonFloati
         borderColor: palette.action.selected,
       },
     },
-    toggleButton: {},
-    toggleButtonFloating: {
-      backdropFilter: "blur(3px)",
-      pointerEvents: "auto",
-      backgroundImage: `linear-gradient(${[
-        "0deg",
-        tinycolor(palette.background.default).setAlpha(0.2).toHex8String(),
-        tinycolor(palette.background.default).setAlpha(0.2).toHex8String(),
-      ].join(" ,")})`,
-      backgroundColor: tinycolor(palette.background.paper).setAlpha(0.8).toHex8String(),
-      boxShadow: shadows[3],
-
-      "&:hover": {
-        backgroundColor: palette.background.paper,
-        backgroundImage: `linear-gradient(0deg, ${palette.action.hover}, ${palette.action.hover})`,
-      },
-    },
   }),
 );
 
 const emptyPaths: string[] = [];
 
-function PlotLegendComponent(props: Props): React.JSX.Element {
+function PlotLegendComponent(props: Props): React.JSX.Element | ReactNull {
   const {
     coordinator,
     legendDisplay,
@@ -157,29 +214,19 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
     sidebarDimension,
     showValues,
     hoveredValuesBySeriesIndex,
+    highlightedSeriesIndex,
+    onHoverSeries,
   } = props;
   const { classes, cx } = useStyles();
+  const { t } = useTranslation("plot");
+  const isFloating = isFloatingLegendDisplay(legendDisplay);
+  const legendGroups = useMemo(() => groupPlotLegendPaths(paths), [paths]);
 
   const dragStart = useRef({ x: 0, y: 0, sidebarDimension: 0 });
 
-  const toggleLegend = useCallback(() => {
-    saveConfig({ showLegend: !showLegend });
-  }, [showLegend, saveConfig]);
-
-  const legendIcon = useMemo(() => {
-    switch (legendDisplay) {
-      case "floating":
-        return showLegend ? <ArrowMinimize20Filled /> : <TextBulletListLtr20Filled />;
-      case "left":
-        return showLegend ? <ChevronLeft16Regular /> : <ChevronRight16Regular />;
-      case "top":
-        return showLegend ? <ChevronUp16Regular /> : <ChevronDown16Regular />;
-    }
-  }, [showLegend, legendDisplay]);
-
   const handlePointerMove = useCallback(
     (event: React.PointerEvent) => {
-      if (legendDisplay === "floating" || event.buttons !== 1) {
+      if (isFloating || event.buttons !== 1) {
         return;
       }
       const delta =
@@ -193,7 +240,7 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
       );
       saveConfig({ sidebarDimension: newDimension });
     },
-    [legendDisplay, saveConfig],
+    [isFloating, legendDisplay, saveConfig],
   );
 
   const handlePointerDown = useCallback(
@@ -251,48 +298,86 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
   const valuesBySeriesIndex = hoveredValuesBySeriesIndex ?? currentValuesBySeriesIndex;
   const valueSource = hoveredValuesBySeriesIndex ? "hover" : "current";
 
+  if (!showLegend) {
+    return ReactNull;
+  }
+
+  const renderLegendRow = (path: Immutable<PlotPath>, index: number) => (
+    <PlotLegendRow
+      hasMismatchedDataLength={pathsWithMismatchedDataLengths.includes(path.value)}
+      highlighted={highlightedSeriesIndex === index}
+      index={index}
+      key={index}
+      onClickColor={() => {
+        onClickPath(index, "color");
+      }}
+      onClickPath={() => {
+        onClickPath(index);
+      }}
+      onHoverStart={
+        onHoverSeries
+          ? () => {
+              onHoverSeries(index);
+            }
+          : undefined
+      }
+      onHoverEnd={
+        onHoverSeries
+          ? () => {
+              onHoverSeries(undefined);
+            }
+          : undefined
+      }
+      path={path}
+      paths={paths}
+      savePaths={savePaths}
+      value={valuesBySeriesIndex?.[index]}
+      valueSource={valueSource}
+    />
+  );
+
   return (
     <div
       className={cx(classes.root, {
-        [classes.rootFloating]: legendDisplay === "floating",
+        [classes.rootFloating]: isFloating,
+        [classes.rootFloatingTopRight]: legendDisplay === "floating-top-right",
+        [classes.rootFloatingBottomLeft]: legendDisplay === "floating-bottom-left",
+        [classes.rootFloatingBottomRight]: legendDisplay === "floating-bottom-right",
         [classes.rootLeft]: legendDisplay === "left",
         [classes.rootTop]: legendDisplay === "top",
       })}
+      data-testid="plot-legend"
+      data-legend-display={legendDisplay}
     >
-      <IconButton
-        onClick={toggleLegend}
-        className={cx(classes.toggleButton, {
-          [classes.toggleButtonFloating]: legendDisplay === "floating",
-        })}
+      <div
+        className={cx(classes.grid, { [classes.gridGrouped]: legendGroups != undefined })}
+        style={{
+          height: legendDisplay === "top" ? Math.round(sidebarDimension) : undefined,
+          width: legendDisplay === "left" ? Math.round(sidebarDimension) : undefined,
+        }}
       >
-        {legendIcon}
-      </IconButton>
-      {showLegend && (
-        <div
-          className={classes.grid}
-          style={{
-            height: legendDisplay === "top" ? Math.round(sidebarDimension) : undefined,
-            width: legendDisplay === "left" ? Math.round(sidebarDimension) : undefined,
-          }}
-        >
-          {(paths.length === 0 ? [DEFAULT_PATH] : paths).map((path, index) => (
-            <PlotLegendRow
-              hasMismatchedDataLength={pathsWithMismatchedDataLengths.includes(path.value)}
-              index={index}
-              key={index}
-              onClickPath={() => {
-                onClickPath(index);
-              }}
-              path={path}
-              paths={paths}
-              savePaths={savePaths}
-              value={valuesBySeriesIndex?.[index]}
-              valueSource={valueSource}
-            />
-          ))}
-        </div>
-      )}
-      {legendDisplay !== "floating" && (
+        {legendGroups
+          ? legendGroups.map((group, groupIndex) => (
+              <Fragment key={group.yAxisID}>
+                <div
+                  className={cx(classes.groupHeader, {
+                    [classes.groupHeaderNotFirst]: groupIndex > 0,
+                  })}
+                  data-testid={`plot-legend-group-header-${group.yAxisID}`}
+                  data-yaxis={group.yAxisID}
+                >
+                  <Typography component="span" className={classes.groupHeaderLabel}>
+                    {group.yAxisID === "y1" ? t("secondaryYAxis") : t("primaryYAxis")}
+                  </Typography>
+                </div>
+                {group.items.map(({ path, index }) => renderLegendRow(path, index))}
+              </Fragment>
+            ))
+          : (paths.length === 0 ? [DEFAULT_PATH] : paths).map((path, index) =>
+              renderLegendRow(path, index),
+            )}
+      </div>
+      {!isFloating && (
         <div
           className={classes.dragHandle}
           onPointerDown={handlePointerDown}

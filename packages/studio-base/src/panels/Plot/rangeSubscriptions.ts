@@ -11,7 +11,7 @@ import { fillInGlobalVariablesInPath } from "@foxglove/studio-base/components/Me
 import type { GlobalVariables } from "@foxglove/studio-base/hooks/useGlobalVariables";
 import type { SubscribeMessageRange, SubscribePayload } from "@foxglove/studio-base/players/types";
 
-import type { BasePlotPath, PlotPath, PlotXAxisVal } from "./config";
+import type { PlotPath, PlotXAxisVal, XAxisPlotPath } from "./config";
 import { isReferenceLinePlotPathType } from "./config";
 import { pathToSubscribePayload } from "./subscription";
 
@@ -95,7 +95,7 @@ type PlanPlotSubscriptionsArgs = Readonly<{
   paths: readonly Readonly<PlotPath>[];
   globalVariables: GlobalVariables;
   xAxisMode: PlotXAxisVal;
-  xAxisPath?: Readonly<BasePlotPath>;
+  xAxisPath?: Readonly<XAxisPlotPath>;
 }>;
 
 type MutableTopicPlan = {
@@ -185,7 +185,7 @@ export function planPlotSubscriptions(
   if (
     (xAxisMode === "custom" || xAxisMode === "currentCustom") &&
     xAxisPath != undefined &&
-    ((xAxisPath as { enabled?: boolean }).enabled ?? true)
+    xAxisPath.value.length > 0
   ) {
     addPath(xAxisPath.value, { role: "xAxis" });
   }

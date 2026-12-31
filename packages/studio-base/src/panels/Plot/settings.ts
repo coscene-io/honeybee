@@ -21,7 +21,20 @@ import { usePanelSettingsTreeUpdate } from "@foxglove/studio-base/providers/Pane
 import { SaveConfig } from "@foxglove/studio-base/types/panels";
 import { lineColors } from "@foxglove/studio-base/util/plotColors";
 
-import { PlotPath, PlotConfig, PlotXAxisVal, plotPathDisplayName } from "./config";
+import {
+  hasSecondaryYAxisPaths,
+  isXYPlotXAxisVal,
+  normalizePlotXAxisVal,
+  PlotConfig,
+  PlotPath,
+  plotPathDisplayName,
+  PlotXAxisVal,
+  resolvePlotAspectRatioMode,
+  resolvePlotInterpolation,
+  resolvePlotPathYAxisID,
+  resolveShowY1AxisLabels,
+  supportsStepInterpolation,
+} from "./config";
 import { plotableRosTypes } from "./plotableRosTypes";
 
 export const DEFAULT_PATH: PlotPath = Object.freeze({
@@ -30,6 +43,14 @@ export const DEFAULT_PATH: PlotPath = Object.freeze({
   enabled: true,
 });
 
+function parseFiniteBound(value: string | number | undefined): number | undefined {
+  if (value == undefined || (typeof value === "string" && value.trim().length === 0)) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 export function plotPathFunctionError(
   pathValue: string,
   xAxisVal: PlotXAxisVal,
@@ -37,7 +58,7 @@ export function plotPathFunctionError(
 ): string | undefined {
   return validateMessagePathInput(pathValue, {
     supportsMessagePathFunctions: true,
-    supportsTimeSeriesMessagePathFunctions: xAxisVal === "timestamp",
+    supportsTimeSeriesMessagePathFunctions: normalizePlotXAxisVal(xAxisVal) === "timestamp",
     globalVariables,
   });
 }
@@ -109,6 +130,28 @@ const makeSeriesNode = memoizeWeak(
           label: t("showLine"),
           input: "boolean",
           value: path.showLine !== false,
+        },
+        ...(supportsStepInterpolation(path, xAxisVal)
+          ? {
+              interpolation: {
+                input: "select" as const,
+                label: t("interpolation"),
+                value: resolvePlotInterpolation(path, xAxisVal),
+                options: [
+                  { label: t("linear"), value: "linear" },
+                  { label: t("step"), value: "step" },
+                ],
+              },
+            }
+          : undefined),
+        yAxisID: {
+          input: "select",
+          label: t("yAxis"),
+          value: resolvePlotPathYAxisID(path),
+          options: [
+            { label: t("primaryYAxisOption"), value: "y" },
+            { label: t("secondaryYAxisOption"), value: "y1" },
+          ],
         },
         timestampMethod: {
           input: "select",
@@ -184,17 +227,31 @@ const makeRootSeriesNode = memoizeWeak(
   },
 );
 
-function buildSettingsTree(
+export function buildSettingsTree(
   config: PlotConfig,
   t: TFunction<"plot">,
   globalVariables: GlobalVariables,
 ): SettingsTreeNodes {
+  const xAxisMode = normalizePlotXAxisVal(config.xAxisVal);
+  const isXYMode = isXYPlotXAxisVal(xAxisMode);
+
+  const minYNum = parseFiniteBound(config.minYValue);
+  const maxYNum = parseFiniteBound(config.maxYValue);
   const maxYError =
-    _.isNumber(config.minYValue) &&
-    _.isNumber(config.maxYValue) &&
-    config.minYValue >= config.maxYValue
-      ? t("maxYError")
+    minYNum != undefined && maxYNum != undefined && minYNum >= maxYNum ? t("maxYError") : undefined;
+
+  const minY1Num = parseFiniteBound(config.minY1Value);
+  const maxY1Num = parseFiniteBound(config.maxY1Value);
+  const maxY1Error =
+    minY1Num != undefined && maxY1Num != undefined && minY1Num >= maxY1Num
+      ? t("maxY1Error")
       : undefined;
+
+  const showSecondaryYAxisSection =
+    hasSecondaryYAxisPaths(config.paths) ||
+    minY1Num != undefined ||
+    maxY1Num != undefined ||
+    config.showY1AxisLabels != undefined;
 
   const maxXError =
     _.isNumber(config.minXValue) &&
@@ -207,7 +264,25 @@ function buildSettingsTree(
     general: {
       label: t("general"),
       fields: {
-        isSynced: { label: t("syncWithOtherPlots"), input: "boolean", value: config.isSynced },
+        isSynced: {
+          label: t("syncWithOtherPlots"),
+          input: "boolean",
+          value: config.isSynced,
+          help: xAxisMode === "custom" ? t("syncWithOtherPlotsXYHelp") : undefined,
+        },
+        ...(isXYMode
+          ? {
+              aspectRatioMode: {
+                label: t("aspectRatio"),
+                input: "select" as const,
+                value: resolvePlotAspectRatioMode(config),
+                options: [
+                  { label: t("aspectRatioIndependent"), value: "independent" },
+                  { label: t("aspectRatioEqual"), value: "equal" },
+                ],
+              },
+            }
+          : undefined),
       },
     },
     legend: {
@@ -218,7 +293,10 @@ function buildSettingsTree(
           input: "select",
           value: config.legendDisplay,
           options: [
-            { value: "floating", label: t("floating") },
+            { value: "floating", label: t("floatingTopLeft") },
+            { value: "floating-top-right", label: t("floatingTopRight") },
+            { value: "floating-bottom-left", label: t("floatingBottomLeft") },
+            { value: "floating-bottom-right", label: t("floatingBottomRight") },
             { value: "left", label: t("left") },
             { value: "top", label: t("top") },
             { value: "none", label: t("hidden") },
@@ -243,7 +321,7 @@ function buildSettingsTree(
         minYValue: {
           label: t("min"),
           input: "number",
-          value: config.minYValue != undefined ? Number(config.minYValue) : undefined,
+          value: minYNum,
           placeholder: t("auto", {
             ns: "general",
           }),
@@ -252,13 +330,45 @@ function buildSettingsTree(
           label: t("max"),
           input: "number",
           error: maxYError,
-          value: config.maxYValue != undefined ? Number(config.maxYValue) : undefined,
+          value: maxYNum,
           placeholder: t("auto", {
             ns: "general",
           }),
         },
       },
     },
+    ...(showSecondaryYAxisSection
+      ? {
+          y1Axis: {
+            label: t("secondaryYAxis"),
+            defaultExpansionState: "collapsed" as const,
+            fields: {
+              showY1AxisLabels: {
+                label: t("showLabels"),
+                input: "boolean" as const,
+                value: resolveShowY1AxisLabels(config),
+              },
+              minY1Value: {
+                label: t("min"),
+                input: "number" as const,
+                value: minY1Num,
+                placeholder: t("auto", {
+                  ns: "general",
+                }),
+              },
+              maxY1Value: {
+                label: t("max"),
+                input: "number" as const,
+                error: maxY1Error,
+                value: maxY1Num,
+                placeholder: t("auto", {
+                  ns: "general",
+                }),
+              },
+            },
+          },
+        }
+      : undefined),
     xAxis: {
       label: t("xAxis"),
       defaultExpansionState: "collapsed",
@@ -268,7 +378,7 @@ function buildSettingsTree(
           input: "select",
           value: config.xAxisVal,
           help:
-            config.xAxisVal === "timestamp" || config.xAxisVal === "custom"
+            xAxisMode === "timestamp" || xAxisMode === "custom"
               ? t("fullHistoryXAxisHelp")
               : undefined,
           options: [
@@ -281,17 +391,16 @@ function buildSettingsTree(
             { label: t("accumulatedPath"), value: "custom" },
           ],
         },
-        xAxisPath:
-          config.xAxisVal === "currentCustom" || config.xAxisVal === "custom"
-            ? {
-                label: t("messagePath"),
-                input: "messagepath",
-                value: config.xAxisPath?.value ?? "",
-                validTypes: plotableRosTypes,
-                supportsMessagePathFunctions: true,
-                supportsTimeSeriesMessagePathFunctions: false,
-              }
-            : undefined,
+        xAxisPath: isXYMode
+          ? {
+              label: t("messagePath"),
+              input: "messagepath",
+              value: config.xAxisPath?.value ?? "",
+              validTypes: plotableRosTypes,
+              supportsMessagePathFunctions: true,
+              supportsTimeSeriesMessagePathFunctions: false,
+            }
+          : undefined,
         showXAxisLabels: {
           label: t("showLabels"),
           input: "boolean",
@@ -356,7 +465,7 @@ export function usePlotPanelSettings(
               draft.legendDisplay = value;
               draft.showLegend = true;
             } else if (_.isEqual(path, ["xAxis", "xAxisPath"])) {
-              _.set(draft, ["xAxisPath", "value"], value);
+              draft.xAxisPath = { value: typeof value === "string" ? value : "" };
             } else {
               _.set(draft, path.slice(1), value);
 
